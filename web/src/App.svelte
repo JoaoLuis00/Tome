@@ -1,0 +1,501 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { api } from './lib/api';
+  import { assetSymbol } from './lib/format';
+  import type {
+    Asset,
+    Portfolio,
+    QuoteSummary,
+    SnapshotResponse,
+    TransactionEntry,
+    WatchlistItem,
+  } from './lib/types';
+  import OverviewView from './components/OverviewView.svelte';
+  import PortfolioModal from './components/PortfolioModal.svelte';
+  import TabBar from './components/TabBar.svelte';
+  import TickerView from './components/TickerView.svelte';
+  import TopBar from './components/TopBar.svelte';
+  import TradeModal from './components/TradeModal.svelte';
+  import TransactionsView from './components/TransactionsView.svelte';
+  import WatchlistRail from './components/WatchlistRail.svelte';
+
+  let portfolios = $state<Portfolio[]>([]);
+  let activePortfolioId = $state<string | null>(null);
+  let snapshot = $state<SnapshotResponse | null>(null);
+  let snapshotLoading = $state(false);
+  let snapshotError = $state<string | null>(null);
+
+  let transactions = $state<TransactionEntry[]>([]);
+  let txLoading = $state(false);
+
+  let watchlist = $state<WatchlistItem[]>([]);
+  let quotesByAssetId = $state<Record<string, QuoteSummary>>({});
+  let assetsById = $state<Record<string, Asset>>({});
+  let openTabIds = $state<string[]>([]);
+  let activeTab = $state<string>('OVERVIEW');
+
+  let railOpen = $state(true);
+  let offline = $state(false);
+  let theme = $state<'dark' | 'light'>('dark');
+  let refreshing = $state(false);
+  let refreshTick = $state(0);
+
+  let tradeModal = $state<{
+    open: boolean;
+    symbol?: string;
+    kind?: 'buy' | 'sell' | 'dividend' | 'split';
+    price?: string;
+  }>({ open: false });
+  let portfolioModalOpen = $state(false);
+  let toast = $state<string | null>(null);
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function showToast(msg: string) {
+    toast = msg;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = null), 2800);
+  }
+
+  function applyTheme(t: 'dark' | 'light') {
+    theme = t;
+    document.documentElement.setAttribute('data-theme', t);
+    localStorage.setItem('sextant:theme', t);
+  }
+
+  function persistTabs(ids: string[]) {
+    localStorage.setItem('sextant:openTabs', JSON.stringify(ids));
+  }
+
+  function registerAssets(list: Asset[]) {
+    const next = { ...assetsById };
+    for (const a of list) next[a.id] = a;
+    assetsById = next;
+  }
+
+  function mergeQuote(assetId: string, q: QuoteSummary) {
+    quotesByAssetId = { ...quotesByAssetId, [assetId]: q };
+  }
+
+  const activePortfolio = $derived(
+    portfolios.find((p) => p.id === activePortfolioId) ?? null,
+  );
+
+  const openAssets = $derived(
+    openTabIds.map((id) => assetsById[id]).filter((a): a is Asset => Boolean(a)),
+  );
+
+  const watchedSet = $derived(new Set(watchlist.map((w) => w.asset.id)));
+
+  const activeTickerAsset = $derived(
+    activeTab !== 'OVERVIEW' && activeTab !== 'TRANSACTIONS'
+      ? assetsById[activeTab] ?? null
+      : null,
+  );
+
+  const activeTickerPosition = $derived(
+    activeTickerAsset && snapshot
+      ? snapshot.positions.find((p) => p.asset.id === activeTickerAsset.id) ?? null
+      : null,
+  );
+
+  async function loadPortfolioData(pid: string, opts: { silent?: boolean } = {}) {
+    snapshotError = null;
+    let paintedFromCache = false;
+
+    // 1) Snappy cached-first paint from SQLite (<5ms)
+    if (!opts.silent) {
+      try {
+        const cached = await api.getSnapshot(pid, { offline: true });
+        if (activePortfolioId === pid) {
+          snapshot = cached;
+          registerAssets(cached.positions.map((p) => p.asset));
+          const qNext = { ...quotesByAssetId };
+          for (const pos of cached.positions) {
+            if (pos.quote) qNext[pos.asset.id] = pos.quote;
+          }
+          quotesByAssetId = qNext;
+          paintedFromCache = true;
+        }
+      } catch {
+        // Cache miss on first run is expected
+      }
+    }
+
+    if (!paintedFromCache && !opts.silent) {
+      snapshotLoading = true;
+    }
+
+    // 2) Live refresh when online
+    if (!offline) {
+      try {
+        const live = await api.getSnapshot(pid, { offline: false, ttlSecs: 45 });
+        if (activePortfolioId === pid) {
+          snapshot = live;
+          registerAssets(live.positions.map((p) => p.asset));
+          const qNext = { ...quotesByAssetId };
+          for (const pos of live.positions) {
+            if (pos.quote) qNext[pos.asset.id] = pos.quote;
+          }
+          quotesByAssetId = qNext;
+        }
+      } catch (err) {
+        if (!paintedFromCache) {
+          snapshotError = err instanceof Error ? err.message : 'Failed to load snapshot';
+        }
+      } finally {
+        snapshotLoading = false;
+      }
+    } else {
+      snapshotLoading = false;
+    }
+  }
+
+  async function loadTransactions(pid: string) {
+    txLoading = true;
+    try {
+      transactions = await api.listTransactions(pid);
+    } catch {
+      transactions = [];
+    } finally {
+      txLoading = false;
+    }
+  }
+
+  async function loadWatchlist(opts: { silent?: boolean } = {}) {
+    // Cached first
+    if (!opts.silent) {
+      try {
+        const cached = await api.listWatchlist({ offline: true });
+        watchlist = cached;
+        registerAssets(cached.map((w) => w.asset));
+        const qNext = { ...quotesByAssetId };
+        for (const w of cached) {
+          if (w.quote) qNext[w.asset.id] = w.quote;
+        }
+        quotesByAssetId = qNext;
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (!offline) {
+      try {
+        const live = await api.listWatchlist({ offline: false, ttlSecs: 45 });
+        watchlist = live;
+        registerAssets(live.map((w) => w.asset));
+        const qNext = { ...quotesByAssetId };
+        for (const w of live) {
+          if (w.quote) qNext[w.asset.id] = w.quote;
+        }
+        quotesByAssetId = qNext;
+      } catch {
+        // Keep existing watchlist
+      }
+    }
+  }
+
+  async function refreshAll(silent = false) {
+    refreshing = true;
+    try {
+      const tasks: Promise<unknown>[] = [loadWatchlist({ silent })];
+      if (activePortfolioId) {
+        tasks.push(loadPortfolioData(activePortfolioId, { silent }));
+        tasks.push(loadTransactions(activePortfolioId));
+      }
+      await Promise.all(tasks);
+      refreshTick += 1;
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function openAssetTab(asset: Asset) {
+    registerAssets([asset]);
+    if (!openTabIds.includes(asset.id)) {
+      openTabIds = [...openTabIds, asset.id];
+      persistTabs(openTabIds);
+    }
+    activeTab = asset.id;
+  }
+
+  async function openSymbolTab(symbol: string) {
+    const upper = symbol.trim().toUpperCase();
+    if (!upper) return;
+
+    const existing = Object.values(assetsById).find(
+      (a) => assetSymbol(a).toUpperCase() === upper || a.ticker.toUpperCase() === upper,
+    );
+    if (existing) {
+      openAssetTab(existing);
+      return;
+    }
+
+    try {
+      const created = await api.createAsset(upper);
+      openAssetTab(created);
+    } catch {
+      // If 409 Conflict, reload assets list and find it
+      try {
+        const all = await api.listAssets();
+        registerAssets(all);
+        const found = all.find(
+          (a) => assetSymbol(a).toUpperCase() === upper || a.ticker.toUpperCase() === upper,
+        );
+        if (found) {
+          openAssetTab(found);
+        } else {
+          showToast(`Could not open ${upper}`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : `Failed to lookup ${upper}`);
+      }
+    }
+  }
+
+  function closeTab(assetId: string) {
+    const idx = openTabIds.indexOf(assetId);
+    openTabIds = openTabIds.filter((id) => id !== assetId);
+    persistTabs(openTabIds);
+    if (activeTab === assetId) {
+      activeTab = openTabIds[idx] ?? openTabIds[idx - 1] ?? 'OVERVIEW';
+    }
+  }
+
+  async function addWatchSymbol(symbol: string) {
+    try {
+      const item = await api.addWatchlist({ symbol });
+      registerAssets([item.asset]);
+      if (item.quote) mergeQuote(item.asset.id, item.quote);
+      if (!watchlist.some((w) => w.asset.id === item.asset.id)) {
+        watchlist = [...watchlist, item];
+      }
+      showToast(`Pinned ${assetSymbol(item.asset)} to Watchlist`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Failed to watch ${symbol}`);
+    }
+  }
+
+  async function removeWatchAsset(assetId: string) {
+    try {
+      await api.removeWatchlist(assetId);
+      watchlist = watchlist.filter((w) => w.asset.id !== assetId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to remove from watchlist');
+    }
+  }
+
+  async function toggleWatchAsset(asset: Asset) {
+    if (watchedSet.has(asset.id)) {
+      await removeWatchAsset(asset.id);
+      showToast(`Removed ${assetSymbol(asset)} from Watchlist`);
+    } else {
+      await addWatchSymbol(assetSymbol(asset));
+    }
+  }
+
+  async function handleSelectPortfolio(id: string) {
+    activePortfolioId = id;
+    localStorage.setItem('sextant:portfolioId', id);
+    await Promise.all([loadPortfolioData(id), loadTransactions(id)]);
+    refreshTick += 1;
+  }
+
+  async function handleDeleteTx(txId: string) {
+    if (!activePortfolioId) return;
+    if (!confirm('Delete this transaction?')) return;
+    try {
+      await api.deleteTransaction(activePortfolioId, txId);
+      await refreshAll(true);
+      showToast('Transaction deleted');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete transaction');
+    }
+  }
+
+  onMount(() => {
+    const savedTheme = localStorage.getItem('sextant:theme');
+    applyTheme(savedTheme === 'light' ? 'light' : 'dark');
+
+    const savedRail = localStorage.getItem('sextant:railOpen');
+    if (savedRail !== null) {
+      railOpen = savedRail === 'true';
+    } else if (window.innerWidth < 960) {
+      railOpen = false;
+    }
+
+    (async () => {
+      try {
+        const [pfs, allAssets] = await Promise.all([api.listPortfolios(), api.listAssets()]);
+        portfolios = pfs;
+        registerAssets(allAssets);
+
+        // Restore previously open ticker tabs that still exist
+        try {
+          const savedTabs = JSON.parse(localStorage.getItem('sextant:openTabs') ?? '[]');
+          if (Array.isArray(savedTabs)) {
+            openTabIds = savedTabs.filter((id) => typeof id === 'string' && id in assetsById);
+          }
+        } catch {
+          openTabIds = [];
+        }
+
+        const savedPid = localStorage.getItem('sextant:portfolioId');
+        const initial = pfs.find((p) => p.id === savedPid) ?? pfs[0];
+        if (initial) {
+          activePortfolioId = initial.id;
+          await Promise.all([
+            loadWatchlist(),
+            loadPortfolioData(initial.id),
+            loadTransactions(initial.id),
+          ]);
+        } else {
+          await loadWatchlist();
+        }
+      } catch (err) {
+        snapshotError = err instanceof Error ? err.message : 'Failed to connect to Sextant API';
+      }
+    })();
+
+    // Auto-refresh live intraday quotes every 45s while visible & online
+    const interval = setInterval(() => {
+      if (!offline && document.visibilityState === 'visible') {
+        refreshAll(true);
+      }
+    }, 45_000);
+
+    return () => clearInterval(interval);
+  });
+</script>
+
+<div class="shell">
+  <TopBar
+    {portfolios}
+    {activePortfolioId}
+    {railOpen}
+    {offline}
+    {theme}
+    onToggleRail={() => {
+      railOpen = !railOpen;
+      localStorage.setItem('sextant:railOpen', String(railOpen));
+    }}
+    onSelectPortfolio={handleSelectPortfolio}
+    onOpenPortfolioModal={() => (portfolioModalOpen = true)}
+    onToggleOffline={() => {
+      offline = !offline;
+      refreshAll(false);
+    }}
+    onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+    onOpenTrade={(symbol) => (tradeModal = { open: true, symbol, kind: 'buy' })}
+    onOpenSymbolTab={openSymbolTab}
+    onWatchSymbol={addWatchSymbol}
+    onGoOverview={() => (activeTab = 'OVERVIEW')}
+  />
+
+  <div class="shell-body">
+    {#if railOpen}
+      <WatchlistRail
+        {watchlist}
+        positions={snapshot?.positions ?? []}
+        {quotesByAssetId}
+        activeTabId={activeTab}
+        {refreshing}
+        onOpenAsset={openAssetTab}
+        onAddWatchSymbol={addWatchSymbol}
+        onRemoveWatchAsset={removeWatchAsset}
+        onRefreshQuotes={() => refreshAll(true)}
+      />
+    {/if}
+
+    <div class="main-col">
+      <TabBar
+        {openAssets}
+        {activeTab}
+        {quotesByAssetId}
+        onSelectTab={(id) => (activeTab = id)}
+        onCloseTab={closeTab}
+      />
+
+      {#if activeTab === 'OVERVIEW'}
+        <OverviewView
+          {snapshot}
+          loading={snapshotLoading}
+          error={snapshotError}
+          {quotesByAssetId}
+          onOpenAsset={openAssetTab}
+          onQuickTrade={(symbol, kind) => (tradeModal = { open: true, symbol, kind })}
+          onNewTrade={() => (tradeModal = { open: true, kind: 'buy' })}
+          onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
+        />
+      {:else if activeTab === 'TRANSACTIONS'}
+        <TransactionsView
+          {transactions}
+          loading={txLoading}
+          onDelete={handleDeleteTx}
+          onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
+          onOpenTickerById={(assetId) => {
+            const a = assetsById[assetId];
+            if (a) openAssetTab(a);
+          }}
+        />
+      {:else if activeTickerAsset}
+        {#key activeTickerAsset.id}
+          <TickerView
+            asset={activeTickerAsset}
+            portfolioId={activePortfolioId}
+            baseCurrency={activePortfolio?.base_currency ?? 'USD'}
+            position={activeTickerPosition}
+            quote={quotesByAssetId[activeTickerAsset.id] ?? activeTickerPosition?.quote ?? null}
+            watched={watchedSet.has(activeTickerAsset.id)}
+            {offline}
+            {theme}
+            {refreshTick}
+            onQuoteLoaded={mergeQuote}
+            onToggleWatch={toggleWatchAsset}
+            onOpenTrade={(symbol, kind, price) =>
+              (tradeModal = { open: true, symbol, kind, price })}
+            onDeleteTx={handleDeleteTx}
+          />
+        {/key}
+      {/if}
+    </div>
+  </div>
+</div>
+
+{#if tradeModal.open && activePortfolio}
+  <TradeModal
+    portfolioId={activePortfolio.id}
+    portfolioName={activePortfolio.name}
+    initialSymbol={tradeModal.symbol ?? ''}
+    initialKind={tradeModal.kind ?? 'buy'}
+    initialPrice={tradeModal.price ?? ''}
+    onClose={() => (tradeModal = { open: false })}
+    onSaved={async () => {
+      await refreshAll(true);
+      showToast('Transaction recorded');
+    }}
+  />
+{/if}
+
+{#if portfolioModalOpen}
+  <PortfolioModal
+    {portfolios}
+    {activePortfolioId}
+    onClose={() => (portfolioModalOpen = false)}
+    onCreated={async (created) => {
+      portfolios = [...portfolios, created].sort((a, b) => a.name.localeCompare(b.name));
+      await handleSelectPortfolio(created.id);
+      showToast(`Created portfolio "${created.name}"`);
+    }}
+    onDeleted={async (id) => {
+      portfolios = portfolios.filter((p) => p.id !== id);
+      if (activePortfolioId === id && portfolios[0]) {
+        await handleSelectPortfolio(portfolios[0].id);
+      }
+      showToast('Portfolio deleted');
+    }}
+  />
+{/if}
+
+{#if toast}
+  <div class="toast">{toast}</div>
+{/if}

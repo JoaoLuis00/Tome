@@ -1,16 +1,43 @@
 # Sextant
 
-A self-hosted personal investment platform built in Rust.
+A self-hosted personal investment workbench built in Rust + Svelte 5.
 
 **Core idea:** transaction history plus market data in, a reproducible portfolio snapshot out.
 
-## Goals
+## Features
 
-- Build a robust, multi-currency portfolio engine (average cost, dividends, splits, fees, FX).
-- Provide a fast CLI and a self-hosted, mobile-friendly web app (PWA) from a single binary.
-- Leave clean room for future investment research aggregation (watchlists, filings, catalysts).
+- **Multi-currency portfolio engine:** exact `rust_decimal` accounting (average cost, buy/sell fees, dividends with withholding tax, splits, historical & spot FX across USD, EUR, GBP, CHF, JPY).
+- **Single-binary self-hosted web workbench (`sextant serve`):**
+  - Persistent collapsible **Watchlist Rail** with live intraday `%` updates
+  - Multi-ticker **workspace tabs** for keeping several charts open simultaneously
+  - Interactive **TradingView `lightweight-charts`** candlestick/line charts (1D–ALL, EMA 20, SMA 50, volume, `Avg Cost` line, Buy/Sell execution markers)
+  - Dark & light modes, multi-portfolio switcher, live Yahoo Finance ticker search (`⌘K`), and PWA support
+- **Fast CLI** over the same SQLite database (`sextant buy/sell/dividend/split/holdings/snapshot`).
 
-## Quick Start (CLI)
+## Quick Start
+
+### Web Workbench (Single Binary)
+
+```bash
+# 1. Build the embedded Svelte 5 + Vite frontend once
+cd web && npm ci && npm run build && cd ..
+
+# 2. Run the self-hosted web app + JSON API (default http://127.0.0.1:3000)
+cargo run -- serve --port 3000
+```
+
+For live frontend hot-reload during development, run `cargo run -- serve --port 8080` in one terminal and `cd web && npm run dev` (`http://localhost:5173`) in another.
+
+### Docker (Self-Hosting)
+
+```bash
+docker build -t sextant .
+docker run -d --name sextant -p 8080:8080 -v sextant-data:/data sextant
+```
+
+Back up your entire portfolio history by copying the single SQLite file (`sextant.db` / `/data/sextant.db`) — e.g. `sqlite3 /data/sextant.db ".backup '/backups/sextant.db'"`.
+
+### CLI
 
 ```bash
 # Search Yahoo Finance tickers
@@ -30,20 +57,18 @@ cargo run -- holdings
 cargo run -- snapshot
 cargo run -- snapshot --offline
 cargo run -- snapshot --json
-
-# Start the self-hosted HTTP JSON API server (default http://127.0.0.1:3000)
-cargo run -- serve --port 3000
 ```
 
 Use `--db <PATH>` (or `SEXTANT_DB`) to pick the SQLite database file and `-p / --portfolio <NAME>` (or `SEXTANT_PORTFOLIO`) to target a specific portfolio (`Default` in `USD` is created automatically).
 
-## Architecture
+## Architecture & Testing
 
-The engine is stateless and pure: only portfolios, assets, and transactions are persisted in SQLite. Positions and snapshots are always regenerated on demand from history alone.
+The engine is stateless and pure: only portfolios, assets, watchlists, and transactions are persisted in SQLite. Positions and snapshots are always regenerated on demand from history alone.
 
 ```bash
-cargo test                # unit + integration tests (in-memory SQLite, mocked market data)
+cargo test                # Rust unit + integration tests (in-memory SQLite, mocked market data)
 cargo test -- --ignored   # also exercises live Yahoo Finance fetching
+cd web && npm run check   # Svelte 5 + TypeScript typecheck
 ```
 
 See [`docs/roadmap.md`](docs/roadmap.md) for current progress and upcoming milestones,

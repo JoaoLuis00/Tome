@@ -1,5 +1,12 @@
-
-
-# Added by cargo
-
+# Cargo
 /target
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend build & dependencies
+/web/node_modules
+/web/dist/*
+!/web/dist/.gitkeep

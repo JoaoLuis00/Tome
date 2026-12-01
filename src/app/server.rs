@@ -9,17 +9,23 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures_util::future::join_all;
 use rust_decimal::Decimal;
+use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tower_http::cors::{Any, CorsLayer};
+
+#[derive(Embed)]
+#[folder = "web/dist"]
+struct WebAssets;
 
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
@@ -181,7 +187,6 @@ where
         .allow_headers(Any);
 
     Router::new()
-        .route("/", get(root_info))
         .route("/api/health", get(health))
         .route(
             "/api/portfolios",
@@ -218,6 +223,7 @@ where
             "/api/watchlist/{asset_id}",
             delete(remove_watchlist_item::<P>),
         )
+        .fallback(serve_static)
         .layer(cors)
         .with_state(state)
 }
@@ -241,7 +247,7 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-// ---- Health & Root ----
+// ---- Health & Embedded Frontend ----
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -249,18 +255,57 @@ struct HealthResponse {
     version: &'static str,
 }
 
-async fn root_info() -> Json<HealthResponse> {
+async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
     })
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok",
-        version: env!("CARGO_PKG_VERSION"),
-    })
+async fn serve_static(uri: Uri) -> Response {
+    let raw = uri.path().trim_start_matches('/');
+    if raw == "api" || raw.starts_with("api/") {
+        return ApiError::NotFound(format!("endpoint '/{raw}' not found")).into_response();
+    }
+
+    let path = if raw.is_empty() { "index.html" } else { raw };
+
+    if let Some(file) = WebAssets::get(path) {
+        return embedded_file_response(path, file.data.into_owned());
+    }
+
+    // SPA fallback: serve index.html for client-side routes if the web bundle was built.
+    if !path.contains('.')
+        && let Some(index) = WebAssets::get("index.html")
+    {
+        return embedded_file_response("index.html", index.data.into_owned());
+    }
+
+    if raw.is_empty() {
+        return Json(HealthResponse {
+            status: "ok",
+            version: env!("CARGO_PKG_VERSION"),
+        })
+        .into_response();
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn embedded_file_response(path: &str, bytes: Vec<u8>) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CACHE_CONTROL, cache)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 // ---- Portfolios ----
@@ -1808,5 +1853,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Unknown API route returns JSON 404 (never HTML SPA fallback)
+        let (status, not_found) = send_json(&app, Method::GET, "/api/does-not-exist", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(not_found["error"].as_str().unwrap().contains("not found"));
     }
 }

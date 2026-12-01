@@ -50,13 +50,13 @@ Fast daily-driver terminal interface (`clap`) over SQLite + live cached quotes.
 
 ---
 
-## Phase 4 — Self-Hosted Web App (API + Mobile-Friendly PWA)
+## Phase 4 — Self-Hosted Web App (API + Mobile-Friendly PWA) (Done)
 
-Single self-hosted binary (`sextant serve`) serving a Rust JSON API (`axum`) and an embedded responsive web frontend.
+Single self-hosted binary (`sextant serve`) serving a Rust JSON API (`axum`) and an embedded Svelte 5 + TradingView `lightweight-charts` workbench (`rust-embed`).
 
-- [x] `axum` REST API over `Store`, engine, and cached live market data (`sextant serve`)
-- [ ] Responsive, mobile-friendly PWA frontend (holdings table, portfolio overview, transaction entry/history, allocation breakdown)
-- [ ] Self-hosted packaging (single binary / Docker / backup guidance)
+- [x] `axum` REST API over `Store`, engine, cached live intraday quotes, OHLCV history, and persisted watchlist (`sextant serve`)
+- [x] Responsive, mobile-friendly PWA workbench (collapsible Watchlist Rail, multi-ticker TA tabs with candlesticks/EMA/SMA/volume/`Avg Cost`/trade markers, portfolio overview, holdings & allocation, transaction entry/history, dark & light modes)
+- [x] Self-hosted packaging (single embedded binary, multi-stage `Dockerfile`, SQLite backup guidance)
 
 ---
 
