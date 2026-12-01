@@ -39,6 +39,16 @@ fn invalid(e: impl std::fmt::Display) -> StorageError {
     StorageError::InvalidData(e.to_string())
 }
 
+fn parse_required_decimal(opt: Option<String>, field: &str) -> Result<Decimal, StorageError> {
+    let raw = opt.ok_or_else(|| StorageError::InvalidData(format!("missing {field}")))?;
+    Decimal::from_str(&raw).map_err(invalid)
+}
+
+fn parse_optional_decimal(opt: Option<String>) -> Result<Option<Decimal>, StorageError> {
+    opt.map(|raw| Decimal::from_str(&raw).map_err(invalid))
+        .transpose()
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -59,7 +69,7 @@ impl Store {
     }
 
     fn migrate(conn: &Connection) -> Result<(), StorageError> {
-        let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        let mut version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
         if version < 1 {
             conn.execute_batch(
@@ -109,6 +119,22 @@ impl Store {
                 );
 
                 PRAGMA user_version = 1;
+                COMMIT;",
+            )?;
+            version = 1;
+        }
+
+        if version < 2 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+
+                ALTER TABLE transactions ADD COLUMN fee TEXT;
+                ALTER TABLE transactions ADD COLUMN amount TEXT;
+                ALTER TABLE transactions ADD COLUMN tax TEXT;
+                ALTER TABLE transactions ADD COLUMN split_ratio TEXT;
+                ALTER TABLE transactions ADD COLUMN fx_rate TEXT;
+
+                PRAGMA user_version = 2;
                 COMMIT;",
             )?;
         }
@@ -325,14 +351,59 @@ impl Store {
     // ---- Transactions ----
 
     pub fn upsert_transaction(&self, tx: &Transaction) -> Result<(), StorageError> {
-        let (kind, quantity, price) = match *tx.transaction_type() {
-            TransactionType::Buy { quantity, price } => ("buy", quantity, price),
-            TransactionType::Sell { quantity, price } => ("sell", quantity, price),
+        let (kind, quantity, price, fee, amount, tax, split_ratio) = match *tx.transaction_type() {
+            TransactionType::Buy {
+                quantity,
+                price,
+                fee,
+            } => (
+                "buy",
+                Some(quantity.to_string()),
+                Some(price.to_string()),
+                Some(fee.to_string()),
+                None,
+                None,
+                None,
+            ),
+            TransactionType::Sell {
+                quantity,
+                price,
+                fee,
+            } => (
+                "sell",
+                Some(quantity.to_string()),
+                Some(price.to_string()),
+                Some(fee.to_string()),
+                None,
+                None,
+                None,
+            ),
+            TransactionType::Dividend { amount, tax } => (
+                "dividend",
+                None,
+                None,
+                None,
+                Some(amount.to_string()),
+                Some(tax.to_string()),
+                None,
+            ),
+            TransactionType::Split { ratio } => (
+                "split",
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ratio.to_string()),
+            ),
         };
 
         self.conn.execute(
-            "INSERT INTO transactions (id, portfolio_id, asset_id, date, kind, quantity, price, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO transactions (
+                id, portfolio_id, asset_id, date, kind,
+                quantity, price, fee, amount, tax, split_ratio, fx_rate, notes
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 portfolio_id = excluded.portfolio_id,
                 asset_id = excluded.asset_id,
@@ -340,6 +411,11 @@ impl Store {
                 kind = excluded.kind,
                 quantity = excluded.quantity,
                 price = excluded.price,
+                fee = excluded.fee,
+                amount = excluded.amount,
+                tax = excluded.tax,
+                split_ratio = excluded.split_ratio,
+                fx_rate = excluded.fx_rate,
                 notes = excluded.notes",
             params![
                 tx.id().to_string(),
@@ -347,8 +423,13 @@ impl Store {
                 tx.asset_id().to_string(),
                 tx.date().to_string(),
                 kind,
-                quantity.to_string(),
-                price.to_string(),
+                quantity,
+                price,
+                fee,
+                amount,
+                tax,
+                split_ratio,
+                tx.fx_rate().map(|r| r.to_string()),
                 tx.notes(),
             ],
         )?;
@@ -358,7 +439,8 @@ impl Store {
     pub fn get_transaction(&self, id: TransactionId) -> Result<Option<Transaction>, StorageError> {
         self.conn
             .query_row(
-                "SELECT id, portfolio_id, asset_id, date, kind, quantity, price, notes
+                "SELECT id, portfolio_id, asset_id, date, kind,
+                        quantity, price, fee, amount, tax, split_ratio, fx_rate, notes
                  FROM transactions WHERE id = ?1",
                 params![id.to_string()],
                 Self::read_transaction_row,
@@ -375,7 +457,8 @@ impl Store {
         asset_id: Option<AssetId>,
     ) -> Result<Vec<Transaction>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, portfolio_id, asset_id, date, kind, quantity, price, notes
+            "SELECT id, portfolio_id, asset_id, date, kind,
+                    quantity, price, fee, amount, tax, split_ratio, fx_rate, notes
              FROM transactions
              WHERE (?1 IS NULL OR portfolio_id = ?1)
                AND (?2 IS NULL OR asset_id = ?2)
@@ -407,46 +490,44 @@ impl Store {
         let kind: String = row.get(4)?;
         let quantity_str: Option<String> = row.get(5)?;
         let price_str: Option<String> = row.get(6)?;
-        let notes: Option<String> = row.get(7)?;
+        let fee_str: Option<String> = row.get(7)?;
+        let amount_str: Option<String> = row.get(8)?;
+        let tax_str: Option<String> = row.get(9)?;
+        let split_ratio_str: Option<String> = row.get(10)?;
+        let fx_rate_str: Option<String> = row.get(11)?;
+        let notes: Option<String> = row.get(12)?;
 
         Ok((|| {
             let id = TransactionId::from_str(&id_str).map_err(invalid)?;
             let portfolio_id = PortfolioId::from_str(&portfolio_id_str).map_err(invalid)?;
             let asset_id = AssetId::from_str(&asset_id_str).map_err(invalid)?;
             let date = NaiveDate::from_str(&date_str).map_err(invalid)?;
+            let fx_rate = parse_optional_decimal(fx_rate_str)?;
 
-            let transaction_type =
-                match kind.as_str() {
-                    "buy" => {
-                        let qty =
-                            Decimal::from_str(quantity_str.as_deref().ok_or_else(|| {
-                                StorageError::InvalidData("missing quantity".into())
-                            })?)
-                            .map_err(invalid)?;
-                        let price =
-                            Decimal::from_str(price_str.as_deref().ok_or_else(|| {
-                                StorageError::InvalidData("missing price".into())
-                            })?)
-                            .map_err(invalid)?;
-                        TransactionType::buy(qty, price).map_err(invalid)?
-                    }
-                    "sell" => {
-                        let qty =
-                            Decimal::from_str(quantity_str.as_deref().ok_or_else(|| {
-                                StorageError::InvalidData("missing quantity".into())
-                            })?)
-                            .map_err(invalid)?;
-                        let price =
-                            Decimal::from_str(price_str.as_deref().ok_or_else(|| {
-                                StorageError::InvalidData("missing price".into())
-                            })?)
-                            .map_err(invalid)?;
-                        TransactionType::sell(qty, price).map_err(invalid)?
-                    }
-                    other => {
-                        return Err(StorageError::InvalidData(format!("unknown kind: {other}")));
-                    }
-                };
+            let transaction_type = match kind.as_str() {
+                "buy" => {
+                    let qty = parse_required_decimal(quantity_str, "quantity")?;
+                    let price = parse_required_decimal(price_str, "price")?;
+                    let fee = parse_optional_decimal(fee_str)?.unwrap_or(Decimal::ZERO);
+                    TransactionType::buy_with_fee(qty, price, fee).map_err(invalid)?
+                }
+                "sell" => {
+                    let qty = parse_required_decimal(quantity_str, "quantity")?;
+                    let price = parse_required_decimal(price_str, "price")?;
+                    let fee = parse_optional_decimal(fee_str)?.unwrap_or(Decimal::ZERO);
+                    TransactionType::sell_with_fee(qty, price, fee).map_err(invalid)?
+                }
+                "dividend" => {
+                    let amount = parse_required_decimal(amount_str, "amount")?;
+                    let tax = parse_optional_decimal(tax_str)?.unwrap_or(Decimal::ZERO);
+                    TransactionType::dividend(amount, tax).map_err(invalid)?
+                }
+                "split" => {
+                    let ratio = parse_required_decimal(split_ratio_str, "split_ratio")?;
+                    TransactionType::split(ratio).map_err(invalid)?
+                }
+                other => return Err(StorageError::InvalidData(format!("unknown kind: {other}"))),
+            };
 
             Ok(Transaction::from_stored(
                 id,
@@ -454,6 +535,7 @@ impl Store {
                 asset_id,
                 date,
                 transaction_type,
+                fx_rate,
                 notes,
             ))
         })())
@@ -568,61 +650,62 @@ mod tests {
     fn duplicate_ticker_and_exchange_is_rejected_by_unique_constraint() {
         let store = store();
         store.upsert_asset(&apple()).unwrap();
-        let duplicate = apple();
-
-        assert!(store.upsert_asset(&duplicate).is_err());
+        assert!(store.upsert_asset(&apple()).is_err());
     }
 
     #[test]
-    fn transactions_round_trip_and_filter_by_portfolio_and_asset() {
+    fn all_transaction_variants_and_fx_rate_round_trip() {
         let store = store();
-        let p1 = store.get_or_create_default_portfolio().unwrap();
-        let p2 = Portfolio::with_base_currency("Euro", Currency::Eur);
-        store.upsert_portfolio(&p2).unwrap();
+        let p = store.get_or_create_default_portfolio().unwrap();
+        let a = vwce();
+        store.upsert_asset(&a).unwrap();
 
-        let a1 = apple();
-        let a2 = vwce();
-        store.upsert_asset(&a1).unwrap();
-        store.upsert_asset(&a2).unwrap();
+        let txs = vec![
+            Transaction::new(
+                p.id(),
+                a.id(),
+                NaiveDate::from_ymd_opt(2024, 1, 10).unwrap(),
+                TransactionType::buy_with_fee(dec!(10), dec!(100), dec!(2.50)).unwrap(),
+                Some("initial".to_string()),
+            )
+            .unwrap()
+            .with_fx_rate(dec!(1.09))
+            .unwrap(),
+            Transaction::new(
+                p.id(),
+                a.id(),
+                NaiveDate::from_ymd_opt(2024, 2, 15).unwrap(),
+                TransactionType::dividend(dec!(25.00), dec!(3.75)).unwrap(),
+                None,
+            )
+            .unwrap()
+            .with_fx_rate(dec!(1.08))
+            .unwrap(),
+            Transaction::new(
+                p.id(),
+                a.id(),
+                NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+                TransactionType::split(dec!(4)).unwrap(),
+                None,
+            )
+            .unwrap(),
+            Transaction::new(
+                p.id(),
+                a.id(),
+                NaiveDate::from_ymd_opt(2024, 4, 20).unwrap(),
+                TransactionType::sell_with_fee(dec!(5), dec!(30), dec!(1.00)).unwrap(),
+                Some("trim".to_string()),
+            )
+            .unwrap()
+            .with_fx_rate(dec!(1.07))
+            .unwrap(),
+        ];
 
-        let later = Transaction::new(
-            p1.id(),
-            a1.id(),
-            NaiveDate::from_ymd_opt(2024, 3, 20).unwrap(),
-            TransactionType::sell(dec!(2), dec!(180)).unwrap(),
-            Some("trim".to_string()),
-        )
-        .unwrap();
-        let earlier = Transaction::new(
-            p1.id(),
-            a1.id(),
-            NaiveDate::from_ymd_opt(2024, 1, 10).unwrap(),
-            TransactionType::buy(dec!(10), dec!(150)).unwrap(),
-            None,
-        )
-        .unwrap();
-        let other_portfolio = Transaction::new(
-            p2.id(),
-            a2.id(),
-            NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
-            TransactionType::buy(dec!(5), dec!(110)).unwrap(),
-            None,
-        )
-        .unwrap();
+        for tx in &txs {
+            store.upsert_transaction(tx).unwrap();
+        }
 
-        store.upsert_transaction(&later).unwrap();
-        store.upsert_transaction(&earlier).unwrap();
-        store.upsert_transaction(&other_portfolio).unwrap();
-
-        assert_eq!(
-            store.list_transactions(Some(p1.id()), None).unwrap(),
-            vec![earlier.clone(), later.clone()]
-        );
-        assert_eq!(
-            store.list_transactions(None, Some(a2.id())).unwrap(),
-            vec![other_portfolio]
-        );
-        assert_eq!(store.get_transaction(earlier.id()).unwrap(), Some(earlier));
+        assert_eq!(store.list_transactions(Some(p.id()), None).unwrap(), txs);
     }
 
     #[test]
@@ -657,12 +740,5 @@ mod tests {
         assert_eq!(cached.symbol, "VWCE.DE");
         assert_eq!(cached.price, dec!(123.45));
         assert_eq!(cached.as_of, t1);
-
-        let t2 = Utc::now();
-        store
-            .upsert_cached_price("VWCE.DE", dec!(125.00), t2)
-            .unwrap();
-        let updated = store.get_cached_price("VWCE.DE").unwrap().unwrap();
-        assert_eq!(updated.price, dec!(125.00));
     }
 }

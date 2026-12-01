@@ -1,11 +1,16 @@
-//! Async `YahooFinanceProvider` backed by `yahoo_finance_api`.
+//! Async `YahooFinanceProvider` and SQLite-backed quote/FX caching.
 
-use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use yahoo_finance_api::{YahooConnector, YahooError};
 
-use crate::domain::asset::Asset;
-use crate::market_data::{MarketData, MarketDataError, MarketDataProvider};
+use crate::app::storage::Store;
+use crate::domain::asset::{Asset, Currency};
+use crate::errors::Error;
+use crate::ids::AssetId;
+use crate::market_data::{FxRates, MarketData, MarketDataError, MarketDataProvider};
 
 pub struct YahooFinanceProvider {
     connector: YahooConnector,
@@ -47,22 +52,190 @@ impl MarketDataProvider for YahooFinanceProvider {
         let (price, as_of) = self.quote_symbol(asset.market_symbol()).await?;
         Ok(MarketData::new(asset.id(), price, as_of))
     }
+
+    async fn fx_rate(&self, from: Currency, to: Currency) -> Result<Decimal, MarketDataError> {
+        if from == to {
+            return Ok(Decimal::ONE);
+        }
+        let symbol = FxRates::yahoo_symbol(from, to);
+        let (rate, _) = self.quote_symbol(&symbol).await?;
+        Ok(rate)
+    }
+}
+
+/// Wraps a [`Store`] and a [`MarketDataProvider`] to serve fresh cached quotes
+/// and FX rates from SQLite, fetching only stale/missing symbols concurrently.
+pub struct CachedMarketData<'a, P: MarketDataProvider> {
+    store: &'a Store,
+    provider: &'a P,
+    ttl: Duration,
+    offline: bool,
+}
+
+impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
+    pub fn new(store: &'a Store, provider: &'a P, ttl: Duration) -> Self {
+        Self {
+            store,
+            provider,
+            ttl,
+            offline: false,
+        }
+    }
+
+    /// When enabled, uses cached prices regardless of age and never calls the
+    /// remote provider.
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    pub async fn prices(&self, assets: &[&Asset]) -> Result<HashMap<AssetId, MarketData>, Error> {
+        let now = Utc::now();
+        let mut result = HashMap::new();
+        let mut misses: Vec<&Asset> = Vec::new();
+
+        for &asset in assets {
+            if let Some(cached) = self.store.get_cached_price(asset.market_symbol())?
+                && (self.offline || now - cached.as_of <= self.ttl)
+            {
+                result.insert(
+                    asset.id(),
+                    MarketData::new(asset.id(), cached.price, cached.as_of),
+                );
+                continue;
+            }
+
+            if self.offline {
+                return Err(MarketDataError::NotFound(asset.id()).into());
+            }
+            misses.push(asset);
+        }
+
+        if !misses.is_empty() {
+            let fetched = self.provider.prices(&misses).await?;
+            for asset in misses {
+                if let Some(md) = fetched.get(&asset.id()) {
+                    self.store
+                        .upsert_cached_price(asset.market_symbol(), md.price, md.as_of)?;
+                    result.insert(asset.id(), md.clone());
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub async fn fx_rates(&self, pairs: &[(Currency, Currency)]) -> Result<FxRates, Error> {
+        let now = Utc::now();
+        let mut rates = FxRates::new();
+        let mut misses: Vec<(Currency, Currency)> = Vec::new();
+
+        let unique: Vec<(Currency, Currency)> = pairs
+            .iter()
+            .copied()
+            .filter(|(from, to)| from != to)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        for (from, to) in unique {
+            let symbol = FxRates::yahoo_symbol(from, to);
+            if let Some(cached) = self.store.get_cached_price(&symbol)?
+                && (self.offline || now - cached.as_of <= self.ttl)
+            {
+                rates.insert(from, to, cached.price);
+                continue;
+            }
+
+            if self.offline {
+                return Err(MarketDataError::FxNotFound { from, to }.into());
+            }
+            misses.push((from, to));
+        }
+
+        if !misses.is_empty() {
+            let fetched = self.provider.fx_rates(&misses).await?;
+            let fetched_at = Utc::now();
+            for (from, to) in misses {
+                if let Some(rate) = fetched.rate(from, to) {
+                    let symbol = FxRates::yahoo_symbol(from, to);
+                    self.store.upsert_cached_price(&symbol, rate, fetched_at)?;
+                    rates.insert(from, to, rate);
+                }
+            }
+        }
+
+        Ok(rates)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::asset::{AssetType, Currency, Ticker};
+    use crate::domain::asset::{AssetType, Ticker};
+    use crate::market_data::MockProvider;
+    use rust_decimal::dec;
 
     #[test]
     fn provider_constructs_cleanly() {
         assert!(YahooFinanceProvider::new().is_ok());
     }
 
+    #[tokio::test]
+    async fn cached_market_data_persists_fetches_and_serves_offline() {
+        let store = Store::open_in_memory().unwrap();
+        let apple = Asset::new(
+            Ticker::new("AAPL"),
+            "Apple Inc.",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let vwce = Asset::new(
+            Ticker::new("VWCE"),
+            "Vanguard FTSE All-World",
+            "XETRA",
+            Currency::Eur,
+            AssetType::Etf,
+        )
+        .with_yahoo_symbol("VWCE.DE");
+
+        let online_provider = MockProvider::new()
+            .with_price(apple.id(), dec!(210))
+            .with_price(vwce.id(), dec!(125))
+            .with_fx_rate(Currency::Eur, Currency::Usd, dec!(1.10));
+
+        let cache = CachedMarketData::new(&store, &online_provider, Duration::minutes(15));
+        let quotes = cache.prices(&[&apple, &vwce]).await.unwrap();
+        let fx = cache
+            .fx_rates(&[(Currency::Eur, Currency::Usd)])
+            .await
+            .unwrap();
+        assert_eq!(quotes[&apple.id()].price, dec!(210));
+        assert_eq!(quotes[&vwce.id()].price, dec!(125));
+        assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.10)));
+
+        // An empty provider in offline mode still serves the cached entries.
+        let empty = MockProvider::new();
+        let offline_cache =
+            CachedMarketData::new(&store, &empty, Duration::seconds(0)).with_offline(true);
+        let cached_quotes = offline_cache.prices(&[&apple, &vwce]).await.unwrap();
+        let cached_fx = offline_cache
+            .fx_rates(&[(Currency::Eur, Currency::Usd)])
+            .await
+            .unwrap();
+        assert_eq!(cached_quotes[&apple.id()].price, dec!(210));
+        assert_eq!(cached_quotes[&vwce.id()].price, dec!(125));
+        assert_eq!(
+            cached_fx.rate(Currency::Eur, Currency::Usd),
+            Some(dec!(1.10))
+        );
+    }
+
     // Hits the real Yahoo Finance API. Run with `cargo test -- --ignored`.
     #[tokio::test]
     #[ignore]
-    async fn price_fetches_a_real_quote_for_a_known_asset() {
+    async fn price_and_fx_fetch_real_quotes() {
         let apple = Asset::new(
             Ticker::new("AAPL"),
             "Apple Inc.",
@@ -72,7 +245,12 @@ mod tests {
         );
         let provider = YahooFinanceProvider::new().unwrap();
         let quote = provider.price(&apple).await.unwrap();
+        let eur_usd = provider
+            .fx_rate(Currency::Eur, Currency::Usd)
+            .await
+            .unwrap();
 
         assert!(quote.price > Decimal::ZERO);
+        assert!(eur_usd > Decimal::ZERO);
     }
 }

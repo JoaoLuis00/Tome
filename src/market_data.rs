@@ -1,6 +1,6 @@
-//! Market data types and the async provider port.
+//! Market data types, FX rates, and the async provider port.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -9,13 +9,15 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::asset::Asset;
+use crate::domain::asset::{Asset, Currency};
 use crate::ids::AssetId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MarketDataError {
     #[error("no market data available for asset {0}")]
     NotFound(AssetId),
+    #[error("no FX rate available for {from} -> {to}")]
+    FxNotFound { from: Currency, to: Currency },
     #[error("failed to fetch market data for {symbol}: {reason}")]
     FetchFailed { symbol: String, reason: String },
     #[error("market data provider unavailable: {0}")]
@@ -40,6 +42,54 @@ impl MarketData {
     }
 }
 
+/// Spot FX rates table mapping `(from, to)` currency pairs to a conversion
+/// multiplier (`amount_in_to = amount_in_from * rate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FxRates {
+    rates: HashMap<(Currency, Currency), Decimal>,
+}
+
+impl FxRates {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_rate(mut self, from: Currency, to: Currency, rate: Decimal) -> Self {
+        self.insert(from, to, rate);
+        self
+    }
+
+    pub fn insert(&mut self, from: Currency, to: Currency, rate: Decimal) {
+        if from != to {
+            self.rates.insert((from, to), rate);
+        }
+    }
+
+    /// Returns the multiplier converting `from` -> `to`:
+    /// - `1` when `from == to`
+    /// - direct `(from, to)` rate if present
+    /// - inverse `1 / rate(to, from)` if the reverse pair is present
+    pub fn rate(&self, from: Currency, to: Currency) -> Option<Decimal> {
+        if from == to {
+            return Some(Decimal::ONE);
+        }
+        if let Some(&direct) = self.rates.get(&(from, to)) {
+            return Some(direct);
+        }
+        if let Some(&inverse) = self.rates.get(&(to, from))
+            && inverse > Decimal::ZERO
+        {
+            return Some(Decimal::ONE / inverse);
+        }
+        None
+    }
+
+    /// Yahoo Finance FX ticker convention (e.g. `EUR` -> `USD` is `"EURUSD=X"`).
+    pub fn yahoo_symbol(from: Currency, to: Currency) -> String {
+        format!("{}{}=X", from.code(), to.code())
+    }
+}
+
 /// Async market data port. Takes `&Asset` directly so providers can use
 /// `asset.market_symbol()` without maintaining external ticker maps.
 pub trait MarketDataProvider: Sync {
@@ -47,6 +97,12 @@ pub trait MarketDataProvider: Sync {
         &self,
         asset: &Asset,
     ) -> impl Future<Output = Result<MarketData, MarketDataError>> + Send;
+
+    fn fx_rate(
+        &self,
+        from: Currency,
+        to: Currency,
+    ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send;
 
     /// Fetches quotes for all given assets concurrently.
     fn prices(
@@ -62,12 +118,41 @@ pub trait MarketDataProvider: Sync {
             Ok(pairs.into_iter().collect())
         }
     }
+
+    /// Fetches all unique non-identity FX pairs concurrently.
+    fn fx_rates(
+        &self,
+        pairs: &[(Currency, Currency)],
+    ) -> impl Future<Output = Result<FxRates, MarketDataError>> + Send {
+        async move {
+            let unique: Vec<(Currency, Currency)> = pairs
+                .iter()
+                .copied()
+                .filter(|(from, to)| from != to)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            let futures = unique.into_iter().map(|(from, to)| async move {
+                let rate = self.fx_rate(from, to).await?;
+                Ok::<_, MarketDataError>((from, to, rate))
+            });
+
+            let resolved = try_join_all(futures).await?;
+            let mut table = FxRates::new();
+            for (from, to, rate) in resolved {
+                table.insert(from, to, rate);
+            }
+            Ok(table)
+        }
+    }
 }
 
 /// In-memory provider for offline tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
+    fx: FxRates,
 }
 
 impl MockProvider {
@@ -85,6 +170,11 @@ impl MockProvider {
         self.quotes.insert(data.asset_id, data);
         self
     }
+
+    pub fn with_fx_rate(mut self, from: Currency, to: Currency, rate: Decimal) -> Self {
+        self.fx.insert(from, to, rate);
+        self
+    }
 }
 
 impl MarketDataProvider for MockProvider {
@@ -94,12 +184,18 @@ impl MarketDataProvider for MockProvider {
             .cloned()
             .ok_or(MarketDataError::NotFound(asset.id()))
     }
+
+    async fn fx_rate(&self, from: Currency, to: Currency) -> Result<Decimal, MarketDataError> {
+        self.fx
+            .rate(from, to)
+            .ok_or(MarketDataError::FxNotFound { from, to })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::asset::{AssetType, Currency, Ticker};
+    use crate::domain::asset::{AssetType, Ticker};
     use rust_decimal::dec;
 
     fn sample_asset(ticker: &str) -> Asset {
@@ -110,6 +206,20 @@ mod tests {
             Currency::Usd,
             AssetType::Stock,
         )
+    }
+
+    #[test]
+    fn fx_rates_handles_identity_direct_and_inverse_pairs() {
+        let fx = FxRates::new().with_rate(Currency::Eur, Currency::Usd, dec!(1.25));
+
+        assert_eq!(fx.rate(Currency::Usd, Currency::Usd), Some(Decimal::ONE));
+        assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.25)));
+        assert_eq!(fx.rate(Currency::Usd, Currency::Eur), Some(dec!(0.8)));
+        assert_eq!(fx.rate(Currency::Gbp, Currency::Usd), None);
+        assert_eq!(
+            FxRates::yahoo_symbol(Currency::Eur, Currency::Usd),
+            "EURUSD=X"
+        );
     }
 
     #[tokio::test]
@@ -134,16 +244,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prices_fetches_batch_concurrently() {
+    async fn prices_and_fx_rates_fetch_batches_concurrently() {
         let aapl = sample_asset("AAPL");
         let msft = sample_asset("MSFT");
         let provider = MockProvider::new()
             .with_price(aapl.id(), dec!(200))
-            .with_price(msft.id(), dec!(400));
+            .with_price(msft.id(), dec!(400))
+            .with_fx_rate(Currency::Eur, Currency::Usd, dec!(1.10));
 
         let quotes = provider.prices(&[&aapl, &msft]).await.unwrap();
         assert_eq!(quotes.len(), 2);
         assert_eq!(quotes[&aapl.id()].price, dec!(200));
         assert_eq!(quotes[&msft.id()].price, dec!(400));
+
+        let fx = provider
+            .fx_rates(&[
+                (Currency::Usd, Currency::Usd),
+                (Currency::Eur, Currency::Usd),
+                (Currency::Eur, Currency::Usd),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.10)));
     }
 }

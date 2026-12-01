@@ -6,6 +6,18 @@ pub enum TransactionError {
     NonPositiveQuantity,
     #[error("price must be positive")]
     NonPositivePrice,
+    #[error("fee cannot be negative")]
+    NegativeFee,
+    #[error("dividend amount must be positive")]
+    NonPositiveAmount,
+    #[error("tax cannot be negative")]
+    NegativeTax,
+    #[error("dividend tax cannot exceed gross dividend amount")]
+    TaxExceedsDividend,
+    #[error("split ratio must be positive")]
+    NonPositiveSplitRatio,
+    #[error("FX rate must be positive")]
+    NonPositiveFxRate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

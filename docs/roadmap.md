@@ -21,20 +21,20 @@ Remove early learning scaffolding and put the core on a fast, scalable foundatio
 
 ---
 
-## Phase 2 — Core Portfolio Engine Upgrade
+## Phase 2 — Core Portfolio Engine Upgrade (Done)
 
 Real-world accounting for US + European portfolios.
 
-- [ ] Extend `TransactionType`:
+- [x] Extend `TransactionType`:
   - `Buy { quantity, price, fee }`
   - `Sell { quantity, price, fee }`
   - `Dividend { amount, tax }` (supports US withholding tax)
   - `Split { ratio }`
-- [ ] Multi-currency valuation & FX:
-  - Fetch live FX rates via Yahoo (`EURUSD=X`, etc.) with caching in `price_cache`
+- [x] Multi-currency valuation & FX:
+  - Fetch live FX rates via Yahoo (`EURUSD=X`, etc.) with caching in `price_cache` (`CachedMarketData`)
   - Optional `fx_rate` on `Transaction` (asset currency → portfolio base currency)
   - Expose native and base-currency figures on `PositionValuation` and `PortfolioSnapshot`
-- [ ] Add `total_dividends` (gross/net) and `total_return` (`realized_pnl + unrealized_pnl + net_dividends`)
+- [x] Add `total_dividends` (gross/tax/net) and `total_return` (`realized_pnl + unrealized_pnl + net_dividends`)
 
 ---
 

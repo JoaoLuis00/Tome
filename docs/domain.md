@@ -37,25 +37,29 @@ Immutable trade/event record belonging to a portfolio and asset.
 - `portfolio_id: PortfolioId`
 - `asset_id: AssetId`
 - `date: NaiveDate`
-- `transaction_type: TransactionType` (`Buy { quantity, price }`, `Sell { quantity, price }`; Phase 2 adds fees, `Dividend`, `Split`)
+- `transaction_type: TransactionType`:
+  - `Buy { quantity, price, fee }` (buy fee added to cost basis)
+  - `Sell { quantity, price, fee }` (sell fee deducted from net proceeds)
+  - `Dividend { amount, tax }` (gross dividend and withholding tax; `net = amount - tax`)
+  - `Split { ratio }` (scales held quantity while keeping total cost basis unchanged)
+- `fx_rate: Option<Decimal>` (optional historical rate from asset currency → portfolio base currency on `date`; falls back to spot FX rate when absent)
 - `notes: Option<String>`
 
 ### `Position` & `PositionValuation` (`src/domain/position.rs`)
-- `Position`: `asset_id`, `quantity`, `average_cost`, `cost_basis`, `realized_pnl`.
+- `Position` (native currency): `asset_id`, `quantity`, `average_cost`, `cost_basis`, `realized_pnl`, `gross_dividends`, `dividend_tax` (with `net_dividends()`).
   - `cost_basis` is tracked directly during replay and `average_cost = cost_basis / quantity` (zero when closed) to prevent repeating-decimal drift.
-  - Full exit (`quantity == 0`) resets `cost_basis` and `average_cost` to zero while preserving cumulative `realized_pnl`.
-  - Only open positions (`quantity > 0`) appear in `PortfolioSnapshot::positions`, while closed positions still contribute to `PortfolioSnapshot::total_realized_pnl`.
-- `PositionValuation`: wraps `Position` with `current_price`, `market_value = quantity * current_price`, `unrealized_pnl = market_value - cost_basis`.
+  - Full exit (`quantity == 0`) resets `cost_basis` and `average_cost` to zero while preserving cumulative `realized_pnl` and dividends.
+- `PositionValuation`: pairs `Position` with spot `current_price` and `fx_rate` to expose both **native-currency** (`market_value`, `unrealized_pnl`, `total_return()`) and **base-currency** (`base_cost_basis`, `base_market_value`, `base_unrealized_pnl`, `base_realized_pnl`, `base_net_dividends()`, `base_total_return()`) figures.
 
 ### `PortfolioSnapshot` (`src/domain/snapshot.rs`)
-Point-in-time valuation output of `generate_snapshot`:
+Point-in-time valuation output of `generate_snapshot` in `base_currency`:
 - `generated_at: DateTime<Utc>`
-- `positions: Vec<PositionValuation>` (sorted deterministically by `asset_id`)
-- `total_cost_basis`, `total_market_value`, `total_realized_pnl`, `total_unrealized_pnl`
-- Derived helper: `total_pnl() = total_realized_pnl + total_unrealized_pnl`
+- `base_currency: Currency`
+- `positions: Vec<PositionValuation>` (open positions sorted deterministically by `asset_id`)
+- `total_cost_basis`, `total_market_value`, `total_realized_pnl`, `total_unrealized_pnl`, `total_gross_dividends`, `total_dividend_tax`
+- Derived helpers: `total_net_dividends()`, `total_pnl()`, `total_return()`
 
-### `MarketData` (`src/market_data.rs`)
-External price input to the Engine (intentionally outside `domain/`):
-- `asset_id: AssetId`
-- `price: Decimal`
-- `as_of: DateTime<Utc>`
+### `MarketData` & `FxRates` (`src/market_data.rs`)
+External inputs to the Engine (intentionally outside `domain/`):
+- `MarketData { asset_id, price, as_of }`
+- `FxRates`: `(Currency, Currency) -> Decimal` with identity (`1`), direct, and inverse (`1 / r`) lookup; Yahoo convention `"{FROM}{TO}=X"`.
