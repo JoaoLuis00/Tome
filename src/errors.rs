@@ -1,21 +1,13 @@
-//! Top-level error composition.
-//!
-//! Each layer owns its own error enum next to the code that raises it
-//! (`domain/errors.rs`, `engine/errors.rs`, `market_data.rs`); this module
-//! re-exports them so callers have one import site, and defines the crate-wide
-//! [`Error`] that composes them via `#[from]`.
+//! Top-level error composition across all layers.
 
 use thiserror::Error;
 
+pub use crate::app::storage::StorageError;
 pub use crate::domain::errors::{AssetError, DomainError, TransactionError};
 pub use crate::engine::errors::EngineError;
 pub use crate::market_data::MarketDataError;
 
-/// The error type a top-level caller (the CLI, an integration test) sees.
-///
-/// Layers below never construct this — they return their own layer's error,
-/// and `?` widens it here at the boundary.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
     Domain(#[from] DomainError),
@@ -25,6 +17,9 @@ pub enum Error {
 
     #[error(transparent)]
     MarketData(#[from] MarketDataError),
+
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 impl From<TransactionError> for Error {
@@ -44,25 +39,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transaction_errors_widen_all_the_way_to_the_top_level_error() {
+    fn transaction_errors_widen_to_top_level_error() {
         let err: Error = TransactionError::NonPositiveQuantity.into();
-        assert_eq!(
+        assert!(matches!(
             err,
             Error::Domain(DomainError::Transaction(
                 TransactionError::NonPositiveQuantity
             ))
-        );
-        // `#[error(transparent)]` all the way down means the top-level message
-        // is the original one, with no "domain error: " noise stacked on it.
+        ));
         assert_eq!(err.to_string(), "quantity must be positive");
     }
 
     #[test]
-    fn engine_errors_widen_to_the_top_level_error() {
-        let engine_err = EngineError::Domain(DomainError::Asset(AssetError::UnknownCurrency(
-            "XYZ".to_string(),
-        )));
-        let err: Error = engine_err.into();
-        assert_eq!(err.to_string(), "unknown currency code: XYZ");
+    fn storage_errors_widen_to_top_level_error() {
+        let err: Error = StorageError::InvalidData("bad row".into()).into();
+        assert!(matches!(err, Error::Storage(StorageError::InvalidData(_))));
+        assert_eq!(err.to_string(), "invalid stored data: bad row");
     }
 }

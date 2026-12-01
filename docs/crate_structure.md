@@ -1,11 +1,6 @@
 # Crate structure
 
-Current layout (Phases 1–6). `app/cli.rs` is planned but not yet created —
-it lands with Phase 7.
-
-The crate is named `sextant` (the app's name); module and file names stay
-domain-oriented, so `domain/portfolio.rs` and the `Portfolio` type are
-unchanged.
+Dependencies point inward: `app/` → `engine/` → `domain/`.
 
 ```
 sextant/
@@ -13,7 +8,7 @@ sextant/
 ├── tests/
 │   └── portfolio_lifecycle.rs  # integration tests — public API only, via lib.rs
 └── src/
-    ├── main.rs                 # thin demo binary; becomes the clap CLI in Phase 7
+    ├── main.rs                 # binary entrypoint (CLI in Phase 3, `serve` in Phase 4)
     ├── lib.rs                  # module tree + flat re-exports of the public API
     │
     ├── domain.rs
@@ -23,38 +18,26 @@ sextant/
     │   ├── position.rs         # Position, PositionValuation
     │   ├── snapshot.rs         # PortfolioSnapshot
     │   ├── errors.rs           # TransactionError, AssetError, DomainError
-    │   └── portfolio.rs        # split into mutations/queries later if it grows
+    │   └── portfolio.rs        # Portfolio (id, name, base_currency)
     │
     ├── engine.rs
     ├── engine/
-    │   ├── portfolio_engine.rs # generate_snapshot, build_holdings
-    │   ├── repository.rs       # Repository<T> port + InMemoryTransactionRepository
-    │   ├── dispatch.rs         # static vs. dynamic dispatch comparison
+    │   ├── portfolio_engine.rs # build_holdings, generate_snapshot
     │   └── errors.rs           # EngineError
     │
     ├── market_data.rs          # MarketData, MarketDataProvider port, MockProvider
     │
-    ├── app.rs                  # pub mod storage, market_data (both feature-gated); cli lands later
+    ├── app.rs
     ├── app/
-    │   ├── storage.rs          # SqliteTransactionRepository + SqliteAssetRepository, behind `storage`
-    │   ├── market_data.rs      # YahooFinanceProvider, behind the `market_data` feature
-    │   └── cli.rs              # PLANNED — Phase 7
+    │   ├── storage.rs          # SQLite Store (migrations, portfolios, assets, transactions, price_cache)
+    │   └── market_data.rs      # Async YahooFinanceProvider
     │
-    ├── ids.rs                  # crate-global — used by domain, engine, and app alike
-    └── errors.rs               # top-level Error, composes Domain/Engine/MarketData via #[from]
+    ├── ids.rs                  # UUIDv7 newtypes: AssetId, PortfolioId, TransactionId
+    └── errors.rs               # top-level Error composing Domain/Engine/MarketData/Storage
 ```
 
 ## Notes
 
-- **`lib.rs` is the crate root; `main.rs` is a consumer of it.** Everything
-  worth testing lives in the library, which is what lets `tests/` exercise the
-  real public API rather than a copy of it.
-- **Errors live next to the code that raises them**, and top-level `errors.rs`
-  re-exports them all so callers have one import site.
-- **`market_data.rs` is top-level, not under `domain/`** — prices come from
-  outside the system and change on their own. The *port* stays here; concrete
-  providers belong in `app/market_data.rs` once that exists. (`docs/domain.md`
-  and the original version of this file disagreed on this; see the open
-  decisions in `docs/roadmap.md`.)
+- **`lib.rs` is the crate root; `main.rs` is a thin consumer of it.** Everything worth testing lives in the library.
+- **No feature flags for core capabilities.** SQLite and Yahoo Finance are always compiled in; tests use `Store::open_in_memory()` and `MockProvider` to run fast and offline.
 - **`domain/` never imports from `engine/`, and neither imports from `app/`.**
-  Dependencies point inward only.

@@ -1,22 +1,26 @@
-use crate::domain::errors::TransactionError;
-use crate::ids::AssetId;
-use crate::ids::TransactionId;
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
-/// Data-carrying enum rather than a flat tag plus `quantity`/`price` fields.
-///
-/// This is what lets `Dividend`/`Split`/`Interest` be added later without
-/// those variants dragging along a `quantity` and `price` that mean nothing
-/// for them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::domain::errors::TransactionError;
+use crate::ids::{AssetId, PortfolioId, TransactionId};
+
+/// Data-carrying enum so each event type carries only the fields it needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransactionType {
-    Buy { quantity: Decimal, price: Decimal },
-    Sell { quantity: Decimal, price: Decimal },
-    // later, each variant only carries what it actually needs:
-    // Dividend { amount: Decimal },
-    // Split { ratio: Decimal },
-    // Interest { amount: Decimal },
+    Buy {
+        #[serde(with = "rust_decimal::serde::str")]
+        quantity: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        price: Decimal,
+    },
+    Sell {
+        #[serde(with = "rust_decimal::serde::str")]
+        quantity: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        price: Decimal,
+    },
 }
 
 impl TransactionType {
@@ -40,8 +44,6 @@ impl TransactionType {
         Ok(())
     }
 
-    /// Re-checks an already-constructed value — cheap safety net in case
-    /// something bypassed `buy()`/`sell()` via a direct struct literal.
     fn validate_self(&self) -> Result<(), TransactionError> {
         match self {
             Self::Buy { quantity, price } | Self::Sell { quantity, price } => {
@@ -51,22 +53,19 @@ impl TransactionType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transaction {
     id: TransactionId,
+    portfolio_id: PortfolioId,
     asset_id: AssetId,
     date: NaiveDate,
     transaction_type: TransactionType,
     notes: Option<String>,
-    //fees:
-    //taxes
-    //broker
 }
 
 impl Transaction {
-    /// Smart constructor — enforces the "quantity and price always positive"
-    /// rule at construction time instead of leaving it as a doc comment.
     pub fn new(
+        portfolio_id: PortfolioId,
         asset_id: AssetId,
         date: NaiveDate,
         transaction_type: TransactionType,
@@ -75,6 +74,7 @@ impl Transaction {
         transaction_type.validate_self()?;
         Ok(Self {
             id: TransactionId::new(),
+            portfolio_id,
             asset_id,
             date,
             transaction_type,
@@ -82,11 +82,9 @@ impl Transaction {
         })
     }
 
-    /// Rebuilds a `Transaction` with an existing id, for repositories
-    /// reloading a stored row. `pub(crate)` so external callers still can't
-    /// set an arbitrary id.
     pub(crate) fn from_stored(
         id: TransactionId,
+        portfolio_id: PortfolioId,
         asset_id: AssetId,
         date: NaiveDate,
         transaction_type: TransactionType,
@@ -94,6 +92,7 @@ impl Transaction {
     ) -> Self {
         Self {
             id,
+            portfolio_id,
             asset_id,
             date,
             transaction_type,
@@ -103,6 +102,10 @@ impl Transaction {
 
     pub fn id(&self) -> TransactionId {
         self.id
+    }
+
+    pub fn portfolio_id(&self) -> PortfolioId {
+        self.portfolio_id
     }
 
     pub fn asset_id(&self) -> AssetId {
@@ -121,9 +124,7 @@ impl Transaction {
         self.notes.as_deref()
     }
 
-    /// Sort key giving a deterministic replay order. Same-day transactions
-    /// fall back to the UUIDv7 id, which is time-ordered by construction, so
-    /// they come out in creation order with no extra sequence field.
+    /// Sort key giving deterministic replay order (date, then UUIDv7 creation order).
     pub fn ordering_key(&self) -> (NaiveDate, TransactionId) {
         (self.date, self.id)
     }
@@ -172,42 +173,24 @@ mod tests {
 
     #[test]
     fn new_propagates_validation_failures() {
-        // Bypasses the `buy()` smart constructor with a struct literal —
-        // `Transaction::new` must still catch it.
         let bad = TransactionType::Buy {
             quantity: Decimal::ZERO,
             price: dec!(100),
         };
         assert_eq!(
-            Transaction::new(AssetId::for_ticker("AAPL", "NASDAQ"), date(), bad, None),
+            Transaction::new(PortfolioId::new(), AssetId::new(), date(), bad, None),
             Err(TransactionError::NonPositiveQuantity)
         );
     }
 
     #[test]
-    fn new_builds_a_valid_transaction() {
-        let asset = AssetId::for_ticker("AAPL", "NASDAQ");
-        let tx = Transaction::new(
-            asset,
-            date(),
-            TransactionType::buy(dec!(10), dec!(150)).unwrap(),
-            Some("initial position".to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(tx.asset_id(), asset);
-        assert_eq!(tx.date(), date());
-        assert_eq!(tx.notes(), Some("initial position"));
-    }
-
-    #[test]
     fn same_day_transactions_order_by_creation_time() {
-        let asset = AssetId::for_ticker("AAPL", "NASDAQ");
-        // All on the same date, minted back to back — so the date component of
-        // the sort key ties and the UUIDv7 id is what actually breaks it.
+        let portfolio = PortfolioId::new();
+        let asset = AssetId::new();
         let transactions: Vec<Transaction> = (0..100)
             .map(|_| {
                 Transaction::new(
+                    portfolio,
                     asset,
                     date(),
                     TransactionType::buy(dec!(1), dec!(1)).unwrap(),
@@ -223,24 +206,18 @@ mod tests {
     }
 
     #[test]
-    fn sorting_by_ordering_key_recovers_creation_order() {
-        let asset = AssetId::for_ticker("AAPL", "NASDAQ");
-        let original: Vec<Transaction> = (0..50)
-            .map(|_| {
-                Transaction::new(
-                    asset,
-                    date(),
-                    TransactionType::buy(dec!(1), dec!(1)).unwrap(),
-                    None,
-                )
-                .unwrap()
-            })
-            .collect();
+    fn transaction_round_trips_through_json_without_float_drift() {
+        let tx = Transaction::new(
+            PortfolioId::new(),
+            AssetId::new(),
+            date(),
+            TransactionType::buy(dec!(3.12345678), dec!(149.99)).unwrap(),
+            Some("test".to_string()),
+        )
+        .unwrap();
 
-        let mut shuffled = original.clone();
-        shuffled.reverse();
-        shuffled.sort_by_key(|tx| tx.ordering_key());
-
-        assert_eq!(shuffled, original);
+        let json = serde_json::to_string(&tx).unwrap();
+        let decoded: Transaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, tx);
     }
 }

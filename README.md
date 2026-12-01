@@ -1,32 +1,24 @@
 # Sextant
 
-A personal investment platform developed to learn Rust through a real-world project.
+A self-hosted personal investment platform built in Rust.
 
-what this does: transaction history plus market data in, a portfolio snapshot out.
+**Core idea:** transaction history plus market data in, a reproducible portfolio snapshot out.
 
-Goals
+## Goals
 
-- Learn idiomatic Rust.
-- Build a robust portfolio engine.
-- Aggregate investment research.
-- Deploy as a self-hosted application.
+- Build a robust, multi-currency portfolio engine (average cost, dividends, splits, fees, FX).
+- Provide a fast CLI and a self-hosted, mobile-friendly web app (PWA) from a single binary.
+- Leave clean room for future investment research aggregation (watchlists, filings, catalysts).
 
-Current Stage
+## Architecture
 
-Phases 1–6 complete — domain model, traits, engine, tests, SQLite storage
-(behind the `storage` feature), and live Yahoo Finance prices (behind the
-`market_data` feature). Phase 7 (CLI) is next.
+The engine is stateless and pure: only portfolios, assets, and transactions are persisted in SQLite. Positions and snapshots are always regenerated on demand from history alone.
 
-The engine is stateless and pure: only assets and transactions are ever
-persisted, while positions and snapshots are regenerated on demand and never
-stored. That is what keeps every figure reproducible from history alone.
-
-```
-cargo test                                  # unit tests inline, integration tests in tests/
-cargo test --features storage,market_data   # also exercises SQLite and Yahoo Finance quote fetching
-cargo run                                   # demo binary until Phase 7 replaces it with a real CLI
+```bash
+cargo test                # unit + integration tests (in-memory SQLite, mocked market data)
+cargo test -- --ignored   # also exercises live Yahoo Finance fetching
 ```
 
-See [`docs/roadmap.md`](docs/roadmap.md) for phased progress and open decisions,
+See [`docs/roadmap.md`](docs/roadmap.md) for current progress and upcoming milestones,
 [`docs/domain.md`](docs/domain.md) for the domain model, and
 [`docs/crate_structure.md`](docs/crate_structure.md) for module layout.

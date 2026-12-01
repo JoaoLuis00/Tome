@@ -1,103 +1,340 @@
-//! SQLite-backed `Repository<Transaction>` and `Repository<Asset>`.
+//! Unified SQLite persistence layer with versioned migrations.
 //!
-//! Decimals and dates are stored as `TEXT`, not `REAL`, to keep
-//! `rust_decimal` precision exact through a round trip.
+//! Decimals and dates are stored as `TEXT` to preserve `rust_decimal` precision
+//! and ISO-8601 ordering through round trips.
 
+use std::path::Path;
 use std::str::FromStr;
 
-use chrono::NaiveDate;
-use rusqlite::{Connection, params};
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+use crate::domain::portfolio::Portfolio;
 use crate::domain::transaction::{Transaction, TransactionType};
-use crate::engine::repository::Repository;
-use crate::ids::{AssetId, TransactionId};
+use crate::ids::{AssetId, PortfolioId, TransactionId};
+
+const DEFAULT_PORTFOLIO_NAME: &str = "Default";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
-    #[error("invalid stored transaction: {0}")]
+    #[error("invalid stored data: {0}")]
     InvalidData(String),
 }
 
-type RawRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedPrice {
+    pub symbol: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub price: Decimal,
+    pub as_of: DateTime<Utc>,
+}
 
 fn invalid(e: impl std::fmt::Display) -> StorageError {
     StorageError::InvalidData(e.to_string())
 }
 
-pub struct SqliteTransactionRepository {
+pub struct Store {
     conn: Connection,
 }
 
-impl SqliteTransactionRepository {
-    pub fn open(conn: Connection) -> Result<Self, StorageError> {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS transactions (
-                id TEXT PRIMARY KEY,
-                asset_id TEXT NOT NULL,
-                date TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                quantity TEXT NOT NULL,
-                price TEXT NOT NULL,
-                notes TEXT
-            )",
-            [],
-        )?;
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        Self::migrate(&conn)?;
         Ok(Self { conn })
     }
 
-    fn parse_row(
-        (id, asset_id, date, kind, quantity, price, notes): RawRow,
-    ) -> Result<Transaction, StorageError> {
-        let id = TransactionId::from_str(&id).map_err(invalid)?;
-        let asset_id = AssetId::from_str(&asset_id).map_err(invalid)?;
-        let date = NaiveDate::from_str(&date).map_err(invalid)?;
-        let quantity = Decimal::from_str(&quantity).map_err(invalid)?;
-        let price = Decimal::from_str(&price).map_err(invalid)?;
-
-        let transaction_type = match kind.as_str() {
-            "buy" => TransactionType::buy(quantity, price),
-            "sell" => TransactionType::sell(quantity, price),
-            other => return Err(StorageError::InvalidData(format!("unknown kind: {other}"))),
-        }
-        .map_err(invalid)?;
-
-        Ok(Transaction::from_stored(
-            id,
-            asset_id,
-            date,
-            transaction_type,
-            notes,
-        ))
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Self::migrate(&conn)?;
+        Ok(Self { conn })
     }
-}
 
-impl Repository<Transaction> for SqliteTransactionRepository {
-    type Id = TransactionId;
-    type Error = StorageError;
+    fn migrate(conn: &Connection) -> Result<(), StorageError> {
+        let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
-    fn save(&mut self, item: Transaction) -> Result<Self::Id, Self::Error> {
-        let (kind, quantity, price) = match *item.transaction_type() {
+        if version < 1 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+
+                CREATE TABLE portfolios (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    base_currency TEXT NOT NULL
+                );
+
+                CREATE TABLE assets (
+                    id TEXT PRIMARY KEY,
+                    ticker TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    asset_type TEXT NOT NULL,
+                    yahoo_symbol TEXT,
+                    isin TEXT,
+                    sector TEXT,
+                    industry TEXT,
+                    country TEXT,
+                    UNIQUE(ticker, exchange)
+                );
+
+                CREATE TABLE transactions (
+                    id TEXT PRIMARY KEY,
+                    portfolio_id TEXT NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+                    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE RESTRICT,
+                    date TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    quantity TEXT,
+                    price TEXT,
+                    notes TEXT
+                );
+
+                CREATE INDEX idx_transactions_portfolio_order
+                    ON transactions(portfolio_id, date, id);
+                CREATE INDEX idx_transactions_asset
+                    ON transactions(asset_id);
+
+                CREATE TABLE price_cache (
+                    symbol TEXT PRIMARY KEY,
+                    price TEXT NOT NULL,
+                    as_of TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 1;
+                COMMIT;",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    // ---- Portfolios ----
+
+    pub fn upsert_portfolio(&self, portfolio: &Portfolio) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO portfolios (id, name, base_currency)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                base_currency = excluded.base_currency",
+            params![
+                portfolio.id().to_string(),
+                portfolio.name(),
+                portfolio.base_currency().code(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_portfolio(&self, id: PortfolioId) -> Result<Option<Portfolio>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, base_currency FROM portfolios WHERE id = ?1",
+                params![id.to_string()],
+                Self::read_portfolio_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn find_portfolio_by_name(&self, name: &str) -> Result<Option<Portfolio>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, base_currency FROM portfolios WHERE name = ?1",
+                params![name],
+                Self::read_portfolio_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn get_or_create_default_portfolio(&self) -> Result<Portfolio, StorageError> {
+        if let Some(existing) = self.find_portfolio_by_name(DEFAULT_PORTFOLIO_NAME)? {
+            return Ok(existing);
+        }
+        let default = Portfolio::new(DEFAULT_PORTFOLIO_NAME);
+        self.upsert_portfolio(&default)?;
+        Ok(default)
+    }
+
+    pub fn list_portfolios(&self) -> Result<Vec<Portfolio>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, base_currency FROM portfolios ORDER BY name")?;
+        let rows = stmt.query_map([], Self::read_portfolio_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    pub fn delete_portfolio(&self, id: PortfolioId) -> Result<(), StorageError> {
+        self.conn.execute(
+            "DELETE FROM portfolios WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn read_portfolio_row(row: &Row<'_>) -> rusqlite::Result<Result<Portfolio, StorageError>> {
+        let id_str: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let currency_str: String = row.get(2)?;
+
+        Ok((|| {
+            let id = PortfolioId::from_str(&id_str).map_err(invalid)?;
+            let base_currency = Currency::from_str(&currency_str).map_err(invalid)?;
+            Ok(Portfolio::from_stored(id, name, base_currency))
+        })())
+    }
+
+    // ---- Assets ----
+
+    pub fn upsert_asset(&self, asset: &Asset) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO assets (
+                id, ticker, exchange, name, currency, asset_type,
+                yahoo_symbol, isin, sector, industry, country
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                ticker = excluded.ticker,
+                exchange = excluded.exchange,
+                name = excluded.name,
+                currency = excluded.currency,
+                asset_type = excluded.asset_type,
+                yahoo_symbol = excluded.yahoo_symbol,
+                isin = excluded.isin,
+                sector = excluded.sector,
+                industry = excluded.industry,
+                country = excluded.country",
+            params![
+                asset.id().to_string(),
+                asset.ticker().as_str(),
+                asset.exchange(),
+                asset.name(),
+                asset.currency().code(),
+                asset.asset_type().label(),
+                asset.yahoo_symbol(),
+                asset.isin(),
+                asset.sector(),
+                asset.industry(),
+                asset.country(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_asset(&self, id: AssetId) -> Result<Option<Asset>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, ticker, exchange, name, currency, asset_type,
+                        yahoo_symbol, isin, sector, industry, country
+                 FROM assets WHERE id = ?1",
+                params![id.to_string()],
+                Self::read_asset_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn find_assets_by_ticker(&self, ticker: &str) -> Result<Vec<Asset>, StorageError> {
+        let normalized = Ticker::new(ticker);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ticker, exchange, name, currency, asset_type,
+                    yahoo_symbol, isin, sector, industry, country
+             FROM assets WHERE ticker = ?1 ORDER BY exchange",
+        )?;
+        let rows = stmt.query_map(params![normalized.as_str()], Self::read_asset_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    pub fn find_asset_by_ticker_exchange(
+        &self,
+        ticker: &str,
+        exchange: &str,
+    ) -> Result<Option<Asset>, StorageError> {
+        let normalized_ticker = Ticker::new(ticker);
+        let normalized_exchange = exchange.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT id, ticker, exchange, name, currency, asset_type,
+                        yahoo_symbol, isin, sector, industry, country
+                 FROM assets WHERE ticker = ?1 AND exchange = ?2",
+                params![normalized_ticker.as_str(), normalized_exchange],
+                Self::read_asset_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn list_assets(&self) -> Result<Vec<Asset>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ticker, exchange, name, currency, asset_type,
+                    yahoo_symbol, isin, sector, industry, country
+             FROM assets ORDER BY ticker, exchange",
+        )?;
+        let rows = stmt.query_map([], Self::read_asset_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    pub fn delete_asset(&self, id: AssetId) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM assets WHERE id = ?1", params![id.to_string()])?;
+        Ok(())
+    }
+
+    fn read_asset_row(row: &Row<'_>) -> rusqlite::Result<Result<Asset, StorageError>> {
+        let id_str: String = row.get(0)?;
+        let ticker_str: String = row.get(1)?;
+        let exchange: String = row.get(2)?;
+        let name: String = row.get(3)?;
+        let currency_str: String = row.get(4)?;
+        let asset_type_str: String = row.get(5)?;
+        let yahoo_symbol: Option<String> = row.get(6)?;
+        let isin: Option<String> = row.get(7)?;
+        let sector: Option<String> = row.get(8)?;
+        let industry: Option<String> = row.get(9)?;
+        let country: Option<String> = row.get(10)?;
+
+        Ok((|| {
+            let id = AssetId::from_str(&id_str).map_err(invalid)?;
+            let currency = Currency::from_str(&currency_str).map_err(invalid)?;
+            let asset_type = AssetType::from_str(&asset_type_str).map_err(invalid)?;
+            Ok(Asset::from_stored(
+                id,
+                Ticker::new(ticker_str),
+                name,
+                exchange,
+                currency,
+                asset_type,
+                yahoo_symbol,
+                isin,
+                sector,
+                industry,
+                country,
+            ))
+        })())
+    }
+
+    // ---- Transactions ----
+
+    pub fn upsert_transaction(&self, tx: &Transaction) -> Result<(), StorageError> {
+        let (kind, quantity, price) = match *tx.transaction_type() {
             TransactionType::Buy { quantity, price } => ("buy", quantity, price),
             TransactionType::Sell { quantity, price } => ("sell", quantity, price),
         };
 
         self.conn.execute(
-            "INSERT INTO transactions (id, asset_id, date, kind, quantity, price, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO transactions (id, portfolio_id, asset_id, date, kind, quantity, price, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
+                portfolio_id = excluded.portfolio_id,
                 asset_id = excluded.asset_id,
                 date = excluded.date,
                 kind = excluded.kind,
@@ -105,198 +342,168 @@ impl Repository<Transaction> for SqliteTransactionRepository {
                 price = excluded.price,
                 notes = excluded.notes",
             params![
-                item.id().to_string(),
-                item.asset_id().to_string(),
-                item.date().to_string(),
+                tx.id().to_string(),
+                tx.portfolio_id().to_string(),
+                tx.asset_id().to_string(),
+                tx.date().to_string(),
                 kind,
                 quantity.to_string(),
                 price.to_string(),
-                item.notes(),
+                tx.notes(),
             ],
         )?;
-        Ok(item.id())
+        Ok(())
     }
 
-    fn find_by_id(&self, id: &Self::Id) -> Result<Option<Transaction>, Self::Error> {
+    pub fn get_transaction(&self, id: TransactionId) -> Result<Option<Transaction>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, portfolio_id, asset_id, date, kind, quantity, price, notes
+                 FROM transactions WHERE id = ?1",
+                params![id.to_string()],
+                Self::read_transaction_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Lists transactions in deterministic `(date, id)` replay order,
+    /// optionally filtered by portfolio and/or asset.
+    pub fn list_transactions(
+        &self,
+        portfolio_id: Option<PortfolioId>,
+        asset_id: Option<AssetId>,
+    ) -> Result<Vec<Transaction>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, asset_id, date, kind, quantity, price, notes
-             FROM transactions WHERE id = ?1",
+            "SELECT id, portfolio_id, asset_id, date, kind, quantity, price, notes
+             FROM transactions
+             WHERE (?1 IS NULL OR portfolio_id = ?1)
+               AND (?2 IS NULL OR asset_id = ?2)
+             ORDER BY date, id",
         )?;
-        let mut rows = stmt.query(params![id.to_string()])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(Self::parse_row((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))?)),
-            None => Ok(None),
-        }
+        let rows = stmt.query_map(
+            params![
+                portfolio_id.map(|id| id.to_string()),
+                asset_id.map(|id| id.to_string()),
+            ],
+            Self::read_transaction_row,
+        )?;
+        rows.map(|row| row?).collect()
     }
 
-    /// Ordered by `(date, id)`, matching `InMemoryTransactionRepository`.
-    fn find_all(&self) -> Result<Vec<Transaction>, Self::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, asset_id, date, kind, quantity, price, notes
-             FROM transactions ORDER BY date, id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        })?;
-
-        rows.map(|row| Self::parse_row(row?))
-            .collect::<Result<Vec<_>, _>>()
-    }
-
-    fn delete(&mut self, id: &Self::Id) -> Result<(), Self::Error> {
+    pub fn delete_transaction(&self, id: TransactionId) -> Result<(), StorageError> {
         self.conn.execute(
             "DELETE FROM transactions WHERE id = ?1",
             params![id.to_string()],
         )?;
         Ok(())
     }
-}
 
-type RawAssetRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+    fn read_transaction_row(row: &Row<'_>) -> rusqlite::Result<Result<Transaction, StorageError>> {
+        let id_str: String = row.get(0)?;
+        let portfolio_id_str: String = row.get(1)?;
+        let asset_id_str: String = row.get(2)?;
+        let date_str: String = row.get(3)?;
+        let kind: String = row.get(4)?;
+        let quantity_str: Option<String> = row.get(5)?;
+        let price_str: Option<String> = row.get(6)?;
+        let notes: Option<String> = row.get(7)?;
 
-pub struct SqliteAssetRepository {
-    conn: Connection,
-}
+        Ok((|| {
+            let id = TransactionId::from_str(&id_str).map_err(invalid)?;
+            let portfolio_id = PortfolioId::from_str(&portfolio_id_str).map_err(invalid)?;
+            let asset_id = AssetId::from_str(&asset_id_str).map_err(invalid)?;
+            let date = NaiveDate::from_str(&date_str).map_err(invalid)?;
 
-impl SqliteAssetRepository {
-    pub fn open(conn: Connection) -> Result<Self, StorageError> {
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS assets (
-                id TEXT PRIMARY KEY,
-                ticker TEXT NOT NULL,
-                exchange TEXT NOT NULL,
-                name TEXT NOT NULL,
-                currency TEXT NOT NULL,
-                asset_type TEXT NOT NULL,
-                sector TEXT,
-                industry TEXT,
-                country TEXT
-            )",
-            [],
-        )?;
-        Ok(Self { conn })
-    }
+            let transaction_type =
+                match kind.as_str() {
+                    "buy" => {
+                        let qty =
+                            Decimal::from_str(quantity_str.as_deref().ok_or_else(|| {
+                                StorageError::InvalidData("missing quantity".into())
+                            })?)
+                            .map_err(invalid)?;
+                        let price =
+                            Decimal::from_str(price_str.as_deref().ok_or_else(|| {
+                                StorageError::InvalidData("missing price".into())
+                            })?)
+                            .map_err(invalid)?;
+                        TransactionType::buy(qty, price).map_err(invalid)?
+                    }
+                    "sell" => {
+                        let qty =
+                            Decimal::from_str(quantity_str.as_deref().ok_or_else(|| {
+                                StorageError::InvalidData("missing quantity".into())
+                            })?)
+                            .map_err(invalid)?;
+                        let price =
+                            Decimal::from_str(price_str.as_deref().ok_or_else(|| {
+                                StorageError::InvalidData("missing price".into())
+                            })?)
+                            .map_err(invalid)?;
+                        TransactionType::sell(qty, price).map_err(invalid)?
+                    }
+                    other => {
+                        return Err(StorageError::InvalidData(format!("unknown kind: {other}")));
+                    }
+                };
 
-    /// No `id` column read back here — `Asset::new` re-derives it from
-    /// `(ticker, exchange)` via `AssetId::for_ticker`, which always
-    /// reproduces exactly what's already in the row that got us here.
-    fn parse_row(
-        (ticker, exchange, name, currency, asset_type, sector, industry, country): RawAssetRow,
-    ) -> Result<Asset, StorageError> {
-        let currency = Currency::from_str(&currency).map_err(invalid)?;
-        let asset_type = AssetType::from_str(&asset_type).map_err(invalid)?;
-
-        Ok(
-            Asset::new(Ticker::new(ticker), name, exchange, currency, asset_type)
-                .with_classification(sector, industry, country),
-        )
-    }
-}
-
-impl Repository<Asset> for SqliteAssetRepository {
-    type Id = AssetId;
-    type Error = StorageError;
-
-    fn save(&mut self, item: Asset) -> Result<Self::Id, Self::Error> {
-        self.conn.execute(
-            "INSERT INTO assets (id, ticker, exchange, name, currency, asset_type, sector, industry, country)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                ticker = excluded.ticker,
-                exchange = excluded.exchange,
-                name = excluded.name,
-                currency = excluded.currency,
-                asset_type = excluded.asset_type,
-                sector = excluded.sector,
-                industry = excluded.industry,
-                country = excluded.country",
-            params![
-                item.id().to_string(),
-                item.ticker().as_str(),
-                item.exchange(),
-                item.name(),
-                item.currency().code(),
-                item.asset_type().label(),
-                item.sector(),
-                item.industry(),
-                item.country(),
-            ],
-        )?;
-        Ok(item.id())
-    }
-
-    fn find_by_id(&self, id: &Self::Id) -> Result<Option<Asset>, Self::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ticker, exchange, name, currency, asset_type, sector, industry, country
-             FROM assets WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query(params![id.to_string()])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(Self::parse_row((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-            ))?)),
-            None => Ok(None),
-        }
-    }
-
-    fn find_all(&self) -> Result<Vec<Asset>, Self::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT ticker, exchange, name, currency, asset_type, sector, industry, country
-             FROM assets",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
+            Ok(Transaction::from_stored(
+                id,
+                portfolio_id,
+                asset_id,
+                date,
+                transaction_type,
+                notes,
             ))
-        })?;
-
-        rows.map(|row| Self::parse_row(row?))
-            .collect::<Result<Vec<_>, _>>()
+        })())
     }
 
-    fn delete(&mut self, id: &Self::Id) -> Result<(), Self::Error> {
-        self.conn
-            .execute("DELETE FROM assets WHERE id = ?1", params![id.to_string()])?;
+    // ---- Price Cache ----
+
+    pub fn upsert_cached_price(
+        &self,
+        symbol: &str,
+        price: Decimal,
+        as_of: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn.execute(
+            "INSERT INTO price_cache (symbol, price, as_of)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(symbol) DO UPDATE SET
+                price = excluded.price,
+                as_of = excluded.as_of",
+            params![normalized, price.to_string(), as_of.to_rfc3339()],
+        )?;
         Ok(())
+    }
+
+    pub fn get_cached_price(&self, symbol: &str) -> Result<Option<CachedPrice>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT symbol, price, as_of FROM price_cache WHERE symbol = ?1",
+                params![normalized],
+                |row| {
+                    let sym: String = row.get(0)?;
+                    let price_str: String = row.get(1)?;
+                    let as_of_str: String = row.get(2)?;
+                    Ok((|| {
+                        let price = Decimal::from_str(&price_str).map_err(invalid)?;
+                        let as_of = DateTime::parse_from_rfc3339(&as_of_str)
+                            .map_err(invalid)?
+                            .with_timezone(&Utc);
+                        Ok(CachedPrice {
+                            symbol: sym,
+                            price,
+                            as_of,
+                        })
+                    })())
+                },
+            )
+            .optional()?
+            .transpose()
     }
 }
 
@@ -305,178 +512,157 @@ mod tests {
     use super::*;
     use rust_decimal::dec;
 
-    fn repo() -> SqliteTransactionRepository {
-        SqliteTransactionRepository::open(Connection::open_in_memory().unwrap()).unwrap()
-    }
-
-    fn tx_on(asset: AssetId, day: u32) -> Transaction {
-        Transaction::new(
-            asset,
-            NaiveDate::from_ymd_opt(2024, 1, day).unwrap(),
-            TransactionType::buy(dec!(1), dec!(10)).unwrap(),
-            None,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn save_then_find_by_id_round_trips() {
-        let mut repo = repo();
-        let tx = tx_on(AssetId::for_ticker("AAPL", "NASDAQ"), 1);
-
-        let id = repo.save(tx.clone()).unwrap();
-
-        assert_eq!(repo.find_by_id(&id).unwrap(), Some(tx));
-    }
-
-    #[test]
-    fn find_by_id_returns_none_for_an_unknown_id() {
-        assert_eq!(repo().find_by_id(&TransactionId::new()).unwrap(), None);
-    }
-
-    #[test]
-    fn sell_transaction_and_notes_round_trip() {
-        let mut repo = repo();
-        let tx = Transaction::new(
-            AssetId::for_ticker("AAPL", "NASDAQ"),
-            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
-            TransactionType::sell(dec!(2.5), dec!(99.99)).unwrap(),
-            Some("trimmed position".to_string()),
-        )
-        .unwrap();
-
-        let id = repo.save(tx.clone()).unwrap();
-
-        assert_eq!(repo.find_by_id(&id).unwrap(), Some(tx));
-    }
-
-    #[test]
-    fn saving_the_same_id_twice_updates_rather_than_duplicates() {
-        let mut repo = repo();
-        let tx = tx_on(AssetId::for_ticker("AAPL", "NASDAQ"), 1);
-        repo.save(tx.clone()).unwrap();
-        repo.save(tx).unwrap();
-
-        assert_eq!(repo.find_all().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn delete_removes_the_transaction() {
-        let mut repo = repo();
-        let id = repo
-            .save(tx_on(AssetId::for_ticker("AAPL", "NASDAQ"), 1))
-            .unwrap();
-
-        repo.delete(&id).unwrap();
-
-        assert_eq!(repo.find_by_id(&id).unwrap(), None);
-    }
-
-    #[test]
-    fn find_all_returns_transactions_in_replay_order() {
-        let mut repo = repo();
-        let asset = AssetId::for_ticker("AAPL", "NASDAQ");
-        let later = tx_on(asset, 20);
-        let earlier = tx_on(asset, 2);
-
-        repo.save(later.clone()).unwrap();
-        repo.save(earlier.clone()).unwrap();
-
-        assert_eq!(repo.find_all().unwrap(), vec![earlier, later]);
-    }
-
-    fn asset_repo() -> SqliteAssetRepository {
-        SqliteAssetRepository::open(Connection::open_in_memory().unwrap()).unwrap()
+    fn store() -> Store {
+        Store::open_in_memory().unwrap()
     }
 
     fn apple() -> Asset {
         Asset::new(
             Ticker::new("AAPL"),
-            "Apple Inc.".to_string(),
-            "NASDAQ".to_string(),
+            "Apple Inc.",
+            "NASDAQ",
             Currency::Usd,
             AssetType::Stock,
         )
     }
 
-    #[test]
-    fn save_then_find_asset_by_id_round_trips() {
-        let mut repo = asset_repo();
-        let asset = apple();
-
-        repo.save(asset.clone()).unwrap();
-
-        assert_eq!(repo.find_by_id(&asset.id()).unwrap(), Some(asset));
-    }
-
-    #[test]
-    fn a_saved_assets_id_is_derived_not_stored_verbatim() {
-        let mut repo = asset_repo();
-        repo.save(apple()).unwrap();
-
-        let expected_id = AssetId::for_ticker("AAPL", "NASDAQ");
-        assert_eq!(
-            repo.find_by_id(&expected_id).unwrap().map(|a| a.id()),
-            Some(expected_id)
-        );
-    }
-
-    #[test]
-    fn find_asset_by_id_returns_none_for_an_unknown_id() {
-        let repo = asset_repo();
-        assert_eq!(
-            repo.find_by_id(&AssetId::for_ticker("MISSING", "TEST"))
-                .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn saving_the_same_asset_twice_updates_rather_than_duplicates() {
-        let mut repo = asset_repo();
-        let corrected = apple().with_classification(
-            Some("Technology".to_string()),
-            Some("Consumer Electronics".to_string()),
-            Some("US".to_string()),
-        );
-
-        repo.save(apple()).unwrap();
-        repo.save(corrected.clone()).unwrap();
-
-        assert_eq!(repo.find_all().unwrap(), vec![corrected]);
-    }
-
-    #[test]
-    fn delete_removes_the_asset() {
-        let mut repo = asset_repo();
-        let asset = apple();
-        repo.save(asset.clone()).unwrap();
-
-        repo.delete(&asset.id()).unwrap();
-
-        assert_eq!(repo.find_by_id(&asset.id()).unwrap(), None);
-    }
-
-    #[test]
-    fn find_all_assets_returns_everything_saved() {
-        let mut repo = asset_repo();
-        let apple = apple();
-        let vwce = Asset::new(
+    fn vwce() -> Asset {
+        Asset::new(
             Ticker::new("VWCE"),
-            "Vanguard FTSE All-World".to_string(),
-            "XETRA".to_string(),
-            Currency::Usd,
+            "Vanguard FTSE All-World",
+            "XETRA",
+            Currency::Eur,
             AssetType::Etf,
+        )
+        .with_yahoo_symbol("VWCE.DE")
+        .with_isin("IE00BK5BQT80")
+    }
+
+    #[test]
+    fn default_portfolio_is_created_once_with_usd() {
+        let store = store();
+        let first = store.get_or_create_default_portfolio().unwrap();
+        let second = store.get_or_create_default_portfolio().unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(first.name(), "Default");
+        assert_eq!(first.base_currency(), Currency::Usd);
+    }
+
+    #[test]
+    fn assets_round_trip_with_yahoo_symbol_and_isin() {
+        let store = store();
+        let asset = vwce().with_classification(
+            Some("Broad Market".to_string()),
+            None,
+            Some("IE".to_string()),
         );
 
-        repo.save(apple.clone()).unwrap();
-        repo.save(vwce.clone()).unwrap();
+        store.upsert_asset(&asset).unwrap();
 
-        let mut all = repo.find_all().unwrap();
-        all.sort_by_key(|a| a.id());
-        let mut expected = vec![apple, vwce];
-        expected.sort_by_key(|a| a.id());
+        assert_eq!(store.get_asset(asset.id()).unwrap(), Some(asset.clone()));
+        assert_eq!(store.find_assets_by_ticker("vwce").unwrap(), vec![asset]);
+    }
 
-        assert_eq!(all, expected);
+    #[test]
+    fn duplicate_ticker_and_exchange_is_rejected_by_unique_constraint() {
+        let store = store();
+        store.upsert_asset(&apple()).unwrap();
+        let duplicate = apple();
+
+        assert!(store.upsert_asset(&duplicate).is_err());
+    }
+
+    #[test]
+    fn transactions_round_trip_and_filter_by_portfolio_and_asset() {
+        let store = store();
+        let p1 = store.get_or_create_default_portfolio().unwrap();
+        let p2 = Portfolio::with_base_currency("Euro", Currency::Eur);
+        store.upsert_portfolio(&p2).unwrap();
+
+        let a1 = apple();
+        let a2 = vwce();
+        store.upsert_asset(&a1).unwrap();
+        store.upsert_asset(&a2).unwrap();
+
+        let later = Transaction::new(
+            p1.id(),
+            a1.id(),
+            NaiveDate::from_ymd_opt(2024, 3, 20).unwrap(),
+            TransactionType::sell(dec!(2), dec!(180)).unwrap(),
+            Some("trim".to_string()),
+        )
+        .unwrap();
+        let earlier = Transaction::new(
+            p1.id(),
+            a1.id(),
+            NaiveDate::from_ymd_opt(2024, 1, 10).unwrap(),
+            TransactionType::buy(dec!(10), dec!(150)).unwrap(),
+            None,
+        )
+        .unwrap();
+        let other_portfolio = Transaction::new(
+            p2.id(),
+            a2.id(),
+            NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
+            TransactionType::buy(dec!(5), dec!(110)).unwrap(),
+            None,
+        )
+        .unwrap();
+
+        store.upsert_transaction(&later).unwrap();
+        store.upsert_transaction(&earlier).unwrap();
+        store.upsert_transaction(&other_portfolio).unwrap();
+
+        assert_eq!(
+            store.list_transactions(Some(p1.id()), None).unwrap(),
+            vec![earlier.clone(), later.clone()]
+        );
+        assert_eq!(
+            store.list_transactions(None, Some(a2.id())).unwrap(),
+            vec![other_portfolio]
+        );
+        assert_eq!(store.get_transaction(earlier.id()).unwrap(), Some(earlier));
+    }
+
+    #[test]
+    fn deleting_referenced_asset_is_blocked_by_foreign_key() {
+        let store = store();
+        let portfolio = store.get_or_create_default_portfolio().unwrap();
+        let asset = apple();
+        store.upsert_asset(&asset).unwrap();
+
+        let tx = Transaction::new(
+            portfolio.id(),
+            asset.id(),
+            NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+            TransactionType::buy(dec!(1), dec!(100)).unwrap(),
+            None,
+        )
+        .unwrap();
+        store.upsert_transaction(&tx).unwrap();
+
+        assert!(store.delete_asset(asset.id()).is_err());
+    }
+
+    #[test]
+    fn price_cache_upserts_and_reads_back() {
+        let store = store();
+        let t1 = Utc::now();
+        store
+            .upsert_cached_price("vwce.de", dec!(123.45), t1)
+            .unwrap();
+
+        let cached = store.get_cached_price("VWCE.DE").unwrap().unwrap();
+        assert_eq!(cached.symbol, "VWCE.DE");
+        assert_eq!(cached.price, dec!(123.45));
+        assert_eq!(cached.as_of, t1);
+
+        let t2 = Utc::now();
+        store
+            .upsert_cached_price("VWCE.DE", dec!(125.00), t2)
+            .unwrap();
+        let updated = store.get_cached_price("VWCE.DE").unwrap().unwrap();
+        assert_eq!(updated.price, dec!(125.00));
     }
 }

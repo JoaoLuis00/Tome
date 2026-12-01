@@ -1,18 +1,22 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::errors::AssetError;
 use crate::ids::AssetId;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ticker(String);
 
 impl Ticker {
+    /// Trims whitespace and normalizes to uppercase so `"aapl"` and `"AAPL"`
+    /// never diverge across storage or lookups.
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        let normalized = value.into().trim().to_ascii_uppercase();
+        Self(normalized)
     }
 
-    //Example of a method which we can invoke to retrive the Ticker as &str (string slice)
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -24,10 +28,8 @@ impl fmt::Display for Ticker {
     }
 }
 
-/// Enum rather than `String` so `"USD"` / `"Usd"` / `"$"` can't drift apart
-/// across the codebase — a typo becomes a compile error instead of a silent
-/// mismatch when totals get grouped by currency later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum Currency {
     Usd,
     Eur,
@@ -37,7 +39,6 @@ pub enum Currency {
 }
 
 impl Currency {
-    /// ISO 4217 code — the form used on the wire and in storage.
     pub fn code(&self) -> &'static str {
         match self {
             Currency::Usd => "USD",
@@ -58,10 +59,8 @@ impl fmt::Display for Currency {
 impl FromStr for Currency {
     type Err = AssetError;
 
-    /// Parses at the input boundary (CLI args, stored rows) so everything
-    /// downstream holds a validated value instead of re-checking text.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_uppercase().as_str() {
+        match value.trim().to_ascii_uppercase().as_str() {
             "USD" => Ok(Currency::Usd),
             "EUR" => Ok(Currency::Eur),
             "GBP" => Ok(Currency::Gbp),
@@ -72,11 +71,8 @@ impl FromStr for Currency {
     }
 }
 
-/// `Stock` and `Etf` are what v1 supports. `Adr`, `Bond`, `MutualFund`,
-/// `Index`, and options come later — the enum is the place that decision gets
-/// recorded, and adding a variant makes every `match` that needs updating fail
-/// to compile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AssetType {
     Stock,
     Etf,
@@ -101,7 +97,7 @@ impl FromStr for AssetType {
     type Err = AssetError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.to_ascii_lowercase().as_str() {
+        match value.trim().to_ascii_lowercase().as_str() {
             "stock" | "equity" => Ok(AssetType::Stock),
             "etf" => Ok(AssetType::Etf),
             _ => Err(AssetError::UnknownAssetType(value.to_string())),
@@ -109,10 +105,8 @@ impl FromStr for AssetType {
     }
 }
 
-/// Static descriptive information about a tradable instrument. The one true
-/// leaf of the domain graph: referenced by `Transaction`, `Position`, and
-/// `MarketData`, but referencing nothing itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Static descriptive metadata for a tradable instrument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asset {
     id: AssetId,
     ticker: Ticker,
@@ -120,39 +114,75 @@ pub struct Asset {
     exchange: String,
     currency: Currency,
     asset_type: AssetType,
+    yahoo_symbol: Option<String>,
+    isin: Option<String>,
     sector: Option<String>,
     industry: Option<String>,
     country: Option<String>,
-    //isin: Option<String>,
-    //cusip: Option<String>,
-    //description: Option<String>
 }
 
 impl Asset {
-    /// The classification fields (`sector`/`industry`/`country`) are all
-    /// optional metadata, so they're set through [`Asset::with_classification`]
-    /// rather than padding this signature out to nine positional arguments
-    /// where three adjacent `Option<String>`s would be trivially easy to
-    /// transpose at a call site.
     pub fn new(
+        ticker: Ticker,
+        name: impl Into<String>,
+        exchange: impl Into<String>,
+        currency: Currency,
+        asset_type: AssetType,
+    ) -> Self {
+        Self {
+            id: AssetId::new(),
+            ticker,
+            name: name.into(),
+            exchange: exchange.into().trim().to_ascii_uppercase(),
+            currency,
+            asset_type,
+            yahoo_symbol: None,
+            isin: None,
+            sector: None,
+            industry: None,
+            country: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_stored(
+        id: AssetId,
         ticker: Ticker,
         name: String,
         exchange: String,
         currency: Currency,
         asset_type: AssetType,
+        yahoo_symbol: Option<String>,
+        isin: Option<String>,
+        sector: Option<String>,
+        industry: Option<String>,
+        country: Option<String>,
     ) -> Self {
-        let id = AssetId::for_ticker(ticker.as_str(), &exchange);
-        Asset {
+        Self {
             id,
             ticker,
             name,
             exchange,
             currency,
             asset_type,
-            sector: None,
-            industry: None,
-            country: None,
+            yahoo_symbol,
+            isin,
+            sector,
+            industry,
+            country,
         }
+    }
+
+    pub fn with_yahoo_symbol(mut self, symbol: impl Into<String>) -> Self {
+        let normalized = symbol.into().trim().to_ascii_uppercase();
+        self.yahoo_symbol = (!normalized.is_empty()).then_some(normalized);
+        self
+    }
+
+    pub fn with_isin(mut self, isin: impl Into<String>) -> Self {
+        let normalized = isin.into().trim().to_ascii_uppercase();
+        self.isin = (!normalized.is_empty()).then_some(normalized);
+        self
     }
 
     pub fn with_classification(
@@ -191,6 +221,20 @@ impl Asset {
         self.asset_type
     }
 
+    pub fn yahoo_symbol(&self) -> Option<&str> {
+        self.yahoo_symbol.as_deref()
+    }
+
+    /// Symbol to query against Yahoo Finance: uses `yahoo_symbol` if configured
+    /// (e.g. `"VWCE.DE"` for XETRA), falling back to the bare `ticker`.
+    pub fn market_symbol(&self) -> &str {
+        self.yahoo_symbol.as_deref().unwrap_or(self.ticker.as_str())
+    }
+
+    pub fn isin(&self) -> Option<&str> {
+        self.isin.as_deref()
+    }
+
     pub fn sector(&self) -> Option<&str> {
         self.sector.as_deref()
     }
@@ -204,9 +248,6 @@ impl Asset {
     }
 }
 
-// This is a trait required for printing ("println! macro"). Here we can define the format of the printed string
-// https://doc.rust-lang.org/stable/std/fmt/index.html
-// More on the docs above
 impl fmt::Display for Asset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({}) — {}", self.ticker, self.exchange, self.name)
@@ -220,24 +261,33 @@ mod tests {
     fn apple() -> Asset {
         Asset::new(
             Ticker::new("AAPL"),
-            "Apple Inc.".to_string(),
-            "NASDAQ".to_string(),
+            "Apple Inc.",
+            "NASDAQ",
             Currency::Usd,
             AssetType::Stock,
         )
     }
 
     #[test]
-    fn id_is_derived_from_ticker_and_exchange() {
-        assert_eq!(apple().id(), AssetId::for_ticker("AAPL", "NASDAQ"));
+    fn ticker_normalizes_whitespace_and_case() {
+        assert_eq!(Ticker::new(" aapl "), Ticker::new("AAPL"));
+        assert_eq!(Ticker::new("vwce.de").as_str(), "VWCE.DE");
     }
 
     #[test]
-    fn new_leaves_classification_unset() {
-        let asset = apple();
-        assert_eq!(asset.sector(), None);
-        assert_eq!(asset.industry(), None);
-        assert_eq!(asset.country(), None);
+    fn market_symbol_prefers_yahoo_symbol_when_set() {
+        let vwce = Asset::new(
+            Ticker::new("VWCE"),
+            "Vanguard FTSE All-World",
+            "xetra",
+            Currency::Eur,
+            AssetType::Etf,
+        );
+        assert_eq!(vwce.exchange(), "XETRA");
+        assert_eq!(vwce.market_symbol(), "VWCE");
+
+        let vwce = vwce.with_yahoo_symbol("vwce.de");
+        assert_eq!(vwce.market_symbol(), "VWCE.DE");
     }
 
     #[test]
@@ -256,7 +306,7 @@ mod tests {
     #[test]
     fn currency_parses_case_insensitively() {
         assert_eq!("usd".parse::<Currency>(), Ok(Currency::Usd));
-        assert_eq!("EUR".parse::<Currency>(), Ok(Currency::Eur));
+        assert_eq!(" EUR ".parse::<Currency>(), Ok(Currency::Eur));
     }
 
     #[test]
