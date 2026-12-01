@@ -1,10 +1,16 @@
-//! Sextant binary entrypoint (CLI lands in Phase 3; `serve` in Phase 4).
+//! Sextant binary entrypoint.
 
 use std::process::ExitCode;
 
+use clap::Parser;
+use sextant::app::cli::{self, Cli};
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    println!("Sextant v{}", env!("CARGO_PKG_VERSION"));
-    println!("CLI commands are coming in Phase 3. Run `cargo test` to exercise the core engine.");
+    let args = Cli::parse();
+    if let Err(err) = cli::run(args).await {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

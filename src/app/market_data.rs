@@ -1,16 +1,19 @@
 //! Async `YahooFinanceProvider` and SQLite-backed quote/FX caching.
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use yahoo_finance_api::{YahooConnector, YahooError};
 
 use crate::app::storage::Store;
-use crate::domain::asset::{Asset, Currency};
+use crate::domain::asset::{Asset, AssetType, Currency};
 use crate::errors::Error;
 use crate::ids::AssetId;
-use crate::market_data::{FxRates, MarketData, MarketDataError, MarketDataProvider};
+use crate::market_data::{
+    AssetMetadata, FxRates, MarketData, MarketDataError, MarketDataProvider, SearchResult,
+};
 
 pub struct YahooFinanceProvider {
     connector: YahooConnector,
@@ -60,6 +63,87 @@ impl MarketDataProvider for YahooFinanceProvider {
         let symbol = FxRates::yahoo_symbol(from, to);
         let (rate, _) = self.quote_symbol(&symbol).await?;
         Ok(rate)
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {
+        let trimmed = query.trim();
+        let response = self
+            .connector
+            .search_ticker_opt(trimmed)
+            .await
+            .map_err(|e| MarketDataError::FetchFailed {
+                symbol: trimmed.to_string(),
+                reason: e.to_string(),
+            })?;
+
+        let results = response
+            .quotes
+            .into_iter()
+            .filter(|q| !q.symbol.is_empty())
+            .map(|q| {
+                let name = q
+                    .long_name
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| q.short_name.filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_else(|| q.symbol.clone());
+                SearchResult {
+                    symbol: q.symbol,
+                    name,
+                    exchange: q.exchange,
+                    quote_type: q.quote_type,
+                }
+            })
+            .collect();
+
+        Ok(results)
+    }
+
+    async fn lookup_asset(&self, symbol: &str) -> Result<AssetMetadata, MarketDataError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let fetch_failed = |reason: String| MarketDataError::FetchFailed {
+            symbol: normalized.clone(),
+            reason,
+        };
+
+        let response = self
+            .connector
+            .get_latest_quotes(&normalized, "1d")
+            .await
+            .map_err(|e| fetch_failed(e.to_string()))?;
+        let meta = response
+            .metadata()
+            .map_err(|e| fetch_failed(e.to_string()))?;
+
+        let currency_code = meta
+            .currency
+            .as_deref()
+            .ok_or_else(|| fetch_failed("missing currency in Yahoo metadata".into()))?;
+        let currency =
+            Currency::from_str(currency_code).map_err(|e| fetch_failed(e.to_string()))?;
+        let asset_type =
+            AssetType::from_str(&meta.instrument_type).map_err(|e| fetch_failed(e.to_string()))?;
+
+        let name = meta
+            .long_name
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| meta.short_name.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| meta.symbol.clone());
+
+        let exchange = if !meta.full_exchange_name.trim().is_empty() {
+            meta.full_exchange_name
+        } else if !meta.exchange_name.trim().is_empty() {
+            meta.exchange_name
+        } else {
+            "UNKNOWN".to_string()
+        };
+
+        Ok(AssetMetadata {
+            symbol: meta.symbol,
+            name,
+            exchange,
+            currency,
+            asset_type,
+        })
     }
 }
 

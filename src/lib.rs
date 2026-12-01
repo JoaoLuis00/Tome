@@ -11,6 +11,7 @@ pub mod errors;
 pub mod ids;
 pub mod market_data;
 
+pub use app::cli::{Cli, CliError};
 pub use app::market_data::{CachedMarketData, YahooFinanceProvider};
 pub use app::storage::{CachedPrice, StorageError, Store};
 pub use domain::asset::{Asset, AssetType, Currency, Ticker};
@@ -21,6 +22,8 @@ pub use domain::transaction::{Transaction, TransactionType};
 pub use engine::portfolio_engine::{build_holdings, generate_snapshot};
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{AssetId, PortfolioId, TransactionId};
-pub use market_data::{FxRates, MarketData, MarketDataProvider, MockProvider};
+pub use market_data::{
+    AssetMetadata, FxRates, MarketData, MarketDataProvider, MockProvider, SearchResult,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;

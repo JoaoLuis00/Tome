@@ -38,14 +38,15 @@ Real-world accounting for US + European portfolios.
 
 ---
 
-## Phase 3 — Ergonomic CLI
+## Phase 3 — Ergonomic CLI (Done)
 
 Fast daily-driver terminal interface (`clap`) over SQLite + live cached quotes.
 
-- [ ] `sextant buy` / `sell` / `dividend` / `split` / `tx list` / `tx delete`
-- [ ] `sextant asset search` / `add` / `list` (auto-populate metadata from Yahoo on first use)
-- [ ] `sextant holdings` / `snapshot` (live quotes + FX conversion by default, `--offline` cache fallback)
-- [ ] *(Optional)* `sextant import <file.csv>` for bulk loading broker trade history
+- [x] `sextant portfolio list` / `create`
+- [x] `sextant buy` / `sell` / `dividend` / `split` / `tx list` / `tx delete`
+- [x] `sextant asset search` / `add` / `list` (auto-populates metadata from Yahoo on first use)
+- [x] `sextant holdings` / `snapshot` (live quotes + FX conversion by default, `--offline` cache fallback, `--json`)
+- [ ] *(Deferred)* `sextant import <file.csv>` for bulk loading broker trade history (can be added later as a standalone subcommand)
 
 ---
 

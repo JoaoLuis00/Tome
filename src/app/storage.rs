@@ -299,6 +299,20 @@ impl Store {
             .transpose()
     }
 
+    pub fn find_asset_by_yahoo_symbol(&self, symbol: &str) -> Result<Option<Asset>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT id, ticker, exchange, name, currency, asset_type,
+                        yahoo_symbol, isin, sector, industry, country
+                 FROM assets WHERE yahoo_symbol = ?1",
+                params![normalized],
+                Self::read_asset_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
     pub fn list_assets(&self) -> Result<Vec<Asset>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ticker, exchange, name, currency, asset_type,
@@ -643,7 +657,14 @@ mod tests {
         store.upsert_asset(&asset).unwrap();
 
         assert_eq!(store.get_asset(asset.id()).unwrap(), Some(asset.clone()));
-        assert_eq!(store.find_assets_by_ticker("vwce").unwrap(), vec![asset]);
+        assert_eq!(
+            store.find_assets_by_ticker("vwce").unwrap(),
+            vec![asset.clone()]
+        );
+        assert_eq!(
+            store.find_asset_by_yahoo_symbol("vwce.de").unwrap(),
+            Some(asset)
+        );
     }
 
     #[test]

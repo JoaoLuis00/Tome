@@ -8,7 +8,7 @@ sextant/
 ├── tests/
 │   └── portfolio_lifecycle.rs  # integration tests — public API only, via lib.rs
 └── src/
-    ├── main.rs                 # binary entrypoint (CLI in Phase 3, `serve` in Phase 4)
+    ├── main.rs                 # binary entrypoint (CLI via clap; `serve` in Phase 4)
     ├── lib.rs                  # module tree + flat re-exports of the public API
     │
     ├── domain.rs
@@ -29,8 +29,9 @@ sextant/
     │
     ├── app.rs
     ├── app/
+    │   ├── cli.rs              # clap CLI parser, command handlers, table formatters
     │   ├── storage.rs          # SQLite Store (migrations, portfolios, assets, transactions, price_cache)
-    │   └── market_data.rs      # Async YahooFinanceProvider
+    │   └── market_data.rs      # Async YahooFinanceProvider + CachedMarketData
     │
     ├── ids.rs                  # UUIDv7 newtypes: AssetId, PortfolioId, TransactionId
     └── errors.rs               # top-level Error composing Domain/Engine/MarketData/Storage

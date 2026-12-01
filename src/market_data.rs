@@ -9,7 +9,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::asset::{Asset, Currency};
+use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::ids::AssetId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -90,6 +90,52 @@ impl FxRates {
     }
 }
 
+/// Lightweight search match returned by a market data provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub symbol: String,
+    pub name: String,
+    pub exchange: String,
+    pub quote_type: String,
+}
+
+/// Descriptive asset metadata resolved from a market data provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetMetadata {
+    pub symbol: String,
+    pub name: String,
+    pub exchange: String,
+    pub currency: Currency,
+    pub asset_type: AssetType,
+}
+
+impl AssetMetadata {
+    /// Converts resolved metadata into a new [`Asset`]. Symbols carrying a
+    /// Yahoo exchange suffix (e.g. `"VWCE.DE"`) store the bare ticker
+    /// (`"VWCE"`) and preserve the full symbol in `yahoo_symbol`.
+    pub fn into_asset(self) -> Asset {
+        let symbol = self.symbol.trim().to_ascii_uppercase();
+        let (ticker, yahoo_symbol) = match symbol.split_once('.') {
+            Some((base, suffix)) if !base.is_empty() && !suffix.is_empty() => {
+                (Ticker::new(base), Some(symbol))
+            }
+            _ => (Ticker::new(&symbol), None),
+        };
+
+        let asset = Asset::new(
+            ticker,
+            self.name,
+            self.exchange,
+            self.currency,
+            self.asset_type,
+        );
+        match yahoo_symbol {
+            Some(sym) => asset.with_yahoo_symbol(sym),
+            None => asset,
+        }
+    }
+}
+
 /// Async market data port. Takes `&Asset` directly so providers can use
 /// `asset.market_symbol()` without maintaining external ticker maps.
 pub trait MarketDataProvider: Sync {
@@ -103,6 +149,28 @@ pub trait MarketDataProvider: Sync {
         from: Currency,
         to: Currency,
     ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send;
+
+    fn search(
+        &self,
+        _query: &str,
+    ) -> impl Future<Output = Result<Vec<SearchResult>, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "ticker search is not supported by this provider".into(),
+            ))
+        }
+    }
+
+    fn lookup_asset(
+        &self,
+        _symbol: &str,
+    ) -> impl Future<Output = Result<AssetMetadata, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "asset metadata lookup is not supported by this provider".into(),
+            ))
+        }
+    }
 
     /// Fetches quotes for all given assets concurrently.
     fn prices(
@@ -153,6 +221,8 @@ pub trait MarketDataProvider: Sync {
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
     fx: FxRates,
+    search_results: Vec<SearchResult>,
+    metadata: HashMap<String, AssetMetadata>,
 }
 
 impl MockProvider {
@@ -175,6 +245,17 @@ impl MockProvider {
         self.fx.insert(from, to, rate);
         self
     }
+
+    pub fn with_search_results(mut self, results: Vec<SearchResult>) -> Self {
+        self.search_results = results;
+        self
+    }
+
+    pub fn with_metadata(mut self, meta: AssetMetadata) -> Self {
+        self.metadata
+            .insert(meta.symbol.trim().to_ascii_uppercase(), meta);
+        self
+    }
 }
 
 impl MarketDataProvider for MockProvider {
@@ -189,6 +270,30 @@ impl MarketDataProvider for MockProvider {
         self.fx
             .rate(from, to)
             .ok_or(MarketDataError::FxNotFound { from, to })
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {
+        let q = query.trim().to_ascii_lowercase();
+        Ok(self
+            .search_results
+            .iter()
+            .filter(|r| {
+                r.symbol.to_ascii_lowercase().contains(&q)
+                    || r.name.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn lookup_asset(&self, symbol: &str) -> Result<AssetMetadata, MarketDataError> {
+        let key = symbol.trim().to_ascii_uppercase();
+        self.metadata
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| MarketDataError::FetchFailed {
+                symbol: key,
+                reason: "not configured in MockProvider".into(),
+            })
     }
 }
 
@@ -266,5 +371,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.10)));
+    }
+
+    #[test]
+    fn asset_metadata_splits_yahoo_exchange_suffix_into_ticker_and_yahoo_symbol() {
+        let eu = AssetMetadata {
+            symbol: "vwce.de".into(),
+            name: "Vanguard FTSE All-World".into(),
+            exchange: "XETRA".into(),
+            currency: Currency::Eur,
+            asset_type: AssetType::Etf,
+        }
+        .into_asset();
+        assert_eq!(eu.ticker().as_str(), "VWCE");
+        assert_eq!(eu.yahoo_symbol(), Some("VWCE.DE"));
+        assert_eq!(eu.market_symbol(), "VWCE.DE");
+
+        let us = AssetMetadata {
+            symbol: "AAPL".into(),
+            name: "Apple Inc.".into(),
+            exchange: "NASDAQGS".into(),
+            currency: Currency::Usd,
+            asset_type: AssetType::Stock,
+        }
+        .into_asset();
+        assert_eq!(us.ticker().as_str(), "AAPL");
+        assert_eq!(us.yahoo_symbol(), None);
+        assert_eq!(us.market_symbol(), "AAPL");
     }
 }
