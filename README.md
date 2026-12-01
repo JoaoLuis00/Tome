@@ -30,6 +30,9 @@ cargo run -- holdings
 cargo run -- snapshot
 cargo run -- snapshot --offline
 cargo run -- snapshot --json
+
+# Start the self-hosted HTTP JSON API server (default http://127.0.0.1:3000)
+cargo run -- serve --port 3000
 ```
 
 Use `--db <PATH>` (or `SEXTANT_DB`) to pick the SQLite database file and `-p / --portfolio <NAME>` (or `SEXTANT_PORTFOLIO`) to target a specific portfolio (`Default` in `USD` is created automatically).

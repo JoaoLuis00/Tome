@@ -13,6 +13,7 @@ pub mod market_data;
 
 pub use app::cli::{Cli, CliError};
 pub use app::market_data::{CachedMarketData, YahooFinanceProvider};
+pub use app::server::{ApiError, AppState};
 pub use app::storage::{CachedPrice, StorageError, Store};
 pub use domain::asset::{Asset, AssetType, Currency, Ticker};
 pub use domain::portfolio::Portfolio;

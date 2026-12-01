@@ -30,6 +30,7 @@ sextant/
     ├── app.rs
     ├── app/
     │   ├── cli.rs              # clap CLI parser, command handlers, table formatters
+    │   ├── server.rs           # axum REST API router & HTTP server (`sextant serve`)
     │   ├── storage.rs          # SQLite Store (migrations, portfolios, assets, transactions, price_cache)
     │   └── market_data.rs      # Async YahooFinanceProvider + CachedMarketData
     │

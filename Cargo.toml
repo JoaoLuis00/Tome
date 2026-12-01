@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = "0.8"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -12,6 +13,10 @@ rust_decimal = { version = "1.42.1", features = ["macros", "serde-with-str"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.20"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
 uuid = { version = "1.24.0", features = ["v7", "serde"] }
 yahoo_finance_api = { version = "4.2.0", default-features = false, features = ["decimal"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

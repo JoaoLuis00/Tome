@@ -54,7 +54,7 @@ Fast daily-driver terminal interface (`clap`) over SQLite + live cached quotes.
 
 Single self-hosted binary (`sextant serve`) serving a Rust JSON API (`axum`) and an embedded responsive web frontend.
 
-- [ ] `axum` REST API over `Store`, engine, and cached live market data
+- [x] `axum` REST API over `Store`, engine, and cached live market data (`sextant serve`)
 - [ ] Responsive, mobile-friendly PWA frontend (holdings table, portfolio overview, transaction entry/history, allocation breakdown)
 - [ ] Self-hosted packaging (single binary / Docker / backup guidance)
 

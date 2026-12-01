@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -12,6 +13,7 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::app::market_data::{CachedMarketData, YahooFinanceProvider};
+use crate::app::server::{self, AppState};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::domain::portfolio::Portfolio;
@@ -249,6 +251,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Start the self-hosted HTTP API server.
+    Serve {
+        /// Bind address (use 0.0.0.0 to listen on the local network).
+        #[arg(long, env = "SEXTANT_HOST", default_value = "127.0.0.1")]
+        host: IpAddr,
+        /// Port to listen on.
+        #[arg(long, env = "SEXTANT_PORT", default_value_t = 3000)]
+        port: u16,
+        /// Default market quote/FX cache freshness TTL in minutes.
+        #[arg(long, default_value_t = 15)]
+        ttl_mins: i64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -330,6 +345,20 @@ pub enum TxCommand {
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     let store = Store::open(&cli.db)?;
     let provider = YahooFinanceProvider::new()?;
+
+    if let Command::Serve {
+        host,
+        port,
+        ttl_mins,
+    } = cli.command
+    {
+        let addr = SocketAddr::new(host, port);
+        println!("Sextant API listening on http://{addr}");
+        let state = AppState::new(store, provider, Duration::minutes(ttl_mins));
+        server::serve(addr, state).await?;
+        return Ok(());
+    }
+
     let mut stdout = std::io::stdout().lock();
     execute_with(cli, &store, &provider, &mut stdout).await
 }
@@ -475,6 +504,10 @@ pub async fn execute_with<P: MarketDataProvider, W: Write>(
                 out,
             )
             .await
+        }
+        Command::Serve { .. } => {
+            writeln!(out, "Use `cli::run` to start the HTTP server.")?;
+            Ok(())
         }
     }
 }
