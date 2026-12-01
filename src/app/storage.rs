@@ -16,6 +16,7 @@ use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::domain::portfolio::Portfolio;
 use crate::domain::transaction::{Transaction, TransactionType};
 use crate::ids::{AssetId, PortfolioId, TransactionId};
+use crate::market_data::{Candle, QuoteSummary};
 
 const DEFAULT_PORTFOLIO_NAME: &str = "Default";
 
@@ -32,6 +33,12 @@ pub struct CachedPrice {
     pub symbol: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub price: Decimal,
+    pub as_of: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCandles {
+    pub candles: Vec<Candle>,
     pub as_of: DateTime<Utc>,
 }
 
@@ -135,6 +142,32 @@ impl Store {
                 ALTER TABLE transactions ADD COLUMN fx_rate TEXT;
 
                 PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
+            version = 2;
+        }
+
+        if version < 3 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+
+                ALTER TABLE price_cache ADD COLUMN quote_json TEXT;
+
+                CREATE TABLE candle_cache (
+                    symbol TEXT NOT NULL,
+                    range_key TEXT NOT NULL,
+                    candles_json TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    PRIMARY KEY (symbol, range_key)
+                );
+
+                CREATE TABLE watchlist_items (
+                    asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    added_at TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 3;
                 COMMIT;",
             )?;
         }
@@ -601,6 +634,144 @@ impl Store {
             .optional()?
             .transpose()
     }
+
+    pub fn upsert_cached_quote(
+        &self,
+        symbol: &str,
+        quote: &QuoteSummary,
+    ) -> Result<(), StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let json = serde_json::to_string(quote).map_err(invalid)?;
+        self.conn.execute(
+            "INSERT INTO price_cache (symbol, price, as_of, quote_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(symbol) DO UPDATE SET
+                price = excluded.price,
+                as_of = excluded.as_of,
+                quote_json = excluded.quote_json",
+            params![
+                normalized,
+                quote.price.to_string(),
+                quote.as_of.to_rfc3339(),
+                json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_quote(&self, symbol: &str) -> Result<Option<QuoteSummary>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT symbol, price, as_of, quote_json FROM price_cache WHERE symbol = ?1",
+                params![normalized],
+                |row| {
+                    let sym: String = row.get(0)?;
+                    let price_str: String = row.get(1)?;
+                    let as_of_str: String = row.get(2)?;
+                    let quote_json: Option<String> = row.get(3)?;
+                    Ok((|| {
+                        if let Some(raw) = quote_json {
+                            let parsed: QuoteSummary =
+                                serde_json::from_str(&raw).map_err(invalid)?;
+                            return Ok(parsed);
+                        }
+                        let price = Decimal::from_str(&price_str).map_err(invalid)?;
+                        let as_of = DateTime::parse_from_rfc3339(&as_of_str)
+                            .map_err(invalid)?
+                            .with_timezone(&Utc);
+                        Ok(QuoteSummary::from_price(sym, price, as_of))
+                    })())
+                },
+            )
+            .optional()?
+            .transpose()
+    }
+
+    // ---- Candle Cache ----
+
+    pub fn upsert_cached_candles(
+        &self,
+        symbol: &str,
+        range_key: &str,
+        candles: &[Candle],
+        as_of: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let json = serde_json::to_string(candles).map_err(invalid)?;
+        self.conn.execute(
+            "INSERT INTO candle_cache (symbol, range_key, candles_json, as_of)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(symbol, range_key) DO UPDATE SET
+                candles_json = excluded.candles_json,
+                as_of = excluded.as_of",
+            params![normalized, range_key, json, as_of.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_candles(
+        &self,
+        symbol: &str,
+        range_key: &str,
+    ) -> Result<Option<CachedCandles>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT candles_json, as_of FROM candle_cache WHERE symbol = ?1 AND range_key = ?2",
+                params![normalized, range_key],
+                |row| {
+                    let json: String = row.get(0)?;
+                    let as_of_str: String = row.get(1)?;
+                    Ok((|| {
+                        let candles: Vec<Candle> = serde_json::from_str(&json).map_err(invalid)?;
+                        let as_of = DateTime::parse_from_rfc3339(&as_of_str)
+                            .map_err(invalid)?
+                            .with_timezone(&Utc);
+                        Ok(CachedCandles { candles, as_of })
+                    })())
+                },
+            )
+            .optional()?
+            .transpose()
+    }
+
+    // ---- Watchlist ----
+
+    pub fn list_watchlist(&self) -> Result<Vec<Asset>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.ticker, a.exchange, a.name, a.currency, a.asset_type,
+                    a.yahoo_symbol, a.isin, a.sector, a.industry, a.country
+             FROM watchlist_items w
+             JOIN assets a ON a.id = w.asset_id
+             ORDER BY w.position, w.added_at",
+        )?;
+        let rows = stmt.query_map([], Self::read_asset_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    pub fn add_to_watchlist(&self, asset_id: AssetId) -> Result<(), StorageError> {
+        let next_pos: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM watchlist_items",
+            [],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO watchlist_items (asset_id, position, added_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(asset_id) DO NOTHING",
+            params![asset_id.to_string(), next_pos, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_from_watchlist(&self, asset_id: AssetId) -> Result<bool, StorageError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM watchlist_items WHERE asset_id = ?1",
+            params![asset_id.to_string()],
+        )?;
+        Ok(deleted > 0)
+    }
 }
 
 #[cfg(test)]
@@ -761,5 +932,47 @@ mod tests {
         assert_eq!(cached.symbol, "VWCE.DE");
         assert_eq!(cached.price, dec!(123.45));
         assert_eq!(cached.as_of, t1);
+    }
+
+    #[test]
+    fn quote_candle_cache_and_watchlist_round_trip() {
+        let store = store();
+        let a = apple();
+        let v = vwce();
+        store.upsert_asset(&a).unwrap();
+        store.upsert_asset(&v).unwrap();
+
+        let t = Utc::now();
+        let quote =
+            QuoteSummary::from_price("AAPL", dec!(228.45), t).with_previous_close(dec!(225));
+        store.upsert_cached_quote("AAPL", &quote).unwrap();
+        let read_q = store.get_cached_quote("aapl").unwrap().unwrap();
+        assert_eq!(read_q.price, dec!(228.45));
+        assert_eq!(read_q.day_change, Some(dec!(3.45)));
+        assert_eq!(read_q.day_change_pct, Some(dec!(1.53)));
+
+        let candles = vec![Candle {
+            timestamp: 1_700_000_000,
+            open: dec!(220),
+            high: dec!(230),
+            low: dec!(219),
+            close: dec!(228.45),
+            volume: 1_000_000,
+        }];
+        store
+            .upsert_cached_candles("AAPL", "1y", &candles, t)
+            .unwrap();
+        let read_c = store.get_cached_candles("AAPL", "1y").unwrap().unwrap();
+        assert_eq!(read_c.candles, candles);
+        assert_eq!(read_c.as_of, t);
+
+        store.add_to_watchlist(a.id()).unwrap();
+        store.add_to_watchlist(v.id()).unwrap();
+        store.add_to_watchlist(a.id()).unwrap(); // idempotent
+        assert_eq!(store.list_watchlist().unwrap(), vec![a.clone(), v.clone()]);
+
+        assert!(store.remove_from_watchlist(a.id()).unwrap());
+        assert!(!store.remove_from_watchlist(a.id()).unwrap());
+        assert_eq!(store.list_watchlist().unwrap(), vec![v]);
     }
 }

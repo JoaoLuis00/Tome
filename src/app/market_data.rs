@@ -12,7 +12,8 @@ use crate::domain::asset::{Asset, AssetType, Currency};
 use crate::errors::Error;
 use crate::ids::AssetId;
 use crate::market_data::{
-    AssetMetadata, FxRates, MarketData, MarketDataError, MarketDataProvider, SearchResult,
+    AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataError, MarketDataProvider,
+    QuoteSummary, SearchResult,
 };
 
 pub struct YahooFinanceProvider {
@@ -32,21 +33,73 @@ impl YahooFinanceProvider {
         &self,
         symbol: &str,
     ) -> Result<(Decimal, DateTime<Utc>), MarketDataError> {
+        let summary = self.quote_summary_symbol(symbol).await?;
+        Ok((summary.price, summary.as_of))
+    }
+
+    /// Fetches the latest price plus intraday/52-week range metadata for a Yahoo symbol.
+    pub async fn quote_summary_symbol(
+        &self,
+        symbol: &str,
+    ) -> Result<QuoteSummary, MarketDataError> {
         let fetch_failed = |e: YahooError| MarketDataError::FetchFailed {
             symbol: symbol.to_string(),
             reason: e.to_string(),
         };
 
+        // 5-day daily chart gives both current spot metadata and the prior session close.
         let response = self
             .connector
-            .get_latest_quotes(symbol, "1d")
+            .get_quote_range(symbol, "1d", "5d")
             .await
             .map_err(fetch_failed)?;
 
-        let quote = response.last_quote().map_err(fetch_failed)?;
-        let as_of = DateTime::from_timestamp(quote.timestamp, 0).unwrap_or_else(Utc::now);
+        let meta = response.metadata().map_err(fetch_failed)?;
+        let quotes = response.quotes().unwrap_or_default();
+        let last = quotes.last();
 
-        Ok((quote.close, as_of))
+        let price = meta
+            .regular_market_price
+            .or_else(|| last.map(|q| q.close))
+            .ok_or_else(|| MarketDataError::FetchFailed {
+                symbol: symbol.to_string(),
+                reason: "no quote price returned by Yahoo".into(),
+            })?;
+
+        let as_of = meta
+            .regular_market_time
+            .and_then(|ts| DateTime::from_timestamp(i64::from(ts), 0))
+            .or_else(|| last.and_then(|q| DateTime::from_timestamp(q.timestamp, 0)))
+            .unwrap_or_else(Utc::now);
+
+        let previous_close = meta
+            .previous_close
+            .or_else(|| {
+                if quotes.len() >= 2 {
+                    Some(quotes[quotes.len() - 2].close)
+                } else {
+                    None
+                }
+            })
+            .or(meta.chart_previous_close);
+
+        let volume = meta
+            .regular_market_volume
+            .and_then(|v| v.to_string().split('.').next().and_then(|s| s.parse().ok()))
+            .or_else(|| last.map(|q| q.volume));
+
+        let mut summary = QuoteSummary::from_price(symbol.to_ascii_uppercase(), price, as_of);
+        if let Some(prev) = previous_close {
+            summary = summary.with_previous_close(prev);
+        }
+        summary.day_high = meta
+            .regular_market_day_high
+            .or_else(|| last.map(|q| q.high));
+        summary.day_low = meta.regular_market_day_low.or_else(|| last.map(|q| q.low));
+        summary.fifty_two_week_high = meta.fifty_two_week_high;
+        summary.fifty_two_week_low = meta.fifty_two_week_low;
+        summary.volume = volume;
+        Ok(summary)
     }
 }
 
@@ -54,6 +107,43 @@ impl MarketDataProvider for YahooFinanceProvider {
     async fn price(&self, asset: &Asset) -> Result<MarketData, MarketDataError> {
         let (price, as_of) = self.quote_symbol(asset.market_symbol()).await?;
         Ok(MarketData::new(asset.id(), price, as_of))
+    }
+
+    async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {
+        self.quote_summary_symbol(asset.market_symbol()).await
+    }
+
+    async fn history(
+        &self,
+        asset: &Asset,
+        range: ChartRange,
+    ) -> Result<Vec<Candle>, MarketDataError> {
+        let symbol = asset.market_symbol();
+        let (interval, yahoo_range) = range.yahoo_params();
+        let fetch_failed = |e: YahooError| MarketDataError::FetchFailed {
+            symbol: symbol.to_string(),
+            reason: e.to_string(),
+        };
+
+        let response = self
+            .connector
+            .get_quote_range(symbol, interval, yahoo_range)
+            .await
+            .map_err(fetch_failed)?;
+
+        let quotes = response.quotes().map_err(fetch_failed)?;
+        let candles = quotes
+            .into_iter()
+            .map(|q| Candle {
+                timestamp: q.timestamp,
+                open: q.open,
+                high: q.high,
+                low: q.low,
+                close: q.close,
+                volume: q.volume,
+            })
+            .collect();
+        Ok(candles)
     }
 
     async fn fx_rate(&self, from: Currency, to: Currency) -> Result<Decimal, MarketDataError> {

@@ -136,6 +136,138 @@ impl AssetMetadata {
     }
 }
 
+/// Intraday quote and key market range metrics for an asset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteSummary {
+    pub symbol: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub price: Decimal,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub previous_close: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub day_change: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub day_change_pct: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub day_high: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub day_low: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub fifty_two_week_high: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub fifty_two_week_low: Option<Decimal>,
+    pub volume: Option<u64>,
+    pub as_of: DateTime<Utc>,
+}
+
+impl QuoteSummary {
+    pub fn from_price(symbol: impl Into<String>, price: Decimal, as_of: DateTime<Utc>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            price,
+            previous_close: None,
+            day_change: None,
+            day_change_pct: None,
+            day_high: None,
+            day_low: None,
+            fifty_two_week_high: None,
+            fifty_two_week_low: None,
+            volume: None,
+            as_of,
+        }
+    }
+
+    pub fn with_previous_close(mut self, previous_close: Decimal) -> Self {
+        if previous_close > Decimal::ZERO {
+            let change = (self.price - previous_close).round_dp(4);
+            let change_pct = ((change / previous_close) * Decimal::ONE_HUNDRED).round_dp(2);
+            self.previous_close = Some(previous_close);
+            self.day_change = Some(change);
+            self.day_change_pct = Some(change_pct);
+        }
+        self
+    }
+}
+
+/// Single OHLCV bar for candlestick and line charts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candle {
+    pub timestamp: i64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub open: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub high: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub low: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub close: Decimal,
+    pub volume: u64,
+}
+
+/// Supported chart timeframes for historical OHLCV queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChartRange {
+    #[serde(rename = "1d")]
+    Day1,
+    #[serde(rename = "1w")]
+    Week1,
+    #[serde(rename = "1m")]
+    Month1,
+    #[serde(rename = "3m")]
+    Month3,
+    #[serde(rename = "6m")]
+    Month6,
+    #[serde(rename = "1y")]
+    Year1,
+    #[serde(rename = "all")]
+    All,
+}
+
+impl ChartRange {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1d" => Some(Self::Day1),
+            "1w" | "5d" => Some(Self::Week1),
+            "1m" | "1mo" => Some(Self::Month1),
+            "3m" | "3mo" => Some(Self::Month3),
+            "6m" | "6mo" => Some(Self::Month6),
+            "1y" => Some(Self::Year1),
+            "all" | "max" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Day1 => "1d",
+            Self::Week1 => "1w",
+            Self::Month1 => "1m",
+            Self::Month3 => "3m",
+            Self::Month6 => "6m",
+            Self::Year1 => "1y",
+            Self::All => "all",
+        }
+    }
+
+    /// Maps a user-facing chart range to Yahoo Finance `(interval, range)`.
+    pub fn yahoo_params(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Day1 => ("5m", "1d"),
+            Self::Week1 => ("30m", "5d"),
+            Self::Month1 => ("1d", "1mo"),
+            Self::Month3 => ("1d", "3mo"),
+            Self::Month6 => ("1d", "6mo"),
+            Self::Year1 => ("1d", "1y"),
+            Self::All => ("1wk", "max"),
+        }
+    }
+
+    pub fn is_intraday(self) -> bool {
+        matches!(self, Self::Day1 | Self::Week1)
+    }
+}
+
 /// Async market data port. Takes `&Asset` directly so providers can use
 /// `asset.market_symbol()` without maintaining external ticker maps.
 pub trait MarketDataProvider: Sync {
@@ -149,6 +281,32 @@ pub trait MarketDataProvider: Sync {
         from: Currency,
         to: Currency,
     ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send;
+
+    fn quote_summary(
+        &self,
+        asset: &Asset,
+    ) -> impl Future<Output = Result<QuoteSummary, MarketDataError>> + Send {
+        async move {
+            let md = self.price(asset).await?;
+            Ok(QuoteSummary::from_price(
+                asset.market_symbol(),
+                md.price,
+                md.as_of,
+            ))
+        }
+    }
+
+    fn history(
+        &self,
+        _asset: &Asset,
+        _range: ChartRange,
+    ) -> impl Future<Output = Result<Vec<Candle>, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "historical candles are not supported by this provider".into(),
+            ))
+        }
+    }
 
     fn search(
         &self,
@@ -220,6 +378,8 @@ pub trait MarketDataProvider: Sync {
 #[derive(Debug, Clone, Default)]
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
+    summaries: HashMap<AssetId, QuoteSummary>,
+    histories: HashMap<(AssetId, ChartRange), Vec<Candle>>,
     fx: FxRates,
     search_results: Vec<SearchResult>,
     metadata: HashMap<String, AssetMetadata>,
@@ -238,6 +398,25 @@ impl MockProvider {
 
     pub fn with_market_data(mut self, data: MarketData) -> Self {
         self.quotes.insert(data.asset_id, data);
+        self
+    }
+
+    pub fn with_quote_summary(mut self, asset_id: AssetId, summary: QuoteSummary) -> Self {
+        self.quotes.insert(
+            asset_id,
+            MarketData::new(asset_id, summary.price, summary.as_of),
+        );
+        self.summaries.insert(asset_id, summary);
+        self
+    }
+
+    pub fn with_history(
+        mut self,
+        asset_id: AssetId,
+        range: ChartRange,
+        candles: Vec<Candle>,
+    ) -> Self {
+        self.histories.insert((asset_id, range), candles);
         self
     }
 
@@ -270,6 +449,29 @@ impl MarketDataProvider for MockProvider {
         self.fx
             .rate(from, to)
             .ok_or(MarketDataError::FxNotFound { from, to })
+    }
+
+    async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {
+        if let Some(summary) = self.summaries.get(&asset.id()) {
+            return Ok(summary.clone());
+        }
+        let md = self.price(asset).await?;
+        Ok(QuoteSummary::from_price(
+            asset.market_symbol(),
+            md.price,
+            md.as_of,
+        ))
+    }
+
+    async fn history(
+        &self,
+        asset: &Asset,
+        range: ChartRange,
+    ) -> Result<Vec<Candle>, MarketDataError> {
+        self.histories
+            .get(&(asset.id(), range))
+            .cloned()
+            .ok_or(MarketDataError::NotFound(asset.id()))
     }
 
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {

@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::future::join_all;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,7 +29,10 @@ use crate::domain::transaction::{Transaction, TransactionType};
 use crate::engine::portfolio_engine::{build_holdings, generate_snapshot};
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, PortfolioId, TransactionId};
-use crate::market_data::{AssetMetadata, FxRates, MarketData, MarketDataProvider, SearchResult};
+use crate::market_data::{
+    AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataProvider, QuoteSummary,
+    SearchResult,
+};
 
 /// Shared server state. `Store` sits behind a standard `Mutex` and is only
 /// ever locked for brief synchronous SQLite operations (never across `.await`).
@@ -203,6 +207,16 @@ where
         .route(
             "/api/assets/{id}",
             get(get_asset::<P>).delete(delete_asset::<P>),
+        )
+        .route("/api/assets/{id}/quote", get(get_asset_quote::<P>))
+        .route("/api/assets/{id}/history", get(get_asset_history::<P>))
+        .route(
+            "/api/watchlist",
+            get(list_watchlist::<P>).post(add_watchlist_item::<P>),
+        )
+        .route(
+            "/api/watchlist/{asset_id}",
+            delete(remove_watchlist_item::<P>),
         )
         .layer(cors)
         .with_state(state)
@@ -719,12 +733,14 @@ struct SnapshotQuery {
     #[serde(default)]
     offline: bool,
     ttl_mins: Option<i64>,
+    ttl_secs: Option<i64>,
 }
 
 #[derive(Serialize)]
 struct SnapshotPositionEntry {
     asset: Asset,
     valuation: PositionValuation,
+    quote: Option<QuoteSummary>,
     #[serde(with = "rust_decimal::serde::str")]
     net_dividends: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
@@ -769,12 +785,22 @@ async fn get_snapshot<P: MarketDataProvider>(
     Query(query): Query<SnapshotQuery>,
 ) -> Result<Json<SnapshotResponse>, ApiError> {
     let ttl = query
-        .ttl_mins
-        .map(Duration::minutes)
+        .ttl_secs
+        .map(Duration::seconds)
+        .or_else(|| query.ttl_mins.map(Duration::minutes))
         .unwrap_or(state.default_cache_ttl);
 
-    // Phase 1 (lock held briefly): read portfolio, transactions, assets, and cached prices/FX.
-    let (portfolio, txs, assets, mut market_data, price_misses, mut fx_rates, fx_misses) = {
+    // Phase 1 (lock held briefly): read portfolio, transactions, assets, and cached quotes/FX.
+    let (
+        portfolio,
+        txs,
+        assets,
+        mut market_data,
+        mut quote_summaries,
+        price_misses,
+        mut fx_rates,
+        fx_misses,
+    ) = {
         let store = state.lock_store()?;
         let portfolio = require_portfolio(&store, portfolio_id)?;
         let txs = store.list_transactions(Some(portfolio_id), None)?;
@@ -815,15 +841,17 @@ async fn get_snapshot<P: MarketDataProvider>(
 
         let now = Utc::now();
         let mut market_data = HashMap::new();
+        let mut quote_summaries = HashMap::new();
         let mut price_misses = Vec::new();
         for asset in open_assets {
-            if let Some(cached) = store.get_cached_price(asset.market_symbol())?
+            if let Some(cached) = store.get_cached_quote(asset.market_symbol())?
                 && (query.offline || now - cached.as_of <= ttl)
             {
                 market_data.insert(
                     asset.id(),
                     MarketData::new(asset.id(), cached.price, cached.as_of),
                 );
+                quote_summaries.insert(asset.id(), cached);
                 continue;
             }
             if query.offline {
@@ -853,6 +881,7 @@ async fn get_snapshot<P: MarketDataProvider>(
             txs,
             assets,
             market_data,
+            quote_summaries,
             price_misses,
             fx_rates,
             fx_misses,
@@ -860,11 +889,18 @@ async fn get_snapshot<P: MarketDataProvider>(
     };
 
     // Phase 2 (no lock held): fetch any cache misses concurrently from the provider.
-    let fetched_prices = if !price_misses.is_empty() {
-        let refs: Vec<&Asset> = price_misses.iter().collect();
-        state.provider.prices(&refs).await?
+    let provider = &state.provider;
+    let fetched_quotes: Vec<(Asset, QuoteSummary)> = if !price_misses.is_empty() {
+        let futures = price_misses.iter().map(|asset| async move {
+            let summary = provider.quote_summary(asset).await?;
+            Ok::<_, MarketDataError>((asset.clone(), summary))
+        });
+        let results = join_all(futures).await;
+        results
+            .into_iter()
+            .collect::<Result<Vec<_>, MarketDataError>>()?
     } else {
-        HashMap::new()
+        Vec::new()
     };
 
     let fetched_fx = if !fx_misses.is_empty() {
@@ -874,13 +910,15 @@ async fn get_snapshot<P: MarketDataProvider>(
     };
 
     // Phase 3 (lock held briefly): persist fetched quotes/FX into SQLite cache.
-    if !fetched_prices.is_empty() || !fx_misses.is_empty() {
+    if !fetched_quotes.is_empty() || !fx_misses.is_empty() {
         let store = state.lock_store()?;
-        for asset in &price_misses {
-            if let Some(md) = fetched_prices.get(&asset.id()) {
-                store.upsert_cached_price(asset.market_symbol(), md.price, md.as_of)?;
-                market_data.insert(asset.id(), md.clone());
-            }
+        for (asset, summary) in fetched_quotes {
+            store.upsert_cached_quote(asset.market_symbol(), &summary)?;
+            market_data.insert(
+                asset.id(),
+                MarketData::new(asset.id(), summary.price, summary.as_of),
+            );
+            quote_summaries.insert(asset.id(), summary);
         }
         let fetched_at = Utc::now();
         for (from, to) in &fx_misses {
@@ -917,6 +955,7 @@ async fn get_snapshot<P: MarketDataProvider>(
             };
             Ok::<_, ApiError>(SnapshotPositionEntry {
                 asset,
+                quote: quote_summaries.get(&asset_id).cloned(),
                 net_dividends: val.position().net_dividends(),
                 total_return: val.total_return(),
                 base_net_dividends: val.base_net_dividends(),
@@ -949,6 +988,253 @@ async fn get_snapshot<P: MarketDataProvider>(
         total_return: snapshot.total_return(),
         positions,
     }))
+}
+
+// ---- Asset Quote, History & Watchlist ----
+
+#[derive(Deserialize)]
+struct QuoteQuery {
+    #[serde(default)]
+    offline: bool,
+    ttl_secs: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct AssetQuoteResponse {
+    asset: Asset,
+    quote: QuoteSummary,
+}
+
+async fn get_asset_quote<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<AssetId>,
+    Query(query): Query<QuoteQuery>,
+) -> Result<Json<AssetQuoteResponse>, ApiError> {
+    let ttl = Duration::seconds(query.ttl_secs.unwrap_or(60));
+    let (asset, cached) = {
+        let store = state.lock_store()?;
+        let asset = store
+            .get_asset(id)?
+            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
+        let cached = store.get_cached_quote(asset.market_symbol())?;
+        (asset, cached)
+    };
+
+    let now = Utc::now();
+    if let Some(q) = cached
+        && (query.offline || now - q.as_of <= ttl)
+    {
+        return Ok(Json(AssetQuoteResponse { asset, quote: q }));
+    }
+
+    if query.offline {
+        return Err(MarketDataError::NotFound(asset.id()).into());
+    }
+
+    let quote = state.provider.quote_summary(&asset).await?;
+    {
+        let store = state.lock_store()?;
+        store.upsert_cached_quote(asset.market_symbol(), &quote)?;
+    }
+
+    Ok(Json(AssetQuoteResponse { asset, quote }))
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    #[serde(default = "default_chart_range")]
+    range: String,
+    #[serde(default)]
+    offline: bool,
+}
+
+fn default_chart_range() -> String {
+    "1y".to_string()
+}
+
+#[derive(Serialize)]
+struct AssetHistoryResponse {
+    asset: Asset,
+    range: ChartRange,
+    as_of: DateTime<Utc>,
+    candles: Vec<Candle>,
+}
+
+async fn get_asset_history<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<AssetId>,
+    Query(query): Query<HistoryQuery>,
+) -> Result<Json<AssetHistoryResponse>, ApiError> {
+    let range = ChartRange::parse(&query.range).ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "unsupported range '{}' (expected 1d, 1w, 1m, 3m, 6m, 1y, or all)",
+            query.range
+        ))
+    })?;
+    let ttl = if range.is_intraday() {
+        Duration::minutes(2)
+    } else {
+        Duration::minutes(15)
+    };
+
+    let (asset, cached) = {
+        let store = state.lock_store()?;
+        let asset = store
+            .get_asset(id)?
+            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
+        let cached = store.get_cached_candles(asset.market_symbol(), range.key())?;
+        (asset, cached)
+    };
+
+    let now = Utc::now();
+    if let Some(cached) = cached
+        && (query.offline || now - cached.as_of <= ttl)
+    {
+        return Ok(Json(AssetHistoryResponse {
+            asset,
+            range,
+            as_of: cached.as_of,
+            candles: cached.candles,
+        }));
+    }
+
+    if query.offline {
+        return Err(MarketDataError::NotFound(asset.id()).into());
+    }
+
+    let candles = state.provider.history(&asset, range).await?;
+    let as_of = Utc::now();
+    {
+        let store = state.lock_store()?;
+        store.upsert_cached_candles(asset.market_symbol(), range.key(), &candles, as_of)?;
+    }
+
+    Ok(Json(AssetHistoryResponse {
+        asset,
+        range,
+        as_of,
+        candles,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AddWatchlistRequest {
+    asset_id: Option<AssetId>,
+    symbol: Option<String>,
+    exchange: Option<String>,
+    #[serde(default)]
+    no_lookup: bool,
+}
+
+#[derive(Serialize)]
+struct WatchlistItemResponse {
+    asset: Asset,
+    quote: Option<QuoteSummary>,
+}
+
+async fn list_watchlist<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Query(query): Query<QuoteQuery>,
+) -> Result<Json<Vec<WatchlistItemResponse>>, ApiError> {
+    let ttl = Duration::seconds(query.ttl_secs.unwrap_or(60));
+    let now = Utc::now();
+
+    let (assets, mut quotes, misses) = {
+        let store = state.lock_store()?;
+        let assets = store.list_watchlist()?;
+        let mut quotes = HashMap::new();
+        let mut misses = Vec::new();
+        for asset in &assets {
+            if let Some(cached) = store.get_cached_quote(asset.market_symbol())? {
+                let fresh = query.offline || now - cached.as_of <= ttl;
+                quotes.insert(asset.id(), cached);
+                if fresh {
+                    continue;
+                }
+            }
+            if !query.offline {
+                misses.push(asset.clone());
+            }
+        }
+        (assets, quotes, misses)
+    };
+
+    if !misses.is_empty() {
+        let provider = &state.provider;
+        let futures = misses.iter().map(|asset| async move {
+            let res = provider.quote_summary(asset).await;
+            (asset.clone(), res)
+        });
+        let fetched = join_all(futures).await;
+        let store = state.lock_store()?;
+        for (asset, result) in fetched {
+            if let Ok(summary) = result {
+                let _ = store.upsert_cached_quote(asset.market_symbol(), &summary);
+                quotes.insert(asset.id(), summary);
+            }
+        }
+    }
+
+    let items = assets
+        .into_iter()
+        .map(|asset| {
+            let quote = quotes.remove(&asset.id());
+            WatchlistItemResponse { asset, quote }
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+async fn add_watchlist_item<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Json(req): Json<AddWatchlistRequest>,
+) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
+    let asset = resolve_asset_for_tx(
+        &state,
+        req.asset_id,
+        req.symbol.as_deref(),
+        req.exchange.as_deref(),
+        !req.no_lookup,
+    )
+    .await?;
+
+    let cached_quote = {
+        let store = state.lock_store()?;
+        store.add_to_watchlist(asset.id())?;
+        store.get_cached_quote(asset.market_symbol())?
+    };
+
+    let quote = match cached_quote {
+        Some(q) if Utc::now() - q.as_of <= Duration::seconds(60) => Some(q),
+        fallback => match state.provider.quote_summary(&asset).await {
+            Ok(fresh) => {
+                if let Ok(store) = state.lock_store() {
+                    let _ = store.upsert_cached_quote(asset.market_symbol(), &fresh);
+                }
+                Some(fresh)
+            }
+            Err(_) => fallback,
+        },
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(WatchlistItemResponse { asset, quote }),
+    ))
+}
+
+async fn remove_watchlist_item<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+) -> Result<StatusCode, ApiError> {
+    let store = state.lock_store()?;
+    if !store.remove_from_watchlist(asset_id)? {
+        return Err(ApiError::NotFound(format!(
+            "asset {asset_id} is not on the watchlist"
+        )));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Helpers ----
@@ -1387,5 +1673,140 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(asset["ticker"], "IWDA");
         assert_eq!(asset["yahoo_symbol"], "IWDA.AS");
+    }
+
+    #[tokio::test]
+    async fn watchlist_quote_and_history_endpoints_cache_and_serve_offline() {
+        let store = Store::open_in_memory().unwrap();
+        let aapl = Asset::new(
+            Ticker::new("AAPL"),
+            "Apple Inc.",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let aapl_id = aapl.id();
+        store.upsert_asset(&aapl).unwrap();
+
+        let summary = QuoteSummary::from_price("AAPL", dec!(228.45), Utc::now())
+            .with_previous_close(dec!(225.00));
+        let candles = vec![
+            Candle {
+                timestamp: 1_700_000_000,
+                open: dec!(220),
+                high: dec!(226),
+                low: dec!(219),
+                close: dec!(225),
+                volume: 50_000_000,
+            },
+            Candle {
+                timestamp: 1_700_086_400,
+                open: dec!(225),
+                high: dec!(230),
+                low: dec!(224),
+                close: dec!(228.45),
+                volume: 52_400_000,
+            },
+        ];
+
+        let provider = sample_provider()
+            .with_quote_summary(aapl_id, summary)
+            .with_history(aapl_id, ChartRange::Year1, candles);
+        let state = AppState::new(store, provider, Duration::minutes(15));
+        let app = router(state.clone());
+
+        // Add AAPL to watchlist (and auto-register VWCE.DE via symbol lookup)
+        let (status, added) = send_json(
+            &app,
+            Method::POST,
+            "/api/watchlist",
+            Some(json!({ "symbol": "AAPL" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(added["asset"]["ticker"], "AAPL");
+        assert_eq!(added["quote"]["price"], "228.45");
+        assert_eq!(added["quote"]["day_change_pct"], "1.53");
+
+        let (status, added_eu) = send_json(
+            &app,
+            Method::POST,
+            "/api/watchlist",
+            Some(json!({ "symbol": "VWCE.DE" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(added_eu["asset"]["yahoo_symbol"], "VWCE.DE");
+
+        let (status, list) = send_json(&app, Method::GET, "/api/watchlist", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 2);
+
+        // Fetch quote & history, populating SQLite cache
+        let (status, q) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/quote"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(q["quote"]["day_change"], "3.45");
+
+        let (status, hist) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/history?range=1y"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hist["range"], "1y");
+        assert_eq!(hist["candles"].as_array().unwrap().len(), 2);
+
+        // Invalid range -> 400
+        let (status, _) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/history?range=99y"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Offline serves both quote and history from SQLite cache with an empty provider
+        let offline_app = router(AppState {
+            store: Arc::clone(&state.store),
+            provider: Arc::new(MockProvider::new()),
+            default_cache_ttl: Duration::seconds(0),
+        });
+        let (status, off_hist) = send_json(
+            &offline_app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/history?range=1y&offline=true"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(off_hist["candles"].as_array().unwrap().len(), 2);
+
+        // Remove from watchlist
+        let (status, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/watchlist/{aapl_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/watchlist/{aapl_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
