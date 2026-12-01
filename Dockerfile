@@ -20,20 +20,20 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 1000 --create-home sextant \
+    && useradd --system --uid 1000 --create-home tome \
     && mkdir -p /data \
-    && chown sextant:sextant /data
+    && chown tome:tome /data
 
-COPY --from=rust-builder /src/target/release/sextant /usr/local/bin/sextant
+COPY --from=rust-builder /src/target/release/tome /usr/local/bin/tome
 
-USER sextant
+USER tome
 WORKDIR /data
-ENV SEXTANT_DB=/data/sextant.db \
-    SEXTANT_HOST=0.0.0.0 \
-    SEXTANT_PORT=8080
+ENV TOME_DB=/data/tome.db \
+    TOME_HOST=0.0.0.0 \
+    TOME_PORT=8080
 
 EXPOSE 8080
 VOLUME ["/data"]
 
-ENTRYPOINT ["sextant"]
+ENTRYPOINT ["tome"]
 CMD ["serve"]

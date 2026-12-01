@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
+use tokio::sync::Mutex;
 use yahoo_finance_api::{YahooConnector, YahooError};
 
 use crate::app::storage::Store;
@@ -12,19 +13,35 @@ use crate::domain::asset::{Asset, AssetType, Currency};
 use crate::errors::Error;
 use crate::ids::AssetId;
 use crate::market_data::{
-    AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataError, MarketDataProvider,
-    QuoteSummary, SearchResult,
+    AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataError,
+    MarketDataProvider, QuoteSummary, SearchResult,
 };
+
+fn finite_decimal(val: Option<f64>, dp: u32) -> Option<Decimal> {
+    let v = val.filter(|x| x.is_finite())?;
+    Decimal::from_f64_retain(v).map(|d| d.round_dp(dp))
+}
+
+fn ratio_to_pct(val: Option<f64>) -> Option<Decimal> {
+    let v = val.filter(|x| x.is_finite())?;
+    Decimal::from_f64_retain(v * 100.0).map(|d| d.round_dp(2))
+}
 
 pub struct YahooFinanceProvider {
     connector: YahooConnector,
+    info_connector: Mutex<YahooConnector>,
 }
 
 impl YahooFinanceProvider {
     pub fn new() -> Result<Self, MarketDataError> {
         let connector = YahooConnector::new()
             .map_err(|e| MarketDataError::ProviderUnavailable(e.to_string()))?;
-        Ok(Self { connector })
+        let info_connector = YahooConnector::new()
+            .map_err(|e| MarketDataError::ProviderUnavailable(e.to_string()))?;
+        Ok(Self {
+            connector,
+            info_connector: Mutex::new(info_connector),
+        })
     }
 
     /// Fetches the latest spot quote and timestamp for any Yahoo symbol
@@ -101,6 +118,79 @@ impl YahooFinanceProvider {
         summary.volume = volume;
         Ok(summary)
     }
+
+    /// Fetches valuation & fundamental metrics (Market Cap, P/E, Forward P/E, EPS,
+    /// Dividend Yield, Beta, P/B, P/S, margins, growth, sector/industry) via Yahoo's
+    /// quoteSummary endpoint.
+    pub async fn fundamentals_symbol(
+        &self,
+        symbol: &str,
+    ) -> Result<AssetFundamentals, MarketDataError> {
+        let fetch_failed = |e: YahooError| MarketDataError::FetchFailed {
+            symbol: symbol.to_string(),
+            reason: e.to_string(),
+        };
+
+        let response = {
+            let mut conn = self.info_connector.lock().await;
+            conn.get_ticker_info(symbol).await.map_err(fetch_failed)?
+        };
+
+        let mut out = AssetFundamentals::empty(symbol.to_ascii_uppercase(), Utc::now());
+        let Some(data) = response
+            .quote_summary
+            .and_then(|qs| qs.result)
+            .and_then(|mut results| results.drain(..).next())
+        else {
+            return Ok(out);
+        };
+
+        let detail = data.summary_detail.as_ref();
+        let stats = data.default_key_statistics.as_ref();
+        let fin = data.financial_data.as_ref();
+        let profile = data.asset_profile.as_ref();
+
+        out.market_cap = detail.and_then(|d| d.market_cap);
+        out.trailing_pe = finite_decimal(detail.and_then(|d| d.trailing_pe), 2);
+        out.forward_pe = finite_decimal(
+            detail
+                .and_then(|d| d.forward_pe)
+                .or_else(|| stats.and_then(|s| s.forward_pe)),
+            2,
+        );
+        out.trailing_eps = finite_decimal(stats.and_then(|s| s.trailing_eps), 2);
+        // Yahoo's trailingAnnualDividendYield / yield / dividendYield are ratios (e.g. 0.0044 = 0.44%).
+        out.dividend_yield_pct = ratio_to_pct(
+            detail
+                .and_then(|d| d.dividend_yield)
+                .or_else(|| detail.and_then(|d| d.trailing_annual_dividend_yield))
+                .or_else(|| detail.and_then(|d| d.yield_))
+                .or_else(|| stats.and_then(|s| s._yield)),
+        );
+        out.beta = finite_decimal(
+            detail
+                .and_then(|d| d.beta)
+                .or_else(|| stats.and_then(|s| s.beta)),
+            2,
+        );
+        out.price_to_book = finite_decimal(stats.and_then(|s| s.price_to_book), 2);
+        out.price_to_sales =
+            finite_decimal(detail.and_then(|d| d.price_to_sales_trailing12months), 2);
+        out.profit_margin_pct = ratio_to_pct(
+            fin.and_then(|f| f.profit_margins)
+                .or_else(|| stats.and_then(|s| s.profit_margins)),
+        );
+        out.revenue_growth_pct = ratio_to_pct(fin.and_then(|f| f.revenue_growth));
+        out.average_volume = detail.and_then(|d| d.average_volume);
+        out.sector = profile
+            .and_then(|p| p.sector.clone())
+            .filter(|s| !s.trim().is_empty());
+        out.industry = profile
+            .and_then(|p| p.industry.clone())
+            .filter(|s| !s.trim().is_empty());
+
+        Ok(out)
+    }
 }
 
 impl MarketDataProvider for YahooFinanceProvider {
@@ -111,6 +201,10 @@ impl MarketDataProvider for YahooFinanceProvider {
 
     async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {
         self.quote_summary_symbol(asset.market_symbol()).await
+    }
+
+    async fn fundamentals(&self, asset: &Asset) -> Result<AssetFundamentals, MarketDataError> {
+        self.fundamentals_symbol(asset.market_symbol()).await
     }
 
     async fn history(
@@ -426,5 +520,16 @@ mod tests {
 
         assert!(quote.price > Decimal::ZERO);
         assert!(eur_usd > Decimal::ZERO);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn fundamentals_fetch_real_metrics() {
+        let provider = YahooFinanceProvider::new().unwrap();
+        let aapl = provider.fundamentals_symbol("AAPL").await.unwrap();
+        println!("AAPL fundamentals: {aapl:#?}");
+        assert!(aapl.market_cap.is_some());
+        assert!(aapl.trailing_pe.is_some());
+        assert!(aapl.forward_pe.is_some());
     }
 }

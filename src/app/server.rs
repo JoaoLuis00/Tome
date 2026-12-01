@@ -1,4 +1,4 @@
-//! Axum HTTP JSON API server (`sextant serve`).
+//! Axum HTTP JSON API server (`tome serve`).
 //!
 //! Exposes portfolios, assets (including Yahoo Finance search/lookup),
 //! transactions, holdings, and live/cached multi-currency snapshots over REST.
@@ -36,8 +36,8 @@ use crate::engine::portfolio_engine::{build_holdings, generate_snapshot};
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, PortfolioId, TransactionId};
 use crate::market_data::{
-    AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataProvider, QuoteSummary,
-    SearchResult,
+    AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataProvider,
+    QuoteSummary, SearchResult,
 };
 
 /// Shared server state. `Store` sits behind a standard `Mutex` and is only
@@ -215,6 +215,10 @@ where
         )
         .route("/api/assets/{id}/quote", get(get_asset_quote::<P>))
         .route("/api/assets/{id}/history", get(get_asset_history::<P>))
+        .route(
+            "/api/assets/{id}/fundamentals",
+            get(get_asset_fundamentals::<P>),
+        )
         .route(
             "/api/watchlist",
             get(list_watchlist::<P>).post(add_watchlist_item::<P>),
@@ -1162,6 +1166,54 @@ async fn get_asset_history<P: MarketDataProvider>(
     }))
 }
 
+#[derive(Serialize)]
+struct AssetFundamentalsResponse {
+    asset: Asset,
+    fundamentals: AssetFundamentals,
+}
+
+async fn get_asset_fundamentals<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<AssetId>,
+    Query(query): Query<QuoteQuery>,
+) -> Result<Json<AssetFundamentalsResponse>, ApiError> {
+    // Fundamentals change slowly (earnings/quarterly), so cache for 6 hours by default.
+    let ttl = Duration::seconds(query.ttl_secs.unwrap_or(21_600));
+    let (asset, cached) = {
+        let store = state.lock_store()?;
+        let asset = store
+            .get_asset(id)?
+            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
+        let cached = store.get_cached_fundamentals(asset.market_symbol())?;
+        (asset, cached)
+    };
+
+    let now = Utc::now();
+    if let Some(f) = cached
+        && (query.offline || now - f.as_of <= ttl)
+    {
+        return Ok(Json(AssetFundamentalsResponse {
+            asset,
+            fundamentals: f,
+        }));
+    }
+
+    if query.offline {
+        return Err(MarketDataError::NotFound(asset.id()).into());
+    }
+
+    let fundamentals = state.provider.fundamentals(&asset).await?;
+    {
+        let store = state.lock_store()?;
+        store.upsert_cached_fundamentals(asset.market_symbol(), &fundamentals)?;
+    }
+
+    Ok(Json(AssetFundamentalsResponse {
+        asset,
+        fundamentals,
+    }))
+}
+
 #[derive(Deserialize)]
 struct AddWatchlistRequest {
     asset_id: Option<AssetId>,
@@ -1754,8 +1806,14 @@ mod tests {
             },
         ];
 
+        let mut fundamentals = AssetFundamentals::empty("AAPL", Utc::now());
+        fundamentals.market_cap = Some(3_450_000_000_000);
+        fundamentals.trailing_pe = Some(dec!(34.12));
+        fundamentals.forward_pe = Some(dec!(28.50));
+
         let provider = sample_provider()
             .with_quote_summary(aapl_id, summary)
+            .with_fundamentals(aapl_id, fundamentals)
             .with_history(aapl_id, ChartRange::Year1, candles);
         let state = AppState::new(store, provider, Duration::minutes(15));
         let app = router(state.clone());
@@ -1809,6 +1867,18 @@ mod tests {
         assert_eq!(hist["range"], "1y");
         assert_eq!(hist["candles"].as_array().unwrap().len(), 2);
 
+        let (status, fund) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/fundamentals"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fund["fundamentals"]["trailing_pe"], "34.12");
+        assert_eq!(fund["fundamentals"]["forward_pe"], "28.50");
+        assert_eq!(fund["fundamentals"]["market_cap"], 3_450_000_000_000u64);
+
         // Invalid range -> 400
         let (status, _) = send_json(
             &app,
@@ -1834,6 +1904,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(off_hist["candles"].as_array().unwrap().len(), 2);
+
+        let (status, off_fund) = send_json(
+            &offline_app,
+            Method::GET,
+            &format!("/api/assets/{aapl_id}/fundamentals?offline=true"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(off_fund["fundamentals"]["trailing_pe"], "34.12");
 
         // Remove from watchlist
         let (status, _) = send_json(

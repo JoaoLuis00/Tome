@@ -32,15 +32,13 @@ pub enum CliError {
     #[error(transparent)]
     Core(#[from] Error),
 
-    #[error("portfolio '{0}' not found (create it with `sextant portfolio create {0}`)")]
+    #[error("portfolio '{0}' not found (create it with `tome portfolio create {0}`)")]
     PortfolioNotFound(String),
 
     #[error("portfolio '{0}' already exists")]
     PortfolioAlreadyExists(String),
 
-    #[error(
-        "asset '{0}' not found (register it with `sextant asset add {0}` or omit `--no-lookup`)"
-    )]
+    #[error("asset '{0}' not found (register it with `tome asset add {0}` or omit `--no-lookup`)")]
     AssetNotFound(String),
 
     #[error("multiple assets match '{ticker}': {matches} (specify `--exchange`)")]
@@ -96,10 +94,10 @@ impl From<MarketDataError> for CliError {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "sextant", version, about = "Personal investment platform")]
+#[command(name = "tome", version, about = "Personal investment platform")]
 pub struct Cli {
     /// Path to the SQLite database file.
-    #[arg(long, global = true, env = "SEXTANT_DB", default_value = "sextant.db")]
+    #[arg(long, global = true, env = "TOME_DB", default_value = "tome.db")]
     pub db: PathBuf,
 
     /// Target portfolio name.
@@ -107,7 +105,7 @@ pub struct Cli {
         short = 'p',
         long,
         global = true,
-        env = "SEXTANT_PORTFOLIO",
+        env = "TOME_PORTFOLIO",
         default_value = DEFAULT_PORTFOLIO_NAME
     )]
     pub portfolio: String,
@@ -255,10 +253,10 @@ pub enum Command {
     /// Start the self-hosted HTTP API server.
     Serve {
         /// Bind address (use 0.0.0.0 to listen on the local network).
-        #[arg(long, env = "SEXTANT_HOST", default_value = "127.0.0.1")]
+        #[arg(long, env = "TOME_HOST", default_value = "127.0.0.1")]
         host: IpAddr,
         /// Port to listen on.
-        #[arg(long, env = "SEXTANT_PORT", default_value_t = 3000)]
+        #[arg(long, env = "TOME_PORT", default_value_t = 3000)]
         port: u16,
         /// Default market quote/FX cache freshness TTL in minutes.
         #[arg(long, default_value_t = 15)]
@@ -353,7 +351,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     } = cli.command
     {
         let addr = SocketAddr::new(host, port);
-        println!("Sextant API listening on http://{addr}");
+        println!("Tome API listening on http://{addr}");
         let state = AppState::new(store, provider, Duration::minutes(ttl_mins));
         server::serve(addr, state).await?;
         return Ok(());
@@ -525,7 +523,7 @@ fn handle_portfolio<W: Write>(
             if portfolios.is_empty() {
                 writeln!(
                     out,
-                    "No portfolios yet. Run any trade command or `sextant portfolio create <name>`."
+                    "No portfolios yet. Run any trade command or `tome portfolio create <name>`."
                 )?;
                 return Ok(());
             }
@@ -695,7 +693,7 @@ async fn handle_asset<P: MarketDataProvider, W: Write>(
             if assets.is_empty() {
                 writeln!(
                     out,
-                    "No assets registered. Use `sextant asset add <SYMBOL>` or record a `buy`."
+                    "No assets registered. Use `tome asset add <SYMBOL>` or record a `buy`."
                 )?;
                 return Ok(());
             }
@@ -1453,7 +1451,7 @@ mod tests {
         let search_out = run_cmd(
             &store,
             &base_provider,
-            &["sextant", "asset", "search", "vanguard"],
+            &["tome", "asset", "search", "vanguard"],
         )
         .await
         .unwrap();
@@ -1465,7 +1463,7 @@ mod tests {
             &store,
             &base_provider,
             &[
-                "sextant",
+                "tome",
                 "buy",
                 "AAPL",
                 "10",
@@ -1485,7 +1483,7 @@ mod tests {
             &store,
             &base_provider,
             &[
-                "sextant",
+                "tome",
                 "buy",
                 "VWCE.DE",
                 "10",
@@ -1505,7 +1503,7 @@ mod tests {
             &store,
             &base_provider,
             &[
-                "sextant",
+                "tome",
                 "dividend",
                 "AAPL",
                 "20",
@@ -1523,28 +1521,20 @@ mod tests {
         run_cmd(
             &store,
             &base_provider,
-            &["sextant", "split", "AAPL", "2", "--date", "2024-04-01"],
+            &["tome", "split", "AAPL", "2", "--date", "2024-04-01"],
         )
         .await
         .unwrap();
         run_cmd(
             &store,
             &base_provider,
-            &[
-                "sextant",
-                "sell",
-                "AAPL",
-                "5",
-                "100",
-                "--date",
-                "2024-05-01",
-            ],
+            &["tome", "sell", "AAPL", "5", "100", "--date", "2024-05-01"],
         )
         .await
         .unwrap();
 
         // 5. Holdings (offline, no prices needed)
-        let holdings_out = run_cmd(&store, &base_provider, &["sextant", "holdings"])
+        let holdings_out = run_cmd(&store, &base_provider, &["tome", "holdings"])
             .await
             .unwrap();
         assert!(holdings_out.contains("AAPL"));
@@ -1558,7 +1548,7 @@ mod tests {
             .with_price(vwce.id(), dec!(120))
             .with_fx_rate(Currency::Eur, Currency::Usd, dec!(1.20));
 
-        let snap_json = run_cmd(&store, &priced_provider, &["sextant", "snapshot", "--json"])
+        let snap_json = run_cmd(&store, &priced_provider, &["tome", "snapshot", "--json"])
             .await
             .unwrap();
         let snapshot: PortfolioSnapshot = serde_json::from_str(&snap_json).unwrap();
@@ -1570,7 +1560,7 @@ mod tests {
 
         // 7. Offline snapshot serves from SQLite price_cache using an empty provider
         let empty = MockProvider::new();
-        let offline_table = run_cmd(&store, &empty, &["sextant", "snapshot", "--offline"])
+        let offline_table = run_cmd(&store, &empty, &["tome", "snapshot", "--offline"])
             .await
             .unwrap();
         assert!(offline_table.contains("offline cache"));
@@ -1582,11 +1572,11 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let provider = sample_provider();
 
-        run_cmd(&store, &provider, &["sextant", "buy", "AAPL", "5", "100"])
+        run_cmd(&store, &provider, &["tome", "buy", "AAPL", "5", "100"])
             .await
             .unwrap();
 
-        let err = run_cmd(&store, &provider, &["sextant", "sell", "AAPL", "6", "120"])
+        let err = run_cmd(&store, &provider, &["tome", "sell", "AAPL", "6", "120"])
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1609,7 +1599,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let provider = sample_provider();
 
-        run_cmd(&store, &provider, &["sextant", "buy", "AAPL", "5", "100"])
+        run_cmd(&store, &provider, &["tome", "buy", "AAPL", "5", "100"])
             .await
             .unwrap();
 
@@ -1618,7 +1608,7 @@ mod tests {
         assert_eq!(txs.len(), 1);
         let prefix = short_id(txs[0].id());
 
-        let del_out = run_cmd(&store, &provider, &["sextant", "tx", "delete", &prefix])
+        let del_out = run_cmd(&store, &provider, &["tome", "tx", "delete", &prefix])
             .await
             .unwrap();
         assert!(del_out.contains("Deleted transaction"));
@@ -1638,14 +1628,7 @@ mod tests {
         run_cmd(
             &store,
             &empty,
-            &[
-                "sextant",
-                "portfolio",
-                "create",
-                "Euro",
-                "--currency",
-                "EUR",
-            ],
+            &["tome", "portfolio", "create", "Euro", "--currency", "EUR"],
         )
         .await
         .unwrap();
@@ -1654,7 +1637,7 @@ mod tests {
             &store,
             &empty,
             &[
-                "sextant",
+                "tome",
                 "asset",
                 "add",
                 "IWDA",
@@ -1680,7 +1663,7 @@ mod tests {
             &store,
             &empty,
             &[
-                "sextant",
+                "tome",
                 "--portfolio",
                 "Euro",
                 "buy",
@@ -1694,7 +1677,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Recorded BUY 20 IWDA @ 95.00 EUR"));
 
-        let missing = run_cmd(&store, &empty, &["sextant", "-p", "Nope", "holdings"])
+        let missing = run_cmd(&store, &empty, &["tome", "-p", "Nope", "holdings"])
             .await
             .unwrap_err();
         assert!(matches!(missing, CliError::PortfolioNotFound(_)));
@@ -1728,7 +1711,7 @@ mod tests {
         let err = run_cmd(
             &store,
             &empty,
-            &["sextant", "buy", "VWCE", "5", "100", "--no-lookup"],
+            &["tome", "buy", "VWCE", "5", "100", "--no-lookup"],
         )
         .await
         .unwrap_err();
@@ -1738,15 +1721,7 @@ mod tests {
         run_cmd(
             &store,
             &empty,
-            &[
-                "sextant",
-                "buy",
-                "VWCE.DE",
-                "5",
-                "100",
-                "--date",
-                "2024-01-01",
-            ],
+            &["tome", "buy", "VWCE.DE", "5", "100", "--date", "2024-01-01"],
         )
         .await
         .unwrap();
@@ -1754,7 +1729,7 @@ mod tests {
             &store,
             &empty,
             &[
-                "sextant",
+                "tome",
                 "sell",
                 "VWCE",
                 "5",
@@ -1772,7 +1747,7 @@ mod tests {
             &store,
             &empty,
             &[
-                "sextant",
+                "tome",
                 "tx",
                 "list",
                 "--ticker",
@@ -1786,12 +1761,12 @@ mod tests {
         assert!(tx_out.contains("BUY"));
         assert!(tx_out.contains("SELL"));
 
-        let open_only = run_cmd(&store, &empty, &["sextant", "holdings"])
+        let open_only = run_cmd(&store, &empty, &["tome", "holdings"])
             .await
             .unwrap();
         assert!(open_only.contains("No open holdings."));
 
-        let with_closed = run_cmd(&store, &empty, &["sextant", "holdings", "--all"])
+        let with_closed = run_cmd(&store, &empty, &["tome", "holdings", "--all"])
             .await
             .unwrap();
         assert!(with_closed.contains("VWCE"));

@@ -114,14 +114,14 @@
                   <button
                     type="button"
                     class="btn btn-danger"
-                    style="height:22px;font-size:11px"
+                    style="height:26px;font-size:12px"
                     disabled={busy}
                     onclick={() => handleDelete(p)}
                   >
                     Delete
                   </button>
                 {:else}
-                  <span class="dim" style="font-size:11px">Primary</span>
+                  <span class="dim" style="font-size:12px">Primary</span>
                 {/if}
               </div>
             {/each}

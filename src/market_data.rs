@@ -189,6 +189,57 @@ impl QuoteSummary {
     }
 }
 
+/// Key valuation and fundamental metrics for an asset (cached separately from spot quotes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetFundamentals {
+    pub symbol: String,
+    pub market_cap: Option<u64>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub trailing_pe: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub forward_pe: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub trailing_eps: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub dividend_yield_pct: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub beta: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub price_to_book: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub price_to_sales: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub profit_margin_pct: Option<Decimal>,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub revenue_growth_pct: Option<Decimal>,
+    pub average_volume: Option<u64>,
+    pub sector: Option<String>,
+    pub industry: Option<String>,
+    pub as_of: DateTime<Utc>,
+}
+
+impl AssetFundamentals {
+    pub fn empty(symbol: impl Into<String>, as_of: DateTime<Utc>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            market_cap: None,
+            trailing_pe: None,
+            forward_pe: None,
+            trailing_eps: None,
+            dividend_yield_pct: None,
+            beta: None,
+            price_to_book: None,
+            price_to_sales: None,
+            profit_margin_pct: None,
+            revenue_growth_pct: None,
+            average_volume: None,
+            sector: None,
+            industry: None,
+            as_of,
+        }
+    }
+}
+
 /// Single OHLCV bar for candlestick and line charts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candle {
@@ -308,6 +359,17 @@ pub trait MarketDataProvider: Sync {
         }
     }
 
+    fn fundamentals(
+        &self,
+        _asset: &Asset,
+    ) -> impl Future<Output = Result<AssetFundamentals, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "asset fundamentals are not supported by this provider".into(),
+            ))
+        }
+    }
+
     fn search(
         &self,
         _query: &str,
@@ -379,6 +441,7 @@ pub trait MarketDataProvider: Sync {
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
     summaries: HashMap<AssetId, QuoteSummary>,
+    fundamentals: HashMap<AssetId, AssetFundamentals>,
     histories: HashMap<(AssetId, ChartRange), Vec<Candle>>,
     fx: FxRates,
     search_results: Vec<SearchResult>,
@@ -417,6 +480,11 @@ impl MockProvider {
         candles: Vec<Candle>,
     ) -> Self {
         self.histories.insert((asset_id, range), candles);
+        self
+    }
+
+    pub fn with_fundamentals(mut self, asset_id: AssetId, fundamentals: AssetFundamentals) -> Self {
+        self.fundamentals.insert(asset_id, fundamentals);
         self
     }
 
@@ -470,6 +538,13 @@ impl MarketDataProvider for MockProvider {
     ) -> Result<Vec<Candle>, MarketDataError> {
         self.histories
             .get(&(asset.id(), range))
+            .cloned()
+            .ok_or(MarketDataError::NotFound(asset.id()))
+    }
+
+    async fn fundamentals(&self, asset: &Asset) -> Result<AssetFundamentals, MarketDataError> {
+        self.fundamentals
+            .get(&asset.id())
             .cloned()
             .ok_or(MarketDataError::NotFound(asset.id()))
     }

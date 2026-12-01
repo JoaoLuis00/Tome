@@ -19,6 +19,7 @@
   import { api } from '../lib/api';
   import {
     assetSymbol,
+    currencySymbol,
     fmtCompact,
     fmtMoney,
     fmtPct,
@@ -27,8 +28,10 @@
     signClass,
   } from '../lib/format';
   import { computeEma, computeSma } from '../lib/indicators';
+  import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
   import type {
     Asset,
+    AssetFundamentals,
     Candle,
     ChartRange,
     Currency,
@@ -50,7 +53,7 @@
     onQuoteLoaded: (assetId: string, quote: QuoteSummary) => void;
     onToggleWatch: (asset: Asset) => void;
     onOpenTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend' | 'split', price?: string) => void;
-    onDeleteTx: (txId: string) => Promise<void>;
+    onViewTransactions: (ticker: string) => void;
   }
 
   let {
@@ -66,7 +69,7 @@
     onQuoteLoaded,
     onToggleWatch,
     onOpenTrade,
-    onDeleteTx,
+    onViewTransactions,
   }: Props = $props();
 
   const RANGES: { id: ChartRange; label: string }[] = [
@@ -86,11 +89,13 @@
   let showVol = $state(true);
   let showAvgCost = $state(true);
   let showMarkers = $state(true);
-  let dockTab = $state<'tx' | 'notes' | 'filings' | 'catalysts'>('tx');
+  let dockTab = $state<'notes' | 'filings' | 'catalysts'>('notes');
 
   let candles = $state<Candle[]>([]);
   let loadingChart = $state(false);
   let chartError = $state<string | null>(null);
+  let fundamentals = $state<AssetFundamentals | null>(null);
+  let loadingFundamentals = $state(false);
   let assetTxs = $state<TransactionEntry[]>([]);
   let hoverBar = $state<{
     o: number;
@@ -101,6 +106,15 @@
     ema?: number;
     sma?: number;
   } | null>(null);
+
+  const DEFAULT_INSPECTOR_W = 259;
+  const DEFAULT_DOCK_H = 235;
+  let inspectorWidth = $state(
+    readStoredSize('tome:inspectorWidth', DEFAULT_INSPECTOR_W, 210, 540),
+  );
+  let dockHeight = $state(readStoredSize('tome:dockHeight', DEFAULT_DOCK_H, 140, 460));
+  let draggingInspector = $state(false);
+  let draggingDock = $state(false);
 
   let noteText = $state('');
   let chartContainer = $state<HTMLDivElement | null>(null);
@@ -120,15 +134,15 @@
     return (num(position.valuation.unrealized_pnl) / basis) * 100;
   });
 
-  // Load saved ticker notes from localStorage
+  // Load saved ticker notes from localStorage (with fallback to legacy key)
   $effect(() => {
-    const key = `sextant:notes:${asset.id}`;
-    noteText = localStorage.getItem(key) ?? '';
+    const key = `tome:notes:${asset.id}`;
+    noteText = localStorage.getItem(key) ?? localStorage.getItem(`sextant:notes:${asset.id}`) ?? '';
   });
 
   function saveNotes(val: string) {
     noteText = val;
-    localStorage.setItem(`sextant:notes:${asset.id}`, val);
+    localStorage.setItem(`tome:notes:${asset.id}`, val);
   }
 
   // Fetch asset transactions for the active portfolio
@@ -170,6 +184,44 @@
       }
     }
     loadQuote();
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Fetch valuation fundamentals (cached first from SQLite, then live refresh in background)
+  $effect(() => {
+    const aid = asset.id;
+    const isOffline = offline;
+    let cancelled = false;
+
+    async function loadFundamentals() {
+      let hadCache = false;
+      try {
+        const cached = await api.getAssetFundamentals(aid, { offline: true });
+        if (!cancelled) {
+          fundamentals = cached.fundamentals;
+          hadCache = true;
+        }
+      } catch {
+        // Cache miss on first open
+      }
+
+      if (isOffline) return;
+      if (!hadCache) loadingFundamentals = true;
+      try {
+        const live = await api.getAssetFundamentals(aid, { offline: false, ttlSecs: 21_600 });
+        if (!cancelled) {
+          fundamentals = live.fundamentals;
+        }
+      } catch {
+        // Degrade gracefully when fundamentals are unavailable (e.g. some ETFs/indices)
+      } finally {
+        if (!cancelled) loadingFundamentals = false;
+      }
+    }
+
+    loadFundamentals();
     return () => {
       cancelled = true;
     };
@@ -231,33 +283,33 @@
   function themePalette(t: 'dark' | 'light') {
     if (t === 'light') {
       return {
-        bg: '#fafafa',
-        text: '#71717a',
-        grid: '#efefef',
-        border: '#e4e4e7',
-        up: '#138477',
-        down: '#c93b38',
-        line: '#111113',
-        ema: '#9a6b22',
-        sma: '#4b6a91',
-        accent: '#9a6b22',
-        volUp: 'rgba(19, 132, 119, 0.22)',
-        volDown: 'rgba(201, 59, 56, 0.22)',
+        bg: '#f3eee4',
+        text: '#766f65',
+        grid: '#e8e1d4',
+        border: '#d8cfc0',
+        up: '#1a7f6d',
+        down: '#c0403c',
+        line: '#22201d',
+        ema: '#3262a8',
+        sma: '#745fa8',
+        accent: '#4e4942',
+        volUp: 'rgba(26, 127, 109, 0.24)',
+        volDown: 'rgba(192, 64, 60, 0.24)',
       };
     }
     return {
-      bg: '#09090b',
-      text: '#71717a',
-      grid: '#18181d',
-      border: '#222227',
-      up: '#26a69a',
-      down: '#ef5350',
-      line: '#ededef',
-      ema: '#d4a55a',
-      sma: '#6e88a8',
-      accent: '#d4a55a',
-      volUp: 'rgba(38, 166, 154, 0.22)',
-      volDown: 'rgba(239, 83, 80, 0.22)',
+      bg: '#16181c',
+      text: '#848c99',
+      grid: '#22262e',
+      border: '#2e333d',
+      up: '#2fb39a',
+      down: '#e86360',
+      line: '#e6e8ec',
+      ema: '#6e9ce6',
+      sma: '#9c8cd8',
+      accent: '#b4bac4',
+      volUp: 'rgba(47, 179, 154, 0.24)',
+      volDown: 'rgba(232, 99, 96, 0.24)',
     };
   }
 
@@ -288,7 +340,7 @@
         textColor: pal.text,
         fontFamily:
           "'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-        fontSize: 11,
+        fontSize: 12.5,
         attributionLogo: false,
       },
       grid: {
@@ -501,50 +553,37 @@
     };
   });
 
-  function txKind(tx: TransactionEntry): { label: string; cls: string; qty: string; price: string; fee: string; total: string } {
-    const t = tx.transaction_type;
-    if ('Buy' in t) {
-      const total = num(t.Buy.quantity) * num(t.Buy.price) + num(t.Buy.fee);
-      return {
-        label: 'BUY',
-        cls: 'type-buy',
-        qty: fmtQty(t.Buy.quantity),
-        price: fmtMoney(t.Buy.price, tx.asset_currency),
-        fee: fmtMoney(t.Buy.fee, tx.asset_currency),
-        total: fmtMoney(total, tx.asset_currency),
-      };
-    }
-    if ('Sell' in t) {
-      const total = num(t.Sell.quantity) * num(t.Sell.price) - num(t.Sell.fee);
-      return {
-        label: 'SELL',
-        cls: 'type-sell',
-        qty: fmtQty(t.Sell.quantity),
-        price: fmtMoney(t.Sell.price, tx.asset_currency),
-        fee: fmtMoney(t.Sell.fee, tx.asset_currency),
-        total: fmtMoney(total, tx.asset_currency),
-      };
-    }
-    if ('Dividend' in t) {
-      const net = num(t.Dividend.amount) - num(t.Dividend.tax);
-      return {
-        label: 'DIV',
-        cls: 'type-dividend',
-        qty: '—',
-        price: fmtMoney(t.Dividend.amount, tx.asset_currency),
-        fee: fmtMoney(t.Dividend.tax, tx.asset_currency),
-        total: fmtMoney(net, tx.asset_currency, { signed: true }),
-      };
-    }
-    return {
-      label: 'SPLIT',
-      cls: 'type-split',
-      qty: `${t.Split.ratio}:1`,
-      price: '—',
-      fee: '—',
-      total: '—',
-    };
+  function fmtRatio(val: string | null | undefined, suffix = ''): string {
+    if (val === null || val === undefined || val === '') return '—';
+    const n = num(val);
+    if (!Number.isFinite(n)) return '—';
+    return `${n.toFixed(2)}${suffix}`;
   }
+
+  function fmtMarketCap(val: number | null | undefined): string {
+    if (val === null || val === undefined || !Number.isFinite(val) || val <= 0) return '—';
+    return `${currencySymbol(asset.currency)}${fmtCompact(val)}`;
+  }
+
+  const range52wPos = $derived.by(() => {
+    const low = quote?.fifty_two_week_low != null ? num(quote.fifty_two_week_low) : null;
+    const high = quote?.fifty_two_week_high != null ? num(quote.fifty_two_week_high) : null;
+    const cur =
+      quote?.price != null
+        ? num(quote.price)
+        : position?.valuation.market_price != null
+          ? num(position.valuation.market_price)
+          : null;
+    if (low === null || high === null || cur === null || high <= low) return null;
+    return Math.min(100, Math.max(0, ((cur - low) / (high - low)) * 100));
+  });
+
+  const sectorLine = $derived.by(() => {
+    const sec = fundamentals?.sector ?? asset.sector;
+    const ind = fundamentals?.industry ?? asset.industry;
+    if (sec && ind) return `${sec} · ${ind}`;
+    return sec || ind || null;
+  });
 </script>
 
 <div class="view-scroll">
@@ -634,7 +673,7 @@
   </div>
 
   <!-- WORKBENCH BODY: CHART + BOTTOM DOCK | RIGHT INSPECTOR -->
-  <div class="ta-body">
+  <div class="ta-body" style="--inspector-w:{inspectorWidth}px">
     <div class="ta-center">
       <div class="chart-stage">
         {#if hoverBar}
@@ -664,17 +703,38 @@
         {/if}
       </div>
 
-      <!-- BOTTOM TABBED DOCK -->
-      <div class="dock">
+      <div class="resize-y">
+        <div
+          class="resize-y-hit"
+          class:dragging={draggingDock}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize research dock"
+          title="Drag to resize · Double-click to reset"
+          onpointerdown={(e) =>
+            startResizeDrag({
+              event: e,
+              axis: 'y',
+              direction: -1,
+              initial: dockHeight,
+              min: 140,
+              max: 460,
+              storageKey: 'tome:dockHeight',
+              onResize: (h) => (dockHeight = h),
+              onDragging: (d) => (draggingDock = d),
+            })}
+          ondblclick={() => {
+            dockHeight = DEFAULT_DOCK_H;
+            saveStoredSize('tome:dockHeight', DEFAULT_DOCK_H);
+          }}
+        ></div>
+      </div>
+
+      <!-- BOTTOM RESEARCH DOCK -->
+      <div class="dock" style="height:{dockHeight}px">
         <div class="dock-tabs">
           <button
-            class="dock-tab"
-            class:active={dockTab === 'tx'}
-            onclick={() => (dockTab = 'tx')}
-          >
-            Transactions ({assetTxs.length})
-          </button>
-          <button
+            type="button"
             class="dock-tab"
             class:active={dockTab === 'notes'}
             onclick={() => (dockTab = 'notes')}
@@ -682,6 +742,7 @@
             Research &amp; Notes
           </button>
           <button
+            type="button"
             class="dock-tab"
             class:active={dockTab === 'filings'}
             onclick={() => (dockTab = 'filings')}
@@ -689,6 +750,7 @@
             SEC Filings
           </button>
           <button
+            type="button"
             class="dock-tab"
             class:active={dockTab === 'catalysts'}
             onclick={() => (dockTab = 'catalysts')}
@@ -698,63 +760,11 @@
         </div>
 
         <div class="dock-body">
-          {#if dockTab === 'tx'}
-            {#if assetTxs.length === 0}
-              <div class="empty-state" style="padding:20px">
-                <span>No transactions recorded for {sym} in this portfolio.</span>
-                <button
-                  class="btn btn-buy"
-                  onclick={() => onOpenTrade(sym, 'buy', quote?.price)}
-                >
-                  + Log Buy for {sym}
-                </button>
-              </div>
-            {:else}
-              <table>
-                <thead>
-                  <tr>
-                    <th>Date</th>
-                    <th>Type</th>
-                    <th class="right">Qty</th>
-                    <th class="right">Price / Gross</th>
-                    <th class="right">Fee / Tax</th>
-                    <th class="right">Total</th>
-                    <th>Notes</th>
-                    <th class="right"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each assetTxs as tx (tx.id)}
-                    {@const row = txKind(tx)}
-                    <tr>
-                      <td class="mono muted">{tx.date}</td>
-                      <td><span class="type-badge mono {row.cls}">{row.label}</span></td>
-                      <td class="right mono">{row.qty}</td>
-                      <td class="right mono">{row.price}</td>
-                      <td class="right mono muted">{row.fee}</td>
-                      <td class="right mono">{row.total}</td>
-                      <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">
-                        {tx.notes ?? '—'}
-                      </td>
-                      <td class="right">
-                        <button
-                          class="icon-btn sm"
-                          title="Delete transaction"
-                          onclick={() => onDeleteTx(tx.id)}
-                        >
-                          ✕
-                        </button>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            {/if}
-          {:else if dockTab === 'notes'}
+          {#if dockTab === 'notes'}
             <div class="notes-wrap">
               <div style="display:flex;justify-content:space-between;align-items:center">
                 <span class="micro-label">Thesis &amp; TA Notes for {sym}</span>
-                <span class="dim" style="font-size:10.5px">Auto-saved locally</span>
+                <span class="dim" style="font-size:11.5px">Auto-saved locally</span>
               </div>
               <textarea
                 class="notes-textarea"
@@ -766,7 +776,7 @@
           {:else if dockTab === 'filings'}
             <div class="empty-state" style="padding:24px">
               <div style="color:var(--fg);font-weight:500">SEC EDGAR Integration (Phase 6)</div>
-              <div style="font-size:12px">
+              <div style="font-size:13px">
                 Automated 10-K, 10-Q, and 8-K ingestion is scheduled for Phase 6.
               </div>
               <a
@@ -782,7 +792,7 @@
           {:else}
             <div class="empty-state" style="padding:24px">
               <div style="color:var(--fg);font-weight:500">Catalysts &amp; Clinical Pipeline (Phase 6)</div>
-              <div style="font-size:12px">
+              <div style="font-size:13px">
                 Earnings dates, PDUFA readouts, and custom catalyst reminders will live here in Phase 6.
               </div>
             </div>
@@ -791,10 +801,160 @@
       </div>
     </div>
 
-    <!-- RIGHT INSPECTOR RAIL -->
+    <div class="resize-x">
+      <div
+        class="resize-x-hit"
+        class:dragging={draggingInspector}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize key metrics pane"
+        title="Drag to resize · Double-click to reset"
+        onpointerdown={(e) =>
+          startResizeDrag({
+            event: e,
+            axis: 'x',
+            direction: -1,
+            initial: inspectorWidth,
+            min: 210,
+            max: 540,
+            storageKey: 'tome:inspectorWidth',
+            onResize: (w) => (inspectorWidth = w),
+            onDragging: (d) => (draggingInspector = d),
+          })}
+        ondblclick={() => {
+          inspectorWidth = DEFAULT_INSPECTOR_W;
+          saveStoredSize('tome:inspectorWidth', DEFAULT_INSPECTOR_W);
+        }}
+      ></div>
+    </div>
+
+    <!-- RIGHT INSPECTOR RAIL: KEY METRICS (PRIMARY TOP) + YOUR POSITION (BOTTOM RIGHT) -->
     <aside class="inspector">
-      <div class="insp-section">
-        <span class="micro-label">Your Position</span>
+      <div class="insp-section insp-metrics">
+        <div class="insp-head">
+          <span class="micro-label">Key Metrics</span>
+          {#if loadingFundamentals && !fundamentals}
+            <span class="dim mono" style="font-size:11.5px">Loading…</span>
+          {/if}
+        </div>
+
+        {#if sectorLine}
+          <div class="insp-sub">{sectorLine}</div>
+        {/if}
+
+        <div class="metric-grid">
+          <div class="m-cell">
+            <span class="m-k">Market Cap</span>
+            <span class="m-v mono">{fmtMarketCap(fundamentals?.market_cap)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">P/E (TTM)</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.trailing_pe)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Forward P/E</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.forward_pe)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">EPS (TTM)</span>
+            <span class="m-v mono">
+              {fundamentals?.trailing_eps != null
+                ? fmtMoney(fundamentals.trailing_eps, asset.currency)
+                : '—'}
+            </span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Div Yield</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.dividend_yield_pct, '%')}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Beta</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.beta)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">P/B</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.price_to_book)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">P/S (TTM)</span>
+            <span class="m-v mono">{fmtRatio(fundamentals?.price_to_sales)}</span>
+          </div>
+          {#if fundamentals?.profit_margin_pct != null || fundamentals?.revenue_growth_pct != null}
+            <div class="m-cell">
+              <span class="m-k">Profit Margin</span>
+              <span class="m-v mono">{fmtRatio(fundamentals?.profit_margin_pct, '%')}</span>
+            </div>
+            <div class="m-cell">
+              <span class="m-k">Rev Growth</span>
+              <span class="m-v mono {signClass(fundamentals?.revenue_growth_pct)}">
+                {fundamentals?.revenue_growth_pct != null
+                  ? fmtPct(fundamentals.revenue_growth_pct)
+                  : '—'}
+              </span>
+            </div>
+          {/if}
+        </div>
+
+        <div class="insp-divider"></div>
+
+        <div class="metric-grid">
+          <div class="m-cell">
+            <span class="m-k">Prev Close</span>
+            <span class="m-v mono">
+              {quote?.previous_close ? fmtMoney(quote.previous_close, asset.currency) : '—'}
+            </span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Volume</span>
+            <span class="m-v mono">{fmtCompact(quote?.volume)}</span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Day Range</span>
+            <span class="m-v mono" style="font-size:12.5px">
+              {#if quote?.day_low && quote?.day_high}
+                {fmtMoney(quote.day_low, asset.currency)} – {fmtMoney(quote.day_high, asset.currency)}
+              {:else}
+                —
+              {/if}
+            </span>
+          </div>
+          <div class="m-cell">
+            <span class="m-k">Avg Volume</span>
+            <span class="m-v mono">{fmtCompact(fundamentals?.average_volume)}</span>
+          </div>
+
+          {#if quote?.fifty_two_week_low && quote?.fifty_two_week_high}
+            <div class="m-cell" style="grid-column:1 / -1">
+              <span class="m-k">52W Range</span>
+              <div class="range-bar">
+                <span class="mono">{fmtMoney(quote.fifty_two_week_low, asset.currency)}</span>
+                <div class="range-track">
+                  {#if range52wPos !== null}
+                    <span class="range-dot" style="left:{range52wPos}%"></span>
+                  {/if}
+                </div>
+                <span class="mono">{fmtMoney(quote.fifty_two_week_high, asset.currency)}</span>
+              </div>
+            </div>
+          {/if}
+        </div>
+      </div>
+
+      <div class="insp-section insp-position">
+        <div class="insp-head">
+          <span class="micro-label">Your Position</span>
+          {#if assetTxs.length > 0}
+            <button
+              type="button"
+              class="insp-link mono"
+              onclick={() => onViewTransactions(asset.ticker)}
+              title="Open transaction ledger filtered to {asset.ticker}"
+            >
+              {assetTxs.length} trade{assetTxs.length === 1 ? '' : 's'} ↗
+            </button>
+          {/if}
+        </div>
+
         {#if position}
           <div class="kv-list">
             <div class="kv-row">
@@ -832,11 +992,7 @@
               </span>
             </div>
             <div class="kv-row">
-              <span class="k">Net Dividends</span>
-              <span class="v mono">{fmtMoney(position.net_dividends, asset.currency)}</span>
-            </div>
-            <div class="kv-row">
-              <span class="k">Portfolio Weight</span>
+              <span class="k">Weight</span>
               <span class="v mono">{num(position.allocation_pct).toFixed(1)}%</span>
             </div>
           </div>
@@ -845,6 +1001,7 @@
             Not held in the active portfolio.
           </div>
           <button
+            type="button"
             class="btn btn-buy"
             style="width:100%;margin-top:6px"
             onclick={() => onOpenTrade(sym, 'buy', quote?.price)}
@@ -852,64 +1009,6 @@
             + Open Position ({sym})
           </button>
         {/if}
-      </div>
-
-      <div class="insp-section">
-        <span class="micro-label">Key Metrics</span>
-        <div class="metric-grid">
-          <div class="m-cell">
-            <span class="m-k">Prev Close</span>
-            <span class="m-v mono">
-              {quote?.previous_close ? fmtMoney(quote.previous_close, asset.currency) : '—'}
-            </span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">Volume</span>
-            <span class="m-v mono">{fmtCompact(quote?.volume)}</span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">Day High</span>
-            <span class="m-v mono">
-              {quote?.day_high ? fmtMoney(quote.day_high, asset.currency) : '—'}
-            </span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">Day Low</span>
-            <span class="m-v mono">
-              {quote?.day_low ? fmtMoney(quote.day_low, asset.currency) : '—'}
-            </span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">52W High</span>
-            <span class="m-v mono">
-              {quote?.fifty_two_week_high
-                ? fmtMoney(quote.fifty_two_week_high, asset.currency)
-                : '—'}
-            </span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">52W Low</span>
-            <span class="m-v mono">
-              {quote?.fifty_two_week_low
-                ? fmtMoney(quote.fifty_two_week_low, asset.currency)
-                : '—'}
-            </span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">Type</span>
-            <span class="m-v mono" style="text-transform:uppercase">{asset.asset_type}</span>
-          </div>
-          <div class="m-cell">
-            <span class="m-k">Exchange</span>
-            <span class="m-v mono">{asset.exchange}</span>
-          </div>
-          {#if asset.isin}
-            <div class="m-cell" style="grid-column:1 / -1">
-              <span class="m-k">ISIN</span>
-              <span class="m-v mono">{asset.isin}</span>
-            </div>
-          {/if}
-        </div>
       </div>
     </aside>
   </div>

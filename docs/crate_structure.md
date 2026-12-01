@@ -3,14 +3,14 @@
 Dependencies point inward: `app/` → `engine/` → `domain/`.
 
 ```
-sextant/
+tome/
 ├── Cargo.toml
 ├── Dockerfile                  # multi-stage build (Node 22 -> Rust single binary -> slim runtime)
 ├── web/                        # Svelte 5 + TypeScript + Vite + lightweight-charts PWA (embedded via rust-embed)
 │   ├── src/
 │   │   ├── App.svelte          # root workbench coordinator (cached-first loading, polling, tabs)
 │   │   ├── styles.css          # dark/light architectural CSS tokens
-│   │   ├── lib/                # typed API client, formatters, EMA/SMA indicators
+│   │   ├── lib/                # typed API client, formatters, EMA/SMA indicators, pane resizing
 │   │   └── components/         # TopBar, WatchlistRail, TabBar, OverviewView, TickerView, modals
 │   └── public/                 # PWA manifest.json + SVG icon
 ├── tests/
@@ -33,13 +33,13 @@ sextant/
     │   ├── portfolio_engine.rs # build_holdings, generate_snapshot
     │   └── errors.rs           # EngineError
     │
-    ├── market_data.rs          # MarketData, QuoteSummary, Candle, ChartRange, MarketDataProvider, MockProvider
+    ├── market_data.rs          # MarketData, QuoteSummary, Candle, ChartRange, AssetFundamentals, MarketDataProvider, MockProvider
     │
     ├── app.rs
     ├── app/
     │   ├── cli.rs              # clap CLI parser, command handlers, table formatters
-    │   ├── server.rs           # axum REST API router, rust-embed static UI, HTTP server (`sextant serve`)
-    │   ├── storage.rs          # SQLite Store (migrations v1-v3, quote/candle cache, watchlist)
+    │   ├── server.rs           # axum REST API router, rust-embed static UI, HTTP server (`tome serve`)
+    │   ├── storage.rs          # SQLite Store (migrations v1-v4, quote/candle/fundamentals cache, watchlist)
     │   └── market_data.rs      # Async YahooFinanceProvider + CachedMarketData
     │
     ├── ids.rs                  # UUIDv7 newtypes: AssetId, PortfolioId, TransactionId

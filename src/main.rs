@@ -1,9 +1,9 @@
-//! Sextant binary entrypoint.
+//! Tome binary entrypoint.
 
 use std::process::ExitCode;
 
 use clap::Parser;
-use sextant::app::cli::{self, Cli};
+use tome::app::cli::{self, Cli};
 
 #[tokio::main]
 async fn main() -> ExitCode {

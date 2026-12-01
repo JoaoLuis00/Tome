@@ -42,6 +42,9 @@
   let open = $state(false);
   let searchInput = $state<HTMLInputElement | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
 
   function handleSearchInput(value: string) {
     query = value;
@@ -104,12 +107,19 @@
       onclick={onGoOverview}
       onkeydown={(e) => e.key === 'Enter' && onGoOverview()}
     >
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M12 3L4 19h16L12 3z" />
-        <path d="M6.5 15.5a7.5 7.5 0 0 0 11 0" />
-        <circle cx="12" cy="7" r="1.2" />
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="14" y="15" width="36" height="5.5" rx="1.5" fill="currentColor" />
+        <rect x="29.25" y="19" width="5.5" height="30" rx="1.5" fill="currentColor" />
+        <path
+          d="M16 26.5 V45.5 H24.5 M48 26.5 V45.5 H39.5"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="3.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
       </svg>
-      <span>SEXTANT</span>
+      <span>TOME</span>
     </div>
 
     <select
@@ -139,7 +149,7 @@
         onfocus={() => query.trim() && (open = true)}
         placeholder="Search ticker, ETF, ISIN..."
       />
-      <kbd>⌘K</kbd>
+      <kbd>{shortcutLabel}</kbd>
     </div>
 
     {#if open}
@@ -184,7 +194,7 @@
                 <div style="display:flex;align-items:center;gap:6px">
                   <span class="search-item-sym mono">{r.symbol}</span>
                   <span class="ccy-tag mono">{r.exchange}</span>
-                  <span class="dim" style="font-size:10px">{r.quote_type}</span>
+                  <span class="dim" style="font-size:11.5px">{r.quote_type}</span>
                 </div>
                 <span class="search-item-name">{r.name}</span>
               </div>

@@ -1790,28 +1790,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sextant"
-version = "0.1.0"
-dependencies = [
- "axum",
- "chrono",
- "clap",
- "futures-util",
- "mime_guess",
- "rusqlite",
- "rust-embed",
- "rust_decimal",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tower",
- "tower-http",
- "uuid",
- "yahoo_finance_api",
-]
-
-[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2075,6 +2053,28 @@ checksum = "1729aa945f29d91ba541258c8df89027d5792d85a8841fb65e8bf0f4ede4ef61"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tome"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "mime_guess",
+ "rusqlite",
+ "rust-embed",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tower-http",
+ "uuid",
+ "yahoo_finance_api",
 ]
 
 [[package]]

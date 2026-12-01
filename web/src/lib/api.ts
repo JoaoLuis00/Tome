@@ -1,5 +1,6 @@
 import type {
   Asset,
+  AssetFundamentalsResponse,
   AssetHistoryResponse,
   AssetMetadata,
   AssetQuoteResponse,
@@ -126,6 +127,19 @@ export const api = {
     const params = new URLSearchParams({ range });
     if (offline) params.set('offline', 'true');
     return request<AssetHistoryResponse>(`/api/assets/${assetId}/history?${params}`);
+  },
+
+  getAssetFundamentals: (
+    assetId: string,
+    opts: { offline?: boolean; ttlSecs?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.offline) params.set('offline', 'true');
+    if (opts.ttlSecs !== undefined) params.set('ttl_secs', String(opts.ttlSecs));
+    const qs = params.toString();
+    return request<AssetFundamentalsResponse>(
+      `/api/assets/${assetId}/fundamentals${qs ? `?${qs}` : ''}`,
+    );
   },
 
   listWatchlist: (opts: { offline?: boolean; ttlSecs?: number } = {}) => {

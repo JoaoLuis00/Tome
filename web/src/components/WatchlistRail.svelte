@@ -106,7 +106,7 @@
       >
         <input
           class="input"
-          style="height:26px;font-size:11.5px"
+          style="height:32px;font-size:13px"
           value={input}
           oninput={(e) => onInput((e.currentTarget as HTMLInputElement).value)}
           placeholder="Add symbol (e.g. NVDA, VWCE.DE)"
@@ -186,7 +186,7 @@
     {#if nonWatchedPositions.length > 0}
       <div class="rail-section-label">
         <span class="micro-label">Holdings</span>
-        <span class="dim mono" style="font-size:10px">{nonWatchedPositions.length}</span>
+        <span class="dim mono" style="font-size:11.5px">{nonWatchedPositions.length}</span>
       </div>
 
       {#each nonWatchedPositions as pos (pos.asset.id)}

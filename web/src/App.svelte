@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from './lib/api';
   import { assetSymbol } from './lib/format';
+  import { readStoredSize, saveStoredSize, startResizeDrag } from './lib/resize';
   import type {
     Asset,
     Portfolio,
@@ -33,8 +34,12 @@
   let assetsById = $state<Record<string, Asset>>({});
   let openTabIds = $state<string[]>([]);
   let activeTab = $state<string>('OVERVIEW');
+  let txFilterPrefill = $state('');
 
+  const DEFAULT_RAIL_W = 197;
   let railOpen = $state(true);
+  let railWidth = $state(readStoredSize('tome:railWidth', DEFAULT_RAIL_W, 160, 460));
+  let draggingRail = $state(false);
   let offline = $state(false);
   let theme = $state<'dark' | 'light'>('dark');
   let refreshing = $state(false);
@@ -59,11 +64,11 @@
   function applyTheme(t: 'dark' | 'light') {
     theme = t;
     document.documentElement.setAttribute('data-theme', t);
-    localStorage.setItem('sextant:theme', t);
+    localStorage.setItem('tome:theme', t);
   }
 
   function persistTabs(ids: string[]) {
-    localStorage.setItem('sextant:openTabs', JSON.stringify(ids));
+    localStorage.setItem('tome:openTabs', JSON.stringify(ids));
   }
 
   function registerAssets(list: Asset[]) {
@@ -295,7 +300,7 @@
 
   async function handleSelectPortfolio(id: string) {
     activePortfolioId = id;
-    localStorage.setItem('sextant:portfolioId', id);
+    localStorage.setItem('tome:portfolioId', id);
     await Promise.all([loadPortfolioData(id), loadTransactions(id)]);
     refreshTick += 1;
   }
@@ -313,10 +318,10 @@
   }
 
   onMount(() => {
-    const savedTheme = localStorage.getItem('sextant:theme');
+    const savedTheme = localStorage.getItem('tome:theme');
     applyTheme(savedTheme === 'light' ? 'light' : 'dark');
 
-    const savedRail = localStorage.getItem('sextant:railOpen');
+    const savedRail = localStorage.getItem('tome:railOpen');
     if (savedRail !== null) {
       railOpen = savedRail === 'true';
     } else if (window.innerWidth < 960) {
@@ -331,7 +336,7 @@
 
         // Restore previously open ticker tabs that still exist
         try {
-          const savedTabs = JSON.parse(localStorage.getItem('sextant:openTabs') ?? '[]');
+          const savedTabs = JSON.parse(localStorage.getItem('tome:openTabs') ?? '[]');
           if (Array.isArray(savedTabs)) {
             openTabIds = savedTabs.filter((id) => typeof id === 'string' && id in assetsById);
           }
@@ -339,7 +344,7 @@
           openTabIds = [];
         }
 
-        const savedPid = localStorage.getItem('sextant:portfolioId');
+        const savedPid = localStorage.getItem('tome:portfolioId');
         const initial = pfs.find((p) => p.id === savedPid) ?? pfs[0];
         if (initial) {
           activePortfolioId = initial.id;
@@ -352,7 +357,7 @@
           await loadWatchlist();
         }
       } catch (err) {
-        snapshotError = err instanceof Error ? err.message : 'Failed to connect to Sextant API';
+        snapshotError = err instanceof Error ? err.message : 'Failed to connect to Tome API';
       }
     })();
 
@@ -376,7 +381,7 @@
     {theme}
     onToggleRail={() => {
       railOpen = !railOpen;
-      localStorage.setItem('sextant:railOpen', String(railOpen));
+      localStorage.setItem('tome:railOpen', String(railOpen));
     }}
     onSelectPortfolio={handleSelectPortfolio}
     onOpenPortfolioModal={() => (portfolioModalOpen = true)}
@@ -391,7 +396,7 @@
     onGoOverview={() => (activeTab = 'OVERVIEW')}
   />
 
-  <div class="shell-body">
+  <div class="shell-body" style="--rail-w:{railWidth}px">
     {#if railOpen}
       <WatchlistRail
         {watchlist}
@@ -404,6 +409,32 @@
         onRemoveWatchAsset={removeWatchAsset}
         onRefreshQuotes={() => refreshAll(true)}
       />
+      <div class="resize-x">
+        <div
+          class="resize-x-hit"
+          class:dragging={draggingRail}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize watchlist pane"
+          title="Drag to resize · Double-click to reset"
+          onpointerdown={(e) =>
+            startResizeDrag({
+              event: e,
+              axis: 'x',
+              direction: 1,
+              initial: railWidth,
+              min: 160,
+              max: 460,
+              storageKey: 'tome:railWidth',
+              onResize: (w) => (railWidth = w),
+              onDragging: (d) => (draggingRail = d),
+            })}
+          ondblclick={() => {
+            railWidth = DEFAULT_RAIL_W;
+            saveStoredSize('tome:railWidth', DEFAULT_RAIL_W);
+          }}
+        ></div>
+      </div>
     {/if}
 
     <div class="main-col">
@@ -411,7 +442,10 @@
         {openAssets}
         {activeTab}
         {quotesByAssetId}
-        onSelectTab={(id) => (activeTab = id)}
+        onSelectTab={(id) => {
+          if (id === 'TRANSACTIONS') txFilterPrefill = '';
+          activeTab = id;
+        }}
         onCloseTab={closeTab}
       />
 
@@ -430,6 +464,7 @@
         <TransactionsView
           {transactions}
           loading={txLoading}
+          initialFilter={txFilterPrefill}
           onDelete={handleDeleteTx}
           onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onOpenTickerById={(assetId) => {
@@ -453,7 +488,10 @@
             onToggleWatch={toggleWatchAsset}
             onOpenTrade={(symbol, kind, price) =>
               (tradeModal = { open: true, symbol, kind, price })}
-            onDeleteTx={handleDeleteTx}
+            onViewTransactions={(ticker) => {
+              txFilterPrefill = ticker;
+              activeTab = 'TRANSACTIONS';
+            }}
           />
         {/key}
       {/if}

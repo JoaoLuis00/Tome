@@ -16,7 +16,7 @@ use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::domain::portfolio::Portfolio;
 use crate::domain::transaction::{Transaction, TransactionType};
 use crate::ids::{AssetId, PortfolioId, TransactionId};
-use crate::market_data::{Candle, QuoteSummary};
+use crate::market_data::{AssetFundamentals, Candle, QuoteSummary};
 
 const DEFAULT_PORTFOLIO_NAME: &str = "Default";
 
@@ -168,6 +168,22 @@ impl Store {
                 );
 
                 PRAGMA user_version = 3;
+                COMMIT;",
+            )?;
+            version = 3;
+        }
+
+        if version < 4 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+
+                CREATE TABLE fundamentals_cache (
+                    symbol TEXT PRIMARY KEY,
+                    fundamentals_json TEXT NOT NULL,
+                    as_of TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 4;
                 COMMIT;",
             )?;
         }
@@ -736,6 +752,44 @@ impl Store {
             .transpose()
     }
 
+    // ---- Fundamentals Cache ----
+
+    pub fn upsert_cached_fundamentals(
+        &self,
+        symbol: &str,
+        fundamentals: &AssetFundamentals,
+    ) -> Result<(), StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let json = serde_json::to_string(fundamentals).map_err(invalid)?;
+        self.conn.execute(
+            "INSERT INTO fundamentals_cache (symbol, fundamentals_json, as_of)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(symbol) DO UPDATE SET
+                fundamentals_json = excluded.fundamentals_json,
+                as_of = excluded.as_of",
+            params![normalized, json, fundamentals.as_of.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cached_fundamentals(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<AssetFundamentals>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT fundamentals_json FROM fundamentals_cache WHERE symbol = ?1",
+                params![normalized],
+                |row| {
+                    let json: String = row.get(0)?;
+                    Ok(serde_json::from_str::<AssetFundamentals>(&json).map_err(invalid))
+                },
+            )
+            .optional()?
+            .transpose()
+    }
+
     // ---- Watchlist ----
 
     pub fn list_watchlist(&self) -> Result<Vec<Asset>, StorageError> {
@@ -965,6 +1019,14 @@ mod tests {
         let read_c = store.get_cached_candles("AAPL", "1y").unwrap().unwrap();
         assert_eq!(read_c.candles, candles);
         assert_eq!(read_c.as_of, t);
+
+        let mut fund = AssetFundamentals::empty("AAPL", t);
+        fund.market_cap = Some(3_450_000_000_000);
+        fund.trailing_pe = Some(dec!(34.12));
+        fund.forward_pe = Some(dec!(28.50));
+        store.upsert_cached_fundamentals("aapl", &fund).unwrap();
+        let read_f = store.get_cached_fundamentals("AAPL").unwrap().unwrap();
+        assert_eq!(read_f, fund);
 
         store.add_to_watchlist(a.id()).unwrap();
         store.add_to_watchlist(v.id()).unwrap();

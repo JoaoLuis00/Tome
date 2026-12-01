@@ -5,15 +5,29 @@
   interface Props {
     transactions: TransactionEntry[];
     loading: boolean;
+    initialFilter?: string;
     onDelete: (txId: string) => Promise<void>;
     onOpenTrade: () => void;
     onOpenTickerById: (assetId: string) => void;
   }
 
-  let { transactions, loading, onDelete, onOpenTrade, onOpenTickerById }: Props = $props();
+  let {
+    transactions,
+    loading,
+    initialFilter = '',
+    onDelete,
+    onOpenTrade,
+    onOpenTickerById,
+  }: Props = $props();
 
   let filterText = $state('');
   let filterKind = $state<'all' | 'buy' | 'sell' | 'dividend' | 'split'>('all');
+
+  $effect(() => {
+    if (initialFilter) {
+      filterText = initialFilter;
+    }
+  });
 
   function getKind(tx: TransactionEntry): 'buy' | 'sell' | 'dividend' | 'split' {
     if ('Buy' in tx.transaction_type) return 'buy';
@@ -86,12 +100,12 @@
 </script>
 
 <div class="view-scroll">
-  <div class="pane-header" style="height:40px;min-height:40px">
-    <div style="display:flex;align-items:center;gap:10px">
+  <div class="pane-header" style="height:46px;min-height:46px">
+    <div style="display:flex;align-items:center;gap:12px">
       <span class="micro-label">Transaction Ledger ({filtered.length})</span>
       <input
         class="input"
-        style="width:180px;height:24px;font-size:11.5px"
+        style="width:210px;height:30px;font-size:13px"
         placeholder="Filter ticker or notes…"
         bind:value={filterText}
       />

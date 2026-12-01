@@ -51,6 +51,29 @@ export interface QuoteSummary {
   as_of: string;
 }
 
+export interface AssetFundamentals {
+  symbol: string;
+  market_cap?: number | null;
+  trailing_pe?: string | null;
+  forward_pe?: string | null;
+  trailing_eps?: string | null;
+  dividend_yield_pct?: string | null;
+  beta?: string | null;
+  price_to_book?: string | null;
+  price_to_sales?: string | null;
+  profit_margin_pct?: string | null;
+  revenue_growth_pct?: string | null;
+  average_volume?: number | null;
+  sector?: string | null;
+  industry?: string | null;
+  as_of: string;
+}
+
+export interface AssetFundamentalsResponse {
+  asset: Asset;
+  fundamentals: AssetFundamentals;
+}
+
 export interface Candle {
   timestamp: number;
   open: string;

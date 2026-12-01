@@ -1,11 +1,11 @@
 {
-  "name": "Sextant",
-  "short_name": "Sextant",
-  "description": "Self-hosted personal investment workbench",
+  "name": "Tome",
+  "short_name": "Tome",
+  "description": "Self-hosted personal investment & research workbench",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
+  "background_color": "#16181c",
+  "theme_color": "#16181c",
   "icons": [
     {
       "src": "/icon.svg",

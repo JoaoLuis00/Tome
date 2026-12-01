@@ -1,4 +1,4 @@
-//! # Sextant
+//! # Tome
 //!
 //! Personal investment platform. Stateless/pure portfolio engine: only
 //! [`Portfolio`], [`Asset`], and [`Transaction`] are persisted; [`Position`]
@@ -24,8 +24,8 @@ pub use engine::portfolio_engine::{build_holdings, generate_snapshot};
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{AssetId, PortfolioId, TransactionId};
 pub use market_data::{
-    AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataProvider, MockProvider,
-    QuoteSummary, SearchResult,
+    AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataProvider,
+    MockProvider, QuoteSummary, SearchResult,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

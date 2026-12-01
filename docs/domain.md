@@ -1,6 +1,6 @@
 # Domain Model
 
-Core entities, invariants, and boundaries for Sextant.
+Core entities, invariants, and boundaries for Tome.
 
 ## Core Principles
 

@@ -1,6 +1,6 @@
-# Sextant — Product Roadmap
+# Tome — Product Roadmap
 
-Product-driven milestones for building Sextant into a self-hosted personal investment platform. Default reporting currency is `USD`, with multi-currency support (EUR, USD, GBP, CHF, JPY).
+Product-driven milestones for building Tome into a self-hosted personal investment platform. Default reporting currency is `USD`, with multi-currency support (EUR, USD, GBP, CHF, JPY).
 
 ---
 
@@ -17,7 +17,7 @@ Remove early learning scaffolding and put the core on a fast, scalable foundatio
   - Make `Portfolio` a lightweight persisted entity (`id`, `name`, `base_currency` defaulting to `USD`) and link `Transaction` via `portfolio_id`
 - [x] Replace `Repository<T>` with a single SQLite `Store` using `PRAGMA user_version` migrations, foreign keys, `UNIQUE(ticker, exchange)`, and a `price_cache` table
 - [x] Update `MarketDataProvider` to async, accepting `&Asset` (no manual ticker map), returning `MarketData` (preserving timestamps), with concurrent batch fetching
-- [x] Compose `StorageError` into top-level `sextant::Error`
+- [x] Compose `StorageError` into top-level `tome::Error`
 
 ---
 
@@ -42,19 +42,19 @@ Real-world accounting for US + European portfolios.
 
 Fast daily-driver terminal interface (`clap`) over SQLite + live cached quotes.
 
-- [x] `sextant portfolio list` / `create`
-- [x] `sextant buy` / `sell` / `dividend` / `split` / `tx list` / `tx delete`
-- [x] `sextant asset search` / `add` / `list` (auto-populates metadata from Yahoo on first use)
-- [x] `sextant holdings` / `snapshot` (live quotes + FX conversion by default, `--offline` cache fallback, `--json`)
-- [ ] *(Deferred)* `sextant import <file.csv>` for bulk loading broker trade history (can be added later as a standalone subcommand)
+- [x] `tome portfolio list` / `create`
+- [x] `tome buy` / `sell` / `dividend` / `split` / `tx list` / `tx delete`
+- [x] `tome asset search` / `add` / `list` (auto-populates metadata from Yahoo on first use)
+- [x] `tome holdings` / `snapshot` (live quotes + FX conversion by default, `--offline` cache fallback, `--json`)
+- [ ] *(Deferred)* `tome import <file.csv>` for bulk loading broker trade history (can be added later as a standalone subcommand)
 
 ---
 
 ## Phase 4 — Self-Hosted Web App (API + Mobile-Friendly PWA) (Done)
 
-Single self-hosted binary (`sextant serve`) serving a Rust JSON API (`axum`) and an embedded Svelte 5 + TradingView `lightweight-charts` workbench (`rust-embed`).
+Single self-hosted binary (`tome serve`) serving a Rust JSON API (`axum`) and an embedded Svelte 5 + TradingView `lightweight-charts` workbench (`rust-embed`).
 
-- [x] `axum` REST API over `Store`, engine, cached live intraday quotes, OHLCV history, and persisted watchlist (`sextant serve`)
+- [x] `axum` REST API over `Store`, engine, cached live intraday quotes, OHLCV history, and persisted watchlist (`tome serve`)
 - [x] Responsive, mobile-friendly PWA workbench (collapsible Watchlist Rail, multi-ticker TA tabs with candlesticks/EMA/SMA/volume/`Avg Cost`/trade markers, portfolio overview, holdings & allocation, transaction entry/history, dark & light modes)
 - [x] Self-hosted packaging (single embedded binary, multi-stage `Dockerfile`, SQLite backup guidance)
 

@@ -8,6 +8,7 @@
     num,
     signClass,
   } from '../lib/format';
+  import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
   import type {
     Asset,
     Currency,
@@ -37,6 +38,10 @@
     onNewTrade,
     onRetry,
   }: Props = $props();
+
+  const DEFAULT_ALLOC_W = 370;
+  let allocWidth = $state(readStoredSize('tome:allocWidth', DEFAULT_ALLOC_W, 240, 560));
+  let draggingAlloc = $state(false);
 
   const SEG_COLORS = [
     'var(--seg-1)',
@@ -166,42 +171,69 @@
 
   <!-- MIDDLE SUMMARY + ALLOCATION SPLIT -->
   {#if positions.length > 0}
-    <div class="overview-mid">
+    <div class="overview-mid" style="--alloc-w:{allocWidth}px">
       <div class="pane">
         <div class="pane-header">
           <span class="micro-label">Position Performance ({baseCcy})</span>
-          <span class="dim mono" style="font-size:10.5px">
+          <span class="dim mono" style="font-size:12px">
             Click any position to open full candlestick TA tab
           </span>
         </div>
-        <div style="flex:1;padding:12px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:8px">
+        <div style="flex:1;padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:9px">
           {#each sortedByWeight as entry (entry.asset.id)}
             {@const pct = posUnrealPct(entry) ?? 0}
             {@const width = Math.min(100, Math.max(4, Math.abs(pct) * 2))}
             <div
+              class="perf-row"
               role="button"
               tabindex="0"
               onclick={() => onOpenAsset(entry.asset)}
               onkeydown={(e) => e.key === 'Enter' && onOpenAsset(entry.asset)}
-              style="display:grid;grid-template-columns:86px 1fr 125px 70px;align-items:center;gap:10px;cursor:pointer;padding:3px 4px;border-radius:2px"
             >
-              <span class="mono" style="font-weight:600;font-size:12px">
+              <span class="mono" style="font-weight:600;font-size:13.5px">
                 {assetSymbol(entry.asset)}
               </span>
-              <div style="height:6px;background:var(--bg-subtle);position:relative;overflow:hidden">
+              <div style="height:7px;background:var(--bg-subtle);position:relative;overflow:hidden">
                 <div
-                  style="height:100%;width:{width}%;background:{pct >= 0 ? 'var(--up)' : 'var(--down)'}"
+                  style="height:100%;width:{width}%;background:{pct > 0 ? 'var(--up)' : pct < 0 ? 'var(--down)' : 'var(--border-strong)'}"
                 ></div>
               </div>
-              <span class="mono right {signClass(entry.valuation.base_unrealized_pnl)}" style="font-size:11.5px">
+              <span class="mono right {signClass(entry.valuation.base_unrealized_pnl)}" style="font-size:13px">
                 {fmtMoney(entry.valuation.base_unrealized_pnl, baseCcy, { signed: true })}
               </span>
-              <span class="mono right {signClass(pct)}" style="font-size:11.5px">
+              <span class="mono right {signClass(pct)}" style="font-size:13px">
                 {fmtPct(pct)}
               </span>
             </div>
           {/each}
         </div>
+      </div>
+
+      <div class="resize-x">
+        <div
+          class="resize-x-hit"
+          class:dragging={draggingAlloc}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize allocation pane"
+          title="Drag to resize · Double-click to reset"
+          onpointerdown={(e) =>
+            startResizeDrag({
+              event: e,
+              axis: 'x',
+              direction: -1,
+              initial: allocWidth,
+              min: 240,
+              max: 560,
+              storageKey: 'tome:allocWidth',
+              onResize: (w) => (allocWidth = w),
+              onDragging: (d) => (draggingAlloc = d),
+            })}
+          ondblclick={() => {
+            allocWidth = DEFAULT_ALLOC_W;
+            saveStoredSize('tome:allocWidth', DEFAULT_ALLOC_W);
+          }}
+        ></div>
       </div>
 
       <div class="pane alloc-pane">
@@ -245,7 +277,7 @@
       <div style="display:flex;align-items:center;gap:12px">
         <span class="micro-label">Holdings ({positions.length})</span>
         {#if snapshot}
-          <span class="dim mono" style="font-size:10.5px">
+          <span class="dim mono" style="font-size:12px">
             Updated {new Date(snapshot.generated_at).toLocaleTimeString()}
           </span>
         {/if}
@@ -255,10 +287,10 @@
 
     {#if positions.length === 0 && !loading}
       <div class="empty-state">
-        <div style="font-size:14px;color:var(--fg);font-weight:500">
+        <div style="font-size:16px;color:var(--fg);font-weight:500">
           No open positions in {snapshot?.portfolio.name ?? 'this portfolio'}
         </div>
-        <div style="max-width:380px;font-size:12px">
+        <div style="max-width:420px;font-size:13.5px">
           Log your first Buy trade to track multi-currency cost basis, P&amp;L, and allocation, or
           search any ticker in the top bar to open a live candlestick chart.
         </div>
@@ -317,7 +349,7 @@
                 <td class="right mono {signClass(entry.valuation.unrealized_pnl)}">
                   {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })}
                   {#if pct !== null}
-                    <span class="muted" style="font-size:11px"> ({fmtPct(pct)})</span>
+                    <span style="opacity:0.78;font-size:12px"> ({fmtPct(pct)})</span>
                   {/if}
                 </td>
                 <td class="right mono muted">{num(entry.allocation_pct).toFixed(1)}%</td>

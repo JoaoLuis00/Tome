@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
-use sextant::{
+use tome::{
     Asset, AssetId, AssetType, CachedMarketData, Currency, EngineError, FxRates, MarketData,
     MockProvider, PortfolioId, Store, Ticker, Transaction, TransactionError, TransactionType,
     generate_snapshot,

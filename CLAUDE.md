@@ -1,4 +1,4 @@
-# Sextant
+# Tome
 
 Personal investment platform in Rust. Stateless/pure portfolio engine: only
 `Portfolio`, `Asset`, and `Transaction` are persisted — positions and snapshots
@@ -6,6 +6,7 @@ are always regenerated from history, never stored.
 
 ## Docs
 
+- [`docs/architecture.md`](docs/architecture.md) — system philosophy, layer boundaries, data flows, and schema diagrams
 - [`docs/roadmap.md`](docs/roadmap.md) — product milestones, status, and scope
 - [`docs/domain.md`](docs/domain.md) — domain model and invariants
 - [`docs/crate_structure.md`](docs/crate_structure.md) — module layout

@@ -1,18 +1,19 @@
-# Sextant
+# <img src="web/public/icon.svg" alt="Tome logo" width="28" height="28" align="absmiddle" /> Tome
 
-A self-hosted personal investment workbench built in Rust + Svelte 5.
+A self-hosted personal investment & biotech research workbench built in Rust + Svelte 5.
 
 **Core idea:** transaction history plus market data in, a reproducible portfolio snapshot out.
 
 ## Features
 
 - **Multi-currency portfolio engine:** exact `rust_decimal` accounting (average cost, buy/sell fees, dividends with withholding tax, splits, historical & spot FX across USD, EUR, GBP, CHF, JPY).
-- **Single-binary self-hosted web workbench (`sextant serve`):**
-  - Persistent collapsible **Watchlist Rail** with live intraday `%` updates
+- **Single-binary self-hosted web workbench (`tome serve`):**
+  - Persistent collapsible & resizable **Watchlist Rail** with live intraday `%` updates
   - Multi-ticker **workspace tabs** for keeping several charts open simultaneously
   - Interactive **TradingView `lightweight-charts`** candlestick/line charts (1D–ALL, EMA 20, SMA 50, volume, `Avg Cost` line, Buy/Sell execution markers)
-  - Dark & light modes, multi-portfolio switcher, live Yahoo Finance ticker search (`⌘K`), and PWA support
-- **Fast CLI** over the same SQLite database (`sextant buy/sell/dividend/split/holdings/snapshot`).
+  - Cached **Key Metrics & Valuation Fundamentals** (Market Cap, P/E, Forward P/E, EPS, Div Yield, Beta, P/B, P/S, margins, growth, 52W range) + per-ticker research dock
+  - Dark & light modes, multi-portfolio switcher, live Yahoo Finance ticker search (`Ctrl+K` / `⌘K`), and PWA support
+- **Fast CLI** over the same SQLite database (`tome buy/sell/dividend/split/holdings/snapshot`).
 
 ## Quick Start
 
@@ -31,11 +32,11 @@ For live frontend hot-reload during development, run `cargo run -- serve --port 
 ### Docker (Self-Hosting)
 
 ```bash
-docker build -t sextant .
-docker run -d --name sextant -p 8080:8080 -v sextant-data:/data sextant
+docker build -t tome .
+docker run -d --name tome -p 8080:8080 -v tome-data:/data tome
 ```
 
-Back up your entire portfolio history by copying the single SQLite file (`sextant.db` / `/data/sextant.db`) — e.g. `sqlite3 /data/sextant.db ".backup '/backups/sextant.db'"`.
+Back up your entire portfolio history by copying the single SQLite file (`tome.db` / `/data/tome.db`) — e.g. `sqlite3 /data/tome.db ".backup '/backups/tome.db'"`.
 
 ### CLI
 
@@ -59,7 +60,7 @@ cargo run -- snapshot --offline
 cargo run -- snapshot --json
 ```
 
-Use `--db <PATH>` (or `SEXTANT_DB`) to pick the SQLite database file and `-p / --portfolio <NAME>` (or `SEXTANT_PORTFOLIO`) to target a specific portfolio (`Default` in `USD` is created automatically).
+Use `--db <PATH>` (or `TOME_DB`) to pick the SQLite database file and `-p / --portfolio <NAME>` (or `TOME_PORTFOLIO`) to target a specific portfolio (`Default` in `USD` is created automatically).
 
 ## Architecture & Testing
 
@@ -71,6 +72,7 @@ cargo test -- --ignored   # also exercises live Yahoo Finance fetching
 cd web && npm run check   # Svelte 5 + TypeScript typecheck
 ```
 
-See [`docs/roadmap.md`](docs/roadmap.md) for current progress and upcoming milestones,
+See [`docs/architecture.md`](docs/architecture.md) for overall philosophy and system diagrams,
+[`docs/roadmap.md`](docs/roadmap.md) for current progress and upcoming milestones,
 [`docs/domain.md`](docs/domain.md) for the domain model, and
 [`docs/crate_structure.md`](docs/crate_structure.md) for module layout.
