@@ -60,11 +60,11 @@ Single self-hosted binary (`tome serve`) serving a Rust JSON API (`axum`) and an
 
 ---
 
-## Phase 5 — Historical Performance & Charting
+## Phase 5 — Historical Performance & Charting (Done)
 
-- [ ] Fetch and cache daily historical prices & FX rates
-- [ ] Compute historical portfolio value series, TWR, and XIRR
-- [ ] Interactive equity curve and allocation charts in the web UI
+- [x] Fetch and cache daily historical prices & FX rates
+- [x] Compute historical portfolio value series, TWR, and XIRR
+- [x] Interactive equity curve and allocation charts in the web UI
 
 ---
 

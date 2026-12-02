@@ -3,6 +3,7 @@
 //! Decimals and dates are stored as `TEXT` to preserve `rust_decimal` precision
 //! and ISO-8601 ordering through round trips.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -39,6 +40,14 @@ pub struct CachedPrice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedCandles {
     pub candles: Vec<Candle>,
+    pub as_of: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyPriceMeta {
+    pub symbol: String,
+    pub earliest_date: NaiveDate,
+    pub latest_date: NaiveDate,
     pub as_of: DateTime<Utc>,
 }
 
@@ -184,6 +193,30 @@ impl Store {
                 );
 
                 PRAGMA user_version = 4;
+                COMMIT;",
+            )?;
+            version = 4;
+        }
+
+        if version < 5 {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+
+                CREATE TABLE daily_price_cache (
+                    symbol TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    close TEXT NOT NULL,
+                    PRIMARY KEY (symbol, date)
+                );
+
+                CREATE TABLE daily_price_meta (
+                    symbol TEXT PRIMARY KEY,
+                    earliest_date TEXT NOT NULL,
+                    latest_date TEXT NOT NULL,
+                    as_of TEXT NOT NULL
+                );
+
+                PRAGMA user_version = 5;
                 COMMIT;",
             )?;
         }
@@ -826,6 +859,107 @@ impl Store {
         )?;
         Ok(deleted > 0)
     }
+
+    // ---- Daily Historical Price & FX Cache ----
+
+    pub fn upsert_daily_prices(
+        &self,
+        symbol: &str,
+        prices: &BTreeMap<NaiveDate, Decimal>,
+        covered_start: NaiveDate,
+        covered_end: NaiveDate,
+        as_of: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO daily_price_cache (symbol, date, close)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(symbol, date) DO UPDATE SET
+                    close = excluded.close",
+            )?;
+            for (date, close) in prices {
+                stmt.execute(params![normalized, date.to_string(), close.to_string()])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO daily_price_meta (symbol, earliest_date, latest_date, as_of)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(symbol) DO UPDATE SET
+                earliest_date = MIN(daily_price_meta.earliest_date, excluded.earliest_date),
+                latest_date = MAX(daily_price_meta.latest_date, excluded.latest_date),
+                as_of = excluded.as_of",
+            params![
+                normalized,
+                covered_start.to_string(),
+                covered_end.to_string(),
+                as_of.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_daily_prices(
+        &self,
+        symbol: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT date, close
+             FROM daily_price_cache
+             WHERE symbol = ?1 AND date >= ?2 AND date <= ?3
+             ORDER BY date",
+        )?;
+        let rows = stmt.query_map(
+            params![normalized, start.to_string(), end.to_string()],
+            |row| {
+                let date_str: String = row.get(0)?;
+                let close_str: String = row.get(1)?;
+                Ok((|| {
+                    let date = NaiveDate::from_str(&date_str).map_err(invalid)?;
+                    let close = Decimal::from_str(&close_str).map_err(invalid)?;
+                    Ok((date, close))
+                })())
+            },
+        )?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn get_daily_price_meta(&self, symbol: &str) -> Result<Option<DailyPriceMeta>, StorageError> {
+        let normalized = symbol.trim().to_ascii_uppercase();
+        self.conn
+            .query_row(
+                "SELECT symbol, earliest_date, latest_date, as_of
+                 FROM daily_price_meta
+                 WHERE symbol = ?1",
+                params![normalized],
+                |row| {
+                    let sym: String = row.get(0)?;
+                    let earliest_str: String = row.get(1)?;
+                    let latest_str: String = row.get(2)?;
+                    let as_of_str: String = row.get(3)?;
+                    Ok((|| {
+                        let earliest_date = NaiveDate::from_str(&earliest_str).map_err(invalid)?;
+                        let latest_date = NaiveDate::from_str(&latest_str).map_err(invalid)?;
+                        let as_of = DateTime::parse_from_rfc3339(&as_of_str)
+                            .map_err(invalid)?
+                            .with_timezone(&Utc);
+                        Ok(DailyPriceMeta {
+                            symbol: sym,
+                            earliest_date,
+                            latest_date,
+                            as_of,
+                        })
+                    })())
+                },
+            )
+            .optional()?
+            .transpose()
+    }
 }
 
 #[cfg(test)]
@@ -1036,5 +1170,48 @@ mod tests {
         assert!(store.remove_from_watchlist(a.id()).unwrap());
         assert!(!store.remove_from_watchlist(a.id()).unwrap());
         assert_eq!(store.list_watchlist().unwrap(), vec![v]);
+    }
+
+    #[test]
+    fn daily_price_cache_widens_meta_range_and_filters_by_date() {
+        let store = store();
+        let d1 = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2024, 6, 4).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2024, 6, 10).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2024, 6, 11).unwrap();
+        let t1 = Utc::now();
+
+        store
+            .upsert_daily_prices(
+                "aapl",
+                &BTreeMap::from([(d1, dec!(190.5)), (d2, dec!(192.0))]),
+                d1,
+                d2,
+                t1,
+            )
+            .unwrap();
+
+        let t2 = t1 + chrono::Duration::minutes(5);
+        store
+            .upsert_daily_prices(
+                "AAPL",
+                &BTreeMap::from([(d3, dec!(195.25)), (d4, dec!(207.15))]),
+                d3,
+                d4,
+                t2,
+            )
+            .unwrap();
+
+        let meta = store.get_daily_price_meta("aapl").unwrap().unwrap();
+        assert_eq!(meta.symbol, "AAPL");
+        assert_eq!(meta.earliest_date, d1);
+        assert_eq!(meta.latest_date, d4);
+        assert_eq!(meta.as_of, t2);
+
+        let subset = store.get_daily_prices("AAPL", d2, d3).unwrap();
+        assert_eq!(
+            subset,
+            BTreeMap::from([(d2, dec!(192.0)), (d3, dec!(195.25))])
+        );
     }
 }

@@ -451,10 +451,14 @@
 
       {#if activeTab === 'OVERVIEW'}
         <OverviewView
+          portfolioId={activePortfolioId}
           {snapshot}
           loading={snapshotLoading}
           error={snapshotError}
           {quotesByAssetId}
+          {offline}
+          {theme}
+          {refreshTick}
           onOpenAsset={openAssetTab}
           onQuickTrade={(symbol, kind) => (tradeModal = { open: true, symbol, kind })}
           onNewTrade={() => (tradeModal = { open: true, kind: 'buy' })}

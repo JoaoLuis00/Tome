@@ -8,6 +8,8 @@ import type {
   CreateTransactionPayload,
   Currency,
   HoldingsResponse,
+  PerformanceRange,
+  PerformanceResponse,
   Portfolio,
   SearchResult,
   SnapshotResponse,
@@ -78,6 +80,20 @@ export const api = {
     const qs = params.toString();
     return request<SnapshotResponse>(
       `/api/portfolios/${portfolioId}/snapshot${qs ? `?${qs}` : ''}`,
+    );
+  },
+
+  getPerformance: (
+    portfolioId: string,
+    opts: { range?: PerformanceRange; offline?: boolean; ttlMins?: number } = {},
+  ) => {
+    const params = new URLSearchParams();
+    if (opts.range) params.set('range', opts.range);
+    if (opts.offline) params.set('offline', 'true');
+    if (opts.ttlMins !== undefined) params.set('ttl_mins', String(opts.ttlMins));
+    const qs = params.toString();
+    return request<PerformanceResponse>(
+      `/api/portfolios/${portfolioId}/performance${qs ? `?${qs}` : ''}`,
     );
   },
 

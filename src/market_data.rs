@@ -1,9 +1,9 @@
 //! Market data types, FX rates, and the async provider port.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures_util::future::try_join_all;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,71 @@ impl FxRates {
     /// Yahoo Finance FX ticker convention (e.g. `EUR` -> `USD` is `"EURUSD=X"`).
     pub fn yahoo_symbol(from: Currency, to: Currency) -> String {
         format!("{}{}=X", from.code(), to.code())
+    }
+}
+
+/// Historical daily FX rates table mapping `(from, to)` currency pairs to
+/// date-ordered conversion multipliers (`amount_in_to = amount_in_from * rate`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoricalFxRates {
+    series: HashMap<(Currency, Currency), BTreeMap<NaiveDate, Decimal>>,
+}
+
+impl HistoricalFxRates {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, from: Currency, to: Currency, series: BTreeMap<NaiveDate, Decimal>) {
+        if from != to {
+            self.series.insert((from, to), series);
+        }
+    }
+
+    pub fn with_series(
+        mut self,
+        from: Currency,
+        to: Currency,
+        series: BTreeMap<NaiveDate, Decimal>,
+    ) -> Self {
+        self.insert(from, to, series);
+        self
+    }
+
+    fn lookup_series(
+        map: &BTreeMap<NaiveDate, Decimal>,
+        date: NaiveDate,
+    ) -> Option<Decimal> {
+        map.range(..=date)
+            .next_back()
+            .map(|(_, v)| *v)
+            .or_else(|| map.values().next().copied())
+    }
+
+    /// Returns the FX multiplier converting `from` -> `to` on `date`,
+    /// forward-filling from the most recent prior bar (or falling back to the
+    /// earliest available bar if `date` predates history).
+    pub fn rate_on_or_before(
+        &self,
+        from: Currency,
+        to: Currency,
+        date: NaiveDate,
+    ) -> Option<Decimal> {
+        if from == to {
+            return Some(Decimal::ONE);
+        }
+        if let Some(direct) = self.series.get(&(from, to))
+            && let Some(rate) = Self::lookup_series(direct, date)
+        {
+            return Some(rate);
+        }
+        if let Some(inverse) = self.series.get(&(to, from))
+            && let Some(rate) = Self::lookup_series(inverse, date)
+            && rate > Decimal::ZERO
+        {
+            return Some(Decimal::ONE / rate);
+        }
+        None
     }
 }
 
@@ -392,6 +457,33 @@ pub trait MarketDataProvider: Sync {
         }
     }
 
+    fn daily_closes(
+        &self,
+        _asset: &Asset,
+        _start: NaiveDate,
+        _end: NaiveDate,
+    ) -> impl Future<Output = Result<BTreeMap<NaiveDate, Decimal>, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "daily historical closes are not supported by this provider".into(),
+            ))
+        }
+    }
+
+    fn daily_fx_rates(
+        &self,
+        _from: Currency,
+        _to: Currency,
+        _start: NaiveDate,
+        _end: NaiveDate,
+    ) -> impl Future<Output = Result<BTreeMap<NaiveDate, Decimal>, MarketDataError>> + Send {
+        async {
+            Err(MarketDataError::ProviderUnavailable(
+                "daily historical FX rates are not supported by this provider".into(),
+            ))
+        }
+    }
+
     /// Fetches quotes for all given assets concurrently.
     fn prices(
         &self,
@@ -443,6 +535,8 @@ pub struct MockProvider {
     summaries: HashMap<AssetId, QuoteSummary>,
     fundamentals: HashMap<AssetId, AssetFundamentals>,
     histories: HashMap<(AssetId, ChartRange), Vec<Candle>>,
+    daily_prices: HashMap<AssetId, BTreeMap<NaiveDate, Decimal>>,
+    daily_fx: HashMap<(Currency, Currency), BTreeMap<NaiveDate, Decimal>>,
     fx: FxRates,
     search_results: Vec<SearchResult>,
     metadata: HashMap<String, AssetMetadata>,
@@ -501,6 +595,27 @@ impl MockProvider {
     pub fn with_metadata(mut self, meta: AssetMetadata) -> Self {
         self.metadata
             .insert(meta.symbol.trim().to_ascii_uppercase(), meta);
+        self
+    }
+
+    pub fn with_daily_closes(
+        mut self,
+        asset_id: AssetId,
+        series: BTreeMap<NaiveDate, Decimal>,
+    ) -> Self {
+        self.daily_prices.insert(asset_id, series);
+        self
+    }
+
+    pub fn with_daily_fx(
+        mut self,
+        from: Currency,
+        to: Currency,
+        series: BTreeMap<NaiveDate, Decimal>,
+    ) -> Self {
+        if from != to {
+            self.daily_fx.insert((from, to), series);
+        }
         self
     }
 }
@@ -571,6 +686,48 @@ impl MarketDataProvider for MockProvider {
                 symbol: key,
                 reason: "not configured in MockProvider".into(),
             })
+    }
+
+    async fn daily_closes(
+        &self,
+        asset: &Asset,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
+        let series = self
+            .daily_prices
+            .get(&asset.id())
+            .ok_or(MarketDataError::NotFound(asset.id()))?;
+        Ok(series
+            .range(start..=end)
+            .map(|(&d, &p)| (d, p))
+            .collect())
+    }
+
+    async fn daily_fx_rates(
+        &self,
+        from: Currency,
+        to: Currency,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
+        if from == to {
+            return Ok(BTreeMap::new());
+        }
+        if let Some(series) = self.daily_fx.get(&(from, to)) {
+            return Ok(series
+                .range(start..=end)
+                .map(|(&d, &r)| (d, r))
+                .collect());
+        }
+        if let Some(inverse) = self.daily_fx.get(&(to, from)) {
+            return Ok(inverse
+                .range(start..=end)
+                .filter(|(_, r)| **r > Decimal::ZERO)
+                .map(|(&d, &r)| (d, Decimal::ONE / r))
+                .collect());
+        }
+        Err(MarketDataError::FxNotFound { from, to })
     }
 }
 
@@ -675,5 +832,37 @@ mod tests {
         assert_eq!(us.ticker().as_str(), "AAPL");
         assert_eq!(us.yahoo_symbol(), None);
         assert_eq!(us.market_symbol(), "AAPL");
+    }
+
+    #[test]
+    fn historical_fx_rates_forward_fills_inverts_and_falls_back_to_earliest() {
+        let d1 = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2025, 1, 8).unwrap();
+        let weekend = NaiveDate::from_ymd_opt(2025, 1, 7).unwrap();
+        let before = NaiveDate::from_ymd_opt(2025, 1, 3).unwrap();
+
+        let series = BTreeMap::from([(d1, dec!(1.10)), (d2, dec!(1.25))]);
+        let fx = HistoricalFxRates::new().with_series(Currency::Eur, Currency::Usd, series);
+
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Usd, Currency::Usd, d1),
+            Some(Decimal::ONE)
+        );
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Eur, Currency::Usd, weekend),
+            Some(dec!(1.10))
+        );
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Eur, Currency::Usd, before),
+            Some(dec!(1.10))
+        );
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Usd, Currency::Eur, d2),
+            Some(dec!(0.8))
+        );
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Gbp, Currency::Usd, d1),
+            None
+        );
     }
 }

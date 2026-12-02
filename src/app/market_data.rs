@@ -1,9 +1,10 @@
 //! Async `YahooFinanceProvider` and SQLite-backed quote/FX caching.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::future::try_join_all;
 use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 use yahoo_finance_api::{YahooConnector, YahooError};
@@ -13,8 +14,8 @@ use crate::domain::asset::{Asset, AssetType, Currency};
 use crate::errors::Error;
 use crate::ids::AssetId;
 use crate::market_data::{
-    AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, MarketData, MarketDataError,
-    MarketDataProvider, QuoteSummary, SearchResult,
+    AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, HistoricalFxRates, MarketData,
+    MarketDataError, MarketDataProvider, QuoteSummary, SearchResult,
 };
 
 fn finite_decimal(val: Option<f64>, dp: u32) -> Option<Decimal> {
@@ -25,6 +26,25 @@ fn finite_decimal(val: Option<f64>, dp: u32) -> Option<Decimal> {
 fn ratio_to_pct(val: Option<f64>) -> Option<Decimal> {
     let v = val.filter(|x| x.is_finite())?;
     Decimal::from_f64_retain(v * 100.0).map(|d| d.round_dp(2))
+}
+
+/// Converts Yahoo's split-adjusted daily closes back into unadjusted historical
+/// trading closes so they match the ledger's as-traded share quantities and
+/// explicit [`TransactionType::Split`] events.
+pub(crate) fn unsplit_daily_closes(
+    closes: &mut BTreeMap<NaiveDate, Decimal>,
+    splits: &[(NaiveDate, Decimal)],
+) {
+    for &(split_date, ratio) in splits {
+        if ratio <= Decimal::ZERO || ratio == Decimal::ONE {
+            continue;
+        }
+        for (&bar_date, close) in closes.iter_mut() {
+            if bar_date < split_date {
+                *close = (*close * ratio).round_dp(6);
+            }
+        }
+    }
 }
 
 pub struct YahooFinanceProvider {
@@ -191,6 +211,70 @@ impl YahooFinanceProvider {
 
         Ok(out)
     }
+
+    /// Fetches daily historical unadjusted close prices for `symbol` over `[start, end]`.
+    pub async fn daily_closes_symbol(
+        &self,
+        symbol: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
+        let fetch_failed = |reason: String| MarketDataError::FetchFailed {
+            symbol: symbol.to_string(),
+            reason,
+        };
+
+        let start_ts = start
+            .and_hms_opt(0, 0, 0)
+            .ok_or_else(|| fetch_failed("invalid start date".into()))?
+            .and_utc()
+            .timestamp();
+        let end_ts = end
+            .succ_opt()
+            .unwrap_or(end)
+            .and_hms_opt(23, 59, 59)
+            .ok_or_else(|| fetch_failed("invalid end date".into()))?
+            .and_utc()
+            .timestamp();
+
+        let start_dt = yahoo_finance_api::time::OffsetDateTime::from_unix_timestamp(start_ts)
+            .map_err(|e| fetch_failed(e.to_string()))?;
+        let end_dt = yahoo_finance_api::time::OffsetDateTime::from_unix_timestamp(end_ts)
+            .map_err(|e| fetch_failed(e.to_string()))?;
+
+        let response = self
+            .connector
+            .get_quote_history(symbol, start_dt, end_dt)
+            .await
+            .map_err(|e| fetch_failed(e.to_string()))?;
+
+        let quotes = response.quotes().map_err(|e| fetch_failed(e.to_string()))?;
+        let mut closes = BTreeMap::new();
+        for q in quotes {
+            if let Some(dt) = DateTime::from_timestamp(q.timestamp, 0) {
+                let d = dt.date_naive();
+                if d >= start && d <= end {
+                    closes.insert(d, q.close);
+                }
+            }
+        }
+
+        let splits = response.splits().unwrap_or_default();
+        let split_pairs: Vec<(NaiveDate, Decimal)> = splits
+            .into_iter()
+            .filter_map(|s| {
+                let dt = DateTime::from_timestamp(s.date, 0)?;
+                if s.numerator > Decimal::ZERO && s.denominator > Decimal::ZERO {
+                    Some((dt.date_naive(), s.numerator / s.denominator))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        unsplit_daily_closes(&mut closes, &split_pairs);
+        Ok(closes)
+    }
 }
 
 impl MarketDataProvider for YahooFinanceProvider {
@@ -329,6 +413,30 @@ impl MarketDataProvider for YahooFinanceProvider {
             asset_type,
         })
     }
+
+    async fn daily_closes(
+        &self,
+        asset: &Asset,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
+        self.daily_closes_symbol(asset.market_symbol(), start, end)
+            .await
+    }
+
+    async fn daily_fx_rates(
+        &self,
+        from: Currency,
+        to: Currency,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
+        if from == to {
+            return Ok(BTreeMap::new());
+        }
+        let symbol = FxRates::yahoo_symbol(from, to);
+        self.daily_closes_symbol(&symbol, start, end).await
+    }
 }
 
 /// Wraps a [`Store`] and a [`MarketDataProvider`] to serve fresh cached quotes
@@ -435,6 +543,179 @@ impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
 
         Ok(rates)
     }
+
+    pub async fn daily_prices(
+        &self,
+        assets: &[&Asset],
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<HashMap<AssetId, BTreeMap<NaiveDate, Decimal>>, Error> {
+        let now = Utc::now();
+        let today = now.date_naive();
+        let buffered_start = start - Duration::days(7);
+        let fetch_end = today.max(end);
+
+        let mut result = HashMap::new();
+        let mut misses: Vec<&Asset> = Vec::new();
+
+        for &asset in assets {
+            let sym = asset.market_symbol();
+            let cached_rows = self.store.get_daily_prices(sym, buffered_start, end)?;
+            if self.offline {
+                if !cached_rows.is_empty() {
+                    result.insert(asset.id(), cached_rows);
+                    continue;
+                }
+                return Err(MarketDataError::NotFound(asset.id()).into());
+            }
+
+            if let Some(meta) = self.store.get_daily_price_meta(sym)?
+                && meta.earliest_date <= buffered_start
+                && meta.latest_date >= end
+                && now - meta.as_of <= self.ttl
+                && !cached_rows.is_empty()
+            {
+                result.insert(asset.id(), cached_rows);
+                continue;
+            }
+            misses.push(asset);
+        }
+
+        if !misses.is_empty() {
+            let futures = misses.iter().map(|asset| async move {
+                let series = self
+                    .provider
+                    .daily_closes(asset, buffered_start, fetch_end)
+                    .await?;
+                Ok::<_, MarketDataError>((asset, series))
+            });
+            let fetched = try_join_all(futures).await?;
+            let fetched_at = Utc::now();
+            for (asset, series) in fetched {
+                let sym = asset.market_symbol();
+                self.store
+                    .upsert_daily_prices(sym, &series, buffered_start, fetch_end, fetched_at)?;
+                let trimmed = series
+                    .range(buffered_start..=end)
+                    .map(|(&d, &p)| (d, p))
+                    .collect();
+                result.insert(asset.id(), trimmed);
+            }
+        }
+
+        // Overlay latest spot quote onto today so the equity curve endpoint aligns with live snapshots.
+        if end >= today {
+            for &asset in assets {
+                Self::overlay_today_spot(
+                    self.store,
+                    asset.market_symbol(),
+                    result.entry(asset.id()).or_default(),
+                    today,
+                )?;
+            }
+        }
+
+        Ok(result)
+    }
+
+    fn overlay_today_spot(
+        store: &Store,
+        symbol: &str,
+        series: &mut BTreeMap<NaiveDate, Decimal>,
+        today: NaiveDate,
+    ) -> Result<(), Error> {
+        if let Some(spot) = store.get_cached_price(symbol)?
+            && spot.as_of.date_naive() == today
+        {
+            series.insert(today, spot.price);
+        }
+        Ok(())
+    }
+
+    pub async fn daily_fx_rates(
+        &self,
+        pairs: &[(Currency, Currency)],
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<HistoricalFxRates, Error> {
+        let now = Utc::now();
+        let today = now.date_naive();
+        let buffered_start = start - Duration::days(7);
+        let fetch_end = today.max(end);
+
+        let unique: Vec<(Currency, Currency)> = pairs
+            .iter()
+            .copied()
+            .filter(|(from, to)| from != to)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let mut fx_map: HashMap<(Currency, Currency), BTreeMap<NaiveDate, Decimal>> =
+            HashMap::new();
+        let mut misses: Vec<(Currency, Currency)> = Vec::new();
+
+        for &(from, to) in &unique {
+            let symbol = FxRates::yahoo_symbol(from, to);
+            let cached_rows = self.store.get_daily_prices(&symbol, buffered_start, end)?;
+            if self.offline {
+                if !cached_rows.is_empty() {
+                    fx_map.insert((from, to), cached_rows);
+                    continue;
+                }
+                return Err(MarketDataError::FxNotFound { from, to }.into());
+            }
+
+            if let Some(meta) = self.store.get_daily_price_meta(&symbol)?
+                && meta.earliest_date <= buffered_start
+                && meta.latest_date >= end
+                && now - meta.as_of <= self.ttl
+                && !cached_rows.is_empty()
+            {
+                fx_map.insert((from, to), cached_rows);
+                continue;
+            }
+            misses.push((from, to));
+        }
+
+        if !misses.is_empty() {
+            let futures = misses.iter().map(|&(from, to)| async move {
+                let series = self
+                    .provider
+                    .daily_fx_rates(from, to, buffered_start, fetch_end)
+                    .await?;
+                Ok::<_, MarketDataError>((from, to, series))
+            });
+            let fetched = try_join_all(futures).await?;
+            let fetched_at = Utc::now();
+            for (from, to, series) in fetched {
+                let symbol = FxRates::yahoo_symbol(from, to);
+                self.store.upsert_daily_prices(
+                    &symbol,
+                    &series,
+                    buffered_start,
+                    fetch_end,
+                    fetched_at,
+                )?;
+                let trimmed: BTreeMap<NaiveDate, Decimal> = series
+                    .range(buffered_start..=end)
+                    .map(|(&d, &r)| (d, r))
+                    .collect();
+                fx_map.insert((from, to), trimmed);
+            }
+        }
+
+        let mut fx = HistoricalFxRates::new();
+        for ((from, to), mut series) in fx_map {
+            if end >= today {
+                let symbol = FxRates::yahoo_symbol(from, to);
+                Self::overlay_today_spot(self.store, &symbol, &mut series, today)?;
+            }
+            fx.insert(from, to, series);
+        }
+
+        Ok(fx)
+    }
 }
 
 #[cfg(test)]
@@ -531,5 +812,72 @@ mod tests {
         assert!(aapl.market_cap.is_some());
         assert!(aapl.trailing_pe.is_some());
         assert!(aapl.forward_pe.is_some());
+    }
+
+    #[test]
+    fn unsplit_daily_closes_reverts_forward_and_reverse_splits() {
+        let d1 = NaiveDate::from_ymd_opt(2020, 8, 28).unwrap();
+        let split_day = NaiveDate::from_ymd_opt(2020, 8, 31).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2020, 9, 1).unwrap();
+
+        // Forward 4:1 split on Aug 31: Yahoo shows $125 pre-split -> unadjusted was $500
+        let mut closes = BTreeMap::from([(d1, dec!(125)), (split_day, dec!(129)), (d2, dec!(134))]);
+        unsplit_daily_closes(&mut closes, &[(split_day, dec!(4))]);
+        assert_eq!(closes[&d1], dec!(500));
+        assert_eq!(closes[&split_day], dec!(129));
+        assert_eq!(closes[&d2], dec!(134));
+
+        // Reverse 1:10 split (ratio = 0.1): Yahoo shows $20 pre-split -> unadjusted was $2
+        let mut rev = BTreeMap::from([(d1, dec!(20)), (split_day, dec!(19))]);
+        unsplit_daily_closes(&mut rev, &[(split_day, dec!(0.1))]);
+        assert_eq!(rev[&d1], dec!(2));
+        assert_eq!(rev[&split_day], dec!(19));
+    }
+
+    #[tokio::test]
+    async fn cached_daily_prices_and_fx_persist_and_serve_offline() {
+        let store = Store::open_in_memory().unwrap();
+        let apple = Asset::new(
+            Ticker::new("AAPL"),
+            "Apple Inc.",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let d1 = NaiveDate::from_ymd_opt(2024, 5, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2024, 5, 2).unwrap();
+
+        let provider = MockProvider::new()
+            .with_daily_closes(apple.id(), BTreeMap::from([(d1, dec!(170)), (d2, dec!(175))]))
+            .with_daily_fx(
+                Currency::Eur,
+                Currency::Usd,
+                BTreeMap::from([(d1, dec!(1.07)), (d2, dec!(1.08))]),
+            );
+
+        let cache = CachedMarketData::new(&store, &provider, Duration::hours(1));
+        let prices = cache.daily_prices(&[&apple], d1, d2).await.unwrap();
+        let fx = cache
+            .daily_fx_rates(&[(Currency::Eur, Currency::Usd)], d1, d2)
+            .await
+            .unwrap();
+
+        assert_eq!(prices[&apple.id()][&d1], dec!(170));
+        assert_eq!(prices[&apple.id()][&d2], dec!(175));
+        assert_eq!(fx.rate_on_or_before(Currency::Eur, Currency::Usd, d2), Some(dec!(1.08)));
+
+        let empty = MockProvider::new();
+        let offline = CachedMarketData::new(&store, &empty, Duration::seconds(0)).with_offline(true);
+        let cached_prices = offline.daily_prices(&[&apple], d1, d2).await.unwrap();
+        let cached_fx = offline
+            .daily_fx_rates(&[(Currency::Eur, Currency::Usd)], d1, d2)
+            .await
+            .unwrap();
+
+        assert_eq!(cached_prices[&apple.id()][&d1], dec!(170));
+        assert_eq!(
+            cached_fx.rate_on_or_before(Currency::Eur, Currency::Usd, d1),
+            Some(dec!(1.07))
+        );
     }
 }

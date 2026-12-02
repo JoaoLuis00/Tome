@@ -7,6 +7,7 @@
 
 pub mod asset;
 pub mod errors;
+pub mod performance;
 pub mod portfolio;
 pub mod position;
 pub mod snapshot;

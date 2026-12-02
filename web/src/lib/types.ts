@@ -1,6 +1,7 @@
 export type Currency = 'USD' | 'EUR' | 'GBP' | 'CHF' | 'JPY';
 export type AssetType = 'stock' | 'etf' | 'fund' | 'bond' | 'cash' | 'crypto';
 export type ChartRange = '1d' | '1w' | '1m' | '3m' | '6m' | '1y' | 'all';
+export type PerformanceRange = '1m' | '3m' | '6m' | 'ytd' | '1y' | 'all';
 
 export interface Portfolio {
   id: string;
@@ -178,6 +179,30 @@ export interface AssetHistoryResponse {
   range: ChartRange;
   as_of: string;
   candles: Candle[];
+}
+
+export interface PerformancePoint {
+  date: string;
+  market_value: string;
+  cost_basis: string;
+  unrealized_pnl: string;
+  realized_pnl: string;
+  net_dividends: string;
+  total_return: string;
+  twr_pct: string;
+}
+
+export interface PerformanceResponse {
+  portfolio: Portfolio;
+  range: PerformanceRange;
+  generated_at: string;
+  base_currency: Currency;
+  start_date?: string | null;
+  end_date: string;
+  twr_pct?: string | null;
+  xirr_pct?: string | null;
+  max_drawdown_pct?: string | null;
+  series: PerformancePoint[];
 }
 
 export type CreateTransactionPayload =

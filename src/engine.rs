@@ -1,4 +1,5 @@
 //! Business logic — stateless and deterministic.
 
 pub mod errors;
+pub mod performance;
 pub mod portfolio_engine;

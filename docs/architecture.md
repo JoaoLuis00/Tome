@@ -35,13 +35,13 @@ flowchart TB
             Server["app/server.rs (Axum REST API + rust-embed UI)"]
             CLI["app/cli.rs (clap commands & tables)"]
             MD["app/market_data.rs (YahooFinanceProvider + CachedMarketData)"]
-            Store["app/storage.rs (SQLite Store, migrations v1-v4)"]
+            Store["app/storage.rs (SQLite Store, migrations v1-v5)"]
         end
 
         subgraph Core["Pure Core — Zero I/O"]
-            Engine["engine/portfolio_engine.rs (build_holdings, generate_snapshot)"]
-            Domain["domain/ (Portfolio, Asset, Transaction, Position, Snapshot)"]
-            MDTypes["market_data.rs (MarketDataProvider trait, Quote, Candle, Fundamentals)"]
+            Engine["engine/ (portfolio_engine, performance: TWR, XIRR, max drawdown)"]
+            Domain["domain/ (Portfolio, Asset, Transaction, Position, Snapshot, Performance)"]
+            MDTypes["market_data.rs (MarketDataProvider trait, HistoricalFxRates, Quote, Candle, Fundamentals)"]
         end
     end
 
@@ -181,7 +181,7 @@ Keeping Yahoo's cookie/crumb-authenticated `info_connector` in its own `tokio::s
 
 ---
 
-## SQLite Persistence Schema (v4)
+## SQLite Persistence Schema (v5)
 
 Migrations run automatically on `Store::open` via `PRAGMA user_version` inside `BEGIN IMMEDIATE` transactions with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`.
 
@@ -252,6 +252,19 @@ erDiagram
         TEXT fundamentals_json "AssetFundamentals JSON"
         TEXT as_of "RFC-3339 UTC"
     }
+
+    DAILY_PRICE_CACHE {
+        TEXT symbol PK "ticker or FX pair"
+        TEXT date PK "ISO-8601 YYYY-MM-DD"
+        TEXT close "Unadjusted Decimal close as TEXT"
+    }
+
+    DAILY_PRICE_META {
+        TEXT symbol PK
+        TEXT earliest_date "ISO-8601 YYYY-MM-DD"
+        TEXT latest_date "ISO-8601 YYYY-MM-DD"
+        TEXT as_of "RFC-3339 UTC"
+    }
 ```
 
 ---
@@ -271,10 +284,10 @@ The web UI (`web/src/`) is a deliberately minimal, zero-framework-bloat Svelte 5
 
 The architecture is intentionally shaped for the next two major phases without refactoring the core:
 
-- **Phase 5 — Historical Performance & Charting:**
-  - Add daily historical price & FX series retrieval/caching in `app/market_data.rs` + `app/storage.rs`.
-  - Add pure time-series replay, Time-Weighted Return (TWR), and XIRR calculations in `src/engine/` consuming the exact same `Transaction` ledger and historical series.
-  - Expose `/api/portfolios/{id}/performance` and render an interactive portfolio equity curve in `OverviewView.svelte`.
+- **Phase 5 — Historical Performance & Charting (Done):**
+  - Daily historical price & FX series retrieval/caching (`daily_price_cache`, `daily_price_meta` with split-unadjusted closes) in `app/market_data.rs` + `app/storage.rs`.
+  - Pure day-by-day time-series replay, Time-Weighted Return (TWR), Money-Weighted Return (XIRR), and Max Drawdown in `src/engine/performance.rs`.
+  - Exposed via `GET /api/portfolios/{id}/performance` and `tome performance`, and rendered as an interactive Equity Curve (`Value` / `TWR %`) and interactive Allocation Donut (`Asset` / `Ccy` / `Type`) in `OverviewView.svelte`.
 - **Phase 6 — Investment & Biotech Research Hub:**
   - Persist per-asset markdown theses/notes, SEC EDGAR filings (10-K, 10-Q, 8-K), and biotech clinical pipeline / PDUFA / readout catalyst records in new SQLite tables keyed by `asset_id REFERENCES assets(id)`.
   - Wire those endpoints directly into the existing bottom Research Dock tabs (`Research & Notes`, `SEC Filings`, `Catalysts`) in `TickerView.svelte` and add a cross-portfolio catalyst calendar view.

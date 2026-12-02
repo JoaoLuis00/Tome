@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { api } from '../lib/api';
   import {
     assetSymbol,
     fmtMoney,
@@ -12,16 +13,24 @@
   import type {
     Asset,
     Currency,
+    PerformanceRange,
+    PerformanceResponse,
     QuoteSummary,
     SnapshotPositionEntry,
     SnapshotResponse,
   } from '../lib/types';
+  import AllocationChart from './AllocationChart.svelte';
+  import EquityCurveChart from './EquityCurveChart.svelte';
 
   interface Props {
+    portfolioId: string | null;
     snapshot: SnapshotResponse | null;
     loading: boolean;
     error: string | null;
     quotesByAssetId: Record<string, QuoteSummary>;
+    offline: boolean;
+    theme: 'dark' | 'light';
+    refreshTick: number;
     onOpenAsset: (asset: Asset) => void;
     onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend') => void;
     onNewTrade: () => void;
@@ -29,10 +38,14 @@
   }
 
   let {
+    portfolioId,
     snapshot,
     loading,
     error,
     quotesByAssetId,
+    offline,
+    theme,
+    refreshTick,
     onOpenAsset,
     onQuickTrade,
     onNewTrade,
@@ -40,23 +53,97 @@
   }: Props = $props();
 
   const DEFAULT_ALLOC_W = 370;
+  const DEFAULT_MID_H = 310;
   let allocWidth = $state(readStoredSize('tome:allocWidth', DEFAULT_ALLOC_W, 240, 560));
+  let midHeight = $state(readStoredSize('tome:overviewMidHeight', DEFAULT_MID_H, 230, 520));
   let draggingAlloc = $state(false);
+  let draggingMid = $state(false);
 
-  const SEG_COLORS = [
-    'var(--seg-1)',
-    'var(--seg-2)',
-    'var(--seg-3)',
-    'var(--seg-4)',
-    'var(--seg-5)',
-    'var(--seg-6)',
-  ];
+  const VALID_RANGES: PerformanceRange[] = ['1m', '3m', '6m', 'ytd', '1y', 'all'];
+  function readStoredPerfRange(): PerformanceRange {
+    if (typeof localStorage === 'undefined') return '1y';
+    const raw = localStorage.getItem('tome:perfRange') as PerformanceRange | null;
+    return raw && VALID_RANGES.includes(raw) ? raw : '1y';
+  }
+
+  let perfRange = $state<PerformanceRange>(readStoredPerfRange());
+  let performance = $state<PerformanceResponse | null>(null);
+  let perfLoading = $state(false);
+  let perfError = $state<string | null>(null);
+  let perfRetryTick = $state(0);
+
+  function selectPerfRange(r: PerformanceRange) {
+    perfRange = r;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('tome:perfRange', r);
+    }
+  }
+
+  $effect(() => {
+    const pid = portfolioId;
+    const range = perfRange;
+    const isOffline = offline;
+    const _tick = refreshTick + perfRetryTick;
+
+    if (!pid) {
+      performance = null;
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadPerformance() {
+      perfError = null;
+      let paintedFromCache = false;
+
+      try {
+        const cached = await api.getPerformance(pid!, { range, offline: true });
+        if (!cancelled) {
+          performance = cached;
+          paintedFromCache = true;
+        }
+      } catch {
+        // Cache miss before first daily fetch
+      }
+
+      if (isOffline) {
+        if (!cancelled) perfLoading = false;
+        return;
+      }
+
+      if (!paintedFromCache && !cancelled) {
+        perfLoading = true;
+      }
+
+      try {
+        const live = await api.getPerformance(pid!, { range, offline: false, ttlMins: 60 });
+        if (!cancelled) {
+          performance = live;
+        }
+      } catch (err) {
+        if (!cancelled && !paintedFromCache) {
+          perfError = err instanceof Error ? err.message : 'Failed to load performance history';
+        }
+      } finally {
+        if (!cancelled) perfLoading = false;
+      }
+    }
+
+    loadPerformance();
+    return () => {
+      cancelled = true;
+    };
+  });
 
   const baseCcy = $derived<Currency>(snapshot?.base_currency ?? 'USD');
   const positions = $derived<SnapshotPositionEntry[]>(snapshot?.positions ?? []);
 
   const sortedByWeight = $derived(
     [...positions].sort((a, b) => num(b.allocation_pct) - num(a.allocation_pct)),
+  );
+
+  const showMidCharts = $derived(
+    positions.length > 0 || (performance !== null && performance.series.length > 0),
   );
 
   const totalUnrealPct = $derived.by(() => {
@@ -169,45 +256,19 @@
     </div>
   </div>
 
-  <!-- MIDDLE SUMMARY + ALLOCATION SPLIT -->
-  {#if positions.length > 0}
-    <div class="overview-mid" style="--alloc-w:{allocWidth}px">
-      <div class="pane">
-        <div class="pane-header">
-          <span class="micro-label">Position Performance ({baseCcy})</span>
-          <span class="dim mono" style="font-size:12px">
-            Click any position to open full candlestick TA tab
-          </span>
-        </div>
-        <div style="flex:1;padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:9px">
-          {#each sortedByWeight as entry (entry.asset.id)}
-            {@const pct = posUnrealPct(entry) ?? 0}
-            {@const width = Math.min(100, Math.max(4, Math.abs(pct) * 2))}
-            <div
-              class="perf-row"
-              role="button"
-              tabindex="0"
-              onclick={() => onOpenAsset(entry.asset)}
-              onkeydown={(e) => e.key === 'Enter' && onOpenAsset(entry.asset)}
-            >
-              <span class="mono" style="font-weight:600;font-size:13.5px">
-                {assetSymbol(entry.asset)}
-              </span>
-              <div style="height:7px;background:var(--bg-subtle);position:relative;overflow:hidden">
-                <div
-                  style="height:100%;width:{width}%;background:{pct > 0 ? 'var(--up)' : pct < 0 ? 'var(--down)' : 'var(--border-strong)'}"
-                ></div>
-              </div>
-              <span class="mono right {signClass(entry.valuation.base_unrealized_pnl)}" style="font-size:13px">
-                {fmtMoney(entry.valuation.base_unrealized_pnl, baseCcy, { signed: true })}
-              </span>
-              <span class="mono right {signClass(pct)}" style="font-size:13px">
-                {fmtPct(pct)}
-              </span>
-            </div>
-          {/each}
-        </div>
-      </div>
+  <!-- MIDDLE EQUITY CURVE + INTERACTIVE ALLOCATION -->
+  {#if showMidCharts}
+    <div class="overview-mid" style="--alloc-w:{allocWidth}px;--mid-h:{midHeight}px">
+      <EquityCurveChart
+        {performance}
+        range={perfRange}
+        loading={perfLoading}
+        error={perfError}
+        {theme}
+        baseCurrency={baseCcy}
+        onSelectRange={selectPerfRange}
+        onRetry={() => (perfRetryTick += 1)}
+      />
 
       <div class="resize-x">
         <div
@@ -236,38 +297,34 @@
         ></div>
       </div>
 
-      <div class="pane alloc-pane">
-        <div class="pane-header">
-          <span class="micro-label">Allocation</span>
-          <span class="micro-label mono">100.0%</span>
-        </div>
-        <div class="alloc-body">
-          <div class="seg-bar">
-            {#each sortedByWeight as entry, idx (entry.asset.id)}
-              <span
-                style="width:{entry.allocation_pct}%;background:{SEG_COLORS[idx % SEG_COLORS.length]}"
-                title="{assetSymbol(entry.asset)} ({entry.allocation_pct}%)"
-              ></span>
-            {/each}
-          </div>
-          <div class="alloc-list">
-            {#each sortedByWeight as entry, idx (entry.asset.id)}
-              <div
-                class="alloc-row"
-                role="button"
-                tabindex="0"
-                onclick={() => onOpenAsset(entry.asset)}
-                onkeydown={(e) => e.key === 'Enter' && onOpenAsset(entry.asset)}
-              >
-                <span class="swatch" style="background:{SEG_COLORS[idx % SEG_COLORS.length]}"></span>
-                <span class="mono" style="font-weight:500">{assetSymbol(entry.asset)}</span>
-                <span class="ccy-tag mono">{entry.asset.currency}</span>
-                <span class="mono right">{num(entry.allocation_pct).toFixed(1)}%</span>
-              </div>
-            {/each}
-          </div>
-        </div>
-      </div>
+      <AllocationChart {positions} baseCurrency={baseCcy} {onOpenAsset} />
+    </div>
+
+    <div class="resize-y">
+      <div
+        class="resize-y-hit"
+        class:dragging={draggingMid}
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize equity curve height"
+        title="Drag to resize · Double-click to reset"
+        onpointerdown={(e) =>
+          startResizeDrag({
+            event: e,
+            axis: 'y',
+            direction: 1,
+            initial: midHeight,
+            min: 230,
+            max: 520,
+            storageKey: 'tome:overviewMidHeight',
+            onResize: (h) => (midHeight = h),
+            onDragging: (d) => (draggingMid = d),
+          })}
+        ondblclick={() => {
+          midHeight = DEFAULT_MID_H;
+          saveStoredSize('tome:overviewMidHeight', DEFAULT_MID_H);
+        }}
+      ></div>
     </div>
   {/if}
 

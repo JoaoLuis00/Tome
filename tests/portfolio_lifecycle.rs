@@ -1,13 +1,13 @@
 //! Integration tests exercising the public API end to end.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
 use tome::{
     Asset, AssetId, AssetType, CachedMarketData, Currency, EngineError, FxRates, MarketData,
-    MockProvider, PortfolioId, Store, Ticker, Transaction, TransactionError, TransactionType,
-    generate_snapshot,
+    MockProvider, PerformanceRange, PortfolioId, Store, Ticker, Transaction, TransactionError,
+    TransactionType, compute_performance, generate_snapshot,
 };
 
 fn day(d: u32) -> NaiveDate {
@@ -258,4 +258,109 @@ fn invalid_transactions_are_rejected_at_construction() {
         ),
         Err(TransactionError::NonPositiveQuantity)
     );
+}
+
+#[tokio::test]
+async fn multi_currency_historical_performance_end_to_end() {
+    let store = Store::open_in_memory().unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+
+    let nvda = Asset::new(
+        Ticker::new("NVDA"),
+        "NVIDIA Corp.",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let vwce = Asset::new(
+        Ticker::new("VWCE"),
+        "Vanguard FTSE All-World",
+        "XETRA",
+        Currency::Eur,
+        AssetType::Etf,
+    )
+    .with_yahoo_symbol("VWCE.DE");
+    store.upsert_asset(&nvda).unwrap();
+    store.upsert_asset(&vwce).unwrap();
+
+    let d1 = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
+    let d3 = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+    let d4 = NaiveDate::from_ymd_opt(2024, 4, 1).unwrap();
+
+    let txs = [
+        tx(
+            portfolio.id(),
+            nvda.id(),
+            1,
+            TransactionType::buy_with_fee(dec!(1), dec!(1000), dec!(5)).unwrap(),
+        ),
+        tx(
+            portfolio.id(),
+            nvda.id(),
+            2,
+            TransactionType::split(dec!(10)).unwrap(),
+        ),
+        tx(
+            portfolio.id(),
+            nvda.id(),
+            3,
+            TransactionType::dividend(dec!(10), dec!(1.50)).unwrap(),
+        ),
+        tx(
+            portfolio.id(),
+            vwce.id(),
+            1,
+            TransactionType::buy(dec!(10), dec!(100)).unwrap(),
+        )
+        .with_fx_rate(dec!(1.10))
+        .unwrap(),
+    ];
+    for t in &txs {
+        store.upsert_transaction(t).unwrap();
+    }
+
+    let provider = MockProvider::new()
+        .with_daily_closes(
+            nvda.id(),
+            BTreeMap::from([(d1, dec!(1000)), (d2, dec!(110)), (d3, dec!(120)), (d4, dec!(130))]),
+        )
+        .with_daily_closes(
+            vwce.id(),
+            BTreeMap::from([(d1, dec!(100)), (d2, dec!(105)), (d3, dec!(108)), (d4, dec!(110))]),
+        )
+        .with_daily_fx(
+            Currency::Eur,
+            Currency::Usd,
+            BTreeMap::from([(d1, dec!(1.10)), (d2, dec!(1.15)), (d3, dec!(1.18)), (d4, dec!(1.20))]),
+        );
+
+    let cache = CachedMarketData::new(&store, &provider, Duration::minutes(60));
+    let history = store.list_transactions(Some(portfolio.id()), None).unwrap();
+    let daily_prices = cache.daily_prices(&[&nvda, &vwce], d1, d4).await.unwrap();
+    let daily_fx = cache
+        .daily_fx_rates(&[(Currency::Eur, Currency::Usd)], d1, d4)
+        .await
+        .unwrap();
+
+    let perf = compute_performance(
+        portfolio.base_currency(),
+        &history,
+        &asset_map(&[nvda, vwce]),
+        &daily_prices,
+        &daily_fx,
+        PerformanceRange::All,
+        d4,
+    )
+    .unwrap();
+
+    // End: NVDA 10 @ $130 = $1300; VWCE 10 @ €110 * 1.20 = $1320 -> $2620 total MV
+    // Cost basis: $1005 + $1100 = $2105; Net divs: $8.50; Total return = $515 + $8.50 = $523.50
+    let last = perf.series.last().unwrap();
+    assert_eq!(last.market_value, dec!(2620.00));
+    assert_eq!(last.cost_basis, dec!(2105.00));
+    assert_eq!(last.net_dividends, dec!(8.50));
+    assert_eq!(last.total_return, dec!(523.50));
+    assert!(perf.twr_pct.unwrap() > dec!(20.00));
+    assert!(perf.xirr_pct.is_some());
 }

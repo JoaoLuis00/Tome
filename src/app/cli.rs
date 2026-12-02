@@ -16,10 +16,12 @@ use crate::app::market_data::{CachedMarketData, YahooFinanceProvider};
 use crate::app::server::{self, AppState};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+use crate::domain::performance::PerformanceRange;
 use crate::domain::portfolio::Portfolio;
 use crate::domain::position::Position;
 use crate::domain::snapshot::PortfolioSnapshot;
 use crate::domain::transaction::{Transaction, TransactionType};
+use crate::engine::performance::compute_performance;
 use crate::engine::portfolio_engine::{build_holdings, generate_snapshot};
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, TransactionId};
@@ -55,6 +57,9 @@ pub enum CliError {
 
     #[error("transaction id fragment '{0}' is ambiguous; provide more characters")]
     AmbiguousTransactionId(String),
+
+    #[error("unsupported performance range '{0}' (expected 1m, 3m, 6m, ytd, 1y, or all)")]
+    InvalidPerformanceRange(String),
 
     #[error("JSON serialization failed: {0}")]
     Json(#[from] serde_json::Error),
@@ -246,6 +251,22 @@ pub enum Command {
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
         /// Output as JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compute historical portfolio equity curve, TWR, XIRR, and Max Drawdown.
+    Performance {
+        /// Time range (1m, 3m, 6m, ytd, 1y, or all).
+        #[arg(long, default_value = "1y")]
+        range: String,
+        /// Use cached daily prices/FX only without making network requests.
+        #[arg(long)]
+        offline: bool,
+        /// Cache freshness TTL in minutes before re-fetching from Yahoo Finance.
+        #[arg(long, default_value_t = 60)]
+        ttl_mins: i64,
+        /// Output as JSON instead of a formatted summary.
         #[arg(long)]
         json: bool,
     },
@@ -496,6 +517,24 @@ pub async fn execute_with<P: MarketDataProvider, W: Write>(
                 store,
                 provider,
                 &cli.portfolio,
+                offline,
+                ttl_mins,
+                json,
+                out,
+            )
+            .await
+        }
+        Command::Performance {
+            range,
+            offline,
+            ttl_mins,
+            json,
+        } => {
+            handle_performance(
+                store,
+                provider,
+                &cli.portfolio,
+                &range,
                 offline,
                 ttl_mins,
                 json,
@@ -1153,6 +1192,144 @@ fn render_snapshot<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_performance<P: MarketDataProvider, W: Write>(
+    store: &Store,
+    provider: &P,
+    portfolio_name: &str,
+    range_raw: &str,
+    offline: bool,
+    ttl_mins: i64,
+    json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let range = PerformanceRange::parse(range_raw)
+        .ok_or_else(|| CliError::InvalidPerformanceRange(range_raw.to_string()))?;
+    let portfolio = resolve_portfolio(store, portfolio_name)?;
+    let txs = store.list_transactions(Some(portfolio.id()), None)?;
+    let today = Utc::now().date_naive();
+
+    let perf = if txs.is_empty() {
+        compute_performance(
+            portfolio.base_currency(),
+            &txs,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Default::default(),
+            range,
+            today,
+        )?
+    } else {
+        let assets: HashMap<AssetId, Asset> = store
+            .list_assets()?
+            .into_iter()
+            .map(|a| (a.id(), a))
+            .collect();
+
+        let first_tx_date = txs.iter().map(|t| t.date()).min().unwrap();
+        let last_tx_date = txs.iter().map(|t| t.date()).max().unwrap();
+        let end_date = today.max(last_tx_date);
+
+        let mut referenced = Vec::new();
+        let mut seen = HashSet::new();
+        let mut fx_pairs = Vec::new();
+        let base_ccy = portfolio.base_currency();
+
+        for tx in &txs {
+            if seen.insert(tx.asset_id()) {
+                let asset = assets
+                    .get(&tx.asset_id())
+                    .ok_or(EngineError::MissingAsset(tx.asset_id()))?;
+                if asset.currency() != base_ccy {
+                    fx_pairs.push((asset.currency(), base_ccy));
+                }
+                referenced.push(asset);
+            }
+        }
+
+        let cache = CachedMarketData::new(store, provider, Duration::minutes(ttl_mins))
+            .with_offline(offline);
+        let daily_prices = cache.daily_prices(&referenced, first_tx_date, end_date).await?;
+        let daily_fx = cache.daily_fx_rates(&fx_pairs, first_tx_date, end_date).await?;
+
+        compute_performance(
+            base_ccy,
+            &txs,
+            &assets,
+            &daily_prices,
+            &daily_fx,
+            range,
+            end_date,
+        )?
+    };
+
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&perf)?)?;
+        return Ok(());
+    }
+
+    let base = portfolio.base_currency();
+    writeln!(
+        out,
+        "Performance: {} (base: {}, range: {})",
+        portfolio.name(),
+        base,
+        perf.range.key()
+    )?;
+
+    if perf.series.is_empty() {
+        writeln!(out, "No transaction history.")?;
+        return Ok(());
+    }
+
+    let first = perf.series.first().unwrap();
+    let last = perf.series.last().unwrap();
+    let fmt_opt_pct = |p: Option<Decimal>| {
+        p.map(|v| {
+            let sign = if v > Decimal::ZERO { "+" } else { "" };
+            format!("{sign}{:.2}%", v)
+        })
+        .unwrap_or_else(|| "—".to_string())
+    };
+
+    let rows = vec![
+        vec![
+            "Period".to_string(),
+            format!("{} .. {}", first.date, last.date),
+        ],
+        vec![
+            "Start Value".to_string(),
+            format!("{} {}", format_money(first.market_value), base),
+        ],
+        vec![
+            "End Value".to_string(),
+            format!("{} {}", format_money(last.market_value), base),
+        ],
+        vec![
+            "Cost Basis".to_string(),
+            format!("{} {}", format_money(last.cost_basis), base),
+        ],
+        vec![
+            "Total Return".to_string(),
+            format!("{} {}", format_signed_money(last.total_return), base),
+        ],
+        vec!["TWR".to_string(), fmt_opt_pct(perf.twr_pct)],
+        vec!["XIRR".to_string(), fmt_opt_pct(perf.xirr_pct)],
+        vec![
+            "Max Drawdown".to_string(),
+            fmt_opt_pct(perf.max_drawdown_pct),
+        ],
+        vec!["Data Points".to_string(), perf.series.len().to_string()],
+    ];
+
+    write!(
+        out,
+        "{}",
+        render_table(&["Metric", "Value"], &[Align::Left, Align::Right], &rows)
+    )?;
+    Ok(())
+}
+
 // ---- Resolution & Validation Helpers ----
 
 fn resolve_portfolio(store: &Store, name: &str) -> Result<Portfolio, CliError> {
@@ -1771,5 +1948,62 @@ mod tests {
             .unwrap();
         assert!(with_closed.contains("VWCE"));
         assert!(with_closed.contains("+100.00"));
+    }
+
+    #[tokio::test]
+    async fn performance_command_prints_metrics_and_json_and_serves_offline() {
+        use std::collections::BTreeMap;
+
+        let store = Store::open_in_memory().unwrap();
+        let aapl = Asset::new(
+            Ticker::new("AAPL"),
+            "Apple Inc.",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        store.upsert_asset(&aapl).unwrap();
+
+        let d1 = Utc::now().date_naive() - Duration::days(30);
+        let d2 = Utc::now().date_naive();
+        let empty = MockProvider::new();
+
+        run_cmd(
+            &store,
+            &empty,
+            &[
+                "tome",
+                "buy",
+                "AAPL",
+                "10",
+                "100",
+                "--date",
+                &d1.to_string(),
+                "--no-lookup",
+            ],
+        )
+        .await
+        .unwrap();
+
+        let provider = MockProvider::new()
+            .with_daily_closes(aapl.id(), BTreeMap::from([(d1, dec!(100)), (d2, dec!(125))]));
+
+        let text = run_cmd(&store, &provider, &["tome", "performance", "--range", "all"])
+            .await
+            .unwrap();
+        assert!(text.contains("TWR"));
+        assert!(text.contains("+25.00%"));
+        assert!(text.contains("1250.00 USD"));
+
+        let json_out = run_cmd(
+            &store,
+            &empty,
+            &["tome", "performance", "--range", "all", "--offline", "--json"],
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["twr_pct"], "25.00");
+        assert!(!parsed["series"].as_array().unwrap().is_empty());
     }
 }

@@ -11,7 +11,7 @@ tome/
 │   │   ├── App.svelte          # root workbench coordinator (cached-first loading, polling, tabs)
 │   │   ├── styles.css          # dark/light architectural CSS tokens
 │   │   ├── lib/                # typed API client, formatters, EMA/SMA indicators, pane resizing
-│   │   └── components/         # TopBar, WatchlistRail, TabBar, OverviewView, TickerView, modals
+│   │   └── components/         # TopBar, WatchlistRail, TabBar, OverviewView, EquityCurveChart, AllocationChart, TickerView, modals
 │   └── public/                 # PWA manifest.json + SVG icon
 ├── tests/
 │   └── portfolio_lifecycle.rs  # integration tests — public API only, via lib.rs
@@ -22,6 +22,7 @@ tome/
     ├── domain.rs
     ├── domain/
     │   ├── asset.rs            # Asset, Ticker, Currency, AssetType
+    │   ├── performance.rs      # PerformanceRange, PerformancePoint, PortfolioPerformance
     │   ├── transaction.rs      # Transaction, TransactionType
     │   ├── position.rs         # Position, PositionValuation
     │   ├── snapshot.rs         # PortfolioSnapshot
@@ -30,16 +31,17 @@ tome/
     │
     ├── engine.rs
     ├── engine/
+    │   ├── performance.rs      # compute_performance, compute_xirr (daily equity curve, TWR, XIRR, max drawdown)
     │   ├── portfolio_engine.rs # build_holdings, generate_snapshot
     │   └── errors.rs           # EngineError
     │
-    ├── market_data.rs          # MarketData, QuoteSummary, Candle, ChartRange, AssetFundamentals, MarketDataProvider, MockProvider
+    ├── market_data.rs          # MarketData, QuoteSummary, Candle, ChartRange, AssetFundamentals, HistoricalFxRates, MarketDataProvider, MockProvider
     │
     ├── app.rs
     ├── app/
     │   ├── cli.rs              # clap CLI parser, command handlers, table formatters
     │   ├── server.rs           # axum REST API router, rust-embed static UI, HTTP server (`tome serve`)
-    │   ├── storage.rs          # SQLite Store (migrations v1-v4, quote/candle/fundamentals cache, watchlist)
+    │   ├── storage.rs          # SQLite Store (migrations v1-v5, quote/candle/fundamentals/daily caches, watchlist)
     │   └── market_data.rs      # Async YahooFinanceProvider + CachedMarketData
     │
     ├── ids.rs                  # UUIDv7 newtypes: AssetId, PortfolioId, TransactionId
