@@ -39,18 +39,17 @@ description: >-
    touch src/app/server.rs && cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
    ```
 
-## Large-File Grep Landmarks (grep first, never read whole files)
+## Module Layout & Large-File Grep Landmarks
 
-- `src/app/server.rs` (~2,340 lines):
-  - Routes: `grep -n "\.route(" src/app/server.rs`
-  - Handlers: `grep -n "^async fn " src/app/server.rs`
-  - Unit tests start at `mod tests`: `grep -n "^mod tests" src/app/server.rs`
-- `src/app/cli.rs` (~2,010 lines):
-  - Subcommands: `grep -n "enum Command\|fn handle_" src/app/cli.rs`
-  - Unit tests: `grep -n "^mod tests" src/app/cli.rs`
-- `src/app/storage.rs` (~1,220 lines):
-  - Schema migrations: `grep -n "fn migrate\|const SCHEMA\|v[0-9]" src/app/storage.rs`
-  - Methods: `grep -n "pub fn " src/app/storage.rs`
+- `src/app/server.rs` + `src/app/server/`:
+  - Routes & `WebAssets` embed: `src/app/server.rs` (`grep -n "\.route(" src/app/server.rs`)
+  - Resource handlers: `portfolios.rs`, `assets.rs`, `transactions.rs`, `snapshot.rs`, `performance.rs`, `market.rs`, `watchlist.rs`, `tests.rs`
+- `src/app/cli.rs` + `src/app/cli/`:
+  - Dispatch & resolvers: `src/app/cli.rs`
+  - Submodules: `args.rs`, `manage.rs`, `reports.rs`, `format.rs`, `tests.rs`
+- `src/app/storage.rs` + `src/app/storage/`:
+  - `Store` & error/cache types: `src/app/storage.rs`
+  - Submodules: `migrations.rs` (v1–v5), `portfolio.rs`, `cache.rs`, `tests.rs`
 - `web/src/styles.css` (~1,770 lines):
   - Section headers: `grep -n "^/\*" web/src/styles.css`
 - `web/src/components/TickerView.svelte` (~1,015 lines):

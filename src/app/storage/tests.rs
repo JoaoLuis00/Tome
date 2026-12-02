@@ -1,0 +1,257 @@
+use std::collections::BTreeMap;
+
+use chrono::{NaiveDate, Utc};
+use rust_decimal::dec;
+
+use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+use crate::domain::transaction::{Transaction, TransactionType};
+use crate::market_data::{AssetFundamentals, Candle, QuoteSummary};
+
+use super::Store;
+
+fn store() -> Store {
+    Store::open_in_memory().unwrap()
+}
+
+fn apple() -> Asset {
+    Asset::new(
+        Ticker::new("AAPL"),
+        "Apple Inc.",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    )
+}
+
+fn vwce() -> Asset {
+    Asset::new(
+        Ticker::new("VWCE"),
+        "Vanguard FTSE All-World",
+        "XETRA",
+        Currency::Eur,
+        AssetType::Etf,
+    )
+    .with_yahoo_symbol("VWCE.DE")
+    .with_isin("IE00BK5BQT80")
+}
+
+#[test]
+fn default_portfolio_is_created_once_with_usd() {
+    let store = store();
+    let first = store.get_or_create_default_portfolio().unwrap();
+    let second = store.get_or_create_default_portfolio().unwrap();
+
+    assert_eq!(first, second);
+    assert_eq!(first.name(), "Default");
+    assert_eq!(first.base_currency(), Currency::Usd);
+}
+
+#[test]
+fn assets_round_trip_with_yahoo_symbol_and_isin() {
+    let store = store();
+    let asset = vwce().with_classification(
+        Some("Broad Market".to_string()),
+        None,
+        Some("IE".to_string()),
+    );
+
+    store.upsert_asset(&asset).unwrap();
+
+    assert_eq!(store.get_asset(asset.id()).unwrap(), Some(asset.clone()));
+    assert_eq!(
+        store.find_assets_by_ticker("vwce").unwrap(),
+        vec![asset.clone()]
+    );
+    assert_eq!(
+        store.find_asset_by_yahoo_symbol("vwce.de").unwrap(),
+        Some(asset)
+    );
+}
+
+#[test]
+fn duplicate_ticker_and_exchange_is_rejected_by_unique_constraint() {
+    let store = store();
+    store.upsert_asset(&apple()).unwrap();
+    assert!(store.upsert_asset(&apple()).is_err());
+}
+
+#[test]
+fn all_transaction_variants_and_fx_rate_round_trip() {
+    let store = store();
+    let p = store.get_or_create_default_portfolio().unwrap();
+    let a = vwce();
+    store.upsert_asset(&a).unwrap();
+
+    let txs = vec![
+        Transaction::new(
+            p.id(),
+            a.id(),
+            NaiveDate::from_ymd_opt(2024, 1, 10).unwrap(),
+            TransactionType::buy_with_fee(dec!(10), dec!(100), dec!(2.50)).unwrap(),
+            Some("initial".to_string()),
+        )
+        .unwrap()
+        .with_fx_rate(dec!(1.09))
+        .unwrap(),
+        Transaction::new(
+            p.id(),
+            a.id(),
+            NaiveDate::from_ymd_opt(2024, 2, 15).unwrap(),
+            TransactionType::dividend(dec!(25.00), dec!(3.75)).unwrap(),
+            None,
+        )
+        .unwrap()
+        .with_fx_rate(dec!(1.08))
+        .unwrap(),
+        Transaction::new(
+            p.id(),
+            a.id(),
+            NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+            TransactionType::split(dec!(4)).unwrap(),
+            None,
+        )
+        .unwrap(),
+        Transaction::new(
+            p.id(),
+            a.id(),
+            NaiveDate::from_ymd_opt(2024, 4, 20).unwrap(),
+            TransactionType::sell_with_fee(dec!(5), dec!(30), dec!(1.00)).unwrap(),
+            Some("trim".to_string()),
+        )
+        .unwrap()
+        .with_fx_rate(dec!(1.07))
+        .unwrap(),
+    ];
+
+    for tx in &txs {
+        store.upsert_transaction(tx).unwrap();
+    }
+
+    assert_eq!(store.list_transactions(Some(p.id()), None).unwrap(), txs);
+}
+
+#[test]
+fn deleting_referenced_asset_is_blocked_by_foreign_key() {
+    let store = store();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let asset = apple();
+    store.upsert_asset(&asset).unwrap();
+
+    let tx = Transaction::new(
+        portfolio.id(),
+        asset.id(),
+        NaiveDate::from_ymd_opt(2024, 1, 1).unwrap(),
+        TransactionType::buy(dec!(1), dec!(100)).unwrap(),
+        None,
+    )
+    .unwrap();
+    store.upsert_transaction(&tx).unwrap();
+
+    assert!(store.delete_asset(asset.id()).is_err());
+}
+
+#[test]
+fn price_cache_upserts_and_reads_back() {
+    let store = store();
+    let t1 = Utc::now();
+    store
+        .upsert_cached_price("vwce.de", dec!(123.45), t1)
+        .unwrap();
+
+    let cached = store.get_cached_price("VWCE.DE").unwrap().unwrap();
+    assert_eq!(cached.symbol, "VWCE.DE");
+    assert_eq!(cached.price, dec!(123.45));
+    assert_eq!(cached.as_of, t1);
+}
+
+#[test]
+fn quote_candle_cache_and_watchlist_round_trip() {
+    let store = store();
+    let a = apple();
+    let v = vwce();
+    store.upsert_asset(&a).unwrap();
+    store.upsert_asset(&v).unwrap();
+
+    let t = Utc::now();
+    let quote = QuoteSummary::from_price("AAPL", dec!(228.45), t).with_previous_close(dec!(225));
+    store.upsert_cached_quote("AAPL", &quote).unwrap();
+    let read_q = store.get_cached_quote("aapl").unwrap().unwrap();
+    assert_eq!(read_q.price, dec!(228.45));
+    assert_eq!(read_q.day_change, Some(dec!(3.45)));
+    assert_eq!(read_q.day_change_pct, Some(dec!(1.53)));
+
+    let candles = vec![Candle {
+        timestamp: 1_700_000_000,
+        open: dec!(220),
+        high: dec!(230),
+        low: dec!(219),
+        close: dec!(228.45),
+        volume: 1_000_000,
+    }];
+    store
+        .upsert_cached_candles("AAPL", "1y", &candles, t)
+        .unwrap();
+    let read_c = store.get_cached_candles("AAPL", "1y").unwrap().unwrap();
+    assert_eq!(read_c.candles, candles);
+    assert_eq!(read_c.as_of, t);
+
+    let mut fund = AssetFundamentals::empty("AAPL", t);
+    fund.market_cap = Some(3_450_000_000_000);
+    fund.trailing_pe = Some(dec!(34.12));
+    fund.forward_pe = Some(dec!(28.50));
+    store.upsert_cached_fundamentals("aapl", &fund).unwrap();
+    let read_f = store.get_cached_fundamentals("AAPL").unwrap().unwrap();
+    assert_eq!(read_f, fund);
+
+    store.add_to_watchlist(a.id()).unwrap();
+    store.add_to_watchlist(v.id()).unwrap();
+    store.add_to_watchlist(a.id()).unwrap(); // idempotent
+    assert_eq!(store.list_watchlist().unwrap(), vec![a.clone(), v.clone()]);
+
+    assert!(store.remove_from_watchlist(a.id()).unwrap());
+    assert!(!store.remove_from_watchlist(a.id()).unwrap());
+    assert_eq!(store.list_watchlist().unwrap(), vec![v]);
+}
+
+#[test]
+fn daily_price_cache_widens_meta_range_and_filters_by_date() {
+    let store = store();
+    let d1 = NaiveDate::from_ymd_opt(2024, 6, 3).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2024, 6, 4).unwrap();
+    let d3 = NaiveDate::from_ymd_opt(2024, 6, 10).unwrap();
+    let d4 = NaiveDate::from_ymd_opt(2024, 6, 11).unwrap();
+    let t1 = Utc::now();
+
+    store
+        .upsert_daily_prices(
+            "aapl",
+            &BTreeMap::from([(d1, dec!(190.5)), (d2, dec!(192.0))]),
+            d1,
+            d2,
+            t1,
+        )
+        .unwrap();
+
+    let t2 = t1 + chrono::Duration::minutes(5);
+    store
+        .upsert_daily_prices(
+            "AAPL",
+            &BTreeMap::from([(d3, dec!(195.25)), (d4, dec!(207.15))]),
+            d3,
+            d4,
+            t2,
+        )
+        .unwrap();
+
+    let meta = store.get_daily_price_meta("aapl").unwrap().unwrap();
+    assert_eq!(meta.symbol, "AAPL");
+    assert_eq!(meta.earliest_date, d1);
+    assert_eq!(meta.latest_date, d4);
+    assert_eq!(meta.as_of, t2);
+
+    let subset = store.get_daily_prices("AAPL", d2, d3).unwrap();
+    assert_eq!(
+        subset,
+        BTreeMap::from([(d2, dec!(192.0)), (d3, dec!(195.25))])
+    );
+}

@@ -1,0 +1,272 @@
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use chrono::NaiveDate;
+use clap::{Parser, Subcommand};
+use rust_decimal::Decimal;
+
+use crate::domain::asset::{AssetType, Currency};
+
+use super::DEFAULT_PORTFOLIO_NAME;
+
+#[derive(Debug, Parser)]
+#[command(name = "tome", version, about = "Personal investment platform")]
+pub struct Cli {
+    /// Path to the SQLite database file.
+    #[arg(long, global = true, env = "TOME_DB", default_value = "tome.db")]
+    pub db: PathBuf,
+
+    /// Target portfolio name.
+    #[arg(
+        short = 'p',
+        long,
+        global = true,
+        env = "TOME_PORTFOLIO",
+        default_value = DEFAULT_PORTFOLIO_NAME
+    )]
+    pub portfolio: String,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage portfolios.
+    Portfolio {
+        #[command(subcommand)]
+        action: PortfolioCommand,
+    },
+
+    /// Search, add, and list tracked assets.
+    Asset {
+        #[command(subcommand)]
+        action: AssetCommand,
+    },
+
+    /// Record a buy transaction (auto-registers unknown assets via Yahoo Finance).
+    Buy {
+        /// Ticker or Yahoo symbol (e.g. AAPL, VWCE.DE).
+        ticker: String,
+        /// Number of shares/units purchased.
+        quantity: Decimal,
+        /// Execution price per unit in the asset's native currency.
+        price: Decimal,
+        /// Trade date (YYYY-MM-DD, defaults to today UTC).
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        /// Commission / broker fee in the asset's native currency.
+        #[arg(long, default_value = "0")]
+        fee: Decimal,
+        /// Historical FX rate (asset currency -> portfolio base currency).
+        #[arg(long)]
+        fx_rate: Option<Decimal>,
+        /// Exchange disambiguator (e.g. XETRA, NASDAQ).
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Optional free-form notes.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Do not query Yahoo Finance if the asset is not yet registered.
+        #[arg(long)]
+        no_lookup: bool,
+    },
+
+    /// Record a sell transaction.
+    Sell {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Number of shares/units sold.
+        quantity: Decimal,
+        /// Execution price per unit in the asset's native currency.
+        price: Decimal,
+        /// Trade date (YYYY-MM-DD, defaults to today UTC).
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        /// Commission / broker fee in the asset's native currency.
+        #[arg(long, default_value = "0")]
+        fee: Decimal,
+        /// Historical FX rate (asset currency -> portfolio base currency).
+        #[arg(long)]
+        fx_rate: Option<Decimal>,
+        /// Exchange disambiguator.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Optional free-form notes.
+        #[arg(long)]
+        notes: Option<String>,
+    },
+
+    /// Record a cash dividend (with optional withholding tax).
+    Dividend {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Gross dividend amount in the asset's native currency.
+        amount: Decimal,
+        /// Withholding tax in the asset's native currency.
+        #[arg(long, default_value = "0")]
+        tax: Decimal,
+        /// Payment date (YYYY-MM-DD, defaults to today UTC).
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        /// Historical FX rate (asset currency -> portfolio base currency).
+        #[arg(long)]
+        fx_rate: Option<Decimal>,
+        /// Exchange disambiguator.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Optional free-form notes.
+        #[arg(long)]
+        notes: Option<String>,
+    },
+
+    /// Record a stock split (e.g. 4 for a 4:1 forward split, 0.2 for a 1:5 reverse split).
+    Split {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Split multiplier applied to held shares.
+        ratio: Decimal,
+        /// Effective date (YYYY-MM-DD, defaults to today UTC).
+        #[arg(long)]
+        date: Option<NaiveDate>,
+        /// Exchange disambiguator.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Optional free-form notes.
+        #[arg(long)]
+        notes: Option<String>,
+    },
+
+    /// Inspect or delete recorded transactions.
+    Tx {
+        #[command(subcommand)]
+        action: TxCommand,
+    },
+
+    /// Display current holdings replayed from transaction history (no network required).
+    Holdings {
+        /// Include closed positions (quantity == 0) that have realized P&L or dividends.
+        #[arg(long)]
+        all: bool,
+        /// Output as JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Value the portfolio using live cached quotes and FX rates.
+    Snapshot {
+        /// Use cached quotes/FX only without making network requests.
+        #[arg(long)]
+        offline: bool,
+        /// Cache freshness TTL in minutes before re-fetching from Yahoo Finance.
+        #[arg(long, default_value_t = 15)]
+        ttl_mins: i64,
+        /// Output as JSON instead of a formatted table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compute historical portfolio equity curve, TWR, XIRR, and Max Drawdown.
+    Performance {
+        /// Time range (1m, 3m, 6m, ytd, 1y, or all).
+        #[arg(long, default_value = "1y")]
+        range: String,
+        /// Use cached daily prices/FX only without making network requests.
+        #[arg(long)]
+        offline: bool,
+        /// Cache freshness TTL in minutes before re-fetching from Yahoo Finance.
+        #[arg(long, default_value_t = 60)]
+        ttl_mins: i64,
+        /// Output as JSON instead of a formatted summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Start the self-hosted HTTP API server.
+    Serve {
+        /// Bind address (use 0.0.0.0 to listen on the local network).
+        #[arg(long, env = "TOME_HOST", default_value = "127.0.0.1")]
+        host: IpAddr,
+        /// Port to listen on.
+        #[arg(long, env = "TOME_PORT", default_value_t = 3000)]
+        port: u16,
+        /// Default market quote/FX cache freshness TTL in minutes.
+        #[arg(long, default_value_t = 15)]
+        ttl_mins: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PortfolioCommand {
+    /// List all portfolios.
+    List,
+    /// Create a new portfolio.
+    Create {
+        /// Unique portfolio name.
+        name: String,
+        /// Base reporting currency (USD, EUR, GBP, CHF, JPY).
+        #[arg(short, long, default_value = "USD")]
+        currency: Currency,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AssetCommand {
+    /// Search Yahoo Finance for matching tickers and symbols.
+    Search {
+        /// Search term (company name, ticker, or symbol).
+        query: String,
+        /// Maximum number of matches to display.
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Register an asset (auto-populates metadata from Yahoo unless `--no-lookup` is set).
+    Add {
+        /// Ticker or Yahoo symbol (e.g. AAPL, VWCE.DE).
+        symbol: String,
+        /// Asset display name (overrides Yahoo lookup).
+        #[arg(long)]
+        name: Option<String>,
+        /// Listing exchange (overrides Yahoo lookup).
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Trading currency (USD, EUR, GBP, CHF, JPY; overrides Yahoo lookup).
+        #[arg(long)]
+        currency: Option<Currency>,
+        /// Asset type (stock or etf; overrides Yahoo lookup).
+        #[arg(long = "type")]
+        asset_type: Option<AssetType>,
+        /// Explicit Yahoo Finance symbol if different from ticker (e.g. VWCE.DE).
+        #[arg(long)]
+        yahoo_symbol: Option<String>,
+        /// Optional ISIN identifier.
+        #[arg(long)]
+        isin: Option<String>,
+        /// Skip Yahoo Finance lookup and require all metadata flags manually.
+        #[arg(long)]
+        no_lookup: bool,
+    },
+    /// List all registered assets.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TxCommand {
+    /// List transactions in the selected portfolio.
+    List {
+        /// Filter by ticker or Yahoo symbol.
+        #[arg(long)]
+        ticker: Option<String>,
+        /// Exchange disambiguator when filtering by `--ticker`.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Show only the N most recent transactions.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Delete a transaction by full UUID or unique prefix/suffix (as shown in `tx list`).
+    Delete {
+        /// Full transaction UUID or unambiguous prefix/suffix.
+        id: String,
+    },
+}

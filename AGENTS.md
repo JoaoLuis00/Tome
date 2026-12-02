@@ -38,7 +38,7 @@ regenerated from history.
 ## Token & Usage Hygiene
 
 - **Never front-load the repo**: read files just-in-time for the current step, not every layer upfront.
-- **Avoid whole-file reads on large files** (`server.rs` ~2.3k lines, `cli.rs` ~2.0k, `styles.css` ~1.8k, `storage.rs` ~1.2k, `TickerView.svelte` ~1.0k, `market_data.rs` ~900). Run `grep -n` first, then `read_file` with narrow `StartLine`/`EndLine` windows.
+- **Avoid whole-file reads on large files** (`styles.css` ~1.8k lines, `TickerView.svelte` ~1.0k, `market_data.rs` ~900, `performance.rs` ~780). Run `grep -n` first, then `read_file` with narrow `StartLine`/`EndLine` windows.
 - **Delegate broad surveys**: for multi-file codebase exploration or external crate/package API lookups (`yahoo_finance_api`, `lightweight-charts`), use a `research` subagent with `Model: "flash"` and ask for a compact summary (signatures + `file:line` anchors) instead of dumping raw files into the main context.
 - **Batch tool calls**: run independent reads, greps, and edits in parallel rather than serial single-tool turns.
 - **Keep plans concise**: list target files, types/contracts, and invariants — don't write multi-thousand-token essays or duplicate implementation code in plans. Avoid re-entering plan mode mid-implementation (switching modes/models invalidates prompt cache).

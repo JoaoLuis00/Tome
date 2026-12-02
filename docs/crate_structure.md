@@ -39,9 +39,29 @@ tome/
     │
     ├── app.rs
     ├── app/
-    │   ├── cli.rs              # clap CLI parser, command handlers, table formatters
-    │   ├── server.rs           # axum REST API router, rust-embed static UI, HTTP server (`tome serve`)
-    │   ├── storage.rs          # SQLite Store (migrations v1-v5, quote/candle/fundamentals/daily caches, watchlist)
+    │   ├── cli.rs              # CLI dispatcher, CliError, shared resolvers (`tome`)
+    │   ├── cli/
+    │   │   ├── args.rs         # clap Cli/Command argument definitions
+    │   │   ├── manage.rs       # portfolio, asset, and tx subcommand handlers
+    │   │   ├── reports.rs      # holdings, snapshot, and performance handlers
+    │   │   ├── format.rs       # terminal table and number formatters
+    │   │   └── tests.rs        # CLI integration tests
+    │   ├── server.rs           # Axum router, AppState, ApiError, rust-embed static UI (`tome serve`)
+    │   ├── server/
+    │   │   ├── portfolios.rs   # /api/portfolios CRUD handlers
+    │   │   ├── assets.rs       # /api/assets CRUD, search, lookup handlers
+    │   │   ├── transactions.rs # /api/portfolios/{id}/transactions handlers
+    │   │   ├── snapshot.rs     # /holdings and /snapshot handlers
+    │   │   ├── performance.rs  # /performance handler (daily cache + TWR/XIRR)
+    │   │   ├── market.rs       # /assets/{id}/quote, /history, /fundamentals handlers
+    │   │   ├── watchlist.rs    # /api/watchlist handlers
+    │   │   └── tests.rs        # HTTP router tests
+    │   ├── storage.rs          # Store handle, StorageError, cache DTOs
+    │   ├── storage/
+    │   │   ├── migrations.rs   # PRAGMA user_version schema migrations (v1-v5)
+    │   │   ├── portfolio.rs    # portfolios, assets, and transactions persistence
+    │   │   ├── cache.rs        # price/quote/candle/fundamentals/daily caches and watchlist
+    │   │   └── tests.rs        # SQLite storage tests
     │   └── market_data.rs      # Async YahooFinanceProvider + CachedMarketData
     │
     ├── ids.rs                  # UUIDv7 newtypes: AssetId, PortfolioId, TransactionId
