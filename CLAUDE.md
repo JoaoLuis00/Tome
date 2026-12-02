@@ -14,10 +14,18 @@ are always regenerated from history, never stored.
 ## Commands
 
 ```bash
-cargo test                # run unit + integration tests (in-memory SQLite, mocked market data)
-cargo test -- --ignored   # also run live Yahoo Finance network tests
-cargo clippy --all-targets
+cargo test                  # unit + integration tests (in-memory SQLite, mocked market data)
+cargo test <filter>         # fast targeted test loop while iterating
+cargo test -- --ignored     # live Yahoo Finance network tests
+cargo clippy --all-targets -- -D warnings
+
+# Frontend
+npm --prefix web run check
+npm --prefix web run build
+touch src/app/server.rs     # refresh rust-embed after rebuilding web/dist/
 ```
+
+See [`AGENTS.md`](AGENTS.md) for agent workflow and token-efficiency guidelines.
 
 ## Conventions
 
