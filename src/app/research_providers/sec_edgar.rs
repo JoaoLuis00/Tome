@@ -1,0 +1,1103 @@
+//! Free SEC EDGAR provider (`data.sec.gov`) for regulatory filings and XBRL
+//! company facts.
+//!
+//! Enforces SEC's custom `User-Agent` policy and a conservative ~5 req/s rate
+//! limit (well below SEC's 10 req/s cap). All JSON parsing lives in pure helper
+//! functions so every edge case is unit-tested offline.
+
+use std::collections::{BTreeMap, HashMap};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use chrono::NaiveDate;
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use rust_decimal::{Decimal, dec};
+use serde_json::Value;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::domain::asset::Asset;
+use crate::domain::research::{FilingCategory, SecFiling, normalize_sec_cik};
+use crate::ids::AssetId;
+use crate::research_data::{
+    BoxFuture, FilingsProvider, FilingsSyncResult, ResearchDataError, XbrlFinancialsProvider,
+    XbrlFinancialsSnapshot,
+};
+
+const COMPANY_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.json";
+const SUBMISSIONS_URL_PREFIX: &str = "https://data.sec.gov/submissions/CIK";
+const COMPANY_FACTS_URL_PREFIX: &str = "https://data.sec.gov/api/xbrl/companyfacts/CIK";
+
+const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
+const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_RECENT_FILINGS: usize = 250;
+
+type TickerCikMap = HashMap<String, (String, String)>;
+
+/// Rate-limited SEC EDGAR client implementing both `FilingsProvider` and
+/// `XbrlFinancialsProvider`.
+pub struct SecEdgarProvider {
+    client: reqwest::Client,
+    last_request: Mutex<Option<Instant>>,
+    ticker_cache: RwLock<Option<(Instant, TickerCikMap)>>,
+}
+
+impl Default for SecEdgarProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecEdgarProvider {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to construct reqwest HTTP client");
+        Self {
+            client,
+            last_request: Mutex::new(None),
+            ticker_cache: RwLock::new(None),
+        }
+    }
+
+    async fn wait_rate_limit(&self) {
+        let mut last = self.last_request.lock().await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < MIN_REQUEST_INTERVAL {
+                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+
+    async fn fetch_json(&self, url: &str, user_agent: &str) -> Result<Value, ResearchDataError> {
+        let ua = validate_user_agent(user_agent)?;
+        self.wait_rate_limit().await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(ua).map_err(|e| {
+                ResearchDataError::NotConfigured(format!("invalid SEC User-Agent header: {e}"))
+            })?,
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let resp = self
+            .client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("HTTP request failed: {e}"),
+            })?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!(
+                    "SEC EDGAR returned HTTP {} — verify your SEC User-Agent includes a valid contact email and retry shortly",
+                    status.as_u16()
+                ),
+            });
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason:
+                    "SEC EDGAR returned 404 (CIK or XBRL company facts not found for this issuer)"
+                        .into(),
+            });
+        }
+        if !status.is_success() {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("SEC EDGAR returned HTTP {}", status.as_u16()),
+            });
+        }
+
+        resp.json::<Value>()
+            .await
+            .map_err(|e| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("failed to decode SEC EDGAR JSON: {e}"),
+            })
+    }
+
+    async fn resolve_cik(
+        &self,
+        asset: &Asset,
+        cik_override: Option<&str>,
+        user_agent: &str,
+    ) -> Result<(String, Option<String>), ResearchDataError> {
+        if let Some(raw) = cik_override.map(str::trim).filter(|s| !s.is_empty()) {
+            let cik = normalize_sec_cik(raw).map_err(|reason| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason,
+            })?;
+            return Ok((cik, None));
+        }
+
+        // Fast path: check cached ticker -> CIK map.
+        {
+            let guard = self.ticker_cache.read().await;
+            if let Some((fetched_at, map)) = guard.as_ref()
+                && fetched_at.elapsed() < TICKER_MAP_TTL
+                && let Some((cik, title)) = lookup_ticker_in_map(map, asset)
+            {
+                return Ok((cik, Some(title)));
+            }
+        }
+
+        let json = self.fetch_json(COMPANY_TICKERS_URL, user_agent).await?;
+        let map = parse_company_tickers_json(&json);
+
+        let found = lookup_ticker_in_map(&map, asset);
+        {
+            let mut guard = self.ticker_cache.write().await;
+            *guard = Some((Instant::now(), map));
+        }
+
+        found.map(|(cik, title)| (cik, Some(title))).ok_or_else(|| {
+            ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!(
+                    "ticker '{}' was not found in SEC EDGAR company_tickers.json (set a 10-digit SEC CIK override manually, or use Pro-Forma Overrides for non-US issuers)",
+                    asset.ticker()
+                ),
+            }
+        })
+    }
+}
+
+impl FilingsProvider for SecEdgarProvider {
+    fn provider_key(&self) -> &'static str {
+        "sec_edgar"
+    }
+
+    fn fetch_filings<'a>(
+        &'a self,
+        asset: &'a Asset,
+        cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>> {
+        Box::pin(async move {
+            let (cik, fallback_name) = self.resolve_cik(asset, cik_override, user_agent).await?;
+            let url = format!("{SUBMISSIONS_URL_PREFIX}{cik}.json");
+            let json = self.fetch_json(&url, user_agent).await?;
+            let mut res = parse_submissions_json(asset.id(), &cik, &json)?;
+            if res.entity_name.is_none() {
+                res.entity_name = fallback_name;
+            }
+            Ok(res)
+        })
+    }
+}
+
+impl XbrlFinancialsProvider for SecEdgarProvider {
+    fn provider_key(&self) -> &'static str {
+        "sec_edgar"
+    }
+
+    fn fetch_xbrl_financials<'a>(
+        &'a self,
+        asset: &'a Asset,
+        cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<XbrlFinancialsSnapshot, ResearchDataError>> {
+        Box::pin(async move {
+            let (cik, fallback_name) = self.resolve_cik(asset, cik_override, user_agent).await?;
+            let url = format!("{COMPANY_FACTS_URL_PREFIX}{cik}.json");
+            let json = self.fetch_json(&url, user_agent).await?;
+            let mut snap = parse_company_facts_json(&cik, &json)?;
+            if snap.entity_name.is_none() {
+                snap.entity_name = fallback_name;
+            }
+            Ok(snap)
+        })
+    }
+}
+
+pub fn validate_user_agent(user_agent: &str) -> Result<&str, ResearchDataError> {
+    let trimmed = user_agent.trim();
+    if trimmed.is_empty() {
+        return Err(ResearchDataError::NotConfigured(
+            "SEC User-Agent is not configured. Set it in Settings (e.g. 'TomeResearch you@example.com') or via TOME_SEC_USER_AGENT.".into(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) || !trimmed.contains('@') || !trimmed.contains('.') {
+        return Err(ResearchDataError::NotConfigured(
+            "SEC EDGAR requires a contact email in User-Agent (e.g. 'TomeResearch you@example.com').".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn lookup_ticker_in_map(map: &TickerCikMap, asset: &Asset) -> Option<(String, String)> {
+    let raw = asset.ticker().as_str().trim().to_ascii_uppercase();
+    let candidates = [
+        raw.clone(),
+        raw.replace('.', "-"),
+        raw.replace('-', "."),
+        raw.split('.').next().unwrap_or(&raw).to_string(),
+    ];
+    for c in candidates {
+        if let Some(hit) = map.get(&c) {
+            return Some(hit.clone());
+        }
+    }
+    None
+}
+
+// ---- Pure JSON Parsers (Unit-Tested Offline) ----
+
+pub(crate) fn parse_company_tickers_json(root: &Value) -> TickerCikMap {
+    let mut map = HashMap::new();
+    let Some(obj) = root.as_object() else {
+        return map;
+    };
+    for entry in obj.values() {
+        let Some(ticker) = entry.get("ticker").and_then(Value::as_str) else {
+            continue;
+        };
+        let cik_raw = match entry.get("cik_str") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => continue,
+        };
+        let Ok(cik) = normalize_sec_cik(&cik_raw) else {
+            continue;
+        };
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        map.insert(ticker.trim().to_ascii_uppercase(), (cik, title));
+    }
+    map
+}
+
+pub(crate) fn parse_submissions_json(
+    asset_id: AssetId,
+    cik: &str,
+    root: &Value,
+) -> Result<FilingsSyncResult, ResearchDataError> {
+    let entity_name = root
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let recent = root
+        .pointer("/filings/recent")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ResearchDataError::FetchFailed {
+            provider: "sec_edgar".into(),
+            reason: "missing `filings.recent` object in SEC submissions payload".into(),
+        })?;
+
+    let accessions = json_str_array(recent.get("accessionNumber"));
+    let forms = json_str_array(recent.get("form"));
+    let filing_dates = json_str_array(recent.get("filingDate"));
+    let report_dates = json_str_array(recent.get("reportDate"));
+    let primary_docs = json_str_array(recent.get("primaryDocument"));
+    let descriptions = json_str_array(recent.get("primaryDocDescription"));
+
+    let cik_num = cik.trim_start_matches('0');
+    let cik_path = if cik_num.is_empty() { "0" } else { cik_num };
+
+    let len = accessions.len().min(forms.len()).min(filing_dates.len());
+    let mut filings = Vec::with_capacity(len.min(MAX_RECENT_FILINGS));
+
+    for i in 0..len {
+        if filings.len() >= MAX_RECENT_FILINGS {
+            break;
+        }
+        let acc = accessions[i].trim();
+        let form = forms[i].trim();
+        let fdate_raw = filing_dates[i].trim();
+        if acc.is_empty() || form.is_empty() {
+            continue;
+        }
+        let Ok(filing_date) = NaiveDate::parse_from_str(fdate_raw, "%Y-%m-%d") else {
+            continue;
+        };
+
+        let report_date = report_dates
+            .get(i)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
+        let primary_document = primary_docs
+            .get(i)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let description = descriptions
+            .get(i)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let acc_nodash = acc.replace('-', "");
+        let sec_url = match primary_document.as_deref() {
+            Some(doc) => {
+                format!("https://www.sec.gov/Archives/edgar/data/{cik_path}/{acc_nodash}/{doc}")
+            }
+            None => format!(
+                "https://www.sec.gov/Archives/edgar/data/{cik_path}/{acc_nodash}/{acc}-index.htm"
+            ),
+        };
+
+        filings.push(SecFiling {
+            asset_id,
+            accession_number: acc.to_string(),
+            form_type: form.to_string(),
+            category: FilingCategory::from_form_type(form),
+            filing_date,
+            report_date,
+            primary_document,
+            description,
+            sec_url,
+            source: "sec_edgar".to_string(),
+        });
+    }
+
+    Ok(FilingsSyncResult {
+        cik: cik.to_string(),
+        entity_name,
+        filings,
+    })
+}
+
+fn json_str_array(val: Option<&Value>) -> Vec<&str> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+// ---- XBRL Company Facts Parser ----
+
+#[derive(Debug, Clone)]
+struct XbrlPoint {
+    start: Option<NaiveDate>,
+    end: NaiveDate,
+    filed: Option<NaiveDate>,
+    form: String,
+    val: Decimal,
+}
+
+impl XbrlPoint {
+    fn is_periodic_form(&self) -> bool {
+        let f = self.form.trim().to_ascii_uppercase();
+        matches!(
+            f.as_str(),
+            "10-Q" | "10-K" | "20-F" | "40-F" | "10-Q/A" | "10-K/A" | "20-F/A" | "10-KT" | "10-QT"
+        )
+    }
+
+    fn duration_days(&self) -> Option<i64> {
+        let s = self.start?;
+        let d = (self.end - s).num_days() + 1;
+        (d > 0).then_some(d)
+    }
+}
+
+pub(crate) fn parse_company_facts_json(
+    cik: &str,
+    root: &Value,
+) -> Result<XbrlFinancialsSnapshot, ResearchDataError> {
+    let entity_name = root
+        .get("entityName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let facts = root
+        .get("facts")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ResearchDataError::FetchFailed {
+            provider: "sec_edgar".into(),
+            reason: "missing `facts` object in SEC XBRL companyfacts payload".into(),
+        })?;
+
+    let currency = detect_reporting_currency(facts);
+
+    // 1. Cash & Marketable Securities (non-overlapping priority hierarchy)
+    let combined_cash = latest_instant_from_tags(
+        facts,
+        &[("us-gaap", "CashCashEquivalentsAndShortTermInvestments")],
+        &currency,
+    );
+    let cash_only = latest_instant_from_tags(
+        facts,
+        &[
+            ("us-gaap", "CashAndCashEquivalentsAtCarryingValue"),
+            ("us-gaap", "CashAndCashEquivalents"),
+            ("ifrs-full", "CashAndCashEquivalents"),
+            (
+                "us-gaap",
+                "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+            ),
+        ],
+        &currency,
+    );
+    let mkt_sec = latest_instant_from_tags(
+        facts,
+        &[
+            ("us-gaap", "MarketableSecuritiesCurrent"),
+            ("us-gaap", "ShortTermInvestments"),
+            ("us-gaap", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"),
+            ("ifrs-full", "OtherCurrentFinancialAssets"),
+        ],
+        &currency,
+    );
+
+    let (cash_and_equivalents, marketable_securities, cash_end_date) =
+        select_cash_buckets(combined_cash.as_ref(), cash_only.as_ref(), mkt_sec.as_ref());
+
+    // 2. Quarterly Operating Burn (exact period-duration normalization)
+    let ocf_points = collect_duration_points(
+        facts,
+        &[
+            ("us-gaap", "NetCashProvidedByUsedInOperatingActivities"),
+            (
+                "us-gaap",
+                "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+            ),
+            ("ifrs-full", "CashFlowsFromUsedInOperatingActivities"),
+        ],
+        &currency,
+    );
+    let (quarterly_operating_burn, burn_end_date) = compute_quarterly_burn_from_ocf(&ocf_points);
+
+    // 3. R&D Expense TTM
+    let rd_points = collect_duration_points(
+        facts,
+        &[
+            ("us-gaap", "ResearchAndDevelopmentExpense"),
+            (
+                "us-gaap",
+                "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost",
+            ),
+            ("ifrs-full", "ResearchAndDevelopmentExpense"),
+        ],
+        &currency,
+    );
+    let rd_expense_ttm = compute_ttm_expense(&rd_points);
+
+    // 4. Shares Outstanding + 1Y / 3Y historical points
+    let (shares_outstanding, shares_1y_ago, shares_3y_ago, shares_end_date) =
+        extract_share_history(facts);
+
+    let period_end_date = [cash_end_date, burn_end_date, shares_end_date]
+        .into_iter()
+        .flatten()
+        .max();
+
+    Ok(XbrlFinancialsSnapshot {
+        cik: cik.to_string(),
+        entity_name,
+        reporting_currency: currency,
+        cash_and_equivalents,
+        marketable_securities,
+        quarterly_operating_burn,
+        rd_expense_ttm,
+        shares_outstanding,
+        shares_1y_ago,
+        shares_3y_ago,
+        period_end_date,
+    })
+}
+
+fn select_cash_buckets(
+    combined: Option<&XbrlPoint>,
+    cash_only: Option<&XbrlPoint>,
+    mkt_sec: Option<&XbrlPoint>,
+) -> (Option<Decimal>, Option<Decimal>, Option<NaiveDate>) {
+    let newest_end = [combined, cash_only]
+        .into_iter()
+        .flatten()
+        .map(|p| p.end)
+        .max();
+
+    let Some(target_end) = newest_end else {
+        return match mkt_sec {
+            Some(m) => (None, Some(m.val.round_dp(0)), Some(m.end)),
+            None => (None, None, None),
+        };
+    };
+
+    let cash_is_fresh = cash_only.is_some_and(|p| p.end == target_end);
+    let combined_is_fresh = combined.is_some_and(|p| p.end == target_end);
+    let mkt_matches_target = mkt_sec.is_some_and(|m| (m.end - target_end).num_days().abs() <= 7);
+
+    // If separate cash + marketable securities are both reported for the latest period,
+    // keep the breakdown cleanly without double-counting the combined tag.
+    if cash_is_fresh && mkt_matches_target {
+        let c = cash_only.unwrap().val.round_dp(0);
+        let m = mkt_sec.unwrap().val.round_dp(0);
+        return (Some(c), Some(m), Some(target_end));
+    }
+
+    // Otherwise prefer the combined tag when fresh (it already includes marketable securities).
+    if combined_is_fresh {
+        return (
+            Some(combined.unwrap().val.round_dp(0)),
+            None,
+            Some(target_end),
+        );
+    }
+
+    if let Some(c) = cash_only {
+        return (Some(c.val.round_dp(0)), None, Some(c.end));
+    }
+
+    (None, None, None)
+}
+
+fn compute_quarterly_burn_from_ocf(points: &[XbrlPoint]) -> (Option<Decimal>, Option<NaiveDate>) {
+    let valid: Vec<&XbrlPoint> = points
+        .iter()
+        .filter(|p| p.duration_days().is_some_and(|d| (60..=400).contains(&d)))
+        .collect();
+    if valid.is_empty() {
+        return (None, None);
+    }
+
+    let periodic: Vec<&XbrlPoint> = valid
+        .iter()
+        .copied()
+        .filter(|p| p.is_periodic_form())
+        .collect();
+    let pool = if periodic.is_empty() { valid } else { periodic };
+
+    let max_end = pool.iter().map(|p| p.end).max().unwrap();
+
+    // Among facts ending on the latest reporting date, prefer the shortest
+    // duration >= 75 days (true single-quarter beats YTD/annual when both exist),
+    // breaking ties by latest filing date.
+    let best = pool
+        .into_iter()
+        .filter(|p| p.end == max_end)
+        .min_by(|a, b| {
+            let da = a.duration_days().unwrap_or(999);
+            let db = b.duration_days().unwrap_or(999);
+            let a_is_q = (75..=105).contains(&da);
+            let b_is_q = (75..=105).contains(&db);
+            b_is_q
+                .cmp(&a_is_q)
+                .then_with(|| da.cmp(&db))
+                .then_with(|| b.filed.cmp(&a.filed))
+        });
+
+    let Some(pt) = best else {
+        return (None, None);
+    };
+    let days = pt.duration_days().unwrap_or(91);
+    let quarterly_ocf = if (80..=100).contains(&days) {
+        pt.val
+    } else {
+        (pt.val * dec!(91.25)) / Decimal::from(days)
+    };
+    // Negate OCF so outflow (negative OCF) becomes positive burn.
+    let burn = (-quarterly_ocf).round_dp(0);
+    (Some(burn), Some(pt.end))
+}
+
+fn compute_ttm_expense(points: &[XbrlPoint]) -> Option<Decimal> {
+    let valid: Vec<&XbrlPoint> = points
+        .iter()
+        .filter(|p| p.duration_days().is_some_and(|d| (60..=400).contains(&d)))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let periodic: Vec<&XbrlPoint> = valid
+        .iter()
+        .copied()
+        .filter(|p| p.is_periodic_form())
+        .collect();
+    let pool = if periodic.is_empty() { valid } else { periodic };
+
+    let max_end = pool.iter().map(|p| p.end).max()?;
+
+    // Prefer an actual full-year (330..=400d) figure if it is within ~1 year of max_end
+    // and no newer YTD > 180d exists, otherwise annualize the longest YTD window at max_end.
+    let latest_annual = pool
+        .iter()
+        .copied()
+        .filter(|p| p.duration_days().is_some_and(|d| (330..=400).contains(&d)))
+        .max_by(|a, b| a.end.cmp(&b.end).then_with(|| a.filed.cmp(&b.filed)));
+
+    if let Some(ann) = latest_annual
+        && (max_end - ann.end).num_days() <= 100
+    {
+        return Some(ann.val.round_dp(0));
+    }
+
+    // Annualize the longest duration window ending at max_end (e.g. 9m YTD > 3m Q3).
+    let best_at_max = pool
+        .into_iter()
+        .filter(|p| p.end == max_end)
+        .max_by(|a, b| {
+            a.duration_days()
+                .unwrap_or(0)
+                .cmp(&b.duration_days().unwrap_or(0))
+                .then_with(|| a.filed.cmp(&b.filed))
+        })?;
+
+    let days = best_at_max.duration_days()?;
+    if (330..=400).contains(&days) {
+        Some(best_at_max.val.round_dp(0))
+    } else {
+        Some(((best_at_max.val * dec!(365)) / Decimal::from(days)).round_dp(0))
+    }
+}
+
+fn extract_share_history(
+    facts: &serde_json::Map<String, Value>,
+) -> (
+    Option<Decimal>,
+    Option<Decimal>,
+    Option<Decimal>,
+    Option<NaiveDate>,
+) {
+    // Prefer point-in-time outstanding share counts (DEI + US-GAAP) for apples-to-apples dilution.
+    let mut by_date: BTreeMap<NaiveDate, (u8, Option<NaiveDate>, Decimal)> = BTreeMap::new();
+    let primary_tags = [
+        ("dei", "EntityCommonStockSharesOutstanding", 2u8),
+        ("us-gaap", "CommonStockSharesOutstanding", 1u8),
+    ];
+    for (ns, tag, prio) in primary_tags {
+        for pt in collect_points_for_tag(facts, ns, tag, "shares") {
+            if pt.val <= Decimal::ZERO {
+                continue;
+            }
+            let replace = match by_date.get(&pt.end) {
+                None => true,
+                Some((old_prio, old_filed, _)) => (prio, pt.filed) > (*old_prio, *old_filed),
+            };
+            if replace {
+                by_date.insert(pt.end, (prio, pt.filed, pt.val.round_dp(0)));
+            }
+        }
+    }
+
+    // Fallback to weighted average basic shares if point-in-time counts aren't tagged.
+    if by_date.is_empty() {
+        for (ns, tag) in [
+            ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),
+            ("ifrs-full", "NumberOfSharesIssued"),
+        ] {
+            for pt in collect_points_for_tag(facts, ns, tag, "shares") {
+                if pt.val <= Decimal::ZERO {
+                    continue;
+                }
+                let replace = match by_date.get(&pt.end) {
+                    None => true,
+                    Some((_, old_filed, _)) => pt.filed > *old_filed,
+                };
+                if replace {
+                    by_date.insert(pt.end, (0, pt.filed, pt.val.round_dp(0)));
+                }
+            }
+        }
+    }
+
+    let Some((&latest_date, &(_, _, latest_shares))) = by_date.iter().next_back() else {
+        return (None, None, None, None);
+    };
+
+    let target_1y = latest_date - chrono::Duration::days(365);
+    let target_3y = latest_date - chrono::Duration::days(1095);
+
+    let shares_1y = nearest_within(&by_date, target_1y, 95);
+    let shares_3y = nearest_within(&by_date, target_3y, 130);
+
+    (Some(latest_shares), shares_1y, shares_3y, Some(latest_date))
+}
+
+fn nearest_within(
+    by_date: &BTreeMap<NaiveDate, (u8, Option<NaiveDate>, Decimal)>,
+    target: NaiveDate,
+    tolerance_days: i64,
+) -> Option<Decimal> {
+    by_date
+        .iter()
+        .filter_map(|(&d, &(_, _, val))| {
+            let diff = (d - target).num_days().abs();
+            (diff <= tolerance_days).then_some((diff, val))
+        })
+        .min_by_key(|(diff, _)| *diff)
+        .map(|(_, val)| val)
+}
+
+fn detect_reporting_currency(facts: &serde_json::Map<String, Value>) -> String {
+    let probe_tags = [
+        ("us-gaap", "CashAndCashEquivalentsAtCarryingValue"),
+        ("us-gaap", "CashCashEquivalentsAndShortTermInvestments"),
+        ("us-gaap", "NetCashProvidedByUsedInOperatingActivities"),
+        ("ifrs-full", "CashAndCashEquivalents"),
+        ("ifrs-full", "CashFlowsFromUsedInOperatingActivities"),
+    ];
+
+    let mut fallback: Option<String> = None;
+    for (ns, tag) in probe_tags {
+        let Some(units) = facts
+            .get(ns)
+            .and_then(|n| n.get(tag))
+            .and_then(|t| t.get("units"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        if units.contains_key("USD") {
+            return "USD".to_string();
+        }
+        for key in units.keys() {
+            if key.len() == 3 && key.bytes().all(|b| b.is_ascii_uppercase()) && fallback.is_none() {
+                fallback = Some(key.clone());
+            }
+        }
+    }
+    fallback.unwrap_or_else(|| "USD".to_string())
+}
+
+fn latest_instant_from_tags(
+    facts: &serde_json::Map<String, Value>,
+    tags: &[(&str, &str)],
+    currency: &str,
+) -> Option<XbrlPoint> {
+    for &(ns, tag) in tags {
+        let pts: Vec<XbrlPoint> = collect_points_for_tag(facts, ns, tag, currency)
+            .into_iter()
+            .filter(|p| p.start.is_none())
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        let periodic: Vec<XbrlPoint> = pts
+            .iter()
+            .filter(|p| p.is_periodic_form())
+            .cloned()
+            .collect();
+        let pool = if periodic.is_empty() { pts } else { periodic };
+        if let Some(best) = pool
+            .into_iter()
+            .max_by(|a, b| a.end.cmp(&b.end).then_with(|| a.filed.cmp(&b.filed)))
+        {
+            return Some(best);
+        }
+    }
+    None
+}
+
+fn collect_duration_points(
+    facts: &serde_json::Map<String, Value>,
+    tags: &[(&str, &str)],
+    currency: &str,
+) -> Vec<XbrlPoint> {
+    for &(ns, tag) in tags {
+        let pts: Vec<XbrlPoint> = collect_points_for_tag(facts, ns, tag, currency)
+            .into_iter()
+            .filter(|p| p.start.is_some())
+            .collect();
+        if !pts.is_empty() {
+            return pts;
+        }
+    }
+    Vec::new()
+}
+
+fn collect_points_for_tag(
+    facts: &serde_json::Map<String, Value>,
+    namespace: &str,
+    tag: &str,
+    unit: &str,
+) -> Vec<XbrlPoint> {
+    let Some(arr) = facts
+        .get(namespace)
+        .and_then(|ns| ns.get(tag))
+        .and_then(|t| t.get("units"))
+        .and_then(|u| u.get(unit))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(end_raw) = item.get("end").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(end) = NaiveDate::parse_from_str(end_raw, "%Y-%m-%d") else {
+            continue;
+        };
+        let Some(val) = item.get("val").and_then(json_number_to_decimal) else {
+            continue;
+        };
+        let start = item
+            .get("start")
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        let filed = item
+            .get("filed")
+            .and_then(Value::as_str)
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        let form = item
+            .get("form")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        out.push(XbrlPoint {
+            start,
+            end,
+            filed,
+            form,
+            val,
+        });
+    }
+    out
+}
+
+fn json_number_to_decimal(v: &Value) -> Option<Decimal> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return Some(Decimal::from(i));
+            }
+            let s = n.to_string();
+            Decimal::from_str(&s)
+                .or_else(|_| Decimal::from_scientific(&s))
+                .ok()
+        }
+        Value::String(s) => Decimal::from_str(s.trim())
+            .or_else(|_| Decimal::from_scientific(s.trim()))
+            .ok(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn validates_sec_user_agent() {
+        assert!(validate_user_agent("").is_err());
+        assert!(validate_user_agent("Mozilla/5.0").is_err());
+        assert!(validate_user_agent("TomeResearch me@example.com").is_ok());
+    }
+
+    #[test]
+    fn parses_company_tickers_and_zero_pads_ciks() {
+        let payload = json!({
+            "0": { "cik_str": 1607678, "ticker": "VKTX", "title": "Viking Therapeutics, Inc." },
+            "1": { "cik_str": "0000320193", "ticker": "AAPL", "title": "Apple Inc." }
+        });
+        let map = parse_company_tickers_json(&payload);
+        assert_eq!(
+            map.get("VKTX"),
+            Some(&("0001607678".into(), "Viking Therapeutics, Inc.".into()))
+        );
+        assert_eq!(
+            map.get("AAPL"),
+            Some(&("0000320193".into(), "Apple Inc.".into()))
+        );
+    }
+
+    #[test]
+    fn parses_submissions_json_and_classifies_forms() {
+        let asset_id = AssetId::new();
+        let payload = json!({
+            "name": "Viking Therapeutics, Inc.",
+            "filings": {
+                "recent": {
+                    "accessionNumber": [
+                        "0001607678-26-000015",
+                        "0001607678-26-000012",
+                        "0001607678-26-000010",
+                        "0001607678-26-000008"
+                    ],
+                    "form": ["424B5", "8-K", "10-Q", "SC 13G/A"],
+                    "filingDate": ["2026-05-02", "2026-04-30", "2026-04-28", "2026-02-14"],
+                    "reportDate": ["", "2026-04-29", "2026-03-31", ""],
+                    "primaryDocument": ["prospectus.htm", "form8k.htm", "vktx-q1.htm", ""],
+                    "primaryDocDescription": ["Prospectus Supplement", "Current Report", "10-Q", "Ownership"]
+                }
+            }
+        });
+
+        let res = parse_submissions_json(asset_id, "0001607678", &payload).unwrap();
+        assert_eq!(
+            res.entity_name.as_deref(),
+            Some("Viking Therapeutics, Inc.")
+        );
+        assert_eq!(res.filings.len(), 4);
+        assert_eq!(res.filings[0].category, FilingCategory::Dilution);
+        assert_eq!(
+            res.filings[0].sec_url,
+            "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000015/prospectus.htm"
+        );
+        assert_eq!(res.filings[1].category, FilingCategory::Material);
+        assert_eq!(res.filings[2].category, FilingCategory::Financial);
+        assert_eq!(res.filings[3].category, FilingCategory::Ownership);
+        // Empty primaryDocument falls back to accession index page
+        assert!(
+            res.filings[3]
+                .sec_url
+                .ends_with("0001607678-26-000008-index.htm")
+        );
+    }
+
+    #[test]
+    fn xbrl_parser_normalizes_ytd_burn_avoids_cash_double_count_and_extracts_dilution() {
+        // Realistic Q3 10-Q where OCF is reported as 9-month YTD (-135M over 273 days) -> ~45.12M/quarter burn,
+        // NOT 135M/quarter (3x overstatement)!
+        // Also has BOTH combined CashCashEquivalentsAndShortTermInvestments (800M) AND separate
+        // Cash (200M) + MarketableSecurities (600M) on the same end date -> keeps 200M + 600M = 800M, NOT 1400M!
+        let payload = json!({
+            "entityName": "Example Bio Inc.",
+            "facts": {
+                "dei": {
+                    "EntityCommonStockSharesOutstanding": {
+                        "units": {
+                            "shares": [
+                                { "end": "2023-09-30", "val": 80000000, "form": "10-Q", "filed": "2023-11-05" },
+                                { "end": "2025-09-30", "val": 100000000, "form": "10-Q", "filed": "2025-11-05" },
+                                { "end": "2026-09-30", "val": 115000000, "form": "10-Q", "filed": "2026-11-04" }
+                            ]
+                        }
+                    }
+                },
+                "us-gaap": {
+                    "CashCashEquivalentsAndShortTermInvestments": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-09-30", "val": 800000000, "form": "10-Q", "filed": "2026-11-04" }
+                            ]
+                        }
+                    },
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-09-30", "val": 200000000, "form": "10-Q", "filed": "2026-11-04" }
+                            ]
+                        }
+                    },
+                    "MarketableSecuritiesCurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-09-30", "val": 600000000, "form": "10-Q", "filed": "2026-11-04" }
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {
+                            "USD": [
+                                {
+                                    "start": "2026-01-01",
+                                    "end": "2026-09-30",
+                                    "val": -135000000,
+                                    "form": "10-Q",
+                                    "filed": "2026-11-04"
+                                }
+                            ]
+                        }
+                    },
+                    "ResearchAndDevelopmentExpense": {
+                        "units": {
+                            "USD": [
+                                {
+                                    "start": "2026-01-01",
+                                    "end": "2026-09-30",
+                                    "val": 120000000,
+                                    "form": "10-Q",
+                                    "filed": "2026-11-04"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let snap = parse_company_facts_json("0001234567", &payload).unwrap();
+        assert_eq!(snap.reporting_currency, "USD");
+        assert_eq!(snap.cash_and_equivalents, Some(dec!(200000000)));
+        assert_eq!(snap.marketable_securities, Some(dec!(600000000)));
+        // 273 days: 135_000_000 * 91.25 / 273 = 45_123_626
+        assert_eq!(snap.quarterly_operating_burn, Some(dec!(45123626)));
+        // Annualized R&D: 120_000_000 * 365 / 273 = 160_439_560
+        assert_eq!(snap.rd_expense_ttm, Some(dec!(160439560)));
+        assert_eq!(snap.shares_outstanding, Some(dec!(115000000)));
+        assert_eq!(snap.shares_1y_ago, Some(dec!(100000000)));
+        assert_eq!(snap.shares_3y_ago, Some(dec!(80000000)));
+        assert_eq!(snap.period_end_date, NaiveDate::from_ymd_opt(2026, 9, 30));
+    }
+
+    #[test]
+    fn xbrl_parser_uses_combined_cash_when_separate_marketable_securities_absent() {
+        let payload = json!({
+            "entityName": "Combined Cash Corp.",
+            "facts": {
+                "us-gaap": {
+                    "CashCashEquivalentsAndShortTermInvestments": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 420000000, "form": "10-Q", "filed": "2026-05-01" }
+                            ]
+                        }
+                    },
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 120000000, "form": "10-Q", "filed": "2026-05-01" }
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {
+                            "USD": [
+                                {
+                                    "start": "2026-01-01",
+                                    "end": "2026-03-31",
+                                    "val": 30000000,
+                                    "form": "10-Q",
+                                    "filed": "2026-05-01"
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let snap = parse_company_facts_json("0009999999", &payload).unwrap();
+        assert_eq!(snap.cash_and_equivalents, Some(dec!(420000000)));
+        assert_eq!(snap.marketable_securities, None);
+        // Positive OCF (+30M) -> negative burn (-30M) -> CashFlowPositive
+        assert_eq!(snap.quarterly_operating_burn, Some(dec!(-30000000)));
+    }
+}

@@ -479,3 +479,141 @@ fn research_foundation_storage_round_trip() {
     assert_eq!(parsed.target_mean, None);
     assert_eq!(parsed.analyst_count, None);
 }
+
+#[test]
+fn migration_v7_external_ids_filings_and_biotech_financials_merge() {
+    use crate::domain::research::{
+        AssetExternalId, BiotechFinancials, FilingCategory, PROVIDER_SEC_CIK, SecFiling,
+    };
+    use crate::research_data::XbrlFinancialsSnapshot;
+
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+
+    // External ID upsert & lookup
+    let now = Utc::now();
+    let ext = AssetExternalId {
+        asset_id: vktx.id(),
+        provider: PROVIDER_SEC_CIK.into(),
+        external_id: "0001607678".into(),
+        metadata_json: Some(r#"{"entity_name":"Viking Therapeutics, Inc."}"#.into()),
+        synced_at: now,
+    };
+    store.upsert_asset_external_id(&ext).unwrap();
+    assert_eq!(
+        store
+            .get_asset_external_id(vktx.id(), PROVIDER_SEC_CIK)
+            .unwrap()
+            .unwrap()
+            .external_id,
+        "0001607678"
+    );
+
+    // Filings batch upsert counts newly inserted rows and deduplicates re-syncs
+    let f1 = SecFiling {
+        asset_id: vktx.id(),
+        accession_number: "0001607678-26-000010".into(),
+        form_type: "10-Q".into(),
+        category: FilingCategory::Financial,
+        filing_date: NaiveDate::from_ymd_opt(2026, 4, 28).unwrap(),
+        report_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+        primary_document: Some("vktx-20260331.htm".into()),
+        description: Some("Form 10-Q".into()),
+        sec_url:
+            "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000010/vktx-20260331.htm"
+                .into(),
+        source: "sec_edgar".into(),
+    };
+    let f2 = SecFiling {
+        asset_id: vktx.id(),
+        accession_number: "0001607678-26-000015".into(),
+        form_type: "S-3ASR".into(),
+        category: FilingCategory::Dilution,
+        filing_date: NaiveDate::from_ymd_opt(2026, 5, 2).unwrap(),
+        report_date: None,
+        primary_document: Some("s3asr.htm".into()),
+        description: Some("Automatic shelf registration".into()),
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000015/s3asr.htm"
+            .into(),
+        source: "sec_edgar".into(),
+    };
+
+    assert_eq!(
+        store
+            .upsert_sec_filings_batch(&[f1.clone(), f2.clone()])
+            .unwrap(),
+        2
+    );
+    assert_eq!(store.upsert_sec_filings_batch(&[f1, f2]).unwrap(), 0);
+
+    let all = store.list_sec_filings(vktx.id(), None, None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].form_type, "S-3ASR");
+    let dilution = store
+        .list_sec_filings(vktx.id(), Some(FilingCategory::Dilution), None)
+        .unwrap();
+    assert_eq!(dilution.len(), 1);
+    assert_eq!(
+        store.count_sec_filings_by_asset().unwrap().get(&vktx.id()),
+        Some(&2)
+    );
+
+    // Save manual pro-forma override first, then merge XBRL — overrides MUST survive!
+    let mut manual = BiotechFinancials::empty(vktx.id(), "USD");
+    manual.override_cash = Some(dec!(950_000_000));
+    manual.stated_runway_note = Some("Guides into 2029".into());
+    manual.shelf_atm_notes = Some("$500M S-3ASR shelf".into());
+    manual.override_updated_at = Some(now);
+    store.upsert_biotech_financials(&manual).unwrap();
+
+    let snap = XbrlFinancialsSnapshot {
+        cik: "0001607678".into(),
+        entity_name: Some("Viking Therapeutics, Inc.".into()),
+        reporting_currency: "USD".into(),
+        cash_and_equivalents: Some(dec!(200_000_000)),
+        marketable_securities: Some(dec!(600_000_000)),
+        quarterly_operating_burn: Some(dec!(45_000_000)),
+        rd_expense_ttm: Some(dec!(140_000_000)),
+        shares_outstanding: Some(dec!(112_000_000)),
+        shares_1y_ago: Some(dec!(100_000_000)),
+        shares_3y_ago: Some(dec!(75_000_000)),
+        period_end_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+    };
+    let merged = store.merge_xbrl_financials(vktx.id(), &snap, now).unwrap();
+    assert_eq!(merged.cash_and_equivalents, Some(dec!(200_000_000)));
+    assert_eq!(merged.marketable_securities, Some(dec!(600_000_000)));
+    assert_eq!(merged.quarterly_operating_burn, Some(dec!(45_000_000)));
+    // Overrides preserved intact:
+    assert_eq!(merged.override_cash, Some(dec!(950_000_000)));
+    assert_eq!(
+        merged.stated_runway_note.as_deref(),
+        Some("Guides into 2029")
+    );
+    assert_eq!(
+        merged.shelf_atm_notes.as_deref(),
+        Some("$500M S-3ASR shelf")
+    );
+
+    // ON DELETE CASCADE cleans up all 6B rows when asset is deleted
+    store.delete_asset(vktx.id()).unwrap();
+    assert!(
+        store
+            .get_asset_external_id(vktx.id(), PROVIDER_SEC_CIK)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .list_sec_filings(vktx.id(), None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.get_biotech_financials(vktx.id()).unwrap().is_none());
+}

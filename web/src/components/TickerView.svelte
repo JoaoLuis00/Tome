@@ -29,6 +29,8 @@
   } from '../lib/format';
   import { computeEma, computeSma } from '../lib/indicators';
   import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
+  import { researchApi } from '../lib/researchApi';
+  import type { SecFiling } from '../lib/researchTypes';
   import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
@@ -86,6 +88,9 @@
   ];
 
   let viewMode = $state<'chart' | 'research'>('chart');
+  let researchSubTab = $state<'thesis' | 'pipeline' | 'catalysts' | 'filings'>('thesis');
+  let dockFilings = $state<SecFiling[]>([]);
+  let dockFilingsLoading = $state(false);
   let range = $state<ChartRange>('1y');
   let chartMode = $state<'candles' | 'line'>('candles');
   let showEma = $state(true);
@@ -149,6 +154,33 @@
     noteText = val;
     localStorage.setItem(`tome:notes:${asset.id}`, val);
   }
+
+  // Lazily load cached SEC filings when the bottom dock's SEC Filings tab is visible
+  $effect(() => {
+    const aid = asset.id;
+    const mode = viewMode;
+    const tab = dockTab;
+    const _tick = refreshTick;
+    if (tab !== 'filings' || mode !== 'chart') return;
+    let cancelled = false;
+    dockFilingsLoading = true;
+    researchApi
+      .getFilings(aid, { limit: 12 })
+      .then((res) => {
+        if (!cancelled) {
+          dockFilings = res.filings;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) dockFilings = [];
+      })
+      .finally(() => {
+        if (!cancelled) dockFilingsLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   // Fetch asset transactions for the active portfolio
   $effect(() => {
@@ -783,7 +815,13 @@
 
   <!-- FULL-PANE RESEARCH MODE (kept separate; Chart body stays mounted below with `hidden`) -->
   {#if viewMode === 'research'}
-    <TickerResearchView {asset} {quote} {fundamentals} {onToast} />
+    <TickerResearchView
+      {asset}
+      {quote}
+      {fundamentals}
+      initialSubTab={researchSubTab}
+      {onToast}
+    />
   {/if}
 
   <!-- WORKBENCH BODY: CHART + BOTTOM DOCK | RIGHT INSPECTOR (kept mounted to preserve zoom/pan) -->
@@ -884,7 +922,10 @@
                 <button
                   type="button"
                   class="insp-link mono"
-                  onclick={() => (viewMode = 'research')}
+                  onclick={() => {
+                    researchSubTab = 'thesis';
+                    viewMode = 'research';
+                  }}
                 >
                   Open Living Thesis &amp; Journal ↗
                 </button>
@@ -897,20 +938,60 @@
               ></textarea>
             </div>
           {:else if dockTab === 'filings'}
-            <div class="empty-state" style="padding:24px">
-              <div style="color:var(--fg);font-weight:500">SEC EDGAR Integration (Phase 6)</div>
-              <div style="font-size:13px">
-                Automated 10-K, 10-Q, and 8-K ingestion is scheduled for Phase 6.
+            <div class="notes-wrap">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span class="micro-label">Recent Cached SEC Filings · {sym}</span>
+                <button
+                  type="button"
+                  class="insp-link mono"
+                  onclick={() => {
+                    researchSubTab = 'filings';
+                    viewMode = 'research';
+                  }}
+                >
+                  Open Filings &amp; Runway ↗
+                </button>
               </div>
-              <a
-                class="btn"
-                href="https://www.sec.gov/edgar/search/#/q={encodeURIComponent(asset.ticker)}"
-                target="_blank"
-                rel="noopener noreferrer"
-                style="text-decoration:none"
-              >
-                Search {asset.ticker} on SEC EDGAR ↗
-              </a>
+              {#if dockFilingsLoading}
+                <div class="dim" style="font-size:12px;padding:8px 0">Loading cached filings…</div>
+              {:else if dockFilings.length === 0}
+                <div class="empty-state" style="padding:14px">
+                  <div style="font-size:12.5px">
+                    No SEC filings synced yet for {sym}. Open <strong>Filings &amp; Runway</strong>
+                    to sync EDGAR filings &amp; XBRL cash runway.
+                  </div>
+                </div>
+              {:else}
+                <div style="overflow-y:auto;flex:1">
+                  <table class="data-table">
+                    <tbody>
+                      {#each dockFilings as f (f.accession_number)}
+                        <tr>
+                          <td class="mono muted" style="white-space:nowrap;width:96px">
+                            {f.filing_date}
+                          </td>
+                          <td style="width:82px">
+                            <span class="filing-pill {f.category} mono">{f.form_type}</span>
+                          </td>
+                          <td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px">
+                            {f.description || f.primary_document || '—'}
+                          </td>
+                          <td class="num" style="width:68px">
+                            <a
+                              class="insp-link mono"
+                              href={f.sec_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              SEC ↗
+                            </a>
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
             </div>
           {:else}
             <div class="empty-state" style="padding:24px">

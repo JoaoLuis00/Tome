@@ -1,0 +1,584 @@
+//! Phase 6B REST handlers: SEC EDGAR filings, XBRL cash runway, pro-forma
+//! overrides, SEC CIK mapping, and the cross-portfolio Biotech Matrix.
+
+use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::app::storage::Store;
+use crate::domain::asset::Asset;
+use crate::domain::research::{
+    AssetExternalId, AssetThesis, BiotechFinancials, FilingCategory, PROVIDER_SEC_CIK,
+    RunwaySummary, SecFiling, normalize_sec_cik,
+};
+use crate::engine::research::compute_runway;
+use crate::ids::AssetId;
+use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
+
+use super::{ApiError, AppState};
+
+const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
+const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
+
+// ---- SEC Filings ----
+
+#[derive(Deserialize)]
+pub(super) struct ListFilingsQuery {
+    category: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct AssetFilingsResponse {
+    asset_id: AssetId,
+    cik: Option<String>,
+    entity_name: Option<String>,
+    synced_at: Option<DateTime<Utc>>,
+    filings: Vec<SecFiling>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct SyncSecRequest {
+    #[serde(default)]
+    cik: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FilingsSyncResponse {
+    asset_id: AssetId,
+    cik: String,
+    entity_name: Option<String>,
+    total_filings: usize,
+    new_filings: usize,
+    filings: Vec<SecFiling>,
+}
+
+pub(super) async fn list_filings<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+    Query(query): Query<ListFilingsQuery>,
+) -> Result<Json<AssetFilingsResponse>, ApiError> {
+    let category = match query.category.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => None,
+        Some(raw) => Some(FilingCategory::from_str(raw).map_err(ApiError::BadRequest)?),
+    };
+
+    let store = state.lock_store()?;
+    ensure_asset_exists(&store, asset_id)?;
+    let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+    let (cik, entity_name, synced_at) = extract_cik_info(ext.as_ref());
+    let filings = store.list_sec_filings(asset_id, category, query.limit)?;
+
+    Ok(Json(AssetFilingsResponse {
+        asset_id,
+        cik,
+        entity_name,
+        synced_at,
+        filings,
+    }))
+}
+
+pub(super) async fn sync_filings<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+    body: Option<Json<SyncSecRequest>>,
+) -> Result<Json<FilingsSyncResponse>, ApiError> {
+    let _guard = state.try_begin_sync(asset_id, "sec_filings")?;
+
+    let req_cik = body
+        .and_then(|Json(r)| r.cik)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let normalized_req_cik = req_cik
+        .as_deref()
+        .map(normalize_sec_cik)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
+
+    let (asset, stored_cik, user_agent) = {
+        let store = state.lock_store()?;
+        let asset = require_asset(&store, asset_id)?;
+        let stored = store
+            .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+            .map(|e| e.external_id);
+        let ua = resolve_sec_user_agent(&store)?;
+        (asset, stored, ua)
+    };
+
+    let cik_override = normalized_req_cik.as_deref().or(stored_cik.as_deref());
+    let result = state
+        .research
+        .filings
+        .fetch_filings(&asset, cik_override, &user_agent)
+        .await?;
+
+    let now = Utc::now();
+    let metadata_json = result
+        .entity_name
+        .as_deref()
+        .map(|name| json!({ "entity_name": name }).to_string());
+
+    let (new_filings, filings) = {
+        let store = state.lock_store()?;
+        store.upsert_asset_external_id(&AssetExternalId {
+            asset_id,
+            provider: PROVIDER_SEC_CIK.to_string(),
+            external_id: result.cik.clone(),
+            metadata_json,
+            synced_at: now,
+        })?;
+        let new_count = store.upsert_sec_filings_batch(&result.filings)?;
+        let cached = store.list_sec_filings(asset_id, None, None)?;
+        (new_count, cached)
+    };
+
+    Ok(Json(FilingsSyncResponse {
+        asset_id,
+        cik: result.cik,
+        entity_name: result.entity_name,
+        total_filings: filings.len(),
+        new_filings,
+        filings,
+    }))
+}
+
+// ---- SEC CIK Manual Override ----
+
+#[derive(Deserialize)]
+pub(super) struct PutSecCikRequest {
+    cik: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SecCikResponse {
+    asset_id: AssetId,
+    cik: Option<String>,
+}
+
+pub(super) async fn put_sec_cik<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+    Json(req): Json<PutSecCikRequest>,
+) -> Result<Json<SecCikResponse>, ApiError> {
+    let cleaned = req
+        .cik
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_sec_cik)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
+
+    let store = state.lock_store()?;
+    ensure_asset_exists(&store, asset_id)?;
+
+    match &cleaned {
+        Some(cik) => {
+            let existing_meta = store
+                .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+                .and_then(|e| e.metadata_json);
+            store.upsert_asset_external_id(&AssetExternalId {
+                asset_id,
+                provider: PROVIDER_SEC_CIK.to_string(),
+                external_id: cik.clone(),
+                metadata_json: existing_meta,
+                synced_at: Utc::now(),
+            })?;
+        }
+        None => {
+            store.delete_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+        }
+    }
+
+    Ok(Json(SecCikResponse {
+        asset_id,
+        cik: cleaned,
+    }))
+}
+
+// ---- Biotech Cash Runway & Pro-Forma Overrides ----
+
+#[derive(Serialize)]
+pub(super) struct AssetRunwayResponse {
+    asset_id: AssetId,
+    cik: Option<String>,
+    entity_name: Option<String>,
+    financials: Option<BiotechFinancials>,
+    summary: Option<RunwaySummary>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PutRunwayOverridesRequest {
+    #[serde(default)]
+    reporting_currency: Option<String>,
+    #[serde(default)]
+    override_cash: Option<String>,
+    #[serde(default)]
+    override_quarterly_burn: Option<String>,
+    #[serde(default)]
+    stated_runway_note: Option<String>,
+    #[serde(default)]
+    shelf_atm_notes: Option<String>,
+}
+
+pub(super) async fn get_runway<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+) -> Result<Json<AssetRunwayResponse>, ApiError> {
+    let store = state.lock_store()?;
+    ensure_asset_exists(&store, asset_id)?;
+    let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+    let (cik, entity_name, _) = extract_cik_info(ext.as_ref());
+    let financials = store.get_biotech_financials(asset_id)?;
+    let today = Utc::now().date_naive();
+    let summary = financials.as_ref().map(|f| compute_runway(f, today));
+
+    Ok(Json(AssetRunwayResponse {
+        asset_id,
+        cik,
+        entity_name,
+        financials,
+        summary,
+    }))
+}
+
+pub(super) async fn put_runway<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+    Json(req): Json<PutRunwayOverridesRequest>,
+) -> Result<Json<AssetRunwayResponse>, ApiError> {
+    let override_cash =
+        parse_optional_non_negative_decimal(req.override_cash.as_deref(), "override_cash")?;
+    let override_quarterly_burn = parse_optional_decimal_field(
+        req.override_quarterly_burn.as_deref(),
+        "override_quarterly_burn",
+    )?;
+    let stated_runway_note = clean_optional(req.stated_runway_note);
+    let shelf_atm_notes = clean_optional(req.shelf_atm_notes);
+    let requested_ccy = req
+        .reporting_currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let up = raw.to_ascii_uppercase();
+            if up.len() != 3 || !up.bytes().all(|b| b.is_ascii_uppercase()) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid reporting_currency '{raw}' (expected 3-letter ISO code like USD or EUR)"
+                )));
+            }
+            Ok(up)
+        })
+        .transpose()?;
+
+    let now = Utc::now();
+    let today = now.date_naive();
+
+    let (cik, entity_name, financials) = {
+        let store = state.lock_store()?;
+        let asset = require_asset(&store, asset_id)?;
+        let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+        let (cik, entity_name, _) = extract_cik_info(ext.as_ref());
+
+        let mut fin = store
+            .get_biotech_financials(asset_id)?
+            .unwrap_or_else(|| BiotechFinancials::empty(asset_id, asset.currency().to_string()));
+
+        if let Some(ccy) = requested_ccy {
+            fin.reporting_currency = ccy;
+        }
+        fin.override_cash = override_cash;
+        fin.override_quarterly_burn = override_quarterly_burn;
+        fin.stated_runway_note = stated_runway_note;
+        fin.shelf_atm_notes = shelf_atm_notes;
+
+        let has_any_override = fin.override_cash.is_some()
+            || fin.override_quarterly_burn.is_some()
+            || fin.stated_runway_note.is_some()
+            || fin.shelf_atm_notes.is_some();
+        fin.override_updated_at = if has_any_override { Some(now) } else { None };
+
+        store.upsert_biotech_financials(&fin)?;
+        (cik, entity_name, fin)
+    };
+
+    let summary = compute_runway(&financials, today);
+    Ok(Json(AssetRunwayResponse {
+        asset_id,
+        cik,
+        entity_name,
+        financials: Some(financials),
+        summary: Some(summary),
+    }))
+}
+
+pub(super) async fn sync_runway<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+    body: Option<Json<SyncSecRequest>>,
+) -> Result<Json<AssetRunwayResponse>, ApiError> {
+    let _guard = state.try_begin_sync(asset_id, "xbrl_runway")?;
+
+    let req_cik = body
+        .and_then(|Json(r)| r.cik)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let normalized_req_cik = req_cik
+        .as_deref()
+        .map(normalize_sec_cik)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
+
+    let (asset, stored_cik, user_agent) = {
+        let store = state.lock_store()?;
+        let asset = require_asset(&store, asset_id)?;
+        let stored = store
+            .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+            .map(|e| e.external_id);
+        let ua = resolve_sec_user_agent(&store)?;
+        (asset, stored, ua)
+    };
+
+    let cik_override = normalized_req_cik.as_deref().or(stored_cik.as_deref());
+    let snap = state
+        .research
+        .xbrl
+        .fetch_xbrl_financials(&asset, cik_override, &user_agent)
+        .await?;
+
+    let now = Utc::now();
+    let today = now.date_naive();
+    let metadata_json = snap
+        .entity_name
+        .as_deref()
+        .map(|name| json!({ "entity_name": name }).to_string());
+
+    let financials = {
+        let store = state.lock_store()?;
+        store.upsert_asset_external_id(&AssetExternalId {
+            asset_id,
+            provider: PROVIDER_SEC_CIK.to_string(),
+            external_id: snap.cik.clone(),
+            metadata_json,
+            synced_at: now,
+        })?;
+        store.merge_xbrl_financials(asset_id, &snap, now)?
+    };
+
+    let summary = compute_runway(&financials, today);
+    Ok(Json(AssetRunwayResponse {
+        asset_id,
+        cik: Some(snap.cik),
+        entity_name: snap.entity_name,
+        financials: Some(financials),
+        summary: Some(summary),
+    }))
+}
+
+// ---- Cross-Portfolio Biotech Matrix (Cached-First Bulk Rollup) ----
+
+#[derive(Serialize)]
+pub(super) struct BiotechMatrixRow {
+    asset: Asset,
+    is_held: bool,
+    is_watchlisted: bool,
+    cik: Option<String>,
+    thesis: Option<AssetThesis>,
+    quote: Option<QuoteSummary>,
+    fundamentals: Option<AssetFundamentals>,
+    financials: Option<BiotechFinancials>,
+    runway: Option<RunwaySummary>,
+    filing_count: usize,
+    latest_filing_date: Option<NaiveDate>,
+    note_count: usize,
+    analyst_rating_count: usize,
+}
+
+/// Cached-first bulk rollup across all held, watchlisted, and researched assets.
+/// Performs zero network I/O and avoids N+1 queries.
+pub(super) async fn get_research_matrix<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+) -> Result<Json<Vec<BiotechMatrixRow>>, ApiError> {
+    let today = Utc::now().date_naive();
+    let store = state.lock_store()?;
+
+    let held_ids = store.list_held_asset_ids()?;
+    let watchlisted_ids = store.list_all_watchlisted_asset_ids()?;
+    let theses = store.list_theses()?;
+    let financials_list = store.list_biotech_financials()?;
+    let filing_counts = store.count_sec_filings_by_asset()?;
+    let latest_filing_dates = store.latest_sec_filing_date_by_asset()?;
+    let note_counts = store.count_research_notes_by_asset()?;
+    let rating_counts = store.count_analyst_ratings_by_asset()?;
+    let cik_map = store.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK)?;
+
+    let mut thesis_map: HashMap<AssetId, AssetThesis> = HashMap::with_capacity(theses.len());
+    let mut fin_map: HashMap<AssetId, BiotechFinancials> =
+        HashMap::with_capacity(financials_list.len());
+    let mut included_ids: HashSet<AssetId> = HashSet::new();
+
+    for &id in &held_ids {
+        included_ids.insert(id);
+    }
+    for &id in &watchlisted_ids {
+        included_ids.insert(id);
+    }
+    for t in theses {
+        included_ids.insert(t.asset_id);
+        thesis_map.insert(t.asset_id, t);
+    }
+    for f in financials_list {
+        included_ids.insert(f.asset_id);
+        fin_map.insert(f.asset_id, f);
+    }
+    for &id in filing_counts.keys() {
+        included_ids.insert(id);
+    }
+    for &id in note_counts.keys() {
+        included_ids.insert(id);
+    }
+    for &id in rating_counts.keys() {
+        included_ids.insert(id);
+    }
+
+    let assets = store.list_assets()?;
+    let mut rows = Vec::new();
+    for asset in assets {
+        let id = asset.id();
+        if !included_ids.contains(&id) {
+            continue;
+        }
+        let sym = asset.market_symbol();
+        let quote = store.get_cached_quote(sym)?;
+        let fundamentals = store.get_cached_fundamentals(sym)?;
+        let financials = fin_map.remove(&id);
+        let runway = financials.as_ref().map(|f| compute_runway(f, today));
+        let cik = cik_map.get(&id).map(|e| e.external_id.clone());
+
+        rows.push(BiotechMatrixRow {
+            asset,
+            is_held: held_ids.contains(&id),
+            is_watchlisted: watchlisted_ids.contains(&id),
+            cik,
+            thesis: thesis_map.remove(&id),
+            quote,
+            fundamentals,
+            financials,
+            runway,
+            filing_count: filing_counts.get(&id).copied().unwrap_or(0),
+            latest_filing_date: latest_filing_dates.get(&id).copied(),
+            note_count: note_counts.get(&id).copied().unwrap_or(0),
+            analyst_rating_count: rating_counts.get(&id).copied().unwrap_or(0),
+        });
+    }
+
+    // Held positions first, then shortest runway (most urgent), then ticker alphabetical.
+    rows.sort_by(|a, b| {
+        b.is_held
+            .cmp(&a.is_held)
+            .then_with(|| {
+                runway_sort_key(a.runway.as_ref()).cmp(&runway_sort_key(b.runway.as_ref()))
+            })
+            .then_with(|| a.asset.ticker().as_str().cmp(b.asset.ticker().as_str()))
+    });
+
+    Ok(Json(rows))
+}
+
+fn runway_sort_key(runway: Option<&RunwaySummary>) -> (u8, Decimal) {
+    match runway {
+        Some(r) => match r.runway_months {
+            Some(m) => (0, m),
+            None => match r.status {
+                crate::domain::research::RunwayStatus::CashFlowPositive => (1, Decimal::MAX),
+                _ => (2, Decimal::MAX),
+            },
+        },
+        None => (3, Decimal::MAX),
+    }
+}
+
+// ---- Helpers ----
+
+pub(crate) fn resolve_sec_user_agent(store: &Store) -> Result<String, ApiError> {
+    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Some(db_val) = store.get_setting(KEY_SEC_USER_AGENT)? {
+        let trimmed = db_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(ApiError::Unprocessable(
+        "SEC User-Agent is not configured. Open Settings (gear icon) and enter a contact email (e.g. 'TomeResearch you@example.com'), or set TOME_SEC_USER_AGENT.".into(),
+    ))
+}
+
+fn require_asset(store: &Store, asset_id: AssetId) -> Result<Asset, ApiError> {
+    store
+        .get_asset(asset_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))
+}
+
+fn ensure_asset_exists(store: &Store, asset_id: AssetId) -> Result<(), ApiError> {
+    require_asset(store, asset_id).map(|_| ())
+}
+
+fn extract_cik_info(
+    ext: Option<&AssetExternalId>,
+) -> (Option<String>, Option<String>, Option<DateTime<Utc>>) {
+    let Some(e) = ext else {
+        return (None, None, None);
+    };
+    let entity_name = e
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| {
+            v.get("entity_name")
+                .and_then(|n| n.as_str())
+                .map(str::to_string)
+        });
+    (Some(e.external_id.clone()), entity_name, Some(e.synced_at))
+}
+
+fn parse_optional_non_negative_decimal(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<Decimal>, ApiError> {
+    let Some(val) = parse_optional_decimal_field(raw, field)? else {
+        return Ok(None);
+    };
+    if val < Decimal::ZERO {
+        return Err(ApiError::BadRequest(format!(
+            "`{field}` cannot be negative"
+        )));
+    }
+    Ok(Some(val))
+}
+
+fn parse_optional_decimal_field(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<Decimal>, ApiError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let val = Decimal::from_str(text)
+        .map_err(|_| ApiError::BadRequest(format!("invalid decimal for `{field}`: '{text}'")))?;
+    Ok(Some(val))
+}
+
+fn clean_optional(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}

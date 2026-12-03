@@ -1,0 +1,482 @@
+<script lang="ts">
+  import {
+    assetSymbol,
+    currencySymbol,
+    fmtCompact,
+    fmtMoney,
+    fmtPct,
+    num,
+    signClass,
+  } from '../../lib/format';
+  import { researchApi } from '../../lib/researchApi';
+  import type { BiotechMatrixRow, RunwayTier, ThesisStance } from '../../lib/researchTypes';
+  import type { Asset } from '../../lib/types';
+
+  interface Props {
+    refreshTick: number;
+    onOpenAsset: (asset: Asset) => void;
+  }
+
+  let { refreshTick, onOpenAsset }: Props = $props();
+
+  type ScopeFilter = 'all' | 'held' | 'watchlist';
+  type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
+  type SortKey =
+    | 'ticker'
+    | 'cash'
+    | 'burn'
+    | 'runway'
+    | 'dil1y'
+    | 'dil3y'
+    | 'filings'
+    | 'price';
+
+  let rows = $state<BiotechMatrixRow[]>([]);
+  let loading = $state(true);
+  let error = $state<string | null>(null);
+
+  let scopeFilter = $state<ScopeFilter>('all');
+  let tierFilter = $state<TierFilter>('all');
+  let query = $state('');
+  let sortKey = $state<SortKey>('runway');
+  let sortDir = $state<'asc' | 'desc'>('asc');
+
+  $effect(() => {
+    const _tick = refreshTick;
+    let cancelled = false;
+    loading = true;
+    error = null;
+    researchApi
+      .getResearchMatrix()
+      .then((data) => {
+        if (!cancelled) rows = data;
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          error = err instanceof Error ? err.message : 'Failed to load Biotech Matrix';
+        }
+      })
+      .finally(() => {
+        if (!cancelled) loading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function toggleSort(key: SortKey) {
+    if (sortKey === key) {
+      sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'ticker' || key === 'runway' ? 'asc' : 'desc';
+    }
+  }
+
+  function sortIndicator(key: SortKey): string {
+    if (sortKey !== key) return '';
+    return sortDir === 'asc' ? ' ▲' : ' ▼';
+  }
+
+  function runwayNumericRank(row: BiotechMatrixRow): number {
+    const r = row.runway;
+    if (!r) return 1e9;
+    if (r.status === 'cash_flow_positive') return 1e7;
+    if (r.runway_months !== null && r.runway_months !== undefined) return num(r.runway_months);
+    return 1e8;
+  }
+
+  const filteredRows = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    const list = rows.filter((row) => {
+      if (scopeFilter === 'held' && !row.is_held) return false;
+      if (scopeFilter === 'watchlist' && !row.is_watchlisted) return false;
+
+      if (tierFilter === 'critical' && row.runway?.tier !== 'critical') return false;
+      if (
+        tierFilter === 'watch_or_less' &&
+        row.runway?.tier !== 'critical' &&
+        row.runway?.tier !== 'watch'
+      ) {
+        return false;
+      }
+      if (
+        tierFilter === 'healthy_or_cf' &&
+        row.runway?.tier !== 'healthy' &&
+        row.runway?.tier !== 'cash_flow_positive'
+      ) {
+        return false;
+      }
+
+      if (!q) return true;
+      return (
+        row.asset.ticker.toLowerCase().includes(q) ||
+        row.asset.name.toLowerCase().includes(q) ||
+        (row.cik?.includes(q) ?? false)
+      );
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      switch (sortKey) {
+        case 'ticker':
+          return dir * a.asset.ticker.localeCompare(b.asset.ticker);
+        case 'price':
+          return dir * (num(a.quote?.price) - num(b.quote?.price));
+        case 'cash':
+          return dir * (num(a.runway?.total_cash) - num(b.runway?.total_cash));
+        case 'burn':
+          return (
+            dir *
+            (num(a.runway?.effective_quarterly_burn) - num(b.runway?.effective_quarterly_burn))
+          );
+        case 'runway':
+          return dir * (runwayNumericRank(a) - runwayNumericRank(b));
+        case 'dil1y':
+          return dir * (num(a.runway?.dilution_1y_pct) - num(b.runway?.dilution_1y_pct));
+        case 'dil3y':
+          return dir * (num(a.runway?.dilution_3y_pct) - num(b.runway?.dilution_3y_pct));
+        case 'filings':
+          return dir * (a.filing_count - b.filing_count);
+      }
+    });
+  });
+
+  const criticalCount = $derived(rows.filter((r) => r.runway?.tier === 'critical').length);
+  const watchCount = $derived(rows.filter((r) => r.runway?.tier === 'watch').length);
+
+  function fmtCompactMoney(val: string | null | undefined, ccy: string): string {
+    if (val === null || val === undefined || val === '') return '—';
+    const n = num(val);
+    const sign = n < 0 ? '-' : '';
+    return `${sign}${currencySymbol(ccy)}${fmtCompact(Math.abs(n))}`;
+  }
+
+  function stanceClass(stance?: ThesisStance | null): string {
+    if (stance === 'bullish') return 'bullish';
+    if (stance === 'bearish') return 'bearish';
+    if (stance === 'neutral') return 'neutral';
+    return '';
+  }
+
+  function tierShort(tier?: RunwayTier | null): string {
+    switch (tier) {
+      case 'critical':
+        return 'Critical';
+      case 'watch':
+        return 'Watch';
+      case 'healthy':
+        return 'Healthy';
+      case 'cash_flow_positive':
+        return 'CF+';
+      default:
+        return '—';
+    }
+  }
+
+  function calcUpside(target?: string | null, price?: string | null): number | null {
+    if (!target || !price) return null;
+    const t = num(target);
+    const p = num(price);
+    if (t <= 0 || p <= 0) return null;
+    return ((t - p) / p) * 100;
+  }
+</script>
+
+<section class="res-card">
+  <div class="res-card-head">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="micro-label">Biotech Runway &amp; Dilution Matrix</span>
+      <span class="dim mono" style="font-size:11.5px">
+        {filteredRows.length} of {rows.length} ticker{rows.length === 1 ? '' : 's'}
+      </span>
+      {#if criticalCount > 0}
+        <span class="runway-pill critical mono">{criticalCount} &lt;12m</span>
+      {/if}
+      {#if watchCount > 0}
+        <span class="runway-pill watch mono">{watchCount} 12–18m</span>
+      {/if}
+    </div>
+    {#if loading}
+      <span class="dim" style="font-size:12px">Loading…</span>
+    {/if}
+  </div>
+
+  <div class="matrix-toolbar">
+    <div class="mode-seg" role="group" aria-label="Scope Filter">
+      <button
+        type="button"
+        class="mode-seg-btn"
+        class:active={scopeFilter === 'all'}
+        onclick={() => (scopeFilter = 'all')}
+      >
+        All
+      </button>
+      <button
+        type="button"
+        class="mode-seg-btn"
+        class:active={scopeFilter === 'held'}
+        onclick={() => (scopeFilter = 'held')}
+      >
+        Held
+      </button>
+      <button
+        type="button"
+        class="mode-seg-btn"
+        class:active={scopeFilter === 'watchlist'}
+        onclick={() => (scopeFilter = 'watchlist')}
+      >
+        Watchlist
+      </button>
+    </div>
+
+    <div class="chip-bar" style="margin:0">
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={tierFilter === 'all'}
+        onclick={() => (tierFilter = 'all')}
+      >
+        Any Runway
+      </button>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={tierFilter === 'critical'}
+        onclick={() => (tierFilter = 'critical')}
+      >
+        Critical (&lt;12m)
+      </button>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={tierFilter === 'watch_or_less'}
+        onclick={() => (tierFilter = 'watch_or_less')}
+      >
+        &lt;18m
+      </button>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={tierFilter === 'healthy_or_cf'}
+        onclick={() => (tierFilter = 'healthy_or_cf')}
+      >
+        18m+ / CF+
+      </button>
+    </div>
+
+    <input
+      class="input"
+      style="width:185px;padding:4px 8px;font-size:12px;margin-left:auto"
+      placeholder="Search ticker or company…"
+      bind:value={query}
+    />
+  </div>
+
+  {#if error}
+    <div class="form-error">{error}</div>
+  {:else if !loading && rows.length === 0}
+    <div class="empty-state" style="padding:24px">
+      <div style="color:var(--fg);font-weight:500">No tracked assets in Matrix yet</div>
+      <div style="font-size:13px">
+        Hold a position, add tickers to a Watchlist, or open a ticker's
+        <strong>Research → Filings &amp; Runway</strong> tab to sync SEC EDGAR data.
+      </div>
+    </div>
+  {:else if filteredRows.length === 0}
+    <div class="empty-state" style="padding:20px;font-size:13px">
+      No tickers match the active filters.
+    </div>
+  {:else}
+    <div style="overflow-x:auto">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th class="sortable" onclick={() => toggleSort('ticker')}>
+              Ticker{sortIndicator('ticker')}
+            </th>
+            <th>Stance</th>
+            <th class="num sortable" onclick={() => toggleSort('price')}>
+              Price{sortIndicator('price')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('cash')}>
+              Cash{sortIndicator('cash')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('burn')}>
+              Burn / Q{sortIndicator('burn')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('runway')}>
+              Runway{sortIndicator('runway')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('dil1y')}>
+              1Y Dil.{sortIndicator('dil1y')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('dil3y')}>
+              3Y Dil.{sortIndicator('dil3y')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('filings')}>
+              SEC Filings{sortIndicator('filings')}
+            </th>
+            <th class="num">FV / Street</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each filteredRows as row (row.asset.id)}
+            {@const price = row.quote?.price ?? null}
+            {@const runway = row.runway}
+            {@const ccy = runway?.reporting_currency || row.asset.currency}
+            {@const fvUp = calcUpside(row.thesis?.fair_value, price)}
+            {@const streetUp = calcUpside(row.fundamentals?.target_mean, price)}
+            <tr
+              style="cursor:pointer"
+              onclick={() => onOpenAsset(row.asset)}
+              title="Open {assetSymbol(row.asset)}"
+            >
+              <td>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong class="mono">{assetSymbol(row.asset)}</strong>
+                  {#if row.is_held}
+                    <span class="scope-pill held">HELD</span>
+                  {/if}
+                  {#if row.is_watchlisted}
+                    <span class="scope-pill watch">WATCH</span>
+                  {/if}
+                </div>
+                <div class="muted" style="font-size:11.5px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                  {row.asset.name}
+                </div>
+              </td>
+
+              <td>
+                {#if row.thesis}
+                  <span class="consensus-pill {stanceClass(row.thesis.stance)}">
+                    {row.thesis.stance}
+                  </span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono">
+                {price ? fmtMoney(price, row.asset.currency) : '—'}
+              </td>
+
+              <td class="num mono">
+                {#if runway?.total_cash}
+                  <span>{fmtCompactMoney(runway.total_cash, ccy)}</span>
+                  {#if runway.cash_is_override}
+                    <span class="pf-tag mono" style="margin-left:4px" title="Pro-forma override">
+                      PF
+                    </span>
+                  {/if}
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono">
+                {#if runway?.status === 'cash_flow_positive'}
+                  <span class="up">CF+</span>
+                {:else if runway?.effective_quarterly_burn}
+                  <span>{fmtCompactMoney(runway.effective_quarterly_burn, ccy)}</span>
+                  {#if runway.burn_is_override}
+                    <span class="pf-tag mono" style="margin-left:4px" title="Pro-forma override">
+                      PF
+                    </span>
+                  {/if}
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono" style="white-space:nowrap">
+                {#if runway}
+                  {#if runway.status === 'cash_flow_positive'}
+                    <span class="runway-pill cash_flow_positive">CF+</span>
+                  {:else if runway.runway_months}
+                    <span class="runway-pill {runway.tier}">
+                      {runway.runway_months}m · {tierShort(runway.tier)}
+                    </span>
+                  {:else}
+                    <span class="dim">—</span>
+                  {/if}
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono">
+                {#if runway?.dilution_1y_pct}
+                  <span
+                    class={num(runway.dilution_1y_pct) > 15
+                      ? 'down'
+                      : num(runway.dilution_1y_pct) < 0
+                        ? 'up'
+                        : 'muted'}
+                  >
+                    {fmtPct(runway.dilution_1y_pct, true, 1)}
+                  </span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono">
+                {#if runway?.dilution_3y_pct}
+                  <span
+                    class={num(runway.dilution_3y_pct) > 35
+                      ? 'down'
+                      : num(runway.dilution_3y_pct) < 0
+                        ? 'up'
+                        : 'muted'}
+                  >
+                    {fmtPct(runway.dilution_3y_pct, true, 1)}
+                  </span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono">
+                {#if row.filing_count > 0}
+                  <span>{row.filing_count}</span>
+                  {#if row.latest_filing_date}
+                    <div class="dim" style="font-size:10.5px">{row.latest_filing_date}</div>
+                  {/if}
+                {:else}
+                  <span class="dim">0</span>
+                {/if}
+              </td>
+
+              <td class="num mono" style="font-size:12px;white-space:nowrap">
+                {#if row.thesis?.fair_value}
+                  <div>
+                    FV {fmtMoney(row.thesis.fair_value, row.asset.currency)}
+                    {#if fvUp !== null}
+                      <span class={signClass(fvUp)} style="font-size:11px">
+                        ({fmtPct(fvUp, true, 0)})
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
+                {#if row.fundamentals?.target_mean}
+                  <div class="muted">
+                    PT {fmtMoney(row.fundamentals.target_mean, row.asset.currency)}
+                    {#if streetUp !== null}
+                      <span class={signClass(streetUp)} style="font-size:11px">
+                        ({fmtPct(streetUp, true, 0)})
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
+                {#if !row.thesis?.fair_value && !row.fundamentals?.target_mean}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+</section>

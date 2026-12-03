@@ -182,6 +182,12 @@ pub enum Command {
         json: bool,
     },
 
+    /// Sync and inspect investment research data (SEC EDGAR filings, XBRL cash runway).
+    Research {
+        #[command(subcommand)]
+        action: ResearchCommand,
+    },
+
     /// Start the self-hosted HTTP API server.
     Serve {
         /// Bind address (use 0.0.0.0 to listen on the local network).
@@ -268,5 +274,40 @@ pub enum TxCommand {
     Delete {
         /// Full transaction UUID or unambiguous prefix/suffix.
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ResearchCommand {
+    /// Refresh SEC EDGAR filings and XBRL cash runway for a registered ticker.
+    Sync {
+        /// Ticker or Yahoo symbol (must already be registered in Tome).
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Optional 10-digit SEC CIK override (saved for future syncs).
+        #[arg(long)]
+        cik: Option<String>,
+        /// Sync SEC filings only (skip XBRL company facts).
+        #[arg(long, conflicts_with = "runway_only")]
+        filings_only: bool,
+        /// Sync XBRL cash runway only (skip SEC filings list).
+        #[arg(long, conflicts_with = "filings_only")]
+        runway_only: bool,
+        /// Output sync result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display cached XBRL / pro-forma cash runway and dilution for a ticker (offline).
+    Runway {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }

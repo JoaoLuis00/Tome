@@ -3,3 +3,4 @@
 pub mod errors;
 pub mod performance;
 pub mod portfolio_engine;
+pub mod research;

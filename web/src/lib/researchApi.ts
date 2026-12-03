@@ -4,8 +4,13 @@ import type {
   AnalystAction,
   AnalystRating,
   AppSettings,
+  AssetFilingsResponse,
+  AssetRunwayResponse,
   AssetThesis,
+  BiotechMatrixRow,
   Conviction,
+  FilingCategory,
+  FilingsSyncResponse,
   NoteCategory,
   ResearchNote,
   ResearchOverviewRow,
@@ -138,9 +143,63 @@ export const researchApi = {
   deleteAnalystRating: (ratingId: string) =>
     request<void>(`/api/analyst-ratings/${ratingId}`, { method: 'DELETE' }),
 
-  // ---- Research Hub Overview ----
+  // ---- Research Hub Overview & Biotech Matrix ----
   getResearchOverview: () =>
     request<ResearchOverviewRow[]>('/api/research/overview'),
+
+  getResearchMatrix: () =>
+    request<BiotechMatrixRow[]>('/api/research/matrix'),
+
+  // ---- Phase 6B: SEC EDGAR Filings, CIK & Cash Runway ----
+  getFilings: (
+    assetId: string,
+    opts: { category?: FilingCategory | 'all'; limit?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.category && opts.category !== 'all') qs.set('category', opts.category);
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs}` : '';
+    return request<AssetFilingsResponse>(`/api/assets/${assetId}/filings${suffix}`);
+  },
+
+  syncFilings: (assetId: string, cik?: string) =>
+    request<FilingsSyncResponse>(`/api/assets/${assetId}/filings/sync`, {
+      method: 'POST',
+      body: JSON.stringify(cik ? { cik } : {}),
+    }),
+
+  setSecCik: (assetId: string, cik: string | null) =>
+    request<{ asset_id: string; cik: string | null }>(
+      `/api/assets/${assetId}/external-ids/sec-cik`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ cik }),
+      },
+    ),
+
+  getRunway: (assetId: string) =>
+    request<AssetRunwayResponse>(`/api/assets/${assetId}/runway`),
+
+  saveRunwayOverrides: (
+    assetId: string,
+    payload: {
+      reporting_currency?: string | null;
+      override_cash?: string | null;
+      override_quarterly_burn?: string | null;
+      stated_runway_note?: string | null;
+      shelf_atm_notes?: string | null;
+    },
+  ) =>
+    request<AssetRunwayResponse>(`/api/assets/${assetId}/runway`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  syncRunway: (assetId: string, cik?: string) =>
+    request<AssetRunwayResponse>(`/api/assets/${assetId}/runway/sync`, {
+      method: 'POST',
+      body: JSON.stringify(cik ? { cik } : {}),
+    }),
 
   // ---- App Settings ----
   getSettings: () => request<AppSettings>('/api/settings'),

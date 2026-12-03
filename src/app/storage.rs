@@ -4,6 +4,7 @@
 //! and ISO-8601 ordering through round trips.
 
 mod cache;
+mod filings;
 mod migrations;
 mod portfolio;
 mod research;
