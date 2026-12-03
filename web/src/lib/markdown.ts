@@ -14,7 +14,7 @@ function escapeHtml(raw: string): string {
 }
 
 function formatInline(escaped: string): string {
-  // Inline code first so contents aren't matched by bold/italic/links.
+  // Inline code first so contents aren't matched by links/bold/italic.
   const codeSpans: string[] = [];
   let text = escaped.replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeSpans.length;
@@ -22,16 +22,28 @@ function formatInline(escaped: string): string {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // Safe links (http/https only)
+  // Safe links (http/https only): stash <a> tags so URLs containing `*` aren't
+  // mangled by bold/italic formatting, while still formatting link label text.
+  const linkTokens: string[] = [];
   text = text.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+    (_m, label: string, url: string) => {
+      const formattedLabel = label
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      const idx = linkTokens.length;
+      linkTokens.push(
+        `<a href="${url}" target="_blank" rel="noopener noreferrer">${formattedLabel}</a>`,
+      );
+      return `\u0000LINK${idx}\u0000`;
+    },
   );
 
   // Bold & italic
   text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   text = text.replace(/\*([^*]+)\*/g, '<em>$1</em>');
 
+  text = text.replace(/\u0000LINK(\d+)\u0000/g, (_m, idx: string) => linkTokens[Number(idx)] ?? '');
   return text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeSpans[Number(idx)] ?? '');
 }
 

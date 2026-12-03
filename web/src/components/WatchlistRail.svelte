@@ -13,8 +13,8 @@
     activeTabId: string;
     refreshing: boolean;
     onSelectWatchlist: (id: string) => void;
-    onCreateWatchlist: (name: string) => Promise<void>;
-    onRenameWatchlist: (id: string, name: string) => Promise<void>;
+    onCreateWatchlist: (name: string) => Promise<boolean>;
+    onRenameWatchlist: (id: string, name: string) => Promise<boolean>;
     onDeleteWatchlist: (id: string) => Promise<void>;
     onOpenAsset: (asset: Asset) => void;
     onAddWatchSymbol: (symbol: string) => Promise<void>;
@@ -60,13 +60,16 @@
     if (!trimmed) return;
     listBusy = true;
     try {
+      let ok = false;
       if (listMode === 'create') {
-        await onCreateWatchlist(trimmed);
+        ok = await onCreateWatchlist(trimmed);
       } else if (activeWatchlist) {
-        await onRenameWatchlist(activeWatchlist.id, trimmed);
+        ok = await onRenameWatchlist(activeWatchlist.id, trimmed);
       }
-      listNameInput = '';
-      managingLists = false;
+      if (ok) {
+        listNameInput = '';
+        managingLists = false;
+      }
     } finally {
       listBusy = false;
     }

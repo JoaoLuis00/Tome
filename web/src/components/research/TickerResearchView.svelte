@@ -37,6 +37,7 @@
   let thesisError = $state<string | null>(null);
   let editorView = $state<'split' | 'edit' | 'preview'>('split');
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let saveSeq = 0;
 
   // ---- Research Journal state ----
   let notes = $state<ResearchNote[]>([]);
@@ -122,6 +123,7 @@
   $effect(() => {
     const aid = asset.id;
     let cancelled = false;
+    saveSeq += 1;
     thesisLoading = true;
     thesisError = null;
     thesisSaveState = 'idle';
@@ -164,6 +166,16 @@
       if (saveTimer) {
         clearTimeout(saveTimer);
         saveTimer = null;
+        void researchApi
+          .saveThesis(aid, {
+            stance,
+            conviction,
+            fair_value: fairValue.trim() ? fairValue.trim() : null,
+            body_md: bodyMd,
+          })
+          .catch(() => {
+            // Best-effort flush on unmount / asset switch
+          });
       }
     };
   });
@@ -174,6 +186,7 @@
       saveTimer = null;
     }
     const aid = asset.id;
+    const seq = ++saveSeq;
     thesisSaveState = 'saving';
     thesisError = null;
     try {
@@ -183,12 +196,12 @@
         fair_value: fairValue.trim() ? fairValue.trim() : null,
         body_md: bodyMd,
       });
-      if (asset.id === aid) {
+      if (asset.id === aid && seq === saveSeq) {
         thesisUpdatedAt = saved.updated_at;
         thesisSaveState = 'saved';
       }
     } catch (err) {
-      if (asset.id === aid) {
+      if (asset.id === aid && seq === saveSeq) {
         thesisSaveState = 'error';
         thesisError = err instanceof Error ? err.message : 'Failed to save thesis';
       }
@@ -196,6 +209,7 @@
   }
 
   function scheduleThesisSave() {
+    saveSeq += 1;
     thesisSaveState = 'dirty';
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
@@ -230,10 +244,17 @@
     showNoteForm = true;
   }
 
+  function sortNotes(list: ResearchNote[]): ResearchNote[] {
+    return [...list].sort(
+      (a, b) => b.note_date.localeCompare(a.note_date) || b.id.localeCompare(a.id),
+    );
+  }
+
   async function submitNote(e: Event) {
     e.preventDefault();
     if (!noteTitle.trim()) return;
     noteBusy = true;
+    const aid = asset.id;
     try {
       if (editingNoteId) {
         const updated = await researchApi.updateNote(editingNoteId, {
@@ -242,16 +263,20 @@
           title: noteTitle.trim(),
           body_md: noteBody,
         });
-        notes = notes.map((n) => (n.id === updated.id ? updated : n));
+        if (asset.id === aid) {
+          notes = sortNotes(notes.map((n) => (n.id === updated.id ? updated : n)));
+        }
         onToast?.('Journal entry updated');
       } else {
-        const created = await researchApi.createNote(asset.id, {
+        const created = await researchApi.createNote(aid, {
           note_date: noteDate,
           category: noteCategory,
           title: noteTitle.trim(),
           body_md: noteBody,
         });
-        notes = [created, ...notes].sort((a, b) => b.note_date.localeCompare(a.note_date));
+        if (asset.id === aid) {
+          notes = sortNotes([created, ...notes]);
+        }
         onToast?.('Journal entry added');
       }
       showNoteForm = false;
@@ -278,8 +303,9 @@
     e.preventDefault();
     if (!ratingFirm.trim() || !ratingLabel.trim()) return;
     ratingBusy = true;
+    const aid = asset.id;
     try {
-      const created = await researchApi.createAnalystRating(asset.id, {
+      const created = await researchApi.createAnalystRating(aid, {
         firm: ratingFirm.trim(),
         rating: ratingLabel.trim(),
         action: ratingAction,
@@ -288,7 +314,11 @@
         rating_date: ratingDate,
         notes: ratingNotes.trim() || undefined,
       });
-      ratings = [created, ...ratings].sort((a, b) => b.rating_date.localeCompare(a.rating_date));
+      if (asset.id === aid) {
+        ratings = [created, ...ratings].sort(
+          (a, b) => b.rating_date.localeCompare(a.rating_date) || b.id.localeCompare(a.id),
+        );
+      }
       ratingFirm = '';
       ratingTarget = '';
       ratingPriorTarget = '';

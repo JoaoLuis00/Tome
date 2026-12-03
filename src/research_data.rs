@@ -88,3 +88,55 @@ impl AnalystRatingsProvider for MockAnalystRatingsProvider {
         Box::pin(async move { Ok(items) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::{NaiveDate, Utc};
+    use rust_decimal::dec;
+
+    use super::*;
+    use crate::domain::asset::{AssetType, Currency, Ticker};
+    use crate::domain::research::AnalystAction;
+    use crate::ids::AnalystRatingId;
+
+    #[tokio::test]
+    async fn noop_and_mock_analyst_ratings_providers_return_expected_rows() {
+        let vktx = Asset::new(
+            Ticker::new("VKTX"),
+            "Viking Therapeutics",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let other = Asset::new(
+            Ticker::new("MRNA"),
+            "Moderna",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+
+        let noop = NoopAnalystRatingsProvider;
+        assert_eq!(noop.provider_key(), "none");
+        assert!(noop.fetch_ratings(&vktx).await.unwrap().is_empty());
+
+        let rating = AnalystRating {
+            id: AnalystRatingId::new(),
+            asset_id: vktx.id(),
+            firm: "Jefferies".into(),
+            rating: "Buy".into(),
+            action: AnalystAction::Maintained,
+            price_target: Some(dec!(100)),
+            prior_price_target: None,
+            rating_date: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            source: "mock".into(),
+            external_id: Some("mock-1".into()),
+            notes: None,
+            created_at: Utc::now(),
+        };
+        let mock = MockAnalystRatingsProvider::new().with_ratings(vktx.id(), vec![rating.clone()]);
+        assert_eq!(mock.provider_key(), "mock");
+        assert_eq!(mock.fetch_ratings(&vktx).await.unwrap(), vec![rating]);
+        assert!(mock.fetch_ratings(&other).await.unwrap().is_empty());
+    }
+}

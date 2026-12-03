@@ -240,7 +240,7 @@
     await loadWatchlist({ watchlistId: id });
   }
 
-  async function handleCreateWatchlist(name: string) {
+  async function handleCreateWatchlist(name: string): Promise<boolean> {
     try {
       const created = await researchApi.createWatchlist(name);
       watchlists = [...watchlists, created];
@@ -248,18 +248,22 @@
       localStorage.setItem('tome:watchlistId', created.id);
       watchlist = [];
       showToast(`Created watchlist "${created.name}"`);
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to create watchlist');
+      return false;
     }
   }
 
-  async function handleRenameWatchlist(id: string, name: string) {
+  async function handleRenameWatchlist(id: string, name: string): Promise<boolean> {
     try {
       const renamed = await researchApi.renameWatchlist(id, name);
       watchlists = watchlists.map((w) => (w.id === id ? renamed : w));
       showToast(`Renamed watchlist to "${renamed.name}"`);
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to rename watchlist');
+      return false;
     }
   }
 
@@ -355,7 +359,7 @@
       const item = await researchApi.addWatchlistItem(wid, { symbol });
       registerAssets([item.asset]);
       if (item.quote) mergeQuote(item.asset.id, item.quote);
-      if (!watchlist.some((w) => w.asset.id === item.asset.id)) {
+      if (activeWatchlistId === wid && !watchlist.some((w) => w.asset.id === item.asset.id)) {
         watchlist = [...watchlist, item];
       }
       const listName = watchlists.find((w) => w.id === wid)?.name ?? 'Watchlist';
@@ -370,7 +374,9 @@
     if (!wid) return;
     try {
       await researchApi.removeWatchlistItem(wid, assetId);
-      watchlist = watchlist.filter((w) => w.asset.id !== assetId);
+      if (activeWatchlistId === wid) {
+        watchlist = watchlist.filter((w) => w.asset.id !== assetId);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to remove from watchlist');
     }

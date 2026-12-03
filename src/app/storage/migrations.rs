@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::ids::WatchlistId;
 
@@ -146,10 +146,9 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
     if version < 6 {
         let default_wl_id = WatchlistId::new().to_string();
         let now = Utc::now().to_rfc3339();
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-
-            CREATE TABLE watchlists (
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE watchlists (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE,
                 position INTEGER NOT NULL DEFAULT 0,
@@ -218,21 +217,21 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             );",
         )?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO watchlists (id, name, position, created_at)
              VALUES (?1, ?2, 0, ?3)",
             params![default_wl_id, DEFAULT_WATCHLIST_NAME, now],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO watchlist_members (watchlist_id, asset_id, position, added_at)
              SELECT ?1, asset_id, position, added_at FROM watchlist_items",
             params![default_wl_id],
         )?;
-        conn.execute_batch(
+        tx.execute_batch(
             "DROP TABLE watchlist_items;
-            PRAGMA user_version = 6;
-            COMMIT;",
+            PRAGMA user_version = 6;",
         )?;
+        tx.commit()?;
     }
 
     Ok(())

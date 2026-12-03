@@ -333,7 +333,8 @@
     const targetOn = showMeanTarget;
     const markersOn = showMarkers;
     const avg = avgCostPrice;
-    const meanTarget = fundamentals?.target_mean ? num(fundamentals.target_mean) : null;
+    const meanTarget =
+      targetOn && fundamentals?.target_mean ? num(fundamentals.target_mean) : null;
     const txs = assetTxs;
     const intraday = range === '1d' || range === '1w';
 
@@ -608,9 +609,12 @@
   const consensusInfo = $derived.by(() => {
     const f = fundamentals;
     if (!f) return null;
-    const low = f.target_low ? num(f.target_low) : null;
-    const mean = f.target_mean ? num(f.target_mean) : null;
-    const high = f.target_high ? num(f.target_high) : null;
+    const rawLow = f.target_low ? num(f.target_low) : null;
+    const rawMean = f.target_mean ? num(f.target_mean) : null;
+    const rawHigh = f.target_high ? num(f.target_high) : null;
+    const low = rawLow !== null && rawLow > 0 ? rawLow : null;
+    const mean = rawMean !== null && rawMean > 0 ? rawMean : null;
+    const high = rawHigh !== null && rawHigh > 0 ? rawHigh : null;
     const hasAny =
       low !== null || mean !== null || high !== null || Boolean(f.recommendation_key) || Boolean(f.analyst_count);
     if (!hasAny) return null;
@@ -734,7 +738,7 @@
             Avg Cost
           </button>
         {/if}
-        {#if fundamentals?.target_mean}
+        {#if consensusInfo?.mean != null}
           <button
             class="ind-chip"
             class:on={showMeanTarget}

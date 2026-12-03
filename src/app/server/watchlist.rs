@@ -92,7 +92,7 @@ pub(super) async fn create_watchlist<P: MarketDataProvider>(
             "watchlist name cannot be empty".into(),
         ));
     }
-    if name.len() > 64 {
+    if name.chars().count() > 64 {
         return Err(ApiError::BadRequest(
             "watchlist name must be 64 characters or fewer".into(),
         ));
@@ -116,7 +116,7 @@ pub(super) async fn rename_watchlist<P: MarketDataProvider>(
             "watchlist name cannot be empty".into(),
         ));
     }
-    if name.len() > 64 {
+    if name.chars().count() > 64 {
         return Err(ApiError::BadRequest(
             "watchlist name must be 64 characters or fewer".into(),
         ));
