@@ -67,6 +67,8 @@
       <div class="mode-seg" role="tablist" aria-label="Research Hub Sections">
         <button
           type="button"
+          role="tab"
+          aria-selected={hubTab === 'matrix'}
           class="mode-seg-btn"
           class:active={hubTab === 'matrix'}
           onclick={() => (hubTab = 'matrix')}
@@ -75,6 +77,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={hubTab === 'catalysts'}
           class="mode-seg-btn"
           class:active={hubTab === 'catalysts'}
           onclick={() => (hubTab = 'catalysts')}
@@ -83,6 +87,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={hubTab === 'coverage'}
           class="mode-seg-btn"
           class:active={hubTab === 'coverage'}
           onclick={() => (hubTab = 'coverage')}

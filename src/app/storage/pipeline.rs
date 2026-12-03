@@ -1,7 +1,7 @@
 //! SQLite persistence for Phase 6C drug programs, ClinicalTrials.gov tracked trials,
 //! and exact/fuzzy catalysts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -373,7 +373,40 @@ impl Store {
             .transpose()
     }
 
+    fn ensure_program_belongs_to_asset(
+        &self,
+        asset_id: AssetId,
+        program_id: Option<DrugProgramId>,
+    ) -> Result<(), StorageError> {
+        if let Some(pid) = program_id
+            && let Some(prog) = self.get_drug_program(pid)?
+            && prog.asset_id != asset_id
+        {
+            return Err(StorageError::InvalidData(format!(
+                "drug program {pid} belongs to a different asset"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_trial_belongs_to_asset(
+        &self,
+        asset_id: AssetId,
+        trial_id: Option<ClinicalTrialId>,
+    ) -> Result<(), StorageError> {
+        if let Some(tid) = trial_id
+            && let Some(trial) = self.get_clinical_trial(tid)?
+            && trial.asset_id != asset_id
+        {
+            return Err(StorageError::InvalidData(format!(
+                "clinical trial {tid} belongs to a different asset"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn create_clinical_trial(&self, t: &ClinicalTrial) -> Result<(), StorageError> {
+        self.ensure_program_belongs_to_asset(t.asset_id, t.program_id)?;
         let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
         let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
         self.conn.execute(
@@ -421,6 +454,7 @@ impl Store {
     }
 
     pub fn update_clinical_trial(&self, t: &ClinicalTrial) -> Result<bool, StorageError> {
+        self.ensure_program_belongs_to_asset(t.asset_id, t.program_id)?;
         let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
         let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
         let changed = self.conn.execute(
@@ -456,23 +490,26 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Batch-updates provider-managed clinical trial metadata after a ClinicalTrials.gov sync,
+    /// intentionally leaving user-managed `program_id` and `notes` untouched to prevent TOCTOU
+    /// overwrites or FK conflicts from concurrent edits. Returns the IDs of surviving rows updated.
     pub fn update_clinical_trials_batch(
         &self,
         trials: &[ClinicalTrial],
-    ) -> Result<usize, StorageError> {
+    ) -> Result<HashSet<ClinicalTrialId>, StorageError> {
         if trials.is_empty() {
-            return Ok(0);
+            return Ok(HashSet::new());
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut updated = 0usize;
+        let mut updated_ids = HashSet::with_capacity(trials.len());
         {
             let mut stmt = tx.prepare(
                 "UPDATE clinical_trials
-                 SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
-                     conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
-                     primary_completion_date = ?9, primary_completion_precision = ?10,
-                     completion_date = ?11, prev_status = ?12, prev_primary_completion_date = ?13,
-                     last_synced_at = ?14, notes = ?15, updated_at = ?16
+                 SET brief_title = ?2, phase = ?3, overall_status = ?4,
+                     conditions_json = ?5, interventions_json = ?6, enrollment = ?7,
+                     primary_completion_date = ?8, primary_completion_precision = ?9,
+                     completion_date = ?10, prev_status = ?11, prev_primary_completion_date = ?12,
+                     last_synced_at = ?13, updated_at = ?14
                  WHERE id = ?1",
             )?;
             for t in trials {
@@ -480,7 +517,6 @@ impl Store {
                 let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
                 let n = stmt.execute(params![
                     t.id.to_string(),
-                    t.program_id.map(|id| id.to_string()),
                     t.brief_title,
                     t.phase,
                     t.overall_status,
@@ -496,14 +532,34 @@ impl Store {
                     t.prev_primary_completion_date
                         .map(|d| d.format("%Y-%m-%d").to_string()),
                     t.last_synced_at.map(|d| d.to_rfc3339()),
-                    t.notes,
                     t.updated_at.to_rfc3339(),
                 ])?;
-                updated += n;
+                if n > 0 {
+                    updated_ids.insert(t.id);
+                }
             }
         }
         tx.commit()?;
-        Ok(updated)
+        Ok(updated_ids)
+    }
+
+    /// Bulk-loads `trial_id -> nct_id` for zero-N+1 joins on cross-portfolio catalyst queries.
+    pub fn list_all_trial_ncts(&self) -> Result<HashMap<ClinicalTrialId, String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, nct_id FROM clinical_trials")?;
+        let rows = stmt.query_map([], |row| {
+            let id_s: String = row.get(0)?;
+            let nct: String = row.get(1)?;
+            Ok((id_s, nct))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id_s, nct) = row?;
+            let id = ClinicalTrialId::from_str(&id_s).map_err(invalid)?;
+            map.insert(id, nct);
+        }
+        Ok(map)
     }
 
     pub fn delete_clinical_trial(&self, id: ClinicalTrialId) -> Result<bool, StorageError> {
@@ -588,6 +644,8 @@ impl Store {
     }
 
     pub fn create_catalyst(&self, c: &Catalyst) -> Result<(), StorageError> {
+        self.ensure_program_belongs_to_asset(c.asset_id, c.program_id)?;
+        self.ensure_trial_belongs_to_asset(c.asset_id, c.trial_id)?;
         self.conn.execute(
             "INSERT INTO catalysts (
                 id, asset_id, program_id, trial_id, title, catalyst_type, date_precision,
@@ -622,6 +680,8 @@ impl Store {
     }
 
     pub fn update_catalyst(&self, c: &Catalyst) -> Result<bool, StorageError> {
+        self.ensure_program_belongs_to_asset(c.asset_id, c.program_id)?;
+        self.ensure_trial_belongs_to_asset(c.asset_id, c.trial_id)?;
         let changed = self.conn.execute(
             "UPDATE catalysts
              SET program_id = ?2, trial_id = ?3, title = ?4, catalyst_type = ?5,

@@ -171,11 +171,15 @@ fn to_usd(amount: Decimal, from: Currency, fx: &FxRates) -> Option<Decimal> {
         return Some(amount);
     }
     let rate = fx.rate(from, Currency::Usd)?;
+    if rate <= Decimal::ZERO {
+        return None;
+    }
     amount.checked_mul(rate)
 }
 
 /// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd`) after aligning
-/// currencies via cached FX rates. Returns `None` if market cap or a needed FX rate is missing.
+/// currencies via cached FX rates. Returns `None` if market cap, cash currency support,
+/// or a needed FX rate is missing.
 pub fn compute_enterprise_value_usd(
     market_cap: Option<Decimal>,
     market_cap_currency: Currency,
@@ -191,9 +195,13 @@ pub fn compute_enterprise_value_usd(
 
     let cash_usd = match total_cash {
         Some(cash) => {
-            let cash_ccy = cash_currency_code
-                .and_then(|code| Currency::from_str(code.trim()).ok())
-                .unwrap_or(Currency::Usd);
+            if cash < Decimal::ZERO {
+                return None;
+            }
+            let cash_ccy = match cash_currency_code.map(str::trim).filter(|s| !s.is_empty()) {
+                None => Currency::Usd,
+                Some(code) => Currency::from_str(code).ok()?,
+            };
             to_usd(cash, cash_ccy, fx)?
         }
         None => Decimal::ZERO,
@@ -330,8 +338,11 @@ pub fn compute_pipeline_valuation(
 
 /// Pure diff comparing a tracked `ClinicalTrial` against a fresh ClinicalTrials.gov hit.
 pub fn diff_clinical_trial(existing: &ClinicalTrial, fresh: &ClinicalTrialSearchHit) -> TrialDiff {
-    let status_changed =
-        !existing.overall_status.is_empty() && existing.overall_status != fresh.overall_status;
+    let old_status_trim = existing.overall_status.trim();
+    let new_status_trim = fresh.overall_status.trim();
+    let status_changed = !old_status_trim.is_empty()
+        && !new_status_trim.is_empty()
+        && !old_status_trim.eq_ignore_ascii_case(new_status_trim);
     let primary_completion_changed = existing.primary_completion_date.is_some()
         && existing.primary_completion_date != fresh.primary_completion_date;
 
@@ -340,16 +351,16 @@ pub fn diff_clinical_trial(existing: &ClinicalTrial, fresh: &ClinicalTrialSearch
         nct_id: existing.nct_id.clone(),
         status_changed,
         old_status: if status_changed {
-            Some(existing.overall_status.clone())
+            Some(old_status_trim.to_string())
         } else {
-            existing.prev_status.clone()
+            None
         },
-        new_status: fresh.overall_status.clone(),
+        new_status: new_status_trim.to_string(),
         primary_completion_changed,
         old_primary_completion_date: if primary_completion_changed {
             existing.primary_completion_date
         } else {
-            existing.prev_primary_completion_date
+            None
         },
         new_primary_completion_date: fresh.primary_completion_date,
     }
@@ -683,5 +694,119 @@ mod tests {
         let (d_y, l_y) = resolve_catalyst_date(DatePrecision::Year, None, Some("2027")).unwrap();
         assert_eq!(d_y, NaiveDate::from_ymd_opt(2027, 12, 31).unwrap());
         assert_eq!(l_y, "2027");
+
+        // All-zero NCT IDs and malformed/invalid catalyst date labels are rejected.
+        assert!(normalize_nct_id("NCT00000000").is_err());
+        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-99")).is_err());
+        assert!(
+            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-garbage")).is_err()
+        );
+        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("+2026-+02")).is_err());
+        assert!(
+            resolve_catalyst_date(
+                DatePrecision::Quarter,
+                Some(NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()),
+                Some("Q5 2026"),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_catalyst_date(
+                DatePrecision::Exact,
+                Some(NaiveDate::from_ymd_opt(2500, 1, 1).unwrap()),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enterprise_value_rejects_unsupported_currency_negative_cash_and_non_positive_fx() {
+        let mut fx = FxRates::new();
+        fx.insert(Currency::Eur, Currency::Usd, dec!(0));
+
+        // Unsupported XBRL currency (e.g. DKK / CNY) must return None instead of 1:1 USD.
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(1_000_000_000)),
+                Currency::Usd,
+                Some(dec!(5_000_000_000)),
+                Some("CNY"),
+                &fx,
+            ),
+            None
+        );
+
+        // Negative cash must not inflate EV.
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(500_000_000)),
+                Currency::Usd,
+                Some(dec!(-50_000_000)),
+                Some("USD"),
+                &fx,
+            ),
+            None
+        );
+
+        // Zero/non-positive FX rate must return None.
+        assert_eq!(
+            compute_enterprise_value_usd(Some(dec!(500_000_000)), Currency::Eur, None, None, &fx,),
+            None
+        );
+    }
+
+    #[test]
+    fn trial_diff_is_case_insensitive_and_does_not_leak_stale_prev_fields() {
+        use crate::domain::research::{ClinicalTrial, ClinicalTrialSearchHit, DatePrecision};
+        use crate::ids::ClinicalTrialId;
+
+        let now = Utc::now();
+        let existing = ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: AssetId::new(),
+            program_id: None,
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            phase: "Phase 2".into(),
+            overall_status: "recruiting".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: Some(180),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: None,
+            prev_status: Some("NOT_YET_RECRUITING".into()),
+            prev_primary_completion_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT06068946".into()),
+            last_synced_at: Some(now),
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let fresh = ClinicalTrialSearchHit {
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            sponsor: "Viking".into(),
+            phase: "Phase 2".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: Some(180),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: None,
+        };
+
+        let diff = diff_clinical_trial(&existing, &fresh);
+        assert!(!diff.status_changed);
+        assert_eq!(diff.old_status, None);
+        assert!(diff.primary_completion_changed);
+        assert_eq!(
+            diff.old_primary_completion_date,
+            NaiveDate::from_ymd_opt(2026, 6, 30)
+        );
     }
 }

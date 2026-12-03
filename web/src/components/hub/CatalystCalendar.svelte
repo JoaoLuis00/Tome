@@ -208,6 +208,8 @@
     <div class="mode-seg" role="tablist" aria-label="Calendar Layout">
       <button
         type="button"
+        role="tab"
+        aria-selected={viewMode === 'timeline'}
         class="mode-seg-btn"
         class:active={viewMode === 'timeline'}
         onclick={() => (viewMode = 'timeline')}
@@ -216,6 +218,8 @@
       </button>
       <button
         type="button"
+        role="tab"
+        aria-selected={viewMode === 'month'}
         class="mode-seg-btn"
         class:active={viewMode === 'month'}
         onclick={() => (viewMode = 'month')}
@@ -387,30 +391,32 @@
       </div>
     {/if}
 
-    <div class="cal-grid">
-      {#each WEEKDAYS as wd}
-        <div class="cal-weekday">{wd}</div>
-      {/each}
-      {#each calendarCells as cell, idx (idx)}
-        <div class="cal-cell" class:empty={cell.day === null} class:today={isToday(cell.day)}>
-          {#if cell.day !== null}
-            <div class="cal-day-num mono">{cell.day}</div>
-            <div class="cal-day-events">
-              {#each exactByDay.get(cell.day) ?? [] as row (row.catalyst.id)}
-                <button
-                  type="button"
-                  class="cal-event-chip {row.catalyst.impact}"
-                  onclick={() => onOpenAsset(row.asset)}
-                  title="{assetSymbol(row.asset)}: {row.catalyst.title}"
-                >
-                  <strong class="mono">{assetSymbol(row.asset)}</strong>
-                  <span>{row.catalyst.title}</span>
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/each}
+    <div class="cal-grid-wrap">
+      <div class="cal-grid">
+        {#each WEEKDAYS as wd}
+          <div class="cal-weekday">{wd}</div>
+        {/each}
+        {#each calendarCells as cell, idx (idx)}
+          <div class="cal-cell" class:empty={cell.day === null} class:today={isToday(cell.day)}>
+            {#if cell.day !== null}
+              <div class="cal-day-num mono">{cell.day}</div>
+              <div class="cal-day-events">
+                {#each exactByDay.get(cell.day) ?? [] as row (row.catalyst.id)}
+                  <button
+                    type="button"
+                    class="cal-event-chip {row.catalyst.impact}"
+                    onclick={() => onOpenAsset(row.asset)}
+                    title="{assetSymbol(row.asset)}: {row.catalyst.title}"
+                  >
+                    <strong class="mono">{assetSymbol(row.asset)}</strong>
+                    <span>{row.catalyst.title}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
     </div>
   {/if}
 </section>

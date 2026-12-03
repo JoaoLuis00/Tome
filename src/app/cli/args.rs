@@ -303,7 +303,7 @@ pub enum ResearchCommand {
         #[arg(long)]
         exchange: Option<String>,
         /// Optional 10-digit SEC CIK override (saved for future syncs).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "trials_only")]
         cik: Option<String>,
         /// Sync SEC filings only (skip XBRL company facts and clinical trials).
         #[arg(long, conflicts_with_all = ["runway_only", "trials_only"])]

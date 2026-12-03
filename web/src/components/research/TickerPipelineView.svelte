@@ -13,7 +13,7 @@
     ProgramValuation,
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
-  import { assetSymbol, num } from '../../lib/format';
+  import { assetSymbol } from '../../lib/format';
 
   interface Props {
     asset: Asset;
@@ -89,6 +89,18 @@
   let discoverHits = $state<ClinicalTrialSearchHit[]>([]);
   let trackingHitNct = $state<string | null>(null);
 
+  function parseOptionalNum(raw?: string | null): number | null {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  let deletingProgramId = $state<string | null>(null);
+  let deletingTrialId = $state<string | null>(null);
+  let discoverSearchSeq = 0;
+
+  const pipelineToEvRatio = $derived(parseOptionalNum(valuation?.pipeline_to_ev_ratio));
+
   const valuationMap = $derived.by(() => {
     const map = new Map<string, ProgramValuation>();
     for (const v of valuation?.programs ?? []) {
@@ -105,8 +117,10 @@
     if (id !== lastAssetId) {
       lastAssetId = id;
       untrack(() => {
+        discoverSearchSeq += 1;
         resetProgramForm();
         discoverOpen = false;
+        discoverLoading = false;
         discoverHits = [];
         void loadAll(id);
       });
@@ -127,8 +141,10 @@
       valuation = progRes.valuation;
       trials = trialsRes;
     } catch (err) {
+      if (assetId !== asset.id) return;
       trialsError = err instanceof Error ? err.message : 'Failed to load pipeline data';
     } finally {
+      if (assetId !== asset.id) return;
       loadingPrograms = false;
       loadingTrials = false;
     }
@@ -175,7 +191,7 @@
     pIndication = p.indication;
     pMoa = p.mechanism_of_action;
     pPartner = p.partner_name ?? '';
-    const peakNum = num(p.peak_sales_usd);
+    const peakNum = parseOptionalNum(p.peak_sales_usd);
     pPeakSalesM = peakNum !== null ? String(Math.round((peakNum / 1e6) * 100) / 100) : '';
     pPos = p.probability_of_success ?? '';
     pOwnership = p.ownership_pct ?? '100';
@@ -183,8 +199,12 @@
     pNotes = p.notes;
   }
 
+  function trimInput(val: string | number | null | undefined): string {
+    return String(val ?? '').trim();
+  }
+
   function parseMillionsToUsdStr(raw: string): string | null {
-    const trimmed = raw.trim();
+    const trimmed = trimInput(raw);
     if (!trimmed) return null;
     const v = Number(trimmed);
     if (!Number.isFinite(v) || v < 0) return null;
@@ -193,32 +213,37 @@
 
   async function submitProgram(e: SubmitEvent) {
     e.preventDefault();
-    if (!pName.trim()) {
+    const nameStr = trimInput(pName);
+    if (!nameStr) {
       programError = 'Program name is required.';
       return;
     }
-    const peakUsd = pPeakSalesM.trim() ? parseMillionsToUsdStr(pPeakSalesM) : null;
-    if (pPeakSalesM.trim() && peakUsd === null) {
+    const peakRaw = trimInput(pPeakSalesM);
+    const peakUsd = peakRaw ? parseMillionsToUsdStr(peakRaw) : null;
+    if (peakRaw && peakUsd === null) {
       programError = 'Peak sales ($M) must be a valid non-negative number.';
       return;
     }
+    const posRaw = trimInput(pPos);
+    const ownRaw = trimInput(pOwnership);
+    const multRaw = trimInput(pMultiple);
 
     savingProgram = true;
     programError = null;
     try {
       const payload = {
-        name: pName.trim(),
+        name: nameStr,
         modality: pModality,
-        mechanism_of_action: pMoa.trim(),
-        indication: pIndication.trim(),
+        mechanism_of_action: trimInput(pMoa),
+        indication: trimInput(pIndication),
         stage: pStage,
         is_lead: pIsLead,
-        partner_name: pPartner.trim() || null,
+        partner_name: trimInput(pPartner) || null,
         peak_sales_usd: peakUsd,
-        probability_of_success: pPos.trim() || null,
-        ownership_pct: pOwnership.trim() || null,
-        peak_sales_multiple: pMultiple.trim() || null,
-        notes: pNotes.trim(),
+        probability_of_success: posRaw || null,
+        ownership_pct: ownRaw || null,
+        peak_sales_multiple: multRaw || null,
+        notes: trimInput(pNotes),
       };
       if (editingProgramId) {
         await researchApi.updateProgram(editingProgramId, payload);
@@ -237,12 +262,25 @@
   }
 
   async function removeProgram(p: DrugProgram) {
+    if (deletingProgramId) return;
+    if (!confirm(`Delete program "${p.name}"? Linked trials and catalysts will be unlinked.`)) {
+      return;
+    }
+    deletingProgramId = p.id;
     try {
       await researchApi.deleteProgram(p.id);
+      if (editingProgramId === p.id) {
+        resetProgramForm();
+      }
       onToast?.(`Removed program ${p.name}`);
-      await Promise.all([refreshPrograms(), researchApi.listTrials(asset.id).then((t) => (trials = t))]);
+      await Promise.all([
+        refreshPrograms(),
+        researchApi.listTrials(asset.id).then((t) => (trials = t)),
+      ]);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to delete program');
+    } finally {
+      deletingProgramId = null;
     }
   }
 
@@ -283,24 +321,52 @@
     }
   }
 
-  async function handleTrialProgramChange(trial: ClinicalTrial, programId: string) {
+  async function handleTrialProgramChange(
+    trial: ClinicalTrial,
+    programId: string,
+    selectEl?: HTMLSelectElement,
+  ) {
+    const prevValue = trial.program_id ?? '';
     try {
       const updated = await researchApi.updateTrial(trial.id, {
         program_id: programId || null,
       });
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
     } catch (err) {
+      if (selectEl) {
+        selectEl.value = prevValue;
+      }
       onToast?.(err instanceof Error ? err.message : 'Failed to update trial link');
     }
   }
 
   async function removeTrial(trial: ClinicalTrial) {
+    if (deletingTrialId) return;
+    if (!confirm(`Untrack trial ${trial.nct_id}? Linked catalysts will remain with the trial unlinked.`)) {
+      return;
+    }
+    deletingTrialId = trial.id;
     try {
       await researchApi.deleteTrial(trial.id);
       trials = trials.filter((t) => t.id !== trial.id);
       onToast?.(`Untracked ${trial.nct_id}`);
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to untrack trial');
+    } finally {
+      deletingTrialId = null;
+    }
+  }
+
+  function closeDiscoverModal() {
+    discoverSearchSeq += 1;
+    discoverOpen = false;
+    discoverLoading = false;
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && discoverOpen) {
+      e.preventDefault();
+      closeDiscoverModal();
     }
   }
 
@@ -319,18 +385,23 @@
       discoverError = 'Enter a sponsor name, drug/keyword, or NCT ID.';
       return;
     }
+    const seq = ++discoverSearchSeq;
     discoverLoading = true;
     discoverError = null;
     try {
-      discoverHits = await researchApi.searchClinicalTrials({
+      const hits = await researchApi.searchClinicalTrials({
         sponsor: discoverSponsor.trim() || undefined,
         q: discoverQuery.trim() || undefined,
         limit: 25,
       });
+      if (seq !== discoverSearchSeq) return;
+      discoverHits = hits;
     } catch (err) {
+      if (seq !== discoverSearchSeq) return;
       discoverError = err instanceof Error ? err.message : 'ClinicalTrials.gov search failed';
       discoverHits = [];
     } finally {
+      if (seq !== discoverSearchSeq) return;
       discoverLoading = false;
     }
   }
@@ -388,7 +459,7 @@
   }
 
   function fmtUsdCompact(raw?: string | null): string {
-    const v = num(raw);
+    const v = parseOptionalNum(raw);
     if (v === null) return '—';
     const abs = Math.abs(v);
     const sign = v < 0 ? '-' : '';
@@ -424,6 +495,8 @@
     return 'neutral';
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <!-- 1. rNPV-LITE VS EV KPI STRIP -->
 <section class="res-card">
@@ -477,10 +550,8 @@
       <div class="runway-kpi-head">Pipeline / EV</div>
       <div
         class="runway-kpi-val mono"
-        class:up={num(valuation?.pipeline_to_ev_ratio) !== null &&
-          (num(valuation?.pipeline_to_ev_ratio) ?? 0) >= 1.2}
-        class:down={num(valuation?.pipeline_to_ev_ratio) !== null &&
-          (num(valuation?.pipeline_to_ev_ratio) ?? 0) < 0.7}
+        class:up={pipelineToEvRatio !== null && pipelineToEvRatio >= 1.2}
+        class:down={pipelineToEvRatio !== null && pipelineToEvRatio < 0.7}
       >
         {#if valuation?.pipeline_to_ev_ratio}
           {valuation.pipeline_to_ev_ratio}×
@@ -489,8 +560,8 @@
         {/if}
       </div>
       <div class="runway-kpi-sub">
-        {#if num(valuation?.pipeline_to_ev_ratio) !== null}
-          {(num(valuation?.pipeline_to_ev_ratio) ?? 0) >= 1 ? 'Implied upside vs EV' : 'Trading above rNPV-lite'}
+        {#if pipelineToEvRatio !== null}
+          {pipelineToEvRatio >= 1 ? 'Implied upside vs EV' : 'Trading above rNPV-lite'}
         {:else}
           Add peak sales &amp; PoS
         {/if}
@@ -514,7 +585,7 @@
 
   {#if programFormOpen}
     <form class="override-drawer" onsubmit={submitProgram}>
-      <div class="override-grid">
+      <div class="form-grid-4">
         <label class="res-field">
           <span class="micro-label">Program Name *</span>
           <input class="input" placeholder="e.g. VK2735" bind:value={pName} required />
@@ -552,14 +623,13 @@
         </label>
       </div>
 
-      <div class="override-grid">
+      <div class="form-grid-4">
         <label class="res-field">
           <span class="micro-label">Peak Sales ($M USD)</span>
           <input
             class="input mono"
-            type="number"
-            step="any"
-            min="0"
+            type="text"
+            inputmode="decimal"
             placeholder="e.g. 4000"
             bind:value={pPeakSalesM}
           />
@@ -568,10 +638,8 @@
           <span class="micro-label">PoS (0–100%)</span>
           <input
             class="input mono"
-            type="number"
-            step="any"
-            min="0"
-            max="100"
+            type="text"
+            inputmode="decimal"
             placeholder="e.g. 45"
             bind:value={pPos}
           />
@@ -580,16 +648,21 @@
           <span class="micro-label">Ownership %</span>
           <input
             class="input mono"
-            type="number"
-            step="any"
-            min="0"
-            max="100"
+            type="text"
+            inputmode="decimal"
+            placeholder="100"
             bind:value={pOwnership}
           />
         </label>
         <label class="res-field">
           <span class="micro-label">Peak Sales Multiple (×)</span>
-          <input class="input mono" type="number" step="any" min="0" bind:value={pMultiple} />
+          <input
+            class="input mono"
+            type="text"
+            inputmode="decimal"
+            placeholder="3.0"
+            bind:value={pMultiple}
+          />
         </label>
       </div>
 
@@ -692,6 +765,8 @@
                   type="button"
                   class="icon-btn"
                   title="Delete program"
+                  aria-label="Delete program"
+                  disabled={deletingProgramId === p.id}
                   onclick={() => removeProgram(p)}
                 >
                   ×
@@ -778,7 +853,7 @@
                     class="mono filing-link"
                     href={`https://clinicaltrials.gov/study/${t.nct_id}`}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                   >
                     {t.nct_id} ↗
                   </a>
@@ -793,8 +868,10 @@
                   class="input"
                   style="min-width:130px;padding:4px 6px;font-size:12px"
                   value={t.program_id ?? ''}
-                  onchange={(e) =>
-                    handleTrialProgramChange(t, (e.currentTarget as HTMLSelectElement).value)}
+                  onchange={(e) => {
+                    const sel = e.currentTarget as HTMLSelectElement;
+                    void handleTrialProgramChange(t, sel.value, sel);
+                  }}
                 >
                   <option value="">Unlinked</option>
                   {#each programs as p}
@@ -839,6 +916,8 @@
                   type="button"
                   class="icon-btn"
                   title="Untrack trial"
+                  aria-label="Untrack trial"
+                  disabled={deletingTrialId === t.id}
                   onclick={() => removeTrial(t)}
                 >
                   ×
@@ -856,8 +935,15 @@
 {#if discoverOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" onclick={() => (discoverOpen = false)}>
-    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+  <div class="modal-backdrop" onclick={closeDiscoverModal}>
+    <div
+      class="modal modal-wide"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      aria-label={`Discover Trials for ${sym}`}
+      onclick={(e) => e.stopPropagation()}
+    >
       <div class="modal-head">
         <div>
           <span class="micro-label">ClinicalTrials.gov v2 Importer</span>
@@ -865,11 +951,18 @@
             Discover Trials for {sym}
           </div>
         </div>
-        <button type="button" class="icon-btn" onclick={() => (discoverOpen = false)}>×</button>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Close"
+          onclick={closeDiscoverModal}
+        >
+          ×
+        </button>
       </div>
 
       <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
-        <form class="override-grid" style="align-items:end" onsubmit={runDiscoverSearch}>
+        <form class="form-grid-4" style="align-items:end" onsubmit={runDiscoverSearch}>
           <label class="res-field">
             <span class="micro-label">Sponsor</span>
             <input
@@ -967,7 +1060,7 @@
       </div>
 
       <div class="modal-foot">
-        <button type="button" class="btn" onclick={() => (discoverOpen = false)}>Close</button>
+        <button type="button" class="btn" onclick={closeDiscoverModal}>Close</button>
       </div>
     </div>
   </div>

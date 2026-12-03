@@ -604,10 +604,35 @@
   gap: 10px;
 }
 
+.form-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
 .override-grid-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
+}
+
+.form-error {
+  padding: 8px 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  background: rgba(239, 68, 68, 0.1);
+  color: var(--down);
+  font-size: 12.5px;
+}
+
+.filing-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.filing-link:hover {
+  text-decoration: underline;
 }
 
 .chip-bar {
@@ -759,10 +784,20 @@ th.sortable:hover {
   color: #c084fc;
 }
 
+[data-theme='light'] .stage-pill.phase2,
+[data-theme='light'] .stage-pill.phase2_3 {
+  color: #7e22ce;
+}
+
 .stage-pill.phase3,
 .stage-pill.filed {
   background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
+  color: #fbbf24;
+}
+
+[data-theme='light'] .stage-pill.phase3,
+[data-theme='light'] .stage-pill.filed {
+  color: #b45309;
 }
 
 .stage-pill.approved {
@@ -812,12 +847,24 @@ th.sortable:hover {
   font-size: 10.5px;
   font-family: var(--mono, ui-monospace, monospace);
   background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
+  color: #fbbf24;
+}
+
+[data-theme='light'] .diff-badge {
+  color: #b45309;
 }
 
 .modal-wide {
   width: min(880px, 94vw);
   max-width: 94vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-wide .modal-body {
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .impact-pill,
@@ -840,7 +887,11 @@ th.sortable:hover {
 
 .impact-pill.high {
   background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
+  color: #fbbf24;
+}
+
+[data-theme='light'] .impact-pill.high {
+  color: #b45309;
 }
 
 .impact-pill.medium {
@@ -866,7 +917,12 @@ th.sortable:hover {
 .outcome-pill.mixed,
 .outcome-pill.delayed {
   background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
+  color: #fbbf24;
+}
+
+[data-theme='light'] .outcome-pill.mixed,
+[data-theme='light'] .outcome-pill.delayed {
+  color: #b45309;
 }
 
 .outcome-pill.cancelled,
@@ -889,7 +945,11 @@ th.sortable:hover {
 
 .countdown-pill.soon {
   background: rgba(245, 158, 11, 0.16);
-  color: #f59e0b;
+  color: #fbbf24;
+}
+
+[data-theme='light'] .countdown-pill.soon {
+  color: #b45309;
 }
 
 .countdown-pill.overdue {
@@ -1071,9 +1131,14 @@ th.sortable:hover {
   flex-wrap: wrap;
 }
 
+.cal-grid-wrap {
+  overflow-x: auto;
+}
+
 .cal-grid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
+  min-width: 640px;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;

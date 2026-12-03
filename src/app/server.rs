@@ -239,6 +239,7 @@ impl From<ResearchDataError> for ApiError {
     fn from(err: ResearchDataError) -> Self {
         match err {
             ResearchDataError::NotConfigured(msg) => ApiError::Unprocessable(msg),
+            ResearchDataError::NotFound { .. } => ApiError::NotFound(err.to_string()),
             ResearchDataError::FetchFailed { .. } | ResearchDataError::ProviderUnavailable(_) => {
                 ApiError::BadGateway(err.to_string())
             }

@@ -153,6 +153,8 @@
     }
   }
 
+  let deletingId = $state<string | null>(null);
+
   async function loadAll(assetId: string) {
     loading = true;
     try {
@@ -166,8 +168,10 @@
       programs = progRes.programs;
       trials = trialList;
     } catch (err) {
+      if (assetId !== asset.id) return;
       onToast?.(err instanceof Error ? err.message : 'Failed to load catalysts');
     } finally {
+      if (assetId !== asset.id) return;
       loading = false;
     }
   }
@@ -216,20 +220,30 @@
     }
   }
 
-  function buildDatePayload(): { target_date?: string; date_label?: string } {
+  function normalizedFuzzyYear(): string | null {
+    const y = String(fuzzyYear ?? '').trim();
+    if (!/^\d{4}$/.test(y)) return null;
+    const yr = Number(y);
+    if (yr < 1900 || yr > 2200) return null;
+    return y;
+  }
+
+  function buildDatePayload(): { target_date?: string; date_label?: string } | null {
     if (datePrecision === 'exact') {
       return { target_date: exactDate };
     }
+    const yr = normalizedFuzzyYear();
+    if (!yr) return null;
     if (datePrecision === 'month') {
-      return { date_label: `${fuzzyYear}-${fuzzyMonth}` };
+      return { date_label: `${yr}-${fuzzyMonth}` };
     }
     if (datePrecision === 'quarter') {
-      return { date_label: `${fuzzyQuarter} ${fuzzyYear}` };
+      return { date_label: `${fuzzyQuarter} ${yr}` };
     }
     if (datePrecision === 'half') {
-      return { date_label: `${fuzzyHalf} ${fuzzyYear}` };
+      return { date_label: `${fuzzyHalf} ${yr}` };
     }
-    return { date_label: fuzzyYear };
+    return { date_label: yr };
   }
 
   async function submitCatalyst(e: SubmitEvent) {
@@ -238,10 +252,14 @@
       formError = 'Catalyst title is required.';
       return;
     }
+    const datePart = buildDatePayload();
+    if (!datePart) {
+      formError = 'Enter a valid 4-digit year (1900–2200).';
+      return;
+    }
     saving = true;
     formError = null;
     try {
-      const datePart = buildDatePayload();
       const payload = {
         title: title.trim(),
         catalyst_type: catalystType,
@@ -271,25 +289,43 @@
     }
   }
 
-  async function quickOutcomeChange(c: AssetCatalystRow, nextOutcome: CatalystOutcome) {
+  async function quickOutcomeChange(
+    c: AssetCatalystRow,
+    nextOutcome: CatalystOutcome,
+    selectEl?: HTMLSelectElement,
+  ) {
+    const prevOutcome = c.outcome;
     try {
       await researchApi.updateCatalyst(c.id, { outcome: nextOutcome });
       catalysts = await researchApi.listAssetCatalysts(asset.id);
       onChanged?.();
       onToast?.(`Marked "${c.title}" as ${nextOutcome}`);
     } catch (err) {
+      if (selectEl) {
+        selectEl.value = prevOutcome;
+      }
       onToast?.(err instanceof Error ? err.message : 'Failed to update outcome');
     }
   }
 
   async function removeCatalyst(c: AssetCatalystRow) {
+    if (deletingId) return;
+    if (!confirm(`Delete catalyst "${c.title}"?`)) {
+      return;
+    }
+    deletingId = c.id;
     try {
       await researchApi.deleteCatalyst(c.id);
+      if (editingId === c.id) {
+        resetForm();
+      }
       catalysts = catalysts.filter((row) => row.id !== c.id);
       onChanged?.();
       onToast?.('Catalyst removed');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to delete catalyst');
+    } finally {
+      deletingId = null;
     }
   }
 
@@ -378,7 +414,7 @@
         </div>
       </div>
 
-      <div class="override-grid">
+      <div class="form-grid-4">
         <label class="res-field">
           <span class="micro-label">Date Precision</span>
           <select class="input" bind:value={datePrecision}>
@@ -404,7 +440,14 @@
           </label>
           <label class="res-field">
             <span class="micro-label">Year</span>
-            <input class="input mono" type="number" min="2000" max="2100" bind:value={fuzzyYear} />
+            <input
+              class="input mono"
+              type="text"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder="2026"
+              bind:value={fuzzyYear}
+            />
           </label>
         {:else if datePrecision === 'quarter'}
           <label class="res-field">
@@ -418,7 +461,14 @@
           </label>
           <label class="res-field">
             <span class="micro-label">Year</span>
-            <input class="input mono" type="number" min="2000" max="2100" bind:value={fuzzyYear} />
+            <input
+              class="input mono"
+              type="text"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder="2026"
+              bind:value={fuzzyYear}
+            />
           </label>
         {:else if datePrecision === 'half'}
           <label class="res-field">
@@ -430,12 +480,26 @@
           </label>
           <label class="res-field">
             <span class="micro-label">Year</span>
-            <input class="input mono" type="number" min="2000" max="2100" bind:value={fuzzyYear} />
+            <input
+              class="input mono"
+              type="text"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder="2026"
+              bind:value={fuzzyYear}
+            />
           </label>
         {:else}
           <label class="res-field">
             <span class="micro-label">Year</span>
-            <input class="input mono" type="number" min="2000" max="2100" bind:value={fuzzyYear} />
+            <input
+              class="input mono"
+              type="text"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder="2026"
+              bind:value={fuzzyYear}
+            />
           </label>
         {/if}
 
@@ -449,7 +513,7 @@
         </label>
       </div>
 
-      <div class="override-grid">
+      <div class="form-grid-4">
         <label class="res-field">
           <span class="micro-label">Linked Program (Optional)</span>
           <select class="input" bind:value={programId}>
@@ -530,7 +594,7 @@
                   class="mono field-hint filing-link"
                   href={`https://clinicaltrials.gov/study/${c.trial_nct_id}`}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                 >
                   {c.trial_nct_id}
                 </a>
@@ -551,11 +615,10 @@
               class="outcome-select {c.outcome}"
               aria-label="Catalyst outcome"
               value={c.outcome}
-              onchange={(e) =>
-                quickOutcomeChange(
-                  c,
-                  (e.currentTarget as HTMLSelectElement).value as CatalystOutcome,
-                )}
+              onchange={(e) => {
+                const sel = e.currentTarget as HTMLSelectElement;
+                void quickOutcomeChange(c, sel.value as CatalystOutcome, sel);
+              }}
             >
               {#each OUTCOMES as o}
                 <option value={o.value}>{o.label}</option>
@@ -566,6 +629,8 @@
               type="button"
               class="icon-btn"
               title="Delete catalyst"
+              aria-label="Delete catalyst"
+              disabled={deletingId === c.id}
               onclick={() => removeCatalyst(c)}
             >
               ×

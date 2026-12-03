@@ -344,8 +344,6 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
                 UNIQUE(asset_id, nct_id)
             );
 
-            CREATE INDEX idx_clinical_trials_asset
-                ON clinical_trials(asset_id, nct_id);
             CREATE INDEX idx_clinical_trials_program
                 ON clinical_trials(program_id);
 
@@ -373,6 +371,10 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
                 ON catalysts(asset_id, target_date ASC, created_at ASC);
             CREATE INDEX idx_catalysts_target_date
                 ON catalysts(target_date ASC);
+            CREATE INDEX idx_catalysts_program
+                ON catalysts(program_id);
+            CREATE INDEX idx_catalysts_trial
+                ON catalysts(trial_id);
 
             PRAGMA user_version = 8;",
         )?;

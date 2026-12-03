@@ -109,6 +109,16 @@ pub(super) struct CreateProgramRequest {
     position: Option<i64>,
 }
 
+/// Deserializes an explicit JSON `null` as `Some(None)` and a present value as `Some(Some(v))`,
+/// while `#[serde(default)]` handles an omitted key as `None` (no change).
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 pub(super) struct UpdateProgramRequest {
     name: Option<String>,
@@ -117,15 +127,15 @@ pub(super) struct UpdateProgramRequest {
     indication: Option<String>,
     stage: Option<ProgramStage>,
     is_lead: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     partner_name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     peak_sales_usd: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     probability_of_success: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     ownership_pct: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     peak_sales_multiple: Option<Option<String>>,
     notes: Option<String>,
     position: Option<i64>,
@@ -423,7 +433,7 @@ pub(super) struct TrackTrialRequest {
 
 #[derive(Deserialize)]
 pub(super) struct UpdateTrialRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     program_id: Option<Option<DrugProgramId>>,
     notes: Option<String>,
 }
@@ -434,6 +444,9 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
     Json(req): Json<TrackTrialRequest>,
 ) -> Result<(StatusCode, Json<ClinicalTrial>), ApiError> {
     let nct_id = normalize_nct_id(&req.nct_id).map_err(ApiError::BadRequest)?;
+    if req.enrollment.is_some_and(|e| e < 0) {
+        return Err(ApiError::BadRequest("enrollment cannot be negative".into()));
+    }
 
     // Validate asset, optional program ownership, and duplicate NCT before any HTTP call.
     {
@@ -518,9 +531,9 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
             completion_date: req.completion_date,
             prev_status: None,
             prev_primary_completion_date: None,
-            source: "clinicaltrials_gov".into(),
+            source: provider_key,
             external_id: Some(nct_id),
-            last_synced_at: Some(now),
+            last_synced_at: None,
             notes: req.notes.trim().to_string(),
             created_at: now,
             updated_at: now,
@@ -628,14 +641,16 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                 let diff = diff_clinical_trial(&trial, &hit);
                 let mut next = trial.clone();
                 if diff.status_changed {
-                    next.prev_status = Some(trial.overall_status.clone());
+                    next.prev_status = Some(trial.overall_status.trim().to_string());
                 }
                 if diff.primary_completion_changed {
                     next.prev_primary_completion_date = trial.primary_completion_date;
                 }
                 next.brief_title = hit.brief_title;
                 next.phase = hit.phase;
-                next.overall_status = hit.overall_status;
+                if !hit.overall_status.trim().is_empty() {
+                    next.overall_status = hit.overall_status.trim().to_string();
+                }
                 next.conditions = hit.conditions;
                 next.interventions = hit.interventions;
                 next.enrollment = hit.enrollment;
@@ -656,16 +671,20 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         }
     }
 
-    let synced = updated_trials.len();
-    let changed = diffs.len();
-
-    let trials = {
+    let (updated_ids, trials) = {
         let store = state.lock_store()?;
-        if !updated_trials.is_empty() {
-            store.update_clinical_trials_batch(&updated_trials)?;
-        }
-        store.list_clinical_trials(asset_id)?
+        let updated_ids = if !updated_trials.is_empty() {
+            store.update_clinical_trials_batch(&updated_trials)?
+        } else {
+            HashSet::new()
+        };
+        let trials = store.list_clinical_trials(asset_id)?;
+        (updated_ids, trials)
     };
+
+    diffs.retain(|d| updated_ids.contains(&d.trial_id));
+    let synced = updated_ids.len();
+    let changed = diffs.len();
 
     Ok(Json(TrialsSyncResponse {
         asset_id,
@@ -752,9 +771,9 @@ pub(super) struct UpdateCatalystRequest {
     impact: Option<CatalystImpact>,
     outcome: Option<CatalystOutcome>,
     outcome_notes: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     program_id: Option<Option<DrugProgramId>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     trial_id: Option<Option<ClinicalTrialId>>,
     notes: Option<String>,
 }
@@ -790,18 +809,31 @@ pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
         .map_err(ApiError::BadRequest)?;
 
     let (from_date, to_date) = match q.days {
-        Some(days) if days >= 0 => (
-            q.from.or(Some(today)),
-            q.to.or_else(|| Some(today + Duration::days(days))),
-        ),
-        _ => (q.from, q.to),
+        Some(days) if days < 0 => {
+            return Err(ApiError::BadRequest(
+                "days must be a non-negative integer".into(),
+            ));
+        }
+        Some(days) => {
+            let end = Duration::try_days(days)
+                .and_then(|delta| today.checked_add_signed(delta))
+                .ok_or_else(|| ApiError::BadRequest("days value is out of range".into()))?;
+            (q.from.or(Some(today)), q.to.or(Some(end)))
+        }
+        None => (q.from, q.to),
     };
 
     let scope_filter = q
         .scope
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "all".into());
+    if !matches!(scope_filter.as_str(), "all" | "held" | "watchlist") {
+        return Err(ApiError::BadRequest(format!(
+            "invalid scope '{scope_filter}' (expected all, held, or watchlist)"
+        )));
+    }
 
     let store = state.lock_store()?;
     let held_ids: HashSet<AssetId> = store.list_held_asset_ids()?;
@@ -828,18 +860,7 @@ pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
         to_date,
     })?;
 
-    // Collect trial NCT lookup only for referenced assets.
-    let mut trial_ncts: HashMap<ClinicalTrialId, String> = HashMap::new();
-    let referenced_assets: HashSet<AssetId> = catalysts
-        .iter()
-        .filter(|c| c.trial_id.is_some())
-        .map(|c| c.asset_id)
-        .collect();
-    for aid in referenced_assets {
-        for t in store.list_clinical_trials(aid)? {
-            trial_ncts.insert(t.id, t.nct_id);
-        }
-    }
+    let trial_ncts = store.list_all_trial_ncts()?;
 
     let mut rows = Vec::with_capacity(catalysts.len());
     for cat in catalysts {
@@ -1000,16 +1021,22 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
     }
     if req.date_precision.is_some() || req.target_date.is_some() || req.date_label.is_some() {
         let next_prec = req.date_precision.unwrap_or(cat.date_precision);
+        let precision_only =
+            req.date_precision.is_some() && req.target_date.is_none() && req.date_label.is_none();
         let next_target = req.target_date.or(if req.date_label.is_none() {
             Some(cat.target_date)
         } else {
             None
         });
-        let next_label = req.date_label.as_deref().or(if req.target_date.is_none() {
-            Some(cat.date_label.as_str())
-        } else {
+        let next_label = if precision_only {
             None
-        });
+        } else {
+            req.date_label.as_deref().or(if req.target_date.is_none() {
+                Some(cat.date_label.as_str())
+            } else {
+                None
+            })
+        };
         let (target_date, date_label) = resolve_catalyst_date(next_prec, next_target, next_label)
             .map_err(ApiError::BadRequest)?;
         cat.date_precision = next_prec;

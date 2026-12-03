@@ -754,3 +754,123 @@ fn pipeline_trials_and_catalysts_crud_and_foreign_key_semantics() {
     store.delete_asset(vktx.id()).unwrap();
     assert!(store.list_asset_catalysts(vktx.id()).unwrap().is_empty());
 }
+
+#[test]
+fn store_enforces_same_asset_links_and_sync_batch_preserves_user_fields() {
+    use crate::domain::research::{
+        Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, DatePrecision,
+        DrugModality, DrugProgram, ProgramStage,
+    };
+    use crate::ids::{CatalystId, ClinicalTrialId, DrugProgramId};
+
+    let store = Store::open_in_memory().unwrap();
+    let asset_a = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let asset_b = Asset::new(
+        Ticker::new("NVO"),
+        "Novo Nordisk",
+        "NYSE",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&asset_a).unwrap();
+    store.upsert_asset(&asset_b).unwrap();
+
+    let now = Utc::now();
+    let prog_a = DrugProgram {
+        id: DrugProgramId::new(),
+        asset_id: asset_a.id(),
+        name: "VK2735".into(),
+        modality: DrugModality::Peptide,
+        mechanism_of_action: String::new(),
+        indication: "Obesity".into(),
+        stage: ProgramStage::Phase2,
+        is_lead: true,
+        partner_name: None,
+        peak_sales_usd: None,
+        probability_of_success: None,
+        ownership_pct: None,
+        peak_sales_multiple: None,
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        position: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_drug_program(&prog_a).unwrap();
+
+    // Trial on asset_b cannot link to asset_a's program
+    let bad_trial = ClinicalTrial {
+        id: ClinicalTrialId::new(),
+        asset_id: asset_b.id(),
+        program_id: Some(prog_a.id),
+        nct_id: "NCT06068946".into(),
+        brief_title: "Cross-asset trial".into(),
+        phase: "Phase 2".into(),
+        overall_status: "RECRUITING".into(),
+        conditions: vec![],
+        interventions: vec![],
+        enrollment: None,
+        primary_completion_date: None,
+        primary_completion_precision: None,
+        completion_date: None,
+        prev_status: None,
+        prev_primary_completion_date: None,
+        source: "clinicaltrials_gov".into(),
+        external_id: None,
+        last_synced_at: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(store.create_clinical_trial(&bad_trial).is_err());
+
+    // Valid trial on asset_a: user updates program_id and notes while a stale sync batch runs
+    let mut trial_a = bad_trial.clone();
+    trial_a.id = ClinicalTrialId::new();
+    trial_a.asset_id = asset_a.id();
+    trial_a.program_id = Some(prog_a.id);
+    trial_a.notes = "User note".into();
+    store.create_clinical_trial(&trial_a).unwrap();
+
+    let mut stale_sync = trial_a.clone();
+    stale_sync.program_id = None;
+    stale_sync.notes = "Stale note".into();
+    stale_sync.overall_status = "COMPLETED".into();
+
+    let updated_ids = store.update_clinical_trials_batch(&[stale_sync]).unwrap();
+    assert!(updated_ids.contains(&trial_a.id));
+
+    let reloaded = store.get_clinical_trial(trial_a.id).unwrap().unwrap();
+    assert_eq!(reloaded.overall_status, "COMPLETED");
+    assert_eq!(reloaded.program_id, Some(prog_a.id));
+    assert_eq!(reloaded.notes, "User note");
+
+    // Cross-asset catalyst link rejected at Store layer too
+    let bad_cat = Catalyst {
+        id: CatalystId::new(),
+        asset_id: asset_b.id(),
+        program_id: Some(prog_a.id),
+        trial_id: None,
+        title: "Invalid link".into(),
+        catalyst_type: CatalystType::Other,
+        date_precision: DatePrecision::Year,
+        target_date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        date_label: "2026".into(),
+        impact: CatalystImpact::Medium,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(store.create_catalyst(&bad_cat).is_err());
+}

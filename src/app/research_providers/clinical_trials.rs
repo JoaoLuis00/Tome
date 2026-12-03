@@ -18,6 +18,7 @@ const STUDIES_API_BASE: &str = "https://clinicaltrials.gov/api/v2/studies";
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_PAGE_SIZE: usize = 50;
+const STUDY_FIELDS: &str = "protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.identificationModule.officialTitle,protocolSection.sponsorCollaboratorsModule.leadSponsor.name,protocolSection.statusModule.overallStatus,protocolSection.statusModule.primaryCompletionDateStruct,protocolSection.statusModule.completionDateStruct,protocolSection.designModule.phases,protocolSection.designModule.enrollmentInfo,protocolSection.conditionsModule.conditions,protocolSection.armsInterventionsModule.interventions";
 
 /// Rate-limited ClinicalTrials.gov v2 HTTP client implementing `ClinicalTrialsProvider`.
 pub struct ClinicalTrialsGovProvider {
@@ -81,9 +82,9 @@ impl ClinicalTrialsGovProvider {
 
         let status = resp.status();
         if status.as_u16() == 404 {
-            return Err(ResearchDataError::FetchFailed {
+            return Err(ResearchDataError::NotFound {
                 provider: "clinicaltrials_gov".into(),
-                reason: "study not found on ClinicalTrials.gov (HTTP 404)".into(),
+                resource: url.to_string(),
             });
         }
         if status.as_u16() == 429 {
@@ -137,13 +138,17 @@ impl ClinicalTrialsProvider for ClinicalTrialsGovProvider {
             if spons.is_empty()
                 && let Ok(nct) = normalize_nct_id(&q)
             {
-                let hit = self.fetch_study(&nct).await?;
-                return Ok(vec![hit]);
+                return match self.fetch_study(&nct).await {
+                    Ok(hit) => Ok(vec![hit]),
+                    Err(ResearchDataError::NotFound { .. }) => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                };
             }
 
             let mut params: Vec<(&str, String)> = vec![
                 ("pageSize", page_size.to_string()),
                 ("sort", "LastUpdatePostDate:desc".to_string()),
+                ("fields", STUDY_FIELDS.to_string()),
             ];
             if !spons.is_empty() {
                 params.push(("query.spons", spons));
@@ -169,7 +174,14 @@ impl ClinicalTrialsProvider for ClinicalTrialsGovProvider {
                     reason,
                 })?;
             let url = format!("{STUDIES_API_BASE}/{normalized}");
-            let json = self.fetch_json(&url, &[]).await?;
+            let params = [("fields", STUDY_FIELDS.to_string())];
+            let json = self.fetch_json(&url, &params).await.map_err(|e| match e {
+                ResearchDataError::NotFound { provider, .. } => ResearchDataError::NotFound {
+                    provider,
+                    resource: normalized.clone(),
+                },
+                other => other,
+            })?;
             parse_study_json(&json)
         })
     }
@@ -217,17 +229,30 @@ pub(crate) fn parse_ctgov_date(raw: &str) -> Option<(NaiveDate, DatePrecision)> 
     if s.is_empty() {
         return None;
     }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        return Some((d, DatePrecision::Exact));
-    }
     let parts: Vec<&str> = s.split('-').collect();
     match parts.as_slice() {
-        [y_str, m_str] => {
+        [y_str, m_str, d_str]
+            if y_str.len() == 4
+                && y_str.bytes().all(|b| b.is_ascii_digit())
+                && (1..=2).contains(&m_str.len())
+                && m_str.bytes().all(|b| b.is_ascii_digit())
+                && (1..=2).contains(&d_str.len())
+                && d_str.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+            Some((d, DatePrecision::Exact))
+        }
+        [y_str, m_str]
+            if y_str.len() == 4
+                && y_str.bytes().all(|b| b.is_ascii_digit())
+                && (1..=2).contains(&m_str.len())
+                && m_str.bytes().all(|b| b.is_ascii_digit()) =>
+        {
             let y = y_str.parse::<i32>().ok()?;
             let m = m_str.parse::<u32>().ok()?;
             Some((month_end(y, m)?, DatePrecision::Month))
         }
-        [y_str] if y_str.len() == 4 => {
+        [y_str] if y_str.len() == 4 && y_str.bytes().all(|b| b.is_ascii_digit()) => {
             let y = y_str.parse::<i32>().ok()?;
             Some((NaiveDate::from_ymd_opt(y, 12, 31)?, DatePrecision::Year))
         }
@@ -236,24 +261,26 @@ pub(crate) fn parse_ctgov_date(raw: &str) -> Option<(NaiveDate, DatePrecision)> 
 }
 
 pub(crate) fn format_ctgov_phases(phases: &[String]) -> String {
-    let formatted: Vec<&str> = phases
+    let formatted: Vec<String> = phases
         .iter()
-        .filter_map(|p| match p.trim().to_ascii_uppercase().as_str() {
-            "EARLY_PHASE1" => Some("Early Phase 1"),
-            "PHASE1" => Some("Phase 1"),
-            "PHASE2" => Some("Phase 2"),
-            "PHASE3" => Some("Phase 3"),
-            "PHASE4" => Some("Phase 4"),
-            "NA" | "NOT_APPLICABLE" => Some("N/A"),
-            "" => None,
-            _ => None,
+        .filter_map(|p| {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mapped = match trimmed.to_ascii_uppercase().as_str() {
+                "EARLY_PHASE1" => "Early Phase 1",
+                "PHASE1" => "Phase 1",
+                "PHASE2" => "Phase 2",
+                "PHASE3" => "Phase 3",
+                "PHASE4" => "Phase 4",
+                "NA" | "NOT_APPLICABLE" => "N/A",
+                _ => trimmed,
+            };
+            Some(mapped.to_string())
         })
         .collect();
-    if formatted.is_empty() {
-        phases.join(" / ")
-    } else {
-        formatted.join(" / ")
-    }
+    formatted.join(" / ")
 }
 
 pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, ResearchDataError> {
@@ -278,10 +305,19 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
     })?;
 
     let brief_title = ident
-        .and_then(|m| m.get("briefTitle").or_else(|| m.get("officialTitle")))
-        .and_then(Value::as_str)
+        .and_then(|m| {
+            m.get("briefTitle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    m.get("officialTitle")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
         .unwrap_or("")
-        .trim()
         .to_string();
 
     let sponsor = protocol
@@ -383,9 +419,13 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
 pub(crate) fn parse_search_response_json(
     root: &Value,
 ) -> Result<Vec<ClinicalTrialSearchHit>, ResearchDataError> {
-    let Some(studies) = root.get("studies").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
+    let studies = root
+        .get("studies")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ResearchDataError::FetchFailed {
+            provider: "clinicaltrials_gov".into(),
+            reason: "missing or invalid 'studies' array in ClinicalTrials.gov response".into(),
+        })?;
     let mut hits = Vec::with_capacity(studies.len());
     for study in studies {
         if let Ok(hit) = parse_study_json(study) {
@@ -488,5 +528,36 @@ mod tests {
         assert_eq!(hit.completion_date, NaiveDate::from_ymd_opt(2027, 2, 15));
         assert_eq!(hit.conditions, vec!["Obesity", "Overweight"]);
         assert_eq!(hit.interventions, vec!["VK2735", "Placebo"]);
+    }
+
+    #[test]
+    fn ctgov_helpers_handle_malformed_dates_unknown_phases_official_title_and_missing_studies() {
+        // Signed/malformed dates are rejected
+        assert_eq!(parse_ctgov_date("-202"), None);
+        assert_eq!(parse_ctgov_date("+2026-+02"), None);
+        assert_eq!(parse_ctgov_date("2026-02-99"), None);
+
+        // Unknown phase tokens are preserved alongside known ones; blanks skipped
+        assert_eq!(
+            format_ctgov_phases(&["PHASE2".into(), "CUSTOM".into(), " ".into()]),
+            "Phase 2 / CUSTOM"
+        );
+        assert_eq!(format_ctgov_phases(&[" ".into()]), "");
+
+        // Empty/null briefTitle falls back to officialTitle
+        let study = json!({
+            "protocolSection": {
+                "identificationModule": {
+                    "nctId": "NCT06068946",
+                    "briefTitle": "",
+                    "officialTitle": "Official Study Title Fallback"
+                }
+            }
+        });
+        let hit = parse_study_json(&study).unwrap();
+        assert_eq!(hit.brief_title, "Official Study Title Fallback");
+
+        // Missing "studies" array returns an error instead of silently returning empty
+        assert!(parse_search_response_json(&json!({ "error": "bad" })).is_err());
     }
 }

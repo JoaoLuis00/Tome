@@ -22,6 +22,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum ResearchDataError {
     #[error("provider not configured: {0}")]
     NotConfigured(String),
+    #[error("{resource} not found via {provider}")]
+    NotFound { provider: String, resource: String },
     #[error("failed to fetch research data from {provider}: {reason}")]
     FetchFailed { provider: String, reason: String },
     #[error("research provider unavailable: {0}")]
@@ -355,22 +357,50 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         sponsor: Option<&'a str>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
-        let q_key = sponsor
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(query)
-            .trim()
-            .to_ascii_lowercase();
-        let exact = self.trial_searches.get(&q_key).cloned();
+        let q_trim = query.trim().to_ascii_lowercase();
+        let s_trim = sponsor.map(str::trim).unwrap_or("").to_ascii_lowercase();
+        let page_size = if limit == 0 { 20 } else { limit };
+        let exact_key = if !s_trim.is_empty() { &s_trim } else { &q_trim };
+        let exact = self.trial_searches.get(exact_key).cloned().map(|hits| {
+            if !s_trim.is_empty() && !q_trim.is_empty() {
+                hits.into_iter()
+                    .filter(|hit| {
+                        hit.nct_id.to_ascii_lowercase().contains(&q_trim)
+                            || hit.brief_title.to_ascii_lowercase().contains(&q_trim)
+                            || hit
+                                .interventions
+                                .iter()
+                                .any(|i| i.to_ascii_lowercase().contains(&q_trim))
+                            || hit
+                                .conditions
+                                .iter()
+                                .any(|c| c.to_ascii_lowercase().contains(&q_trim))
+                    })
+                    .collect()
+            } else {
+                hits
+            }
+        });
         let fallback_hits: Vec<ClinicalTrialSearchHit> = if exact.is_none() {
-            let needle = q_key.clone();
             let mut matched: Vec<ClinicalTrialSearchHit> = self
                 .trials
                 .values()
                 .filter(|hit| {
-                    needle.is_empty()
-                        || hit.nct_id.to_ascii_lowercase().contains(&needle)
-                        || hit.sponsor.to_ascii_lowercase().contains(&needle)
-                        || hit.brief_title.to_ascii_lowercase().contains(&needle)
+                    let sponsor_ok =
+                        s_trim.is_empty() || hit.sponsor.to_ascii_lowercase().contains(&s_trim);
+                    let query_ok = q_trim.is_empty()
+                        || hit.nct_id.to_ascii_lowercase().contains(&q_trim)
+                        || hit.sponsor.to_ascii_lowercase().contains(&q_trim)
+                        || hit.brief_title.to_ascii_lowercase().contains(&q_trim)
+                        || hit
+                            .interventions
+                            .iter()
+                            .any(|i| i.to_ascii_lowercase().contains(&q_trim))
+                        || hit
+                            .conditions
+                            .iter()
+                            .any(|c| c.to_ascii_lowercase().contains(&q_trim));
+                    sponsor_ok && query_ok
                 })
                 .cloned()
                 .collect();
@@ -381,8 +411,8 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         };
         Box::pin(async move {
             let mut rows = exact.unwrap_or(fallback_hits);
-            if limit > 0 && rows.len() > limit {
-                rows.truncate(limit);
+            if rows.len() > page_size {
+                rows.truncate(page_size);
             }
             Ok(rows)
         })
@@ -395,9 +425,9 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         let key = nct_id.trim().to_ascii_uppercase();
         let res = self.trials.get(&key).cloned();
         Box::pin(async move {
-            res.ok_or_else(|| ResearchDataError::FetchFailed {
+            res.ok_or_else(|| ResearchDataError::NotFound {
                 provider: "mock_clinicaltrials".into(),
-                reason: format!("no mock clinical trial configured for {key}"),
+                resource: key,
             })
         })
     }

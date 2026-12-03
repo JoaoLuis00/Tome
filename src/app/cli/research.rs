@@ -35,6 +35,8 @@ struct SyncJsonOutput {
     trials_synced: Option<usize>,
     trials_changed: Option<usize>,
     trial_diffs: Vec<TrialDiff>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trial_errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -178,40 +180,55 @@ pub(super) async fn handle_research<W: Write>(
                 runway_summary = Some(compute_runway(&fin, now.date_naive()));
             }
 
+            let mut trial_errors = Vec::new();
             if sync_trials {
                 let existing = store.list_clinical_trials(asset.id())?;
                 if !existing.is_empty() || trials_only {
                     let mut updated = Vec::with_capacity(existing.len());
                     for trial in existing {
-                        let hit = services.clinical_trials.fetch_study(&trial.nct_id).await?;
-                        let diff = diff_clinical_trial(&trial, &hit);
-                        let mut next = trial.clone();
-                        if diff.status_changed {
-                            next.prev_status = Some(trial.overall_status.clone());
+                        match services.clinical_trials.fetch_study(&trial.nct_id).await {
+                            Ok(hit) => {
+                                let diff = diff_clinical_trial(&trial, &hit);
+                                let mut next = trial.clone();
+                                if diff.status_changed {
+                                    next.prev_status =
+                                        Some(trial.overall_status.trim().to_string());
+                                }
+                                if diff.primary_completion_changed {
+                                    next.prev_primary_completion_date =
+                                        trial.primary_completion_date;
+                                }
+                                next.brief_title = hit.brief_title;
+                                next.phase = hit.phase;
+                                if !hit.overall_status.trim().is_empty() {
+                                    next.overall_status = hit.overall_status.trim().to_string();
+                                }
+                                next.conditions = hit.conditions;
+                                next.interventions = hit.interventions;
+                                next.enrollment = hit.enrollment;
+                                next.primary_completion_date = hit.primary_completion_date;
+                                next.primary_completion_precision =
+                                    hit.primary_completion_precision;
+                                next.completion_date = hit.completion_date;
+                                next.last_synced_at = Some(now);
+                                next.updated_at = now;
+                                if diff.has_changes() {
+                                    trial_diffs.push(diff);
+                                }
+                                updated.push(next);
+                            }
+                            Err(e) => {
+                                trial_errors.push(format!("{}: {e}", trial.nct_id));
+                            }
                         }
-                        if diff.primary_completion_changed {
-                            next.prev_primary_completion_date = trial.primary_completion_date;
-                        }
-                        next.brief_title = hit.brief_title;
-                        next.phase = hit.phase;
-                        next.overall_status = hit.overall_status;
-                        next.conditions = hit.conditions;
-                        next.interventions = hit.interventions;
-                        next.enrollment = hit.enrollment;
-                        next.primary_completion_date = hit.primary_completion_date;
-                        next.primary_completion_precision = hit.primary_completion_precision;
-                        next.completion_date = hit.completion_date;
-                        next.last_synced_at = Some(now);
-                        next.updated_at = now;
-                        if diff.has_changes() {
-                            trial_diffs.push(diff);
-                        }
-                        updated.push(next);
                     }
-                    if !updated.is_empty() {
-                        store.update_clinical_trials_batch(&updated)?;
-                    }
-                    trials_synced = Some(updated.len());
+                    let updated_ids = if !updated.is_empty() {
+                        store.update_clinical_trials_batch(&updated)?
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    trial_diffs.retain(|d| updated_ids.contains(&d.trial_id));
+                    trials_synced = Some(updated_ids.len());
                     trials_changed = Some(trial_diffs.len());
                 }
             }
@@ -227,6 +244,7 @@ pub(super) async fn handle_research<W: Write>(
                     trials_synced,
                     trials_changed,
                     trial_diffs,
+                    trial_errors,
                 };
                 writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
                 return Ok(());
@@ -273,6 +291,9 @@ pub(super) async fn handle_research<W: Write>(
                                 .unwrap_or_else(|| "—".into()),
                         )?;
                     }
+                }
+                for err in &trial_errors {
+                    writeln!(out, "    ! {err}")?;
                 }
             }
             Ok(())
@@ -438,7 +459,12 @@ pub(super) fn handle_catalysts<W: Write>(
         .collect();
 
     let (from_date, to_date) = match days {
-        Some(d) => (Some(today), Some(today + Duration::days(d))),
+        Some(d) => {
+            let end = Duration::try_days(d)
+                .and_then(|delta| today.checked_add_signed(delta))
+                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
+            (Some(today), Some(end))
+        }
         None => (None, None),
     };
 

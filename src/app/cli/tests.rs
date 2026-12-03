@@ -724,4 +724,82 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
     assert_eq!(sync_json["trials_synced"], 1);
     assert_eq!(sync_json["trials_changed"], 1);
     assert_eq!(sync_json["trial_diffs"][0]["new_status"], "COMPLETED");
+
+    // 3. Overflowing `--days` returns InvalidInput instead of panicking
+    let bad_days_cli = Cli::try_parse_from(["tome", "catalysts", "--days", "999999999"]).unwrap();
+    let mut err_buf = Vec::new();
+    let err = execute_with_research(
+        bad_days_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut err_buf,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, CliError::InvalidInput(_)));
+
+    // 4. `--cik` conflicts with `--trials-only`
+    assert!(
+        Cli::try_parse_from([
+            "tome",
+            "research",
+            "sync",
+            "VKTX",
+            "--trials-only",
+            "--cik",
+            "0001607678",
+        ])
+        .is_err()
+    );
+
+    // 5. Partial trial sync error does not discard successful trial updates
+    store
+        .create_clinical_trial(&ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: vktx.id(),
+            program_id: None,
+            nct_id: "NCT99999999".into(),
+            brief_title: "Missing Trial".into(),
+            phase: "Phase 1".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: None,
+            primary_completion_date: None,
+            primary_completion_precision: None,
+            completion_date: None,
+            prev_status: None,
+            prev_primary_completion_date: None,
+            source: "clinicaltrials_gov".into(),
+            external_id: None,
+            last_synced_at: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let partial_cli = Cli::try_parse_from([
+        "tome",
+        "research",
+        "sync",
+        "VKTX",
+        "--trials-only",
+        "--json",
+    ])
+    .unwrap();
+    let mut partial_buf = Vec::new();
+    execute_with_research(
+        partial_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut partial_buf,
+    )
+    .await
+    .unwrap();
+    let partial_json: serde_json::Value = serde_json::from_slice(&partial_buf).unwrap();
+    assert_eq!(partial_json["trials_synced"], 1);
+    assert_eq!(partial_json["trial_errors"].as_array().unwrap().len(), 1);
 }

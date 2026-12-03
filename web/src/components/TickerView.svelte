@@ -593,9 +593,17 @@
       }
 
       if (catalystsOn && cats.length > 0) {
+        const maxSnapSec = intraday ? 43200 : 86400 * 3;
         for (const cat of cats) {
+          if (cat.outcome === 'cancelled') continue;
+          if (cat.date_precision !== 'exact') continue;
+          if (cat.outcome === 'upcoming' && cat.days_until > 0) continue;
+          const targetTs = Math.floor(Date.parse(`${cat.target_date}T16:00:00Z`) / 1000);
+          if (targetTs < firstTs - maxSnapSec || targetTs > lastTs + (intraday ? maxSnapSec : 86400)) {
+            continue;
+          }
           const best = snapToCandle(cat.target_date);
-          if (!best) continue;
+          if (!best || Math.abs(best.timestamp - targetTs) > maxSnapSec) continue;
           const color =
             cat.outcome === 'hit'
               ? pal.up
@@ -1146,7 +1154,16 @@
                 <div style="overflow:auto;flex:1">
                   <table class="data-table">
                     <tbody>
-                      {#each assetCatalysts.slice(0, 10) as c (c.id)}
+                      {#each [...assetCatalysts]
+                        .sort((a, b) => {
+                          const aUp = a.outcome === 'upcoming' ? 0 : 1;
+                          const bUp = b.outcome === 'upcoming' ? 0 : 1;
+                          if (aUp !== bUp) return aUp - bUp;
+                          return aUp === 0
+                            ? a.target_date.localeCompare(b.target_date)
+                            : b.target_date.localeCompare(a.target_date);
+                        })
+                        .slice(0, 10) as c (c.id)}
                         <tr>
                           <td class="mono" style="width:94px;white-space:nowrap">{c.date_label}</td>
                           <td style="width:74px">

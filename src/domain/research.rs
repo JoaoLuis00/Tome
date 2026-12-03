@@ -920,17 +920,18 @@ pub struct Catalyst {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Normalizes a ClinicalTrials.gov identifier into uppercase `NCT` + 8 digits.
+/// Normalizes a ClinicalTrials.gov identifier into uppercase `NCT` + 8 digits (non-zero).
 pub fn normalize_nct_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_uppercase();
     if trimmed.len() == 11
         && trimmed.starts_with("NCT")
         && trimmed[3..].bytes().all(|b| b.is_ascii_digit())
+        && !trimmed[3..].bytes().all(|b| b == b'0')
     {
         Ok(trimmed)
     } else {
         Err(format!(
-            "invalid NCT identifier '{raw}' (expected NCT followed by 8 digits, e.g. NCT06068946)"
+            "invalid NCT identifier '{raw}' (expected NCT followed by 8 non-zero digits, e.g. NCT06068946)"
         ))
     }
 }
@@ -984,6 +985,24 @@ fn parse_month_name(tok: &str) -> Option<u32> {
     }
 }
 
+fn parse_year_4(tok: &str) -> Option<i32> {
+    if tok.len() != 4 || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y = tok.parse::<i32>().ok()?;
+    (1900..=2200).contains(&y).then_some(y)
+}
+
+fn validate_year_bounds(year: i32) -> Result<i32, String> {
+    if (1900..=2200).contains(&year) {
+        Ok(year)
+    } else {
+        Err(format!(
+            "catalyst year {year} out of supported range (1900..=2200)"
+        ))
+    }
+}
+
 /// Resolves exact or fuzzy catalyst dates (`YYYY-MM-DD`, `2026-08`/`Aug 2026`, `Q3 2026`,
 /// `2H 2026`, `2026`) into a canonical sortable `target_date` (window end) and normalized
 /// display `date_label`.
@@ -996,27 +1015,29 @@ pub fn resolve_catalyst_date(
 
     match precision {
         DatePrecision::Exact => {
-            let date = match target_date {
-                Some(d) => d,
-                None => {
-                    let raw = label.ok_or_else(|| {
-                        "exact catalyst requires target_date (YYYY-MM-DD)".to_string()
-                    })?;
+            let date = match (target_date, label) {
+                (Some(d), Some(raw)) => {
                     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-                        .map_err(|_| format!("invalid exact date '{raw}' (expected YYYY-MM-DD)"))?
+                        .map_err(|_| format!("invalid exact date '{raw}' (expected YYYY-MM-DD)"))?;
+                    d
+                }
+                (Some(d), None) => d,
+                (None, Some(raw)) => NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                    .map_err(|_| format!("invalid exact date '{raw}' (expected YYYY-MM-DD)"))?,
+                (None, None) => {
+                    return Err("exact catalyst requires target_date (YYYY-MM-DD)".to_string());
                 }
             };
+            validate_year_bounds(date.year())?;
             Ok((date, date.format("%Y-%m-%d").to_string()))
         }
         DatePrecision::Month => {
             let (y, m) = if let Some(raw) = label {
-                parse_year_month(raw)
-                    .or_else(|| target_date.map(|d| (d.year(), d.month())))
-                    .ok_or_else(|| {
-                        format!("invalid month window '{raw}' (expected YYYY-MM or 'Aug 2026')")
-                    })?
+                parse_year_month(raw).ok_or_else(|| {
+                    format!("invalid month window '{raw}' (expected YYYY-MM or 'Aug 2026')")
+                })?
             } else if let Some(d) = target_date {
-                (d.year(), d.month())
+                (validate_year_bounds(d.year())?, d.month())
             } else {
                 return Err(
                     "month catalyst requires target_date or date_label (e.g. 'Aug 2026')".into(),
@@ -1027,13 +1048,11 @@ pub fn resolve_catalyst_date(
         }
         DatePrecision::Quarter => {
             let (y, q) = if let Some(raw) = label {
-                parse_quarter(raw)
-                    .or_else(|| target_date.map(|d| (d.year(), ((d.month() - 1) / 3) + 1)))
-                    .ok_or_else(|| {
-                        format!("invalid quarter window '{raw}' (expected 'Q1 2026' .. 'Q4 2026')")
-                    })?
+                parse_quarter(raw).ok_or_else(|| {
+                    format!("invalid quarter window '{raw}' (expected 'Q1 2026' .. 'Q4 2026')")
+                })?
             } else if let Some(d) = target_date {
-                (d.year(), ((d.month() - 1) / 3) + 1)
+                (validate_year_bounds(d.year())?, ((d.month() - 1) / 3) + 1)
             } else {
                 return Err(
                     "quarter catalyst requires date_label (e.g. 'Q3 2026') or target_date".into(),
@@ -1045,15 +1064,14 @@ pub fn resolve_catalyst_date(
         }
         DatePrecision::Half => {
             let (y, h) = if let Some(raw) = label {
-                parse_half(raw)
-                    .or_else(|| target_date.map(|d| (d.year(), if d.month() <= 6 { 1 } else { 2 })))
-                    .ok_or_else(|| {
-                        format!(
-                            "invalid half-year window '{raw}' (expected '1H 2026' or '2H 2026')"
-                        )
-                    })?
+                parse_half(raw).ok_or_else(|| {
+                    format!("invalid half-year window '{raw}' (expected '1H 2026' or '2H 2026')")
+                })?
             } else if let Some(d) = target_date {
-                (d.year(), if d.month() <= 6 { 1 } else { 2 })
+                (
+                    validate_year_bounds(d.year())?,
+                    if d.month() <= 6 { 1 } else { 2 },
+                )
             } else {
                 return Err(
                     "half-year catalyst requires date_label (e.g. '2H 2026') or target_date".into(),
@@ -1065,13 +1083,10 @@ pub fn resolve_catalyst_date(
         }
         DatePrecision::Year => {
             let y = if let Some(raw) = label {
-                raw.parse::<i32>()
-                    .ok()
-                    .filter(|&yr| (1900..=2200).contains(&yr))
-                    .or_else(|| target_date.map(|d| d.year()))
+                parse_year_4(raw)
                     .ok_or_else(|| format!("invalid year window '{raw}' (expected YYYY)"))?
             } else if let Some(d) = target_date {
-                d.year()
+                validate_year_bounds(d.year())?
             } else {
                 return Err(
                     "year catalyst requires date_label (e.g. '2026') or target_date".into(),
@@ -1087,26 +1102,42 @@ pub fn resolve_catalyst_date(
 fn parse_year_month(raw: &str) -> Option<(i32, u32)> {
     let trimmed = raw.trim();
     // YYYY-MM or YYYY-MM-DD
-    if let Some((y_str, rest)) = trimmed.split_once('-') {
-        let m_str = rest.split('-').next().unwrap_or(rest);
-        if let (Ok(y), Ok(m)) = (y_str.parse::<i32>(), m_str.parse::<u32>())
-            && (1900..=2200).contains(&y)
-            && (1..=12).contains(&m)
-        {
-            return Some((y, m));
+    if trimmed.contains('-') {
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        match parts.as_slice() {
+            [y_str, m_str] => {
+                let y = parse_year_4(y_str)?;
+                if !(1..=2).contains(&m_str.len()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let m = m_str.parse::<u32>().ok()?;
+                if (1..=12).contains(&m) {
+                    return Some((y, m));
+                }
+                return None;
+            }
+            [y_str, m_str, d_str] => {
+                let _ = parse_year_4(y_str)?;
+                if !(1..=2).contains(&m_str.len())
+                    || !m_str.bytes().all(|b| b.is_ascii_digit())
+                    || !(1..=2).contains(&d_str.len())
+                    || !d_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let d = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
+                return Some((d.year(), d.month()));
+            }
+            _ => return None,
         }
     }
     // "Aug 2026" or "2026 Aug"
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     if parts.len() == 2 {
-        if let (Some(m), Ok(y)) = (parse_month_name(parts[0]), parts[1].parse::<i32>())
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(m), Some(y)) = (parse_month_name(parts[0]), parse_year_4(parts[1])) {
             return Some((y, m));
         }
-        if let (Ok(y), Some(m)) = (parts[0].parse::<i32>(), parse_month_name(parts[1]))
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(y), Some(m)) = (parse_year_4(parts[0]), parse_month_name(parts[1])) {
             return Some((y, m));
         }
     }
@@ -1119,19 +1150,19 @@ fn parse_quarter(raw: &str) -> Option<(i32, u32)> {
         .split(|c: char| c.is_whitespace() || c == '-')
         .filter(|s| !s.is_empty())
         .collect();
+    let parse_q = |tok: &str| -> Option<u32> {
+        let q_str = tok.strip_prefix('Q')?;
+        if q_str.len() != 1 || !q_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let q = q_str.parse::<u32>().ok()?;
+        (1..=4).contains(&q).then_some(q)
+    };
     if parts.len() == 2 {
-        if let Some(q_str) = parts[0].strip_prefix('Q')
-            && let (Ok(q), Ok(y)) = (q_str.parse::<u32>(), parts[1].parse::<i32>())
-            && (1..=4).contains(&q)
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(q), Some(y)) = (parse_q(parts[0]), parse_year_4(parts[1])) {
             return Some((y, q));
         }
-        if let Some(q_str) = parts[1].strip_prefix('Q')
-            && let (Ok(y), Ok(q)) = (parts[0].parse::<i32>(), q_str.parse::<u32>())
-            && (1..=4).contains(&q)
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(y), Some(q)) = (parse_year_4(parts[0]), parse_q(parts[1])) {
             return Some((y, q));
         }
     }
@@ -1152,14 +1183,10 @@ fn parse_half(raw: &str) -> Option<(i32, u32)> {
                 _ => None,
             }
         };
-        if let (Some(h), Ok(y)) = (parse_h(parts[0]), parts[1].parse::<i32>())
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(h), Some(y)) = (parse_h(parts[0]), parse_year_4(parts[1])) {
             return Some((y, h));
         }
-        if let (Ok(y), Some(h)) = (parts[0].parse::<i32>(), parse_h(parts[1]))
-            && (1900..=2200).contains(&y)
-        {
+        if let (Some(y), Some(h)) = (parse_year_4(parts[0]), parse_h(parts[1])) {
             return Some((y, h));
         }
     }
