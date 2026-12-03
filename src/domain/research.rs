@@ -3,11 +3,14 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AnalystRatingId, AssetId, ResearchNoteId, WatchlistId};
+use crate::ids::{
+    AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, ResearchNoteId,
+    WatchlistId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watchlist {
@@ -448,4 +451,717 @@ pub fn normalize_sec_cik(raw: &str) -> Result<String, String> {
         return Err("SEC CIK must be a positive integer".into());
     }
     Ok(format!("{stripped:0>10}"))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6C — Drug Pipeline, ClinicalTrials.gov v2 & Catalysts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrugModality {
+    SmallMolecule,
+    Antibody,
+    Adc,
+    Mrna,
+    GeneTherapy,
+    CellTherapy,
+    Peptide,
+    Rnai,
+    #[default]
+    Other,
+}
+
+impl DrugModality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SmallMolecule => "small_molecule",
+            Self::Antibody => "antibody",
+            Self::Adc => "adc",
+            Self::Mrna => "mrna",
+            Self::GeneTherapy => "gene_therapy",
+            Self::CellTherapy => "cell_therapy",
+            Self::Peptide => "peptide",
+            Self::Rnai => "rnai",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for DrugModality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DrugModality {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "small_molecule" | "small molecule" => Ok(Self::SmallMolecule),
+            "antibody" | "mab" => Ok(Self::Antibody),
+            "adc" => Ok(Self::Adc),
+            "mrna" => Ok(Self::Mrna),
+            "gene_therapy" | "gene therapy" => Ok(Self::GeneTherapy),
+            "cell_therapy" | "cell therapy" => Ok(Self::CellTherapy),
+            "peptide" => Ok(Self::Peptide),
+            "rnai" => Ok(Self::Rnai),
+            "other" => Ok(Self::Other),
+            other => Err(format!("unknown drug modality '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramStage {
+    #[default]
+    Preclinical,
+    Phase1,
+    #[serde(rename = "phase1_2")]
+    Phase1_2,
+    Phase2,
+    #[serde(rename = "phase2_3")]
+    Phase2_3,
+    Phase3,
+    Filed,
+    Approved,
+    Discontinued,
+}
+
+impl ProgramStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preclinical => "preclinical",
+            Self::Phase1 => "phase1",
+            Self::Phase1_2 => "phase1_2",
+            Self::Phase2 => "phase2",
+            Self::Phase2_3 => "phase2_3",
+            Self::Phase3 => "phase3",
+            Self::Filed => "filed",
+            Self::Approved => "approved",
+            Self::Discontinued => "discontinued",
+        }
+    }
+
+    /// Sort key for selecting the most advanced active stage in an asset's pipeline.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Discontinued => 0,
+            Self::Preclinical => 1,
+            Self::Phase1 => 2,
+            Self::Phase1_2 => 3,
+            Self::Phase2 => 4,
+            Self::Phase2_3 => 5,
+            Self::Phase3 => 6,
+            Self::Filed => 7,
+            Self::Approved => 8,
+        }
+    }
+}
+
+impl fmt::Display for ProgramStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProgramStage {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "preclinical" => Ok(Self::Preclinical),
+            "phase1" | "phase_1" | "phase 1" => Ok(Self::Phase1),
+            "phase1_2" | "phase_1_2" | "phase 1/2" | "phase1/2" => Ok(Self::Phase1_2),
+            "phase2" | "phase_2" | "phase 2" => Ok(Self::Phase2),
+            "phase2_3" | "phase_2_3" | "phase 2/3" | "phase2/3" => Ok(Self::Phase2_3),
+            "phase3" | "phase_3" | "phase 3" => Ok(Self::Phase3),
+            "filed" | "nda_bla" | "nda/bla" => Ok(Self::Filed),
+            "approved" => Ok(Self::Approved),
+            "discontinued" => Ok(Self::Discontinued),
+            other => Err(format!("unknown program stage '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrugProgram {
+    pub id: DrugProgramId,
+    pub asset_id: AssetId,
+    pub name: String,
+    pub modality: DrugModality,
+    pub mechanism_of_action: String,
+    pub indication: String,
+    pub stage: ProgramStage,
+    pub is_lead: bool,
+    pub partner_name: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub peak_sales_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub probability_of_success: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ownership_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub peak_sales_multiple: Option<Decimal>,
+    pub source: String,
+    pub external_id: Option<String>,
+    pub notes: String,
+    pub position: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Pure engine output for an individual drug program's rNPV-lite estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramValuation {
+    pub program_id: DrugProgramId,
+    pub included_in_total: bool,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub effective_ownership_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub effective_multiple: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub risk_adjusted_peak_sales_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub estimated_value_usd: Option<Decimal>,
+}
+
+/// Pure engine output summarizing an asset's rNPV-lite pipeline valuation vs Enterprise Value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineValuationSummary {
+    pub active_program_count: usize,
+    pub valued_program_count: usize,
+    pub lead_stage: Option<ProgramStage>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub total_risk_adjusted_peak_sales_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub total_pipeline_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub enterprise_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pipeline_to_ev_ratio: Option<Decimal>,
+    pub programs: Vec<ProgramValuation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatePrecision {
+    #[default]
+    Exact,
+    Month,
+    Quarter,
+    Half,
+    Year,
+}
+
+impl DatePrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Month => "month",
+            Self::Quarter => "quarter",
+            Self::Half => "half",
+            Self::Year => "year",
+        }
+    }
+}
+
+impl fmt::Display for DatePrecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for DatePrecision {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "exact" => Ok(Self::Exact),
+            "month" => Ok(Self::Month),
+            "quarter" => Ok(Self::Quarter),
+            "half" => Ok(Self::Half),
+            "year" => Ok(Self::Year),
+            other => Err(format!("unknown date precision '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClinicalTrial {
+    pub id: ClinicalTrialId,
+    pub asset_id: AssetId,
+    pub program_id: Option<DrugProgramId>,
+    pub nct_id: String,
+    pub brief_title: String,
+    pub phase: String,
+    pub overall_status: String,
+    pub conditions: Vec<String>,
+    pub interventions: Vec<String>,
+    pub enrollment: Option<i64>,
+    pub primary_completion_date: Option<NaiveDate>,
+    pub primary_completion_precision: Option<DatePrecision>,
+    pub completion_date: Option<NaiveDate>,
+    pub prev_status: Option<String>,
+    pub prev_primary_completion_date: Option<NaiveDate>,
+    pub source: String,
+    pub external_id: Option<String>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub notes: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Lightweight study record returned by `ClinicalTrialsProvider` searches and NCT lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClinicalTrialSearchHit {
+    pub nct_id: String,
+    pub brief_title: String,
+    pub sponsor: String,
+    pub phase: String,
+    pub overall_status: String,
+    pub conditions: Vec<String>,
+    pub interventions: Vec<String>,
+    pub enrollment: Option<i64>,
+    pub primary_completion_date: Option<NaiveDate>,
+    pub primary_completion_precision: Option<DatePrecision>,
+    pub completion_date: Option<NaiveDate>,
+}
+
+/// Captures status or primary completion date changes detected during a trial sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialDiff {
+    pub trial_id: ClinicalTrialId,
+    pub nct_id: String,
+    pub status_changed: bool,
+    pub old_status: Option<String>,
+    pub new_status: String,
+    pub primary_completion_changed: bool,
+    pub old_primary_completion_date: Option<NaiveDate>,
+    pub new_primary_completion_date: Option<NaiveDate>,
+}
+
+impl TrialDiff {
+    pub fn has_changes(&self) -> bool {
+        self.status_changed || self.primary_completion_changed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalystType {
+    Pdufa,
+    AdCom,
+    Phase1Readout,
+    Phase2Readout,
+    Phase3Readout,
+    IndFiling,
+    NdaBlaFiling,
+    Conference,
+    Earnings,
+    Financing,
+    #[default]
+    Other,
+}
+
+impl CatalystType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdufa => "pdufa",
+            Self::AdCom => "ad_com",
+            Self::Phase1Readout => "phase1_readout",
+            Self::Phase2Readout => "phase2_readout",
+            Self::Phase3Readout => "phase3_readout",
+            Self::IndFiling => "ind_filing",
+            Self::NdaBlaFiling => "nda_bla_filing",
+            Self::Conference => "conference",
+            Self::Earnings => "earnings",
+            Self::Financing => "financing",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for CatalystType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CatalystType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pdufa" => Ok(Self::Pdufa),
+            "ad_com" | "adcom" => Ok(Self::AdCom),
+            "phase1_readout" | "phase_1_readout" => Ok(Self::Phase1Readout),
+            "phase2_readout" | "phase_2_readout" => Ok(Self::Phase2Readout),
+            "phase3_readout" | "phase_3_readout" => Ok(Self::Phase3Readout),
+            "ind_filing" => Ok(Self::IndFiling),
+            "nda_bla_filing" => Ok(Self::NdaBlaFiling),
+            "conference" => Ok(Self::Conference),
+            "earnings" => Ok(Self::Earnings),
+            "financing" => Ok(Self::Financing),
+            "other" => Ok(Self::Other),
+            other => Err(format!("unknown catalyst type '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalystImpact {
+    Binary,
+    High,
+    #[default]
+    Medium,
+    Low,
+}
+
+impl CatalystImpact {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+impl fmt::Display for CatalystImpact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CatalystImpact {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "binary" => Ok(Self::Binary),
+            "high" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            other => Err(format!("unknown catalyst impact '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalystOutcome {
+    #[default]
+    Upcoming,
+    Hit,
+    Mixed,
+    Miss,
+    Delayed,
+    Cancelled,
+}
+
+impl CatalystOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upcoming => "upcoming",
+            Self::Hit => "hit",
+            Self::Mixed => "mixed",
+            Self::Miss => "miss",
+            Self::Delayed => "delayed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for CatalystOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CatalystOutcome {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "upcoming" => Ok(Self::Upcoming),
+            "hit" => Ok(Self::Hit),
+            "mixed" => Ok(Self::Mixed),
+            "miss" => Ok(Self::Miss),
+            "delayed" => Ok(Self::Delayed),
+            "cancelled" | "canceled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown catalyst outcome '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalyst {
+    pub id: CatalystId,
+    pub asset_id: AssetId,
+    pub program_id: Option<DrugProgramId>,
+    pub trial_id: Option<ClinicalTrialId>,
+    pub title: String,
+    pub catalyst_type: CatalystType,
+    pub date_precision: DatePrecision,
+    pub target_date: NaiveDate,
+    pub date_label: String,
+    pub impact: CatalystImpact,
+    pub outcome: CatalystOutcome,
+    pub outcome_notes: String,
+    pub source: String,
+    pub external_id: Option<String>,
+    pub notes: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Normalizes a ClinicalTrials.gov identifier into uppercase `NCT` + 8 digits.
+pub fn normalize_nct_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_uppercase();
+    if trimmed.len() == 11
+        && trimmed.starts_with("NCT")
+        && trimmed[3..].bytes().all(|b| b.is_ascii_digit())
+    {
+        Ok(trimmed)
+    } else {
+        Err(format!(
+            "invalid NCT identifier '{raw}' (expected NCT followed by 8 digits, e.g. NCT06068946)"
+        ))
+    }
+}
+
+/// Returns the last calendar day of `(year, month)`.
+pub fn month_end(year: i32, month: u32) -> Option<NaiveDate> {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let (next_y, next_m) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_y, next_m, 1)?.pred_opt()
+}
+
+fn month_abbrev(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "???",
+    }
+}
+
+fn parse_month_name(tok: &str) -> Option<u32> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+/// Resolves exact or fuzzy catalyst dates (`YYYY-MM-DD`, `2026-08`/`Aug 2026`, `Q3 2026`,
+/// `2H 2026`, `2026`) into a canonical sortable `target_date` (window end) and normalized
+/// display `date_label`.
+pub fn resolve_catalyst_date(
+    precision: DatePrecision,
+    target_date: Option<NaiveDate>,
+    date_label: Option<&str>,
+) -> Result<(NaiveDate, String), String> {
+    let label = date_label.map(str::trim).filter(|s| !s.is_empty());
+
+    match precision {
+        DatePrecision::Exact => {
+            let date = match target_date {
+                Some(d) => d,
+                None => {
+                    let raw = label.ok_or_else(|| {
+                        "exact catalyst requires target_date (YYYY-MM-DD)".to_string()
+                    })?;
+                    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                        .map_err(|_| format!("invalid exact date '{raw}' (expected YYYY-MM-DD)"))?
+                }
+            };
+            Ok((date, date.format("%Y-%m-%d").to_string()))
+        }
+        DatePrecision::Month => {
+            let (y, m) = if let Some(raw) = label {
+                parse_year_month(raw)
+                    .or_else(|| target_date.map(|d| (d.year(), d.month())))
+                    .ok_or_else(|| {
+                        format!("invalid month window '{raw}' (expected YYYY-MM or 'Aug 2026')")
+                    })?
+            } else if let Some(d) = target_date {
+                (d.year(), d.month())
+            } else {
+                return Err(
+                    "month catalyst requires target_date or date_label (e.g. 'Aug 2026')".into(),
+                );
+            };
+            let end = month_end(y, m).ok_or_else(|| format!("invalid month {y}-{m:02}"))?;
+            Ok((end, format!("{} {y}", month_abbrev(m))))
+        }
+        DatePrecision::Quarter => {
+            let (y, q) = if let Some(raw) = label {
+                parse_quarter(raw)
+                    .or_else(|| target_date.map(|d| (d.year(), ((d.month() - 1) / 3) + 1)))
+                    .ok_or_else(|| {
+                        format!("invalid quarter window '{raw}' (expected 'Q1 2026' .. 'Q4 2026')")
+                    })?
+            } else if let Some(d) = target_date {
+                (d.year(), ((d.month() - 1) / 3) + 1)
+            } else {
+                return Err(
+                    "quarter catalyst requires date_label (e.g. 'Q3 2026') or target_date".into(),
+                );
+            };
+            let end_month = q * 3;
+            let end = month_end(y, end_month).ok_or_else(|| format!("invalid quarter Q{q} {y}"))?;
+            Ok((end, format!("Q{q} {y}")))
+        }
+        DatePrecision::Half => {
+            let (y, h) = if let Some(raw) = label {
+                parse_half(raw)
+                    .or_else(|| target_date.map(|d| (d.year(), if d.month() <= 6 { 1 } else { 2 })))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid half-year window '{raw}' (expected '1H 2026' or '2H 2026')"
+                        )
+                    })?
+            } else if let Some(d) = target_date {
+                (d.year(), if d.month() <= 6 { 1 } else { 2 })
+            } else {
+                return Err(
+                    "half-year catalyst requires date_label (e.g. '2H 2026') or target_date".into(),
+                );
+            };
+            let end_month = if h == 1 { 6 } else { 12 };
+            let end = month_end(y, end_month).ok_or_else(|| format!("invalid half {h}H {y}"))?;
+            Ok((end, format!("{h}H {y}")))
+        }
+        DatePrecision::Year => {
+            let y = if let Some(raw) = label {
+                raw.parse::<i32>()
+                    .ok()
+                    .filter(|&yr| (1900..=2200).contains(&yr))
+                    .or_else(|| target_date.map(|d| d.year()))
+                    .ok_or_else(|| format!("invalid year window '{raw}' (expected YYYY)"))?
+            } else if let Some(d) = target_date {
+                d.year()
+            } else {
+                return Err(
+                    "year catalyst requires date_label (e.g. '2026') or target_date".into(),
+                );
+            };
+            let end =
+                NaiveDate::from_ymd_opt(y, 12, 31).ok_or_else(|| format!("invalid year {y}"))?;
+            Ok((end, format!("{y}")))
+        }
+    }
+}
+
+fn parse_year_month(raw: &str) -> Option<(i32, u32)> {
+    let trimmed = raw.trim();
+    // YYYY-MM or YYYY-MM-DD
+    if let Some((y_str, rest)) = trimmed.split_once('-') {
+        let m_str = rest.split('-').next().unwrap_or(rest);
+        if let (Ok(y), Ok(m)) = (y_str.parse::<i32>(), m_str.parse::<u32>())
+            && (1900..=2200).contains(&y)
+            && (1..=12).contains(&m)
+        {
+            return Some((y, m));
+        }
+    }
+    // "Aug 2026" or "2026 Aug"
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        if let (Some(m), Ok(y)) = (parse_month_name(parts[0]), parts[1].parse::<i32>())
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, m));
+        }
+        if let (Ok(y), Some(m)) = (parts[0].parse::<i32>(), parse_month_name(parts[1]))
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, m));
+        }
+    }
+    None
+}
+
+fn parse_quarter(raw: &str) -> Option<(i32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let parts: Vec<&str> = upper
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() == 2 {
+        if let Some(q_str) = parts[0].strip_prefix('Q')
+            && let (Ok(q), Ok(y)) = (q_str.parse::<u32>(), parts[1].parse::<i32>())
+            && (1..=4).contains(&q)
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, q));
+        }
+        if let Some(q_str) = parts[1].strip_prefix('Q')
+            && let (Ok(y), Ok(q)) = (parts[0].parse::<i32>(), q_str.parse::<u32>())
+            && (1..=4).contains(&q)
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, q));
+        }
+    }
+    None
+}
+
+fn parse_half(raw: &str) -> Option<(i32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let parts: Vec<&str> = upper
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() == 2 {
+        let parse_h = |tok: &str| -> Option<u32> {
+            match tok {
+                "1H" | "H1" => Some(1),
+                "2H" | "H2" => Some(2),
+                _ => None,
+            }
+        };
+        if let (Some(h), Ok(y)) = (parse_h(parts[0]), parts[1].parse::<i32>())
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, h));
+        }
+        if let (Ok(y), Some(h)) = (parts[0].parse::<i32>(), parse_h(parts[1]))
+            && (1900..=2200).contains(&y)
+        {
+            return Some((y, h));
+        }
+    }
+    None
 }

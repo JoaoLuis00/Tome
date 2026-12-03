@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::domain::asset::Asset;
-use crate::domain::research::{AnalystRating, SecFiling};
+use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, SecFiling};
 use crate::ids::AssetId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -189,11 +189,66 @@ impl XbrlFinancialsProvider for NoopXbrlFinancialsProvider {
     }
 }
 
-/// Offline in-memory mock implementing both `FilingsProvider` and `XbrlFinancialsProvider`.
+/// Provider trait for searching and fetching ClinicalTrials.gov (or paid clinical intelligence)
+/// studies by sponsor/query or NCT identifier.
+pub trait ClinicalTrialsProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn search_studies<'a>(
+        &'a self,
+        query: &'a str,
+        sponsor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>>;
+
+    fn fetch_study<'a>(
+        &'a self,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<ClinicalTrialSearchHit, ResearchDataError>>;
+}
+
+/// Default no-op clinical trials provider used when no live trials source is wired.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopClinicalTrialsProvider;
+
+impl ClinicalTrialsProvider for NoopClinicalTrialsProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn search_studies<'a>(
+        &'a self,
+        _query: &'a str,
+        _sponsor: Option<&'a str>,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no clinical trials provider is configured".into(),
+            ))
+        })
+    }
+
+    fn fetch_study<'a>(
+        &'a self,
+        _nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<ClinicalTrialSearchHit, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no clinical trials provider is configured".into(),
+            ))
+        })
+    }
+}
+
+/// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`, and
+/// `ClinicalTrialsProvider`.
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
+    trials: HashMap<String, ClinicalTrialSearchHit>,
+    trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
     require_user_agent: bool,
 }
 
@@ -214,6 +269,21 @@ impl MockResearchProvider {
 
     pub fn with_xbrl(mut self, asset_id: AssetId, snapshot: XbrlFinancialsSnapshot) -> Self {
         self.xbrl.insert(asset_id, snapshot);
+        self
+    }
+
+    pub fn with_trial(mut self, hit: ClinicalTrialSearchHit) -> Self {
+        self.trials.insert(hit.nct_id.to_ascii_uppercase(), hit);
+        self
+    }
+
+    pub fn with_trial_search(
+        mut self,
+        key: impl Into<String>,
+        hits: Vec<ClinicalTrialSearchHit>,
+    ) -> Self {
+        self.trial_searches
+            .insert(key.into().trim().to_ascii_lowercase(), hits);
         self
     }
 }
@@ -269,6 +339,65 @@ impl XbrlFinancialsProvider for MockResearchProvider {
             res.ok_or_else(|| ResearchDataError::FetchFailed {
                 provider: "mock_sec".into(),
                 reason: format!("no mock XBRL snapshot configured for {ticker}"),
+            })
+        })
+    }
+}
+
+impl ClinicalTrialsProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_clinicaltrials"
+    }
+
+    fn search_studies<'a>(
+        &'a self,
+        query: &'a str,
+        sponsor: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        let q_key = sponsor
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(query)
+            .trim()
+            .to_ascii_lowercase();
+        let exact = self.trial_searches.get(&q_key).cloned();
+        let fallback_hits: Vec<ClinicalTrialSearchHit> = if exact.is_none() {
+            let needle = q_key.clone();
+            let mut matched: Vec<ClinicalTrialSearchHit> = self
+                .trials
+                .values()
+                .filter(|hit| {
+                    needle.is_empty()
+                        || hit.nct_id.to_ascii_lowercase().contains(&needle)
+                        || hit.sponsor.to_ascii_lowercase().contains(&needle)
+                        || hit.brief_title.to_ascii_lowercase().contains(&needle)
+                })
+                .cloned()
+                .collect();
+            matched.sort_by(|a, b| a.nct_id.cmp(&b.nct_id));
+            matched
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            let mut rows = exact.unwrap_or(fallback_hits);
+            if limit > 0 && rows.len() > limit {
+                rows.truncate(limit);
+            }
+            Ok(rows)
+        })
+    }
+
+    fn fetch_study<'a>(
+        &'a self,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<ClinicalTrialSearchHit, ResearchDataError>> {
+        let key = nct_id.trim().to_ascii_uppercase();
+        let res = self.trials.get(&key).cloned();
+        Box::pin(async move {
+            res.ok_or_else(|| ResearchDataError::FetchFailed {
+                provider: "mock_clinicaltrials".into(),
+                reason: format!("no mock clinical trial configured for {key}"),
             })
         })
     }

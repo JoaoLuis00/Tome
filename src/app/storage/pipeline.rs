@@ -1,0 +1,676 @@
+//! SQLite persistence for Phase 6C drug programs, ClinicalTrials.gov tracked trials,
+//! and exact/fuzzy catalysts.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
+
+use super::{StorageError, Store, invalid, parse_optional_decimal};
+use crate::domain::research::{
+    Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, DatePrecision,
+    DrugModality, DrugProgram, ProgramStage,
+};
+use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
+
+#[derive(Debug, Default, Clone)]
+pub struct CatalystFilter {
+    pub asset_id: Option<AssetId>,
+    pub catalyst_type: Option<CatalystType>,
+    pub impact: Option<CatalystImpact>,
+    pub outcome: Option<CatalystOutcome>,
+    pub from_date: Option<NaiveDate>,
+    pub to_date: Option<NaiveDate>,
+}
+
+fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(invalid)
+}
+
+fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>, StorageError> {
+    raw.map(|s| parse_dt(&s)).transpose()
+}
+
+fn parse_date(raw: &str) -> Result<NaiveDate, StorageError> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(invalid)
+}
+
+fn parse_opt_date(raw: Option<String>) -> Result<Option<NaiveDate>, StorageError> {
+    raw.map(|s| parse_date(&s)).transpose()
+}
+
+fn parse_string_vec(raw: &str) -> Result<Vec<String>, StorageError> {
+    serde_json::from_str::<Vec<String>>(raw).map_err(invalid)
+}
+
+fn parse_drug_program_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<DrugProgram, StorageError>> {
+    let id_str: String = row.get(0)?;
+    let asset_id_str: String = row.get(1)?;
+    let name: String = row.get(2)?;
+    let modality_str: String = row.get(3)?;
+    let mechanism_of_action: String = row.get(4)?;
+    let indication: String = row.get(5)?;
+    let stage_str: String = row.get(6)?;
+    let is_lead_int: i64 = row.get(7)?;
+    let partner_name: Option<String> = row.get(8)?;
+    let peak_sales_str: Option<String> = row.get(9)?;
+    let pos_str: Option<String> = row.get(10)?;
+    let ownership_str: Option<String> = row.get(11)?;
+    let multiple_str: Option<String> = row.get(12)?;
+    let source: String = row.get(13)?;
+    let external_id: Option<String> = row.get(14)?;
+    let notes: String = row.get(15)?;
+    let position: i64 = row.get(16)?;
+    let created_str: String = row.get(17)?;
+    let updated_str: String = row.get(18)?;
+
+    Ok((|| {
+        Ok(DrugProgram {
+            id: DrugProgramId::from_str(&id_str).map_err(invalid)?,
+            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
+            name,
+            modality: DrugModality::from_str(&modality_str).map_err(invalid)?,
+            mechanism_of_action,
+            indication,
+            stage: ProgramStage::from_str(&stage_str).map_err(invalid)?,
+            is_lead: is_lead_int != 0,
+            partner_name,
+            peak_sales_usd: parse_optional_decimal(peak_sales_str)?,
+            probability_of_success: parse_optional_decimal(pos_str)?,
+            ownership_pct: parse_optional_decimal(ownership_str)?,
+            peak_sales_multiple: parse_optional_decimal(multiple_str)?,
+            source,
+            external_id,
+            notes,
+            position,
+            created_at: parse_dt(&created_str)?,
+            updated_at: parse_dt(&updated_str)?,
+        })
+    })())
+}
+
+fn parse_clinical_trial_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ClinicalTrial, StorageError>> {
+    let id_str: String = row.get(0)?;
+    let asset_id_str: String = row.get(1)?;
+    let program_id_str: Option<String> = row.get(2)?;
+    let nct_id: String = row.get(3)?;
+    let brief_title: String = row.get(4)?;
+    let phase: String = row.get(5)?;
+    let overall_status: String = row.get(6)?;
+    let conditions_json: String = row.get(7)?;
+    let interventions_json: String = row.get(8)?;
+    let enrollment: Option<i64> = row.get(9)?;
+    let pcd_str: Option<String> = row.get(10)?;
+    let pcd_prec_str: Option<String> = row.get(11)?;
+    let cd_str: Option<String> = row.get(12)?;
+    let prev_status: Option<String> = row.get(13)?;
+    let prev_pcd_str: Option<String> = row.get(14)?;
+    let source: String = row.get(15)?;
+    let external_id: Option<String> = row.get(16)?;
+    let last_synced_str: Option<String> = row.get(17)?;
+    let notes: String = row.get(18)?;
+    let created_str: String = row.get(19)?;
+    let updated_str: String = row.get(20)?;
+
+    Ok((|| {
+        Ok(ClinicalTrial {
+            id: ClinicalTrialId::from_str(&id_str).map_err(invalid)?,
+            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
+            program_id: program_id_str
+                .map(|s| DrugProgramId::from_str(&s).map_err(invalid))
+                .transpose()?,
+            nct_id,
+            brief_title,
+            phase,
+            overall_status,
+            conditions: parse_string_vec(&conditions_json)?,
+            interventions: parse_string_vec(&interventions_json)?,
+            enrollment,
+            primary_completion_date: parse_opt_date(pcd_str)?,
+            primary_completion_precision: pcd_prec_str
+                .map(|s| DatePrecision::from_str(&s).map_err(invalid))
+                .transpose()?,
+            completion_date: parse_opt_date(cd_str)?,
+            prev_status,
+            prev_primary_completion_date: parse_opt_date(prev_pcd_str)?,
+            source,
+            external_id,
+            last_synced_at: parse_opt_dt(last_synced_str)?,
+            notes,
+            created_at: parse_dt(&created_str)?,
+            updated_at: parse_dt(&updated_str)?,
+        })
+    })())
+}
+
+fn parse_catalyst_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Catalyst, StorageError>> {
+    let id_str: String = row.get(0)?;
+    let asset_id_str: String = row.get(1)?;
+    let program_id_str: Option<String> = row.get(2)?;
+    let trial_id_str: Option<String> = row.get(3)?;
+    let title: String = row.get(4)?;
+    let cat_type_str: String = row.get(5)?;
+    let prec_str: String = row.get(6)?;
+    let target_date_str: String = row.get(7)?;
+    let date_label: String = row.get(8)?;
+    let impact_str: String = row.get(9)?;
+    let outcome_str: String = row.get(10)?;
+    let outcome_notes: String = row.get(11)?;
+    let source: String = row.get(12)?;
+    let external_id: Option<String> = row.get(13)?;
+    let notes: String = row.get(14)?;
+    let created_str: String = row.get(15)?;
+    let updated_str: String = row.get(16)?;
+
+    Ok((|| {
+        Ok(Catalyst {
+            id: CatalystId::from_str(&id_str).map_err(invalid)?,
+            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
+            program_id: program_id_str
+                .map(|s| DrugProgramId::from_str(&s).map_err(invalid))
+                .transpose()?,
+            trial_id: trial_id_str
+                .map(|s| ClinicalTrialId::from_str(&s).map_err(invalid))
+                .transpose()?,
+            title,
+            catalyst_type: CatalystType::from_str(&cat_type_str).map_err(invalid)?,
+            date_precision: DatePrecision::from_str(&prec_str).map_err(invalid)?,
+            target_date: parse_date(&target_date_str)?,
+            date_label,
+            impact: CatalystImpact::from_str(&impact_str).map_err(invalid)?,
+            outcome: CatalystOutcome::from_str(&outcome_str).map_err(invalid)?,
+            outcome_notes,
+            source,
+            external_id,
+            notes,
+            created_at: parse_dt(&created_str)?,
+            updated_at: parse_dt(&updated_str)?,
+        })
+    })())
+}
+
+const SELECT_DRUG_PROGRAM_COLS: &str = "id, asset_id, name, modality, mechanism_of_action, \
+    indication, stage, is_lead, partner_name, peak_sales_usd, probability_of_success, \
+    ownership_pct, peak_sales_multiple, source, external_id, notes, position, \
+    created_at, updated_at";
+
+const SELECT_CLINICAL_TRIAL_COLS: &str = "id, asset_id, program_id, nct_id, brief_title, phase, \
+    overall_status, conditions_json, interventions_json, enrollment, primary_completion_date, \
+    primary_completion_precision, completion_date, prev_status, prev_primary_completion_date, \
+    source, external_id, last_synced_at, notes, created_at, updated_at";
+
+const SELECT_CATALYST_COLS: &str = "id, asset_id, program_id, trial_id, title, catalyst_type, \
+    date_precision, target_date, date_label, impact, outcome, outcome_notes, source, \
+    external_id, notes, created_at, updated_at";
+
+impl Store {
+    // -----------------------------------------------------------------------
+    // Drug Programs
+    // -----------------------------------------------------------------------
+
+    pub fn list_drug_programs(&self, asset_id: AssetId) -> Result<Vec<DrugProgram>, StorageError> {
+        let sql = format!(
+            "SELECT {SELECT_DRUG_PROGRAM_COLS} FROM drug_programs \
+             WHERE asset_id = ?1 \
+             ORDER BY is_lead DESC, position ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![asset_id.to_string()], parse_drug_program_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn get_drug_program(&self, id: DrugProgramId) -> Result<Option<DrugProgram>, StorageError> {
+        let sql = format!("SELECT {SELECT_DRUG_PROGRAM_COLS} FROM drug_programs WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id.to_string()], parse_drug_program_row)
+            .optional()?
+            .transpose()
+    }
+
+    pub fn create_drug_program(&self, p: &DrugProgram) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO drug_programs (
+                id, asset_id, name, modality, mechanism_of_action, indication, stage,
+                is_lead, partner_name, peak_sales_usd, probability_of_success, ownership_pct,
+                peak_sales_multiple, source, external_id, notes, position, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19
+             )",
+            params![
+                p.id.to_string(),
+                p.asset_id.to_string(),
+                p.name,
+                p.modality.as_str(),
+                p.mechanism_of_action,
+                p.indication,
+                p.stage.as_str(),
+                if p.is_lead { 1i64 } else { 0i64 },
+                p.partner_name,
+                p.peak_sales_usd.map(|d| d.to_string()),
+                p.probability_of_success.map(|d| d.to_string()),
+                p.ownership_pct.map(|d| d.to_string()),
+                p.peak_sales_multiple.map(|d| d.to_string()),
+                p.source,
+                p.external_id,
+                p.notes,
+                p.position,
+                p.created_at.to_rfc3339(),
+                p.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_drug_program(&self, p: &DrugProgram) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE drug_programs
+             SET name = ?2, modality = ?3, mechanism_of_action = ?4, indication = ?5,
+                 stage = ?6, is_lead = ?7, partner_name = ?8, peak_sales_usd = ?9,
+                 probability_of_success = ?10, ownership_pct = ?11, peak_sales_multiple = ?12,
+                 notes = ?13, position = ?14, updated_at = ?15
+             WHERE id = ?1",
+            params![
+                p.id.to_string(),
+                p.name,
+                p.modality.as_str(),
+                p.mechanism_of_action,
+                p.indication,
+                p.stage.as_str(),
+                if p.is_lead { 1i64 } else { 0i64 },
+                p.partner_name,
+                p.peak_sales_usd.map(|d| d.to_string()),
+                p.probability_of_success.map(|d| d.to_string()),
+                p.ownership_pct.map(|d| d.to_string()),
+                p.peak_sales_multiple.map(|d| d.to_string()),
+                p.notes,
+                p.position,
+                p.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_drug_program(&self, id: DrugProgramId) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM drug_programs WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_all_drug_programs_grouped(
+        &self,
+    ) -> Result<HashMap<AssetId, Vec<DrugProgram>>, StorageError> {
+        let sql = format!(
+            "SELECT {SELECT_DRUG_PROGRAM_COLS} FROM drug_programs \
+             ORDER BY is_lead DESC, position ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], parse_drug_program_row)?;
+        let mut grouped: HashMap<AssetId, Vec<DrugProgram>> = HashMap::new();
+        for row in rows {
+            let p = row??;
+            grouped.entry(p.asset_id).or_default().push(p);
+        }
+        Ok(grouped)
+    }
+
+    // -----------------------------------------------------------------------
+    // Clinical Trials
+    // -----------------------------------------------------------------------
+
+    pub fn list_clinical_trials(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<Vec<ClinicalTrial>, StorageError> {
+        let sql = format!(
+            "SELECT {SELECT_CLINICAL_TRIAL_COLS} FROM clinical_trials \
+             WHERE asset_id = ?1 \
+             ORDER BY CASE WHEN primary_completion_date IS NULL THEN 1 ELSE 0 END, \
+                      primary_completion_date ASC, nct_id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![asset_id.to_string()], parse_clinical_trial_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn get_clinical_trial(
+        &self,
+        id: ClinicalTrialId,
+    ) -> Result<Option<ClinicalTrial>, StorageError> {
+        let sql = format!("SELECT {SELECT_CLINICAL_TRIAL_COLS} FROM clinical_trials WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id.to_string()], parse_clinical_trial_row)
+            .optional()?
+            .transpose()
+    }
+
+    pub fn get_clinical_trial_by_nct(
+        &self,
+        asset_id: AssetId,
+        nct_id: &str,
+    ) -> Result<Option<ClinicalTrial>, StorageError> {
+        let sql = format!(
+            "SELECT {SELECT_CLINICAL_TRIAL_COLS} FROM clinical_trials \
+             WHERE asset_id = ?1 AND nct_id = ?2"
+        );
+        self.conn
+            .query_row(
+                &sql,
+                params![asset_id.to_string(), nct_id],
+                parse_clinical_trial_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    pub fn create_clinical_trial(&self, t: &ClinicalTrial) -> Result<(), StorageError> {
+        let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
+        let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+        self.conn.execute(
+            "INSERT INTO clinical_trials (
+                id, asset_id, program_id, nct_id, brief_title, phase, overall_status,
+                conditions_json, interventions_json, enrollment, primary_completion_date,
+                primary_completion_precision, completion_date, prev_status,
+                prev_primary_completion_date, source, external_id, last_synced_at,
+                notes, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21
+             )",
+            params![
+                t.id.to_string(),
+                t.asset_id.to_string(),
+                t.program_id.map(|id| id.to_string()),
+                t.nct_id,
+                t.brief_title,
+                t.phase,
+                t.overall_status,
+                cond_json,
+                int_json,
+                t.enrollment,
+                t.primary_completion_date
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                t.primary_completion_precision
+                    .map(|p| p.as_str().to_string()),
+                t.completion_date.map(|d| d.format("%Y-%m-%d").to_string()),
+                t.prev_status,
+                t.prev_primary_completion_date
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                t.source,
+                t.external_id,
+                t.last_synced_at.map(|d| d.to_rfc3339()),
+                t.notes,
+                t.created_at.to_rfc3339(),
+                t.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_clinical_trial(&self, t: &ClinicalTrial) -> Result<bool, StorageError> {
+        let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
+        let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+        let changed = self.conn.execute(
+            "UPDATE clinical_trials
+             SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
+                 conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
+                 primary_completion_date = ?9, primary_completion_precision = ?10,
+                 completion_date = ?11, prev_status = ?12, prev_primary_completion_date = ?13,
+                 last_synced_at = ?14, notes = ?15, updated_at = ?16
+             WHERE id = ?1",
+            params![
+                t.id.to_string(),
+                t.program_id.map(|id| id.to_string()),
+                t.brief_title,
+                t.phase,
+                t.overall_status,
+                cond_json,
+                int_json,
+                t.enrollment,
+                t.primary_completion_date
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                t.primary_completion_precision
+                    .map(|p| p.as_str().to_string()),
+                t.completion_date.map(|d| d.format("%Y-%m-%d").to_string()),
+                t.prev_status,
+                t.prev_primary_completion_date
+                    .map(|d| d.format("%Y-%m-%d").to_string()),
+                t.last_synced_at.map(|d| d.to_rfc3339()),
+                t.notes,
+                t.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_clinical_trials_batch(
+        &self,
+        trials: &[ClinicalTrial],
+    ) -> Result<usize, StorageError> {
+        if trials.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE clinical_trials
+                 SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
+                     conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
+                     primary_completion_date = ?9, primary_completion_precision = ?10,
+                     completion_date = ?11, prev_status = ?12, prev_primary_completion_date = ?13,
+                     last_synced_at = ?14, notes = ?15, updated_at = ?16
+                 WHERE id = ?1",
+            )?;
+            for t in trials {
+                let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
+                let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+                let n = stmt.execute(params![
+                    t.id.to_string(),
+                    t.program_id.map(|id| id.to_string()),
+                    t.brief_title,
+                    t.phase,
+                    t.overall_status,
+                    cond_json,
+                    int_json,
+                    t.enrollment,
+                    t.primary_completion_date
+                        .map(|d| d.format("%Y-%m-%d").to_string()),
+                    t.primary_completion_precision
+                        .map(|p| p.as_str().to_string()),
+                    t.completion_date.map(|d| d.format("%Y-%m-%d").to_string()),
+                    t.prev_status,
+                    t.prev_primary_completion_date
+                        .map(|d| d.format("%Y-%m-%d").to_string()),
+                    t.last_synced_at.map(|d| d.to_rfc3339()),
+                    t.notes,
+                    t.updated_at.to_rfc3339(),
+                ])?;
+                updated += n;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_clinical_trial(&self, id: ClinicalTrialId) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM clinical_trials WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn count_clinical_trials_by_asset(&self) -> Result<HashMap<AssetId, usize>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_id, COUNT(*) FROM clinical_trials GROUP BY asset_id")?;
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((id_str, count))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (id_str, count) = row?;
+            let id = AssetId::from_str(&id_str).map_err(invalid)?;
+            map.insert(id, count.max(0) as usize);
+        }
+        Ok(map)
+    }
+
+    // -----------------------------------------------------------------------
+    // Catalysts
+    // -----------------------------------------------------------------------
+
+    pub fn list_asset_catalysts(&self, asset_id: AssetId) -> Result<Vec<Catalyst>, StorageError> {
+        self.list_catalysts(&CatalystFilter {
+            asset_id: Some(asset_id),
+            ..Default::default()
+        })
+    }
+
+    pub fn list_catalysts(&self, filter: &CatalystFilter) -> Result<Vec<Catalyst>, StorageError> {
+        let mut sql = format!("SELECT {SELECT_CATALYST_COLS} FROM catalysts WHERE 1=1");
+        let mut bind_vals: Vec<String> = Vec::new();
+
+        if let Some(asset_id) = filter.asset_id {
+            bind_vals.push(asset_id.to_string());
+            sql.push_str(&format!(" AND asset_id = ?{}", bind_vals.len()));
+        }
+        if let Some(ct) = filter.catalyst_type {
+            bind_vals.push(ct.as_str().to_string());
+            sql.push_str(&format!(" AND catalyst_type = ?{}", bind_vals.len()));
+        }
+        if let Some(impact) = filter.impact {
+            bind_vals.push(impact.as_str().to_string());
+            sql.push_str(&format!(" AND impact = ?{}", bind_vals.len()));
+        }
+        if let Some(outcome) = filter.outcome {
+            bind_vals.push(outcome.as_str().to_string());
+            sql.push_str(&format!(" AND outcome = ?{}", bind_vals.len()));
+        }
+        if let Some(from) = filter.from_date {
+            bind_vals.push(from.format("%Y-%m-%d").to_string());
+            sql.push_str(&format!(" AND target_date >= ?{}", bind_vals.len()));
+        }
+        if let Some(to) = filter.to_date {
+            bind_vals.push(to.format("%Y-%m-%d").to_string());
+            sql.push_str(&format!(" AND target_date <= ?{}", bind_vals.len()));
+        }
+
+        sql.push_str(" ORDER BY target_date ASC, created_at ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind_vals.iter()), parse_catalyst_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn get_catalyst(&self, id: CatalystId) -> Result<Option<Catalyst>, StorageError> {
+        let sql = format!("SELECT {SELECT_CATALYST_COLS} FROM catalysts WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id.to_string()], parse_catalyst_row)
+            .optional()?
+            .transpose()
+    }
+
+    pub fn create_catalyst(&self, c: &Catalyst) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO catalysts (
+                id, asset_id, program_id, trial_id, title, catalyst_type, date_precision,
+                target_date, date_label, impact, outcome, outcome_notes, source, external_id,
+                notes, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17
+             )",
+            params![
+                c.id.to_string(),
+                c.asset_id.to_string(),
+                c.program_id.map(|id| id.to_string()),
+                c.trial_id.map(|id| id.to_string()),
+                c.title,
+                c.catalyst_type.as_str(),
+                c.date_precision.as_str(),
+                c.target_date.format("%Y-%m-%d").to_string(),
+                c.date_label,
+                c.impact.as_str(),
+                c.outcome.as_str(),
+                c.outcome_notes,
+                c.source,
+                c.external_id,
+                c.notes,
+                c.created_at.to_rfc3339(),
+                c.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_catalyst(&self, c: &Catalyst) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE catalysts
+             SET program_id = ?2, trial_id = ?3, title = ?4, catalyst_type = ?5,
+                 date_precision = ?6, target_date = ?7, date_label = ?8, impact = ?9,
+                 outcome = ?10, outcome_notes = ?11, notes = ?12, updated_at = ?13
+             WHERE id = ?1",
+            params![
+                c.id.to_string(),
+                c.program_id.map(|id| id.to_string()),
+                c.trial_id.map(|id| id.to_string()),
+                c.title,
+                c.catalyst_type.as_str(),
+                c.date_precision.as_str(),
+                c.target_date.format("%Y-%m-%d").to_string(),
+                c.date_label,
+                c.impact.as_str(),
+                c.outcome.as_str(),
+                c.outcome_notes,
+                c.notes,
+                c.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_catalyst(&self, id: CatalystId) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM catalysts WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns the earliest `upcoming` catalyst per asset (for Biotech Matrix bulk joins).
+    pub fn list_next_upcoming_catalysts_by_asset(
+        &self,
+    ) -> Result<HashMap<AssetId, Catalyst>, StorageError> {
+        let sql = format!(
+            "SELECT {SELECT_CATALYST_COLS} FROM catalysts \
+             WHERE outcome = 'upcoming' \
+             ORDER BY target_date ASC, created_at ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], parse_catalyst_row)?;
+        let mut map: HashMap<AssetId, Catalyst> = HashMap::new();
+        for row in rows {
+            let c = row??;
+            map.entry(c.asset_id).or_insert(c);
+        }
+        Ok(map)
+    }
+}

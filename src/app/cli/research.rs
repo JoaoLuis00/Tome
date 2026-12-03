@@ -1,20 +1,22 @@
 //! CLI handlers for `tome research ...` (Phase 6B: SEC EDGAR filings & XBRL runway).
 
+use std::collections::HashMap;
 use std::io::Write;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::app::server::ResearchServices;
-use crate::app::storage::Store;
+use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::research::{
-    AssetExternalId, BiotechFinancials, PROVIDER_SEC_CIK, RunwayStatus, RunwaySummary,
-    normalize_sec_cik,
+    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, PROVIDER_SEC_CIK, RunwayStatus,
+    RunwaySummary, TrialDiff, normalize_sec_cik,
 };
-use crate::engine::research::compute_runway;
+use crate::engine::research::{compute_runway, diff_clinical_trial};
+use crate::ids::AssetId;
 use crate::research_data::ResearchDataError;
 
 use super::{CliError, ResearchCommand, require_existing_asset};
@@ -30,6 +32,19 @@ struct SyncJsonOutput {
     filings_total: Option<usize>,
     filings_new: Option<usize>,
     runway: Option<RunwaySummary>,
+    trials_synced: Option<usize>,
+    trials_changed: Option<usize>,
+    trial_diffs: Vec<TrialDiff>,
+}
+
+#[derive(Serialize)]
+struct CatalystJsonRow {
+    ticker: String,
+    asset_name: String,
+    scope: &'static str,
+    days_until: i64,
+    #[serde(flatten)]
+    catalyst: Catalyst,
 }
 
 #[derive(Serialize)]
@@ -53,10 +68,19 @@ pub(super) async fn handle_research<W: Write>(
             cik,
             filings_only,
             runway_only,
+            trials_only,
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
-            let user_agent = resolve_sec_user_agent_cli(store)?;
+            let sync_filings = !runway_only && !trials_only;
+            let sync_runway = !filings_only && !trials_only;
+            let sync_trials = !filings_only && !runway_only;
+
+            let user_agent = if sync_filings || sync_runway {
+                Some(resolve_sec_user_agent_cli(store)?)
+            } else {
+                None
+            };
 
             let normalized_cik = cik
                 .as_deref()
@@ -74,13 +98,17 @@ pub(super) async fn handle_research<W: Write>(
             let mut filings_total: Option<usize> = None;
             let mut filings_new: Option<usize> = None;
             let mut runway_summary: Option<RunwaySummary> = None;
+            let mut trials_synced: Option<usize> = None;
+            let mut trials_changed: Option<usize> = None;
+            let mut trial_diffs: Vec<TrialDiff> = Vec::new();
 
             let now = Utc::now();
 
-            if !runway_only {
+            if sync_filings {
+                let ua = user_agent.as_deref().unwrap_or("");
                 let res = services
                     .filings
-                    .fetch_filings(&asset, active_cik.as_deref(), &user_agent)
+                    .fetch_filings(&asset, active_cik.as_deref(), ua)
                     .await?;
                 let cik_changed = stored_cik.as_deref().is_some_and(|prev| prev != res.cik);
                 if cik_changed {
@@ -111,10 +139,11 @@ pub(super) async fn handle_research<W: Write>(
                 filings_new = Some(new_count);
             }
 
-            if !filings_only {
+            if sync_runway {
+                let ua = user_agent.as_deref().unwrap_or("");
                 let snap = services
                     .xbrl
-                    .fetch_xbrl_financials(&asset, active_cik.as_deref(), &user_agent)
+                    .fetch_xbrl_financials(&asset, active_cik.as_deref(), ua)
                     .await?;
                 let cik_changed = stored_cik.as_deref().is_some_and(|prev| prev != snap.cik);
                 if cik_changed {
@@ -149,6 +178,44 @@ pub(super) async fn handle_research<W: Write>(
                 runway_summary = Some(compute_runway(&fin, now.date_naive()));
             }
 
+            if sync_trials {
+                let existing = store.list_clinical_trials(asset.id())?;
+                if !existing.is_empty() || trials_only {
+                    let mut updated = Vec::with_capacity(existing.len());
+                    for trial in existing {
+                        let hit = services.clinical_trials.fetch_study(&trial.nct_id).await?;
+                        let diff = diff_clinical_trial(&trial, &hit);
+                        let mut next = trial.clone();
+                        if diff.status_changed {
+                            next.prev_status = Some(trial.overall_status.clone());
+                        }
+                        if diff.primary_completion_changed {
+                            next.prev_primary_completion_date = trial.primary_completion_date;
+                        }
+                        next.brief_title = hit.brief_title;
+                        next.phase = hit.phase;
+                        next.overall_status = hit.overall_status;
+                        next.conditions = hit.conditions;
+                        next.interventions = hit.interventions;
+                        next.enrollment = hit.enrollment;
+                        next.primary_completion_date = hit.primary_completion_date;
+                        next.primary_completion_precision = hit.primary_completion_precision;
+                        next.completion_date = hit.completion_date;
+                        next.last_synced_at = Some(now);
+                        next.updated_at = now;
+                        if diff.has_changes() {
+                            trial_diffs.push(diff);
+                        }
+                        updated.push(next);
+                    }
+                    if !updated.is_empty() {
+                        store.update_clinical_trials_batch(&updated)?;
+                    }
+                    trials_synced = Some(updated.len());
+                    trials_changed = Some(trial_diffs.len());
+                }
+            }
+
             if as_json {
                 let payload = SyncJsonOutput {
                     ticker: asset.ticker().as_str().to_string(),
@@ -157,6 +224,9 @@ pub(super) async fn handle_research<W: Write>(
                     filings_total,
                     filings_new,
                     runway: runway_summary,
+                    trials_synced,
+                    trials_changed,
+                    trial_diffs,
                 };
                 writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
                 return Ok(());
@@ -177,6 +247,33 @@ pub(super) async fn handle_research<W: Write>(
             }
             if let Some(summary) = &runway_summary {
                 write_runway_lines(out, summary)?;
+            }
+            if let (Some(synced), Some(changed)) = (trials_synced, trials_changed) {
+                writeln!(out, "  NCT Trials  : {synced} synced ({changed} changed)")?;
+                for d in &trial_diffs {
+                    if d.status_changed {
+                        writeln!(
+                            out,
+                            "    - {} status: {} -> {}",
+                            d.nct_id,
+                            d.old_status.as_deref().unwrap_or("?"),
+                            d.new_status
+                        )?;
+                    }
+                    if d.primary_completion_changed {
+                        writeln!(
+                            out,
+                            "    - {} primary completion: {} -> {}",
+                            d.nct_id,
+                            d.old_primary_completion_date
+                                .map(|dt| dt.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                            d.new_primary_completion_date
+                                .map(|dt| dt.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                        )?;
+                    }
+                }
             }
             Ok(())
         }
@@ -313,4 +410,113 @@ fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliError> {
     Err(CliError::Research(ResearchDataError::NotConfigured(
         "SEC User-Agent is not configured. Set TOME_SEC_USER_AGENT or configure it in the web UI Settings.".into(),
     )))
+}
+
+pub(super) fn handle_catalysts<W: Write>(
+    store: &Store,
+    held_only: bool,
+    days: Option<i64>,
+    include_all: bool,
+    as_json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    if let Some(d) = days
+        && d < 0
+    {
+        return Err(CliError::InvalidInput(
+            "--days must be a non-negative integer".into(),
+        ));
+    }
+
+    let today = Utc::now().date_naive();
+    let held_ids = store.list_held_asset_ids()?;
+    let watchlisted_ids = store.list_all_watchlisted_asset_ids()?;
+    let assets: HashMap<AssetId, crate::domain::asset::Asset> = store
+        .list_assets()?
+        .into_iter()
+        .map(|a| (a.id(), a))
+        .collect();
+
+    let (from_date, to_date) = match days {
+        Some(d) => (Some(today), Some(today + Duration::days(d))),
+        None => (None, None),
+    };
+
+    let filter = CatalystFilter {
+        outcome: if include_all {
+            None
+        } else {
+            Some(CatalystOutcome::Upcoming)
+        },
+        from_date,
+        to_date,
+        ..Default::default()
+    };
+
+    let catalysts = store.list_catalysts(&filter)?;
+    let mut rows = Vec::new();
+    for c in catalysts {
+        let is_held = held_ids.contains(&c.asset_id);
+        let is_watched = watchlisted_ids.contains(&c.asset_id);
+        if held_only && !is_held {
+            continue;
+        }
+        let Some(asset) = assets.get(&c.asset_id) else {
+            continue;
+        };
+        let scope = if is_held {
+            "HELD"
+        } else if is_watched {
+            "WATCH"
+        } else {
+            "OTHER"
+        };
+        let days_until = (c.target_date - today).num_days();
+        rows.push(CatalystJsonRow {
+            ticker: asset.ticker().as_str().to_string(),
+            asset_name: asset.name().to_string(),
+            scope,
+            days_until,
+            catalyst: c,
+        });
+    }
+
+    if as_json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+        return Ok(());
+    }
+
+    if rows.is_empty() {
+        writeln!(out, "No matching catalysts found.")?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<12} {:>7} {:<8} {:<6} {:<15} {:<7} {:<10} TITLE",
+        "DATE/WINDOW", "IN", "TICKER", "SCOPE", "TYPE", "IMPACT", "OUTCOME"
+    )?;
+    writeln!(out, "{}", "-".repeat(92))?;
+    for r in rows {
+        let countdown = if r.days_until == 0 {
+            "today".to_string()
+        } else if r.days_until > 0 {
+            format!("+{}d", r.days_until)
+        } else {
+            format!("{}d", r.days_until)
+        };
+        writeln!(
+            out,
+            "{:<12} {:>7} {:<8} {:<6} {:<15} {:<7} {:<10} {}",
+            r.catalyst.date_label,
+            countdown,
+            r.ticker,
+            r.scope,
+            r.catalyst.catalyst_type.as_str(),
+            r.catalyst.impact.as_str(),
+            r.catalyst.outcome.as_str(),
+            r.catalyst.title,
+        )?;
+    }
+    Ok(())
 }

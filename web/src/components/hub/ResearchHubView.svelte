@@ -4,6 +4,7 @@
   import type { ResearchOverviewRow, ThesisStance } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import BiotechMatrix from './BiotechMatrix.svelte';
+  import CatalystCalendar from './CatalystCalendar.svelte';
 
   interface Props {
     refreshTick: number;
@@ -12,7 +13,7 @@
 
   let { refreshTick, onOpenAsset }: Props = $props();
 
-  let hubTab = $state<'matrix' | 'coverage'>('matrix');
+  let hubTab = $state<'matrix' | 'catalysts' | 'coverage'>('matrix');
   let rows = $state<ResearchOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -75,6 +76,14 @@
         <button
           type="button"
           class="mode-seg-btn"
+          class:active={hubTab === 'catalysts'}
+          onclick={() => (hubTab = 'catalysts')}
+        >
+          Catalyst Calendar
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
           class:active={hubTab === 'coverage'}
           onclick={() => (hubTab = 'coverage')}
         >
@@ -86,6 +95,8 @@
 
   {#if hubTab === 'matrix'}
     <BiotechMatrix {refreshTick} {onOpenAsset} />
+  {:else if hubTab === 'catalysts'}
+    <CatalystCalendar {refreshTick} {onOpenAsset} />
   {:else}
     <!-- Active 6A Coverage Table -->
     <section class="res-card">
@@ -191,18 +202,8 @@
   </section>
   {/if}
 
-  <!-- Upcoming Research Hub Modules (6C–6E) -->
+  <!-- Upcoming Research Hub Modules (6D–6E) -->
   <div class="hub-roadmap-grid">
-    <div class="hub-slot-card">
-      <div class="hub-slot-title">
-        <span>Catalyst Calendar &amp; Timeline</span>
-        <span class="ccy-tag mono">6C</span>
-      </div>
-      <span class="field-hint">
-        Upcoming PDUFA dates, Phase 1–3 readouts, and fuzzy quarterly windows across held &amp;
-        watched tickers.
-      </span>
-    </div>
     <div class="hub-slot-card">
       <div class="hub-slot-title">
         <span>Specialist Hedge Funds (13F)</span>

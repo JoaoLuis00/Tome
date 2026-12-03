@@ -9,7 +9,12 @@
     signClass,
   } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
-  import type { BiotechMatrixRow, RunwayTier, ThesisStance } from '../../lib/researchTypes';
+  import type {
+    BiotechMatrixRow,
+    ProgramStage,
+    RunwayTier,
+    ThesisStance,
+  } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
@@ -23,11 +28,13 @@
   type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
   type SortKey =
     | 'ticker'
+    | 'stage'
     | 'cash'
     | 'burn'
     | 'runway'
     | 'dil1y'
-    | 'dil3y'
+    | 'rnpv'
+    | 'catalyst'
     | 'filings'
     | 'price';
 
@@ -69,7 +76,7 @@
       sortDir = sortDir === 'asc' ? 'desc' : 'asc';
     } else {
       sortKey = key;
-      sortDir = key === 'ticker' || key === 'runway' ? 'asc' : 'desc';
+      sortDir = key === 'ticker' || key === 'runway' || key === 'catalyst' ? 'asc' : 'desc';
     }
   }
 
@@ -144,6 +151,9 @@
         case 'ticker':
           cmp = dir * a.asset.ticker.localeCompare(b.asset.ticker);
           break;
+        case 'stage':
+          cmp = compareNullableNum(stageRank(a.lead_stage), stageRank(b.lead_stage), dir);
+          break;
         case 'price':
           cmp = compareNullableNum(
             parseOptionalNum(a.quote?.price),
@@ -175,10 +185,17 @@
             dir,
           );
           break;
-        case 'dil3y':
+        case 'rnpv':
           cmp = compareNullableNum(
-            parseOptionalNum(a.runway?.dilution_3y_pct),
-            parseOptionalNum(b.runway?.dilution_3y_pct),
+            parseOptionalNum(a.pipeline_to_ev_ratio),
+            parseOptionalNum(b.pipeline_to_ev_ratio),
+            dir,
+          );
+          break;
+        case 'catalyst':
+          cmp = compareNullableNum(
+            a.next_catalyst_days ?? null,
+            b.next_catalyst_days ?? null,
             dir,
           );
           break;
@@ -198,6 +215,56 @@
     const n = num(val);
     const sign = n < 0 ? '-' : '';
     return `${sign}${currencySymbol(ccy)}${fmtCompact(Math.abs(n))}`;
+  }
+
+  function stageRank(s?: ProgramStage | null): number | null {
+    switch (s) {
+      case 'preclinical':
+        return 1;
+      case 'phase1':
+        return 2;
+      case 'phase1_2':
+        return 3;
+      case 'phase2':
+        return 4;
+      case 'phase2_3':
+        return 5;
+      case 'phase3':
+        return 6;
+      case 'filed':
+        return 7;
+      case 'approved':
+        return 8;
+      case 'discontinued':
+        return 0;
+      default:
+        return null;
+    }
+  }
+
+  function stageShort(s?: ProgramStage | null): string {
+    switch (s) {
+      case 'preclinical':
+        return 'Preclin';
+      case 'phase1':
+        return 'Ph 1';
+      case 'phase1_2':
+        return 'Ph 1/2';
+      case 'phase2':
+        return 'Ph 2';
+      case 'phase2_3':
+        return 'Ph 2/3';
+      case 'phase3':
+        return 'Ph 3';
+      case 'filed':
+        return 'Filed';
+      case 'approved':
+        return 'Approved';
+      case 'discontinued':
+        return 'Disc.';
+      default:
+        return '—';
+    }
   }
 
   function stanceClass(stance?: ThesisStance | null): string {
@@ -344,6 +411,9 @@
               Ticker{sortIndicator('ticker')}
             </th>
             <th>Stance</th>
+            <th class="sortable" onclick={() => toggleSort('stage')}>
+              Lead Stage{sortIndicator('stage')}
+            </th>
             <th class="num sortable" onclick={() => toggleSort('price')}>
               Price{sortIndicator('price')}
             </th>
@@ -359,11 +429,14 @@
             <th class="num sortable" onclick={() => toggleSort('dil1y')}>
               1Y Dil.{sortIndicator('dil1y')}
             </th>
-            <th class="num sortable" onclick={() => toggleSort('dil3y')}>
-              3Y Dil.{sortIndicator('dil3y')}
+            <th class="num sortable" onclick={() => toggleSort('rnpv')}>
+              rNPV / EV{sortIndicator('rnpv')}
+            </th>
+            <th class="sortable" onclick={() => toggleSort('catalyst')}>
+              Next Catalyst{sortIndicator('catalyst')}
             </th>
             <th class="num sortable" onclick={() => toggleSort('filings')}>
-              SEC Filings{sortIndicator('filings')}
+              SEC{sortIndicator('filings')}
             </th>
             <th class="num">FV / Street</th>
           </tr>
@@ -400,6 +473,21 @@
                   <span class="consensus-pill {stanceClass(row.thesis.stance)}">
                     {row.thesis.stance}
                   </span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td style="white-space:nowrap">
+                {#if row.lead_stage}
+                  <span class="stage-pill {row.lead_stage}">{stageShort(row.lead_stage)}</span>
+                  {#if row.program_count > 1 || row.trial_count > 0}
+                    <div class="dim mono" style="font-size:10.5px;margin-top:2px">
+                      {row.program_count}p · {row.trial_count}t
+                    </div>
+                  {/if}
+                {:else if row.trial_count > 0}
+                  <span class="dim mono" style="font-size:11px">{row.trial_count} trial{row.trial_count === 1 ? '' : 's'}</span>
                 {:else}
                   <span class="dim">—</span>
                 {/if}
@@ -469,17 +557,56 @@
                 {/if}
               </td>
 
-              <td class="num mono">
-                {#if runway?.dilution_3y_pct}
+              <td class="num mono" style="white-space:nowrap">
+                {#if row.pipeline_to_ev_ratio}
                   <span
-                    class={num(runway.dilution_3y_pct) > 35
-                      ? 'down'
-                      : num(runway.dilution_3y_pct) < 0
-                        ? 'up'
-                        : 'muted'}
+                    class={num(row.pipeline_to_ev_ratio) >= 1.2
+                      ? 'up'
+                      : num(row.pipeline_to_ev_ratio) < 0.7
+                        ? 'down'
+                        : ''}
                   >
-                    {fmtPct(runway.dilution_3y_pct, true, 1)}
+                    {row.pipeline_to_ev_ratio}×
                   </span>
+                  {#if row.total_pipeline_value_usd}
+                    <div class="dim" style="font-size:10.5px">
+                      {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
+                    </div>
+                  {/if}
+                {:else if row.total_pipeline_value_usd}
+                  <span>{fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}</span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td style="max-width:190px">
+                {#if row.next_catalyst}
+                  <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                    <span class="mono" style="font-size:11.5px;font-weight:600">
+                      {row.next_catalyst.date_label}
+                    </span>
+                    {#if row.next_catalyst_days !== null && row.next_catalyst_days !== undefined}
+                      <span
+                        class="countdown-pill"
+                        class:soon={row.next_catalyst_days >= 0 && row.next_catalyst_days <= 30}
+                        class:overdue={row.next_catalyst_days < 0}
+                      >
+                        {row.next_catalyst_days === 0
+                          ? 'Today'
+                          : row.next_catalyst_days > 0
+                            ? `${row.next_catalyst_days}d`
+                            : `${Math.abs(row.next_catalyst_days)}d late`}
+                      </span>
+                    {/if}
+                  </div>
+                  <div
+                    class="muted"
+                    style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                    title={row.next_catalyst.title}
+                  >
+                    {row.next_catalyst.title}
+                  </div>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

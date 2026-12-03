@@ -14,13 +14,16 @@ use serde_json::json;
 use crate::app::storage::Store;
 use crate::domain::asset::Asset;
 use crate::domain::research::{
-    AssetExternalId, AssetThesis, BiotechFinancials, FilingCategory, PROVIDER_SEC_CIK,
-    RunwaySummary, SecFiling, normalize_sec_cik,
+    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, FilingCategory, PROVIDER_SEC_CIK,
+    ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
 };
-use crate::engine::research::compute_runway;
+use crate::engine::research::{
+    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
+};
 use crate::ids::AssetId;
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
+use super::pipeline::load_cached_usd_fx_rates;
 use super::{ApiError, AppState};
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
@@ -452,6 +455,17 @@ pub(super) struct BiotechMatrixRow {
     latest_filing_date: Option<NaiveDate>,
     note_count: usize,
     analyst_rating_count: usize,
+    lead_stage: Option<ProgramStage>,
+    program_count: usize,
+    trial_count: usize,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    total_pipeline_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    enterprise_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pipeline_to_ev_ratio: Option<Decimal>,
+    next_catalyst: Option<Catalyst>,
+    next_catalyst_days: Option<i64>,
 }
 
 /// Cached-first bulk rollup across all held, watchlisted, and researched assets.
@@ -471,6 +485,10 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let note_counts = store.count_research_notes_by_asset()?;
     let rating_counts = store.count_analyst_ratings_by_asset()?;
     let cik_map = store.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK)?;
+    let mut programs_map = store.list_all_drug_programs_grouped()?;
+    let trial_counts = store.count_clinical_trials_by_asset()?;
+    let mut next_catalysts = store.list_next_upcoming_catalysts_by_asset()?;
+    let fx = load_cached_usd_fx_rates(&store)?;
 
     let mut thesis_map: HashMap<AssetId, AssetThesis> = HashMap::with_capacity(theses.len());
     let mut fin_map: HashMap<AssetId, BiotechFinancials> =
@@ -500,6 +518,15 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     for &id in rating_counts.keys() {
         included_ids.insert(id);
     }
+    for &id in programs_map.keys() {
+        included_ids.insert(id);
+    }
+    for &id in trial_counts.keys() {
+        included_ids.insert(id);
+    }
+    for &id in next_catalysts.keys() {
+        included_ids.insert(id);
+    }
 
     let assets = store.list_assets()?;
     let mut rows = Vec::new();
@@ -515,6 +542,25 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let runway = financials.as_ref().map(|f| compute_runway(f, today));
         let cik = cik_map.get(&id).map(|e| e.external_id.clone());
 
+        let programs = programs_map.remove(&id).unwrap_or_default();
+        let program_count = programs.len();
+        let trial_count = trial_counts.get(&id).copied().unwrap_or(0);
+        let ev_usd = compute_enterprise_value_usd(
+            fundamentals
+                .as_ref()
+                .and_then(|f| f.market_cap)
+                .map(Decimal::from),
+            asset.currency(),
+            runway.as_ref().and_then(|r| r.total_cash),
+            financials.as_ref().map(|f| f.reporting_currency.as_str()),
+            &fx,
+        );
+        let pipe_val = compute_pipeline_valuation(&programs, ev_usd);
+        let next_catalyst = next_catalysts.remove(&id);
+        let next_catalyst_days = next_catalyst
+            .as_ref()
+            .map(|c| (c.target_date - today).num_days());
+
         rows.push(BiotechMatrixRow {
             asset,
             is_held: held_ids.contains(&id),
@@ -529,6 +575,14 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             latest_filing_date: latest_filing_dates.get(&id).copied(),
             note_count: note_counts.get(&id).copied().unwrap_or(0),
             analyst_rating_count: rating_counts.get(&id).copied().unwrap_or(0),
+            lead_stage: pipe_val.lead_stage,
+            program_count,
+            trial_count,
+            total_pipeline_value_usd: pipe_val.total_pipeline_value_usd,
+            enterprise_value_usd: pipe_val.enterprise_value_usd,
+            pipeline_to_ev_ratio: pipe_val.pipeline_to_ev_ratio,
+            next_catalyst,
+            next_catalyst_days,
         });
     }
 

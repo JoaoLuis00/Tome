@@ -6,10 +6,13 @@
 mod cache;
 mod filings;
 mod migrations;
+mod pipeline;
 mod portfolio;
 mod research;
 #[cfg(test)]
 mod tests;
+
+pub use pipeline::CatalystFilter;
 
 use std::path::Path;
 use std::str::FromStr;

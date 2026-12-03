@@ -4,18 +4,32 @@ import type {
   AnalystAction,
   AnalystRating,
   AppSettings,
+  AssetCatalystRow,
   AssetFilingsResponse,
+  AssetProgramsResponse,
   AssetRunwayResponse,
   AssetThesis,
   BiotechMatrixRow,
+  Catalyst,
+  CatalystImpact,
+  CatalystOutcome,
+  CatalystType,
+  ClinicalTrial,
+  ClinicalTrialSearchHit,
   Conviction,
+  CrossPortfolioCatalystRow,
+  DatePrecision,
+  DrugModality,
+  DrugProgram,
   FilingCategory,
   FilingsSyncResponse,
   NoteCategory,
+  ProgramStage,
   ResearchNote,
   ResearchOverviewRow,
   ThesisResponse,
   ThesisStance,
+  TrialsSyncResponse,
   WatchlistSummary,
 } from './researchTypes';
 
@@ -200,6 +214,179 @@ export const researchApi = {
       method: 'POST',
       body: JSON.stringify(cik ? { cik } : {}),
     }),
+
+  // ---- Phase 6C: Drug Pipeline, ClinicalTrials.gov & Catalysts ----
+  listPrograms: (assetId: string) =>
+    request<AssetProgramsResponse>(`/api/assets/${assetId}/programs`),
+
+  createProgram: (
+    assetId: string,
+    payload: {
+      name: string;
+      modality?: DrugModality;
+      mechanism_of_action?: string;
+      indication?: string;
+      stage?: ProgramStage;
+      is_lead?: boolean;
+      partner_name?: string | null;
+      peak_sales_usd?: string | null;
+      probability_of_success?: string | null;
+      ownership_pct?: string | null;
+      peak_sales_multiple?: string | null;
+      notes?: string;
+    },
+  ) =>
+    request<DrugProgram>(`/api/assets/${assetId}/programs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateProgram: (
+    programId: string,
+    payload: {
+      name?: string;
+      modality?: DrugModality;
+      mechanism_of_action?: string;
+      indication?: string;
+      stage?: ProgramStage;
+      is_lead?: boolean;
+      partner_name?: string | null;
+      peak_sales_usd?: string | null;
+      probability_of_success?: string | null;
+      ownership_pct?: string | null;
+      peak_sales_multiple?: string | null;
+      notes?: string;
+    },
+  ) =>
+    request<DrugProgram>(`/api/programs/${programId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteProgram: (programId: string) =>
+    request<void>(`/api/programs/${programId}`, { method: 'DELETE' }),
+
+  searchClinicalTrials: (opts: { q?: string; sponsor?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts.q?.trim()) qs.set('q', opts.q.trim());
+    if (opts.sponsor?.trim()) qs.set('sponsor', opts.sponsor.trim());
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+    return request<ClinicalTrialSearchHit[]>(`/api/clinicaltrials/search?${qs}`);
+  },
+
+  listTrials: (assetId: string) =>
+    request<ClinicalTrial[]>(`/api/assets/${assetId}/trials`),
+
+  trackTrial: (
+    assetId: string,
+    payload: {
+      nct_id: string;
+      program_id?: string | null;
+      brief_title?: string;
+      phase?: string;
+      overall_status?: string;
+      conditions?: string[];
+      interventions?: string[];
+      enrollment?: number | null;
+      primary_completion_date?: string | null;
+      primary_completion_precision?: DatePrecision | null;
+      completion_date?: string | null;
+      notes?: string;
+    },
+  ) =>
+    request<ClinicalTrial>(`/api/assets/${assetId}/trials`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTrial: (
+    trialId: string,
+    payload: { program_id?: string | null; notes?: string },
+  ) =>
+    request<ClinicalTrial>(`/api/trials/${trialId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  syncTrials: (assetId: string) =>
+    request<TrialsSyncResponse>(`/api/assets/${assetId}/trials/sync`, {
+      method: 'POST',
+    }),
+
+  deleteTrial: (trialId: string) =>
+    request<void>(`/api/trials/${trialId}`, { method: 'DELETE' }),
+
+  listCrossPortfolioCatalysts: (
+    opts: {
+      scope?: 'all' | 'held' | 'watchlist';
+      catalyst_type?: CatalystType | 'all';
+      impact?: CatalystImpact | 'all';
+      outcome?: CatalystOutcome | 'all';
+      from?: string;
+      to?: string;
+      days?: number;
+    } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.scope && opts.scope !== 'all') qs.set('scope', opts.scope);
+    if (opts.catalyst_type && opts.catalyst_type !== 'all')
+      qs.set('catalyst_type', opts.catalyst_type);
+    if (opts.impact && opts.impact !== 'all') qs.set('impact', opts.impact);
+    if (opts.outcome && opts.outcome !== 'all') qs.set('outcome', opts.outcome);
+    if (opts.from) qs.set('from', opts.from);
+    if (opts.to) qs.set('to', opts.to);
+    if (opts.days !== undefined) qs.set('days', String(opts.days));
+    const suffix = qs.toString() ? `?${qs}` : '';
+    return request<CrossPortfolioCatalystRow[]>(`/api/catalysts${suffix}`);
+  },
+
+  listAssetCatalysts: (assetId: string) =>
+    request<AssetCatalystRow[]>(`/api/assets/${assetId}/catalysts`),
+
+  createCatalyst: (
+    assetId: string,
+    payload: {
+      title: string;
+      catalyst_type?: CatalystType;
+      date_precision: DatePrecision;
+      target_date?: string | null;
+      date_label?: string | null;
+      impact?: CatalystImpact;
+      outcome?: CatalystOutcome;
+      outcome_notes?: string;
+      program_id?: string | null;
+      trial_id?: string | null;
+      notes?: string;
+    },
+  ) =>
+    request<Catalyst>(`/api/assets/${assetId}/catalysts`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCatalyst: (
+    catalystId: string,
+    payload: {
+      title?: string;
+      catalyst_type?: CatalystType;
+      date_precision?: DatePrecision;
+      target_date?: string | null;
+      date_label?: string | null;
+      impact?: CatalystImpact;
+      outcome?: CatalystOutcome;
+      outcome_notes?: string;
+      program_id?: string | null;
+      trial_id?: string | null;
+      notes?: string;
+    },
+  ) =>
+    request<Catalyst>(`/api/catalysts/${catalystId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCatalyst: (catalystId: string) =>
+    request<void>(`/api/catalysts/${catalystId}`, { method: 'DELETE' }),
 
   // ---- App Settings ----
   getSettings: () => request<AppSettings>('/api/settings'),

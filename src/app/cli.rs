@@ -312,6 +312,12 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
         Command::Research { action } => {
             research::handle_research(action, store, research_services, out).await
         }
+        Command::Catalysts {
+            held,
+            days,
+            all,
+            json,
+        } => research::handle_catalysts(store, held, days, all, json, out),
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;
             Ok(())

@@ -524,7 +524,8 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
     let services = ResearchServices {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::FilingsProvider>,
-        xbrl: mock_sec as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
+        xbrl: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
+        clinical_trials: mock_sec as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
     };
 
     let cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX"]).unwrap();
@@ -552,4 +553,175 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
     assert_eq!(parsed["cik"], "0001607678");
     assert_eq!(parsed["summary"]["runway_months"], "18.0");
     assert_eq!(parsed["summary"]["dilution_1y_pct"], "10.00");
+}
+
+#[tokio::test]
+async fn catalysts_and_trials_only_sync_cli_commands() {
+    use std::sync::Arc;
+
+    use chrono::{Duration, NaiveDate, Utc};
+
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::research::{
+        Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial,
+        ClinicalTrialSearchHit, DatePrecision,
+    };
+    use crate::ids::{CatalystId, ClinicalTrialId};
+    use crate::research_data::{
+        ClinicalTrialsProvider, FilingsProvider, MockResearchProvider, NoopAnalystRatingsProvider,
+        XbrlFinancialsProvider,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    store
+        .upsert_transaction(
+            &crate::domain::transaction::Transaction::new(
+                portfolio.id(),
+                vktx.id(),
+                NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(),
+                crate::domain::transaction::TransactionType::Buy {
+                    quantity: dec!(5),
+                    price: dec!(40),
+                    fee: dec!(0),
+                },
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let now = Utc::now();
+    let target = now.date_naive() + Duration::days(30);
+    store
+        .create_catalyst(&Catalyst {
+            id: CatalystId::new(),
+            asset_id: vktx.id(),
+            program_id: None,
+            trial_id: None,
+            title: "Phase 2 Oral Readout".into(),
+            catalyst_type: CatalystType::Phase2Readout,
+            date_precision: DatePrecision::Exact,
+            target_date: target,
+            date_label: target.format("%Y-%m-%d").to_string(),
+            impact: CatalystImpact::Binary,
+            outcome: CatalystOutcome::Upcoming,
+            outcome_notes: String::new(),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    store
+        .create_clinical_trial(&ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: vktx.id(),
+            program_id: None,
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            phase: "Phase 2".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec!["Obesity".into()],
+            interventions: vec!["VK2735".into()],
+            enrollment: Some(176),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: None,
+            prev_status: None,
+            prev_primary_completion_date: None,
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT06068946".into()),
+            last_synced_at: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let mock = Arc::new(
+        MockResearchProvider::new().with_trial(ClinicalTrialSearchHit {
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            sponsor: "Viking Therapeutics".into(),
+            phase: "Phase 2".into(),
+            overall_status: "COMPLETED".into(),
+            conditions: vec!["Obesity".into()],
+            interventions: vec!["VK2735".into()],
+            enrollment: Some(176),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: NaiveDate::from_ymd_opt(2026, 12, 31),
+        }),
+    );
+    let services = ResearchServices {
+        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: mock as Arc<dyn ClinicalTrialsProvider>,
+    };
+
+    // 1. `tome catalysts --held --days 90` table + json
+    let cat_cli = Cli::try_parse_from(["tome", "catalysts", "--held", "--days", "90"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(cat_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("VKTX"));
+    assert!(out.contains("Phase 2 Oral Readout"));
+    assert!(out.contains("HELD"));
+
+    let cat_json_cli =
+        Cli::try_parse_from(["tome", "catalysts", "--held", "--days", "90", "--json"]).unwrap();
+    let mut buf_json = Vec::new();
+    execute_with_research(
+        cat_json_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf_json,
+    )
+    .await
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&buf_json).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(parsed[0]["ticker"], "VKTX");
+    assert_eq!(parsed[0]["days_until"], 30);
+
+    // 2. `tome research sync VKTX --trials-only --json` (works without SEC User-Agent!)
+    let sync_cli = Cli::try_parse_from([
+        "tome",
+        "research",
+        "sync",
+        "VKTX",
+        "--trials-only",
+        "--json",
+    ])
+    .unwrap();
+    let mut buf_sync = Vec::new();
+    execute_with_research(
+        sync_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf_sync,
+    )
+    .await
+    .unwrap();
+    let sync_json: serde_json::Value = serde_json::from_slice(&buf_sync).unwrap();
+    assert_eq!(sync_json["trials_synced"], 1);
+    assert_eq!(sync_json["trials_changed"], 1);
+    assert_eq!(sync_json["trial_diffs"][0]["new_status"], "COMPLETED");
 }
