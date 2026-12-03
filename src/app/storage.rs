@@ -6,6 +6,7 @@
 mod cache;
 mod migrations;
 mod portfolio;
+mod research;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +22,7 @@ use thiserror::Error;
 use crate::market_data::Candle;
 
 const DEFAULT_PORTFOLIO_NAME: &str = "Default";
+const DEFAULT_WATCHLIST_NAME: &str = "Watchlist";
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -73,7 +75,9 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;",
+        )?;
         migrations::migrate(&conn)?;
         Ok(Self { conn })
     }

@@ -252,6 +252,7 @@ async fn end_to_end_api_multi_currency_transactions_holdings_and_cached_snapshot
     let priced_state = AppState {
         store: Arc::clone(&state.store),
         provider: Arc::new(priced),
+        research: super::ResearchServices::default(),
         default_cache_ttl: Duration::minutes(15),
     };
     let priced_app = router(priced_state);
@@ -287,6 +288,7 @@ async fn end_to_end_api_multi_currency_transactions_holdings_and_cached_snapshot
     let offline_state = AppState {
         store: Arc::clone(&state.store),
         provider: Arc::new(MockProvider::new()),
+        research: super::ResearchServices::default(),
         default_cache_ttl: Duration::seconds(0),
     };
     let offline_app = router(offline_state);
@@ -487,6 +489,7 @@ async fn watchlist_quote_and_history_endpoints_cache_and_serve_offline() {
     let offline_app = router(AppState {
         store: Arc::clone(&state.store),
         provider: Arc::new(MockProvider::new()),
+        research: super::ResearchServices::default(),
         default_cache_ttl: Duration::seconds(0),
     });
     let (status, off_hist) = send_json(
@@ -653,6 +656,7 @@ async fn performance_endpoint_computes_caches_and_serves_offline() {
     let offline_app = router(AppState {
         store: Arc::clone(&state.store),
         provider: Arc::new(MockProvider::new()),
+        research: super::ResearchServices::default(),
         default_cache_ttl: Duration::seconds(0),
     });
     let (status, off_perf) = send_json(
@@ -664,4 +668,297 @@ async fn performance_endpoint_computes_caches_and_serves_offline() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(off_perf["twr_pct"], perf["twr_pct"]);
+}
+
+#[tokio::test]
+async fn multi_watchlist_crud_and_legacy_alias_work() {
+    let store = Store::open_in_memory().unwrap();
+    let app = router(AppState::new(
+        store,
+        sample_provider(),
+        Duration::minutes(15),
+    ));
+
+    // Default watchlist exists automatically
+    let (status, lists) = send_json(&app, Method::GET, "/api/watchlists", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(lists.as_array().unwrap().len(), 1);
+    let default_id = lists[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(lists[0]["name"], "Watchlist");
+
+    // Cannot delete the last remaining watchlist
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/watchlists/{default_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Create a second named watchlist & rename it
+    let (status, bio) = send_json(
+        &app,
+        Method::POST,
+        "/api/watchlists",
+        Some(json!({ "name": "Biotech" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bio_id = bio["id"].as_str().unwrap().to_string();
+
+    // Duplicate name rejected with 409 Conflict
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/watchlists",
+        Some(json!({ "name": "Biotech" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, renamed) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/watchlists/{bio_id}"),
+        Some(json!({ "name": "Biotech Catalysts" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["name"], "Biotech Catalysts");
+
+    // Add AAPL to Biotech Catalysts via symbol lookup
+    let (status, added) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/watchlists/{bio_id}/items"),
+        Some(json!({ "symbol": "AAPL" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let aapl_id = added["asset"]["id"].as_str().unwrap().to_string();
+
+    let (status, items) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/watchlists/{bio_id}/items?offline=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["asset"]["ticker"], "AAPL");
+
+    // Default watchlist is still empty
+    let (status, default_items) =
+        send_json(&app, Method::GET, "/api/watchlist?offline=true", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(default_items.as_array().unwrap().len(), 0);
+
+    // Remove item & delete the second watchlist
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/watchlists/{bio_id}/items/{aapl_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/watchlists/{bio_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn research_thesis_notes_analyst_ratings_overview_and_settings_work() {
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    let aid = vktx.id();
+
+    let mut fundamentals = AssetFundamentals::empty("VKTX", Utc::now());
+    fundamentals.target_low = Some(dec!(70));
+    fundamentals.target_mean = Some(dec!(98.50));
+    fundamentals.target_median = Some(dec!(95));
+    fundamentals.target_high = Some(dec!(125));
+    fundamentals.recommendation_key = Some("strong_buy".into());
+    fundamentals.recommendation_mean = Some(dec!(1.4));
+    fundamentals.analyst_count = Some(14);
+    store
+        .upsert_cached_fundamentals("VKTX", &fundamentals)
+        .unwrap();
+
+    let app = router(AppState::new(
+        store,
+        sample_provider().with_fundamentals(aid, fundamentals),
+        Duration::minutes(15),
+    ));
+
+    // Thesis starts empty, validates fair_value, then saves
+    let (status, empty) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{aid}/thesis"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(empty["thesis"].is_null());
+
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/thesis"),
+        Some(json!({
+            "stance": "bullish",
+            "conviction": "high",
+            "fair_value": "-5",
+            "body_md": "bad"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, saved) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/thesis"),
+        Some(json!({
+            "stance": "bullish",
+            "conviction": "high",
+            "fair_value": "110.00",
+            "body_md": "## Bull Case\nBest-in-class oral GLP-1."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["stance"], "bullish");
+    assert_eq!(saved["fair_value"], "110.00");
+
+    // Research notes CRUD + category filtering
+    let (status, note) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{aid}/notes"),
+        Some(json!({
+            "note_date": "2026-03-10",
+            "category": "trial_data",
+            "title": "Oral Phase 2 topline",
+            "body_md": "Clean tolerability profile."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let note_id = note["id"].as_str().unwrap().to_string();
+
+    let (status, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/notes/{note_id}"),
+        Some(json!({ "title": "Oral Phase 2 topline (updated)" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["title"], "Oral Phase 2 topline (updated)");
+
+    let (status, filtered) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{aid}/notes?category=filing"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered.as_array().unwrap().len(), 0);
+
+    // Per-bank analyst ratings CRUD
+    let (status, rating) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{aid}/analyst-ratings"),
+        Some(json!({
+            "firm": "Goldman Sachs",
+            "rating": "Buy",
+            "action": "initiated",
+            "price_target": "115",
+            "rating_date": "2026-03-12",
+            "notes": "Obesity pipeline catalyst"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rating_id = rating["id"].as_str().unwrap().to_string();
+    assert_eq!(rating["source"], "manual");
+
+    // Research overview bulk rollup
+    let (status, overview) = send_json(&app, Method::GET, "/api/research/overview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview.as_array().unwrap().len(), 1);
+    assert_eq!(overview[0]["asset"]["ticker"], "VKTX");
+    assert_eq!(overview[0]["note_count"], 1);
+    assert_eq!(overview[0]["analyst_rating_count"], 1);
+    assert_eq!(overview[0]["fundamentals"]["target_mean"], "98.50");
+
+    // Clean delete of note & rating
+    let (status, _) = send_json(&app, Method::DELETE, &format!("/api/notes/{note_id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/analyst-ratings/{rating_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Settings validation + secret masking preservation
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({ "sec_user_agent": "no-email-here" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, settings) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({
+            "sec_user_agent": "TomeResearch analyst@example.com",
+            "openfigi_api_key": "secret-token-9876"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        settings["sec_user_agent"]["value"],
+        "TomeResearch analyst@example.com"
+    );
+    assert_eq!(settings["openfigi_api_key"]["value"], "****9876");
+    assert_eq!(settings["openfigi_api_key"]["is_set"], true);
+
+    // Sending masked placeholder back keeps the existing key intact
+    let (status, settings2) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({ "openfigi_api_key": "****9876" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings2["openfigi_api_key"]["value"], "****9876");
 }

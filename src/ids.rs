@@ -94,6 +94,45 @@ impl FromStr for TransactionId {
     }
 }
 
+macro_rules! define_uuid_id {
+    ($name:ident) => {
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+        )]
+        pub struct $name(Uuid);
+
+        impl $name {
+            pub fn new() -> Self {
+                Self(Uuid::now_v7())
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = uuid::Error;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Ok(Self(Uuid::from_str(value)?))
+            }
+        }
+    };
+}
+
+define_uuid_id!(WatchlistId);
+define_uuid_id!(ResearchNoteId);
+define_uuid_id!(AnalystRatingId);
+
 #[cfg(test)]
 mod tests {
     use super::*;

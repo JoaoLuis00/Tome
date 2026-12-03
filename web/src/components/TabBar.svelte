@@ -61,6 +61,13 @@
   <div class="tabs-right">
     <button
       class="tab-link"
+      class:active={activeTab === 'RESEARCH'}
+      onclick={() => onSelectTab('RESEARCH')}
+    >
+      Research Hub
+    </button>
+    <button
+      class="tab-link"
       class:active={activeTab === 'TRANSACTIONS'}
       onclick={() => onSelectTab('TRANSACTIONS')}
     >

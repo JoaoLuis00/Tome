@@ -198,41 +198,21 @@ impl Store {
             .transpose()
     }
 
-    // ---- Watchlist ----
+    // ---- Watchlist (default watchlist compatibility helpers) ----
 
     pub fn list_watchlist(&self) -> Result<Vec<Asset>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT a.id, a.ticker, a.exchange, a.name, a.currency, a.asset_type,
-                    a.yahoo_symbol, a.isin, a.sector, a.industry, a.country
-             FROM watchlist_items w
-             JOIN assets a ON a.id = w.asset_id
-             ORDER BY w.position, w.added_at",
-        )?;
-        let rows = stmt.query_map([], Self::read_asset_row)?;
-        rows.map(|row| row?).collect()
+        let wl = self.get_or_create_default_watchlist()?;
+        self.list_watchlist_members(wl.id)
     }
 
     pub fn add_to_watchlist(&self, asset_id: AssetId) -> Result<(), StorageError> {
-        let next_pos: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM watchlist_items",
-            [],
-            |row| row.get(0),
-        )?;
-        self.conn.execute(
-            "INSERT INTO watchlist_items (asset_id, position, added_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(asset_id) DO NOTHING",
-            params![asset_id.to_string(), next_pos, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+        let wl = self.get_or_create_default_watchlist()?;
+        self.add_watchlist_member(wl.id, asset_id)
     }
 
     pub fn remove_from_watchlist(&self, asset_id: AssetId) -> Result<bool, StorageError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM watchlist_items WHERE asset_id = ?1",
-            params![asset_id.to_string()],
-        )?;
-        Ok(deleted > 0)
+        let wl = self.get_or_create_default_watchlist()?;
+        self.remove_watchlist_member(wl.id, asset_id)
     }
 
     // ---- Daily Historical Price & FX Cache ----

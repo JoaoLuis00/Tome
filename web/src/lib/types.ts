@@ -67,6 +67,13 @@ export interface AssetFundamentals {
   average_volume?: number | null;
   sector?: string | null;
   industry?: string | null;
+  target_low?: string | null;
+  target_mean?: string | null;
+  target_median?: string | null;
+  target_high?: string | null;
+  recommendation_key?: string | null;
+  recommendation_mean?: string | null;
+  analyst_count?: number | null;
   as_of: string;
 }
 
