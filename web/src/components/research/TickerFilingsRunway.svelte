@@ -94,6 +94,11 @@
     syncError = null;
     overrideError = null;
     editingCik = false;
+    showOverrides = false;
+    syncingFilings = false;
+    syncingRunway = false;
+    savingCik = false;
+    savingOverrides = false;
     activeCategory = 'all';
     filingQuery = '';
 
@@ -118,97 +123,162 @@
     };
   });
 
-  async function handleSyncFilings() {
+  async function handleSyncFilings(targetAssetId = asset.id): Promise<boolean> {
+    const aid = targetAssetId;
     syncingFilings = true;
     syncError = null;
     try {
-      const res = await researchApi.syncFilings(asset.id);
-      filingsData = {
-        asset_id: res.asset_id,
-        cik: res.cik,
-        entity_name: res.entity_name,
-        synced_at: new Date().toISOString(),
-        filings: res.filings,
-      };
-      cikDraft = res.cik;
+      const res = await researchApi.syncFilings(aid);
+      if (asset.id === aid) {
+        filingsData = {
+          asset_id: res.asset_id,
+          cik: res.cik,
+          entity_name: res.entity_name,
+          synced_at: new Date().toISOString(),
+          filings: res.filings,
+        };
+        if (runwayData) {
+          runwayData = {
+            ...runwayData,
+            cik: res.cik,
+            entity_name: res.entity_name ?? runwayData.entity_name,
+          };
+        }
+        cikDraft = res.cik;
+      }
       onToast?.(
         res.new_filings > 0
           ? `Synced ${res.total_filings} SEC filings (${res.new_filings} new)`
           : `SEC filings up to date (${res.total_filings} cached)`,
       );
+      return true;
     } catch (err) {
-      syncError = err instanceof Error ? err.message : 'SEC filings sync failed';
+      if (asset.id === aid) {
+        syncError = err instanceof Error ? err.message : 'SEC filings sync failed';
+      }
+      return false;
     } finally {
-      syncingFilings = false;
+      if (asset.id === aid) {
+        syncingFilings = false;
+      }
     }
   }
 
-  async function handleSyncRunway() {
+  async function handleSyncRunway(targetAssetId = asset.id): Promise<boolean> {
+    const aid = targetAssetId;
     syncingRunway = true;
     syncError = null;
     try {
-      const res = await researchApi.syncRunway(asset.id);
-      runwayData = res;
-      if (res.cik) cikDraft = res.cik;
-      populateOverrideDrafts(res);
+      const res = await researchApi.syncRunway(aid);
+      if (asset.id === aid) {
+        const cikChanged =
+          Boolean(filingsData?.cik) && Boolean(res.cik) && filingsData?.cik !== res.cik;
+        runwayData = res;
+        if (filingsData && res.cik) {
+          filingsData = {
+            ...filingsData,
+            cik: res.cik,
+            entity_name: res.entity_name ?? filingsData.entity_name,
+            ...(cikChanged ? { filings: [], synced_at: null } : {}),
+          };
+        }
+        if (res.cik) cikDraft = res.cik;
+        populateOverrideDrafts(res);
+      }
       onToast?.('Synced XBRL financials & runway');
+      return true;
     } catch (err) {
-      syncError = err instanceof Error ? err.message : 'XBRL runway sync failed';
+      if (asset.id === aid) {
+        syncError = err instanceof Error ? err.message : 'XBRL runway sync failed';
+      }
+      return false;
     } finally {
-      syncingRunway = false;
+      if (asset.id === aid) {
+        syncingRunway = false;
+      }
     }
   }
 
   async function handleSyncAll() {
+    const aid = asset.id;
     syncError = null;
-    await handleSyncFilings();
-    if (!syncError) {
-      await handleSyncRunway();
+    const filingsOk = await handleSyncFilings(aid);
+    if (filingsOk && asset.id === aid) {
+      await handleSyncRunway(aid);
     }
   }
 
   async function handleSaveCik() {
+    const aid = asset.id;
+    const prevCik = activeCik;
     savingCik = true;
     syncError = null;
     try {
       const cleaned = cikDraft.trim();
-      const res = await researchApi.setSecCik(asset.id, cleaned || null);
-      if (filingsData) filingsData = { ...filingsData, cik: res.cik };
-      if (runwayData) runwayData = { ...runwayData, cik: res.cik };
-      cikDraft = res.cik ?? '';
-      editingCik = false;
+      const res = await researchApi.setSecCik(aid, cleaned || null);
+      if (asset.id === aid) {
+        const changed = prevCik !== res.cik;
+        if (filingsData) {
+          filingsData = {
+            ...filingsData,
+            cik: res.cik,
+            ...(changed ? { entity_name: null, synced_at: null, filings: [] } : {}),
+          };
+        }
+        if (runwayData) {
+          runwayData = {
+            ...runwayData,
+            cik: res.cik,
+            ...(changed ? { entity_name: null } : {}),
+          };
+        }
+        cikDraft = res.cik ?? '';
+        editingCik = false;
+      }
       onToast?.(res.cik ? `Saved SEC CIK ${res.cik}` : 'Cleared SEC CIK override');
     } catch (err) {
-      syncError = err instanceof Error ? err.message : 'Invalid SEC CIK';
+      if (asset.id === aid) {
+        syncError = err instanceof Error ? err.message : 'Invalid SEC CIK';
+      }
     } finally {
-      savingCik = false;
+      if (asset.id === aid) {
+        savingCik = false;
+      }
     }
   }
 
   async function handleSaveOverrides(e: SubmitEvent) {
     e.preventDefault();
+    const aid = asset.id;
     savingOverrides = true;
     overrideError = null;
     try {
-      const res = await researchApi.saveRunwayOverrides(asset.id, {
+      const res = await researchApi.saveRunwayOverrides(aid, {
         reporting_currency: ovCurrency.trim() || null,
         override_cash: ovCash.trim() || null,
         override_quarterly_burn: ovBurn.trim() || null,
         stated_runway_note: ovRunwayNote.trim() || null,
         shelf_atm_notes: ovShelfNote.trim() || null,
       });
-      runwayData = res;
-      populateOverrideDrafts(res);
-      showOverrides = false;
+      if (asset.id === aid) {
+        runwayData = res;
+        populateOverrideDrafts(res);
+        showOverrides = false;
+      }
       onToast?.('Saved pro-forma runway overrides');
     } catch (err) {
-      overrideError = err instanceof Error ? err.message : 'Failed to save overrides';
+      if (asset.id === aid) {
+        overrideError = err instanceof Error ? err.message : 'Failed to save overrides';
+      }
     } finally {
-      savingOverrides = false;
+      if (asset.id === aid) {
+        savingOverrides = false;
+      }
     }
   }
 
   async function handleClearOverrides() {
+    const aid = asset.id;
     ovCash = '';
     ovBurn = '';
     ovRunwayNote = '';
@@ -216,21 +286,27 @@
     savingOverrides = true;
     overrideError = null;
     try {
-      const res = await researchApi.saveRunwayOverrides(asset.id, {
+      const res = await researchApi.saveRunwayOverrides(aid, {
         reporting_currency: ovCurrency.trim() || null,
         override_cash: null,
         override_quarterly_burn: null,
         stated_runway_note: null,
         shelf_atm_notes: null,
       });
-      runwayData = res;
-      populateOverrideDrafts(res);
-      showOverrides = false;
+      if (asset.id === aid) {
+        runwayData = res;
+        populateOverrideDrafts(res);
+        showOverrides = false;
+      }
       onToast?.('Cleared pro-forma overrides');
     } catch (err) {
-      overrideError = err instanceof Error ? err.message : 'Failed to clear overrides';
+      if (asset.id === aid) {
+        overrideError = err instanceof Error ? err.message : 'Failed to clear overrides';
+      }
     } finally {
-      savingOverrides = false;
+      if (asset.id === aid) {
+        savingOverrides = false;
+      }
     }
   }
 
@@ -316,7 +392,7 @@
         type="button"
         class="btn"
         disabled={syncingRunway || syncingFilings}
-        onclick={handleSyncRunway}
+        onclick={() => void handleSyncRunway()}
       >
         {syncingRunway ? 'Syncing XBRL…' : 'Sync XBRL'}
       </button>
@@ -647,13 +723,15 @@
         type="button"
         class="btn"
         disabled={syncingFilings || syncingRunway}
-        onclick={handleSyncFilings}
+        onclick={() => void handleSyncFilings()}
       >
         {syncingFilings ? 'Syncing…' : 'Sync Filings'}
       </button>
       <a
         class="btn"
-        href="https://www.sec.gov/edgar/search/#/q={encodeURIComponent(activeCik || asset.ticker)}"
+        href={activeCik
+          ? `https://www.sec.gov/edgar/browse/?CIK=${encodeURIComponent(activeCik)}`
+          : `https://www.sec.gov/edgar/search/#/q=${encodeURIComponent(asset.ticker)}`}
         target="_blank"
         rel="noopener noreferrer"
         style="text-decoration:none"

@@ -78,12 +78,33 @@
     return sortDir === 'asc' ? ' ▲' : ' ▼';
   }
 
-  function runwayNumericRank(row: BiotechMatrixRow): number {
-    const r = row.runway;
-    if (!r) return 1e9;
-    if (r.status === 'cash_flow_positive') return 1e7;
-    if (r.runway_months !== null && r.runway_months !== undefined) return num(r.runway_months);
-    return 1e8;
+  function parseOptionalNum(val: string | null | undefined): number | null {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function compareNullableNum(a: number | null, b: number | null, dir: number): number {
+    if (a === null && b === null) return 0;
+    if (a === null) return 1;
+    if (b === null) return -1;
+    return dir * (a - b);
+  }
+
+  function compareRunway(a: BiotechMatrixRow, b: BiotechMatrixRow, dir: number): number {
+    const rank = (row: BiotechMatrixRow): number | null => {
+      const r = row.runway;
+      if (!r) return null;
+      if (r.status === 'cash_flow_positive') return Number.POSITIVE_INFINITY;
+      return parseOptionalNum(r.runway_months);
+    };
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra === null && rb === null) return 0;
+    if (ra === null) return 1;
+    if (rb === null) return -1;
+    if (ra === rb) return 0;
+    return dir * (ra < rb ? -1 : 1);
   }
 
   const filteredRows = $derived.by(() => {
@@ -118,27 +139,54 @@
 
     const dir = sortDir === 'asc' ? 1 : -1;
     return [...list].sort((a, b) => {
+      let cmp = 0;
       switch (sortKey) {
         case 'ticker':
-          return dir * a.asset.ticker.localeCompare(b.asset.ticker);
+          cmp = dir * a.asset.ticker.localeCompare(b.asset.ticker);
+          break;
         case 'price':
-          return dir * (num(a.quote?.price) - num(b.quote?.price));
-        case 'cash':
-          return dir * (num(a.runway?.total_cash) - num(b.runway?.total_cash));
-        case 'burn':
-          return (
-            dir *
-            (num(a.runway?.effective_quarterly_burn) - num(b.runway?.effective_quarterly_burn))
+          cmp = compareNullableNum(
+            parseOptionalNum(a.quote?.price),
+            parseOptionalNum(b.quote?.price),
+            dir,
           );
+          break;
+        case 'cash':
+          cmp = compareNullableNum(
+            parseOptionalNum(a.runway?.total_cash),
+            parseOptionalNum(b.runway?.total_cash),
+            dir,
+          );
+          break;
+        case 'burn':
+          cmp = compareNullableNum(
+            parseOptionalNum(a.runway?.effective_quarterly_burn),
+            parseOptionalNum(b.runway?.effective_quarterly_burn),
+            dir,
+          );
+          break;
         case 'runway':
-          return dir * (runwayNumericRank(a) - runwayNumericRank(b));
+          cmp = compareRunway(a, b, dir);
+          break;
         case 'dil1y':
-          return dir * (num(a.runway?.dilution_1y_pct) - num(b.runway?.dilution_1y_pct));
+          cmp = compareNullableNum(
+            parseOptionalNum(a.runway?.dilution_1y_pct),
+            parseOptionalNum(b.runway?.dilution_1y_pct),
+            dir,
+          );
+          break;
         case 'dil3y':
-          return dir * (num(a.runway?.dilution_3y_pct) - num(b.runway?.dilution_3y_pct));
+          cmp = compareNullableNum(
+            parseOptionalNum(a.runway?.dilution_3y_pct),
+            parseOptionalNum(b.runway?.dilution_3y_pct),
+            dir,
+          );
+          break;
         case 'filings':
-          return dir * (a.filing_count - b.filing_count);
+          cmp = dir * (a.filing_count - b.filing_count);
+          break;
       }
+      return cmp !== 0 ? cmp : a.asset.ticker.localeCompare(b.asset.ticker);
     });
   });
 

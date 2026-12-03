@@ -66,10 +66,10 @@ pub(super) async fn handle_research<W: Write>(
                 .transpose()
                 .map_err(CliError::InvalidInput)?;
 
-            let stored_cik = store
-                .get_asset_external_id(asset.id(), PROVIDER_SEC_CIK)?
-                .map(|e| e.external_id);
-            let mut active_cik = normalized_cik.or(stored_cik);
+            let existing_ext = store.get_asset_external_id(asset.id(), PROVIDER_SEC_CIK)?;
+            let mut stored_cik = existing_ext.as_ref().map(|e| e.external_id.clone());
+            let mut stored_meta = existing_ext.and_then(|e| e.metadata_json);
+            let mut active_cik = normalized_cik.or_else(|| stored_cik.clone());
             let mut entity_name: Option<String> = None;
             let mut filings_total: Option<usize> = None;
             let mut filings_new: Option<usize> = None;
@@ -82,14 +82,22 @@ pub(super) async fn handle_research<W: Write>(
                     .filings
                     .fetch_filings(&asset, active_cik.as_deref(), &user_agent)
                     .await?;
+                let cik_changed = stored_cik.as_deref().is_some_and(|prev| prev != res.cik);
+                if cik_changed {
+                    store.delete_sec_filings_for_asset(asset.id())?;
+                }
                 active_cik = Some(res.cik.clone());
+                stored_cik = Some(res.cik.clone());
                 if res.entity_name.is_some() {
                     entity_name = res.entity_name.clone();
                 }
-                let meta = res
-                    .entity_name
-                    .as_deref()
-                    .map(|name| json!({ "entity_name": name }).to_string());
+                let mut meta_map = serde_json::Map::new();
+                if let Some(name) = entity_name.as_deref() {
+                    meta_map.insert("entity_name".into(), json!(name));
+                }
+                meta_map.insert("filings_synced_at".into(), json!(now.to_rfc3339()));
+                let meta = Some(serde_json::Value::Object(meta_map).to_string());
+                stored_meta = meta.clone();
                 store.upsert_asset_external_id(&AssetExternalId {
                     asset_id: asset.id(),
                     provider: PROVIDER_SEC_CIK.to_string(),
@@ -108,14 +116,28 @@ pub(super) async fn handle_research<W: Write>(
                     .xbrl
                     .fetch_xbrl_financials(&asset, active_cik.as_deref(), &user_agent)
                     .await?;
+                let cik_changed = stored_cik.as_deref().is_some_and(|prev| prev != snap.cik);
+                if cik_changed {
+                    store.delete_sec_filings_for_asset(asset.id())?;
+                    stored_meta = None;
+                }
                 active_cik = Some(snap.cik.clone());
                 if snap.entity_name.is_some() {
                     entity_name = snap.entity_name.clone();
                 }
-                let meta = snap
-                    .entity_name
+                let mut meta_map = stored_meta
                     .as_deref()
-                    .map(|name| json!({ "entity_name": name }).to_string());
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(name) = entity_name.as_deref() {
+                    meta_map.insert("entity_name".into(), json!(name));
+                }
+                let meta = if meta_map.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::Value::Object(meta_map).to_string())
+                };
                 store.upsert_asset_external_id(&AssetExternalId {
                     asset_id: asset.id(),
                     provider: PROVIDER_SEC_CIK.to_string(),

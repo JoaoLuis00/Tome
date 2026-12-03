@@ -5,6 +5,7 @@
 //! limit (well below SEC's 10 req/s cap). All JSON parsing lives in pure helper
 //! functions so every edge case is unit-tested offline.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -144,14 +145,15 @@ impl SecEdgarProvider {
             return Ok((cik, None));
         }
 
-        // Fast path: check cached ticker -> CIK map.
+        // Fast path: check cached ticker -> CIK map (honor TTL on both hits and misses).
         {
             let guard = self.ticker_cache.read().await;
             if let Some((fetched_at, map)) = guard.as_ref()
                 && fetched_at.elapsed() < TICKER_MAP_TTL
-                && let Some((cik, title)) = lookup_ticker_in_map(map, asset)
             {
-                return Ok((cik, Some(title)));
+                return lookup_ticker_in_map(map, asset)
+                    .map(|(cik, title)| (cik, Some(title)))
+                    .ok_or_else(|| ticker_not_found_error(asset));
             }
         }
 
@@ -164,15 +166,9 @@ impl SecEdgarProvider {
             *guard = Some((Instant::now(), map));
         }
 
-        found.map(|(cik, title)| (cik, Some(title))).ok_or_else(|| {
-            ResearchDataError::FetchFailed {
-                provider: "sec_edgar".into(),
-                reason: format!(
-                    "ticker '{}' was not found in SEC EDGAR company_tickers.json (set a 10-digit SEC CIK override manually, or use Pro-Forma Overrides for non-US issuers)",
-                    asset.ticker()
-                ),
-            }
-        })
+        found
+            .map(|(cik, title)| (cik, Some(title)))
+            .ok_or_else(|| ticker_not_found_error(asset))
     }
 }
 
@@ -237,6 +233,16 @@ pub fn validate_user_agent(user_agent: &str) -> Result<&str, ResearchDataError> 
         ));
     }
     Ok(trimmed)
+}
+
+fn ticker_not_found_error(asset: &Asset) -> ResearchDataError {
+    ResearchDataError::FetchFailed {
+        provider: "sec_edgar".into(),
+        reason: format!(
+            "ticker '{}' was not found in SEC EDGAR company_tickers.json (set a 10-digit SEC CIK override manually, or use Pro-Forma Overrides for non-US issuers)",
+            asset.ticker()
+        ),
+    }
 }
 
 fn lookup_ticker_in_map(map: &TickerCikMap, asset: &Asset) -> Option<(String, String)> {
@@ -506,10 +512,13 @@ pub(crate) fn parse_company_facts_json(
     let (shares_outstanding, shares_1y_ago, shares_3y_ago, shares_end_date) =
         extract_share_history(facts);
 
-    let period_end_date = [cash_end_date, burn_end_date, shares_end_date]
+    // Anchor period_end_date on balance-sheet / cash-flow dates rather than DEI cover-page
+    // share-count dates (which are typically 35-60 days after quarter end).
+    let period_end_date = [cash_end_date, burn_end_date]
         .into_iter()
         .flatten()
-        .max();
+        .max()
+        .or(shares_end_date);
 
     Ok(XbrlFinancialsSnapshot {
         cik: cik.to_string(),
@@ -672,6 +681,8 @@ fn compute_ttm_expense(points: &[XbrlPoint]) -> Option<Decimal> {
     }
 }
 
+type ShareByDateMap = BTreeMap<NaiveDate, (u8, Reverse<i64>, Option<NaiveDate>, Decimal)>;
+
 fn extract_share_history(
     facts: &serde_json::Map<String, Value>,
 ) -> (
@@ -681,48 +692,76 @@ fn extract_share_history(
     Option<NaiveDate>,
 ) {
     // Prefer point-in-time outstanding share counts (DEI + US-GAAP) for apples-to-apples dilution.
-    let mut by_date: BTreeMap<NaiveDate, (u8, Option<NaiveDate>, Decimal)> = BTreeMap::new();
+    let mut primary_raw: Vec<(u8, XbrlPoint)> = Vec::new();
     let primary_tags = [
         ("dei", "EntityCommonStockSharesOutstanding", 2u8),
         ("us-gaap", "CommonStockSharesOutstanding", 1u8),
     ];
     for (ns, tag, prio) in primary_tags {
         for pt in collect_points_for_tag(facts, ns, tag, "shares") {
-            if pt.val <= Decimal::ZERO {
+            if pt.val > Decimal::ZERO {
+                primary_raw.push((prio, pt));
+            }
+        }
+    }
+
+    let mut by_date: ShareByDateMap = BTreeMap::new();
+    if !primary_raw.is_empty() {
+        let has_periodic = primary_raw.iter().any(|(_, pt)| pt.is_periodic_form());
+        for (prio, pt) in primary_raw {
+            if has_periodic && !pt.is_periodic_form() {
                 continue;
             }
+            let dur = Reverse(pt.duration_days().unwrap_or(0));
             let replace = match by_date.get(&pt.end) {
                 None => true,
-                Some((old_prio, old_filed, _)) => (prio, pt.filed) > (*old_prio, *old_filed),
+                Some(&(old_prio, old_dur, old_filed, _)) => {
+                    (prio, dur, pt.filed) > (old_prio, old_dur, old_filed)
+                }
             };
             if replace {
-                by_date.insert(pt.end, (prio, pt.filed, pt.val.round_dp(0)));
+                by_date.insert(pt.end, (prio, dur, pt.filed, pt.val.round_dp(0)));
             }
         }
     }
 
     // Fallback to weighted average basic shares if point-in-time counts aren't tagged.
     if by_date.is_empty() {
-        for (ns, tag) in [
-            ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),
-            ("ifrs-full", "NumberOfSharesIssued"),
+        let mut fallback_raw: Vec<(u8, XbrlPoint)> = Vec::new();
+        for (ns, tag, prio) in [
+            (
+                "us-gaap",
+                "WeightedAverageNumberOfSharesOutstandingBasic",
+                1u8,
+            ),
+            ("ifrs-full", "NumberOfSharesIssued", 0u8),
         ] {
             for pt in collect_points_for_tag(facts, ns, tag, "shares") {
-                if pt.val <= Decimal::ZERO {
-                    continue;
+                if pt.val > Decimal::ZERO {
+                    fallback_raw.push((prio, pt));
                 }
-                let replace = match by_date.get(&pt.end) {
-                    None => true,
-                    Some((_, old_filed, _)) => pt.filed > *old_filed,
-                };
-                if replace {
-                    by_date.insert(pt.end, (0, pt.filed, pt.val.round_dp(0)));
+            }
+        }
+        let has_periodic = fallback_raw.iter().any(|(_, pt)| pt.is_periodic_form());
+        for (prio, pt) in fallback_raw {
+            if has_periodic && !pt.is_periodic_form() {
+                continue;
+            }
+            // Prefer shorter duration (instant or single-quarter beats YTD) on the same end date.
+            let dur = Reverse(pt.duration_days().unwrap_or(0));
+            let replace = match by_date.get(&pt.end) {
+                None => true,
+                Some(&(old_prio, old_dur, old_filed, _)) => {
+                    (prio, dur, pt.filed) > (old_prio, old_dur, old_filed)
                 }
+            };
+            if replace {
+                by_date.insert(pt.end, (prio, dur, pt.filed, pt.val.round_dp(0)));
             }
         }
     }
 
-    let Some((&latest_date, &(_, _, latest_shares))) = by_date.iter().next_back() else {
+    let Some((&latest_date, &(_, _, _, latest_shares))) = by_date.iter().next_back() else {
         return (None, None, None, None);
     };
 
@@ -736,13 +775,13 @@ fn extract_share_history(
 }
 
 fn nearest_within(
-    by_date: &BTreeMap<NaiveDate, (u8, Option<NaiveDate>, Decimal)>,
+    by_date: &ShareByDateMap,
     target: NaiveDate,
     tolerance_days: i64,
 ) -> Option<Decimal> {
     by_date
         .iter()
-        .filter_map(|(&d, &(_, _, val))| {
+        .filter_map(|(&d, &(_, _, _, val))| {
             let diff = (d - target).num_days().abs();
             (diff <= tolerance_days).then_some((diff, val))
         })
@@ -786,7 +825,9 @@ fn latest_instant_from_tags(
     tags: &[(&str, &str)],
     currency: &str,
 ) -> Option<XbrlPoint> {
-    for &(ns, tag) in tags {
+    let mut best_overall: Option<(usize, bool, XbrlPoint)> = None;
+
+    for (idx, &(ns, tag)) in tags.iter().enumerate() {
         let pts: Vec<XbrlPoint> = collect_points_for_tag(facts, ns, tag, currency)
             .into_iter()
             .filter(|p| p.start.is_none())
@@ -799,15 +840,28 @@ fn latest_instant_from_tags(
             .filter(|p| p.is_periodic_form())
             .cloned()
             .collect();
-        let pool = if periodic.is_empty() { pts } else { periodic };
-        if let Some(best) = pool
+        let has_periodic = !periodic.is_empty();
+        let pool = if has_periodic { periodic } else { pts };
+        let Some(candidate) = pool
             .into_iter()
             .max_by(|a, b| a.end.cmp(&b.end).then_with(|| a.filed.cmp(&b.filed)))
-        {
-            return Some(best);
+        else {
+            continue;
+        };
+
+        let replace = match &best_overall {
+            None => true,
+            Some((old_idx, old_periodic, old_pt)) => {
+                (has_periodic, candidate.end, Reverse(idx), candidate.filed)
+                    > (*old_periodic, old_pt.end, Reverse(*old_idx), old_pt.filed)
+            }
+        };
+        if replace {
+            best_overall = Some((idx, has_periodic, candidate));
         }
     }
-    None
+
+    best_overall.map(|(_, _, pt)| pt)
 }
 
 fn collect_duration_points(
@@ -815,16 +869,41 @@ fn collect_duration_points(
     tags: &[(&str, &str)],
     currency: &str,
 ) -> Vec<XbrlPoint> {
-    for &(ns, tag) in tags {
+    let mut best_overall: Option<(usize, bool, NaiveDate, Vec<XbrlPoint>)> = None;
+
+    for (idx, &(ns, tag)) in tags.iter().enumerate() {
         let pts: Vec<XbrlPoint> = collect_points_for_tag(facts, ns, tag, currency)
             .into_iter()
-            .filter(|p| p.start.is_some())
+            .filter(|p| {
+                p.start.is_some() && p.duration_days().is_some_and(|d| (60..=400).contains(&d))
+            })
             .collect();
-        if !pts.is_empty() {
-            return pts;
+        if pts.is_empty() {
+            continue;
+        }
+        let periodic_max = pts
+            .iter()
+            .filter(|p| p.is_periodic_form())
+            .map(|p| p.end)
+            .max();
+        let (has_periodic, max_end) = match periodic_max {
+            Some(d) => (true, d),
+            None => (false, pts.iter().map(|p| p.end).max().unwrap()),
+        };
+
+        let replace = match &best_overall {
+            None => true,
+            Some((old_idx, old_periodic, old_max_end, _)) => {
+                (has_periodic, max_end, Reverse(idx))
+                    > (*old_periodic, *old_max_end, Reverse(*old_idx))
+            }
+        };
+        if replace {
+            best_overall = Some((idx, has_periodic, max_end, pts));
         }
     }
-    Vec::new()
+
+    best_overall.map(|(_, _, _, pts)| pts).unwrap_or_default()
 }
 
 fn collect_points_for_tag(
@@ -1099,5 +1178,69 @@ mod tests {
         assert_eq!(snap.marketable_securities, None);
         // Positive OCF (+30M) -> negative burn (-30M) -> CashFlowPositive
         assert_eq!(snap.quarterly_operating_burn, Some(dec!(-30000000)));
+    }
+
+    #[test]
+    fn xbrl_parser_picks_freshest_tag_on_gaap_switch_and_anchors_period_on_financials() {
+        // Company used MarketableSecuritiesCurrent & NetCashProvidedByUsedInOperatingActivities in 2023,
+        // then switched to ShortTermInvestments & ...ContinuingOperations in 2026.
+        // Cover-page DEI share date is 2026-05-04 (after 2026-03-31 quarter end) and must not shift period_end_date.
+        let payload = json!({
+            "entityName": "Tag Switch Bio Inc.",
+            "facts": {
+                "dei": {
+                    "EntityCommonStockSharesOutstanding": {
+                        "units": {
+                            "shares": [
+                                { "end": "2026-05-04", "val": 50000000, "form": "10-Q", "filed": "2026-05-06" }
+                            ]
+                        }
+                    }
+                },
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 100000000, "form": "10-Q", "filed": "2026-05-06" }
+                            ]
+                        }
+                    },
+                    "MarketableSecuritiesCurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2023-12-31", "val": 50000000, "form": "10-K", "filed": "2024-03-01" }
+                            ]
+                        }
+                    },
+                    "ShortTermInvestments": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 350000000, "form": "10-Q", "filed": "2026-05-06" }
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {
+                            "USD": [
+                                { "start": "2023-01-01", "end": "2023-12-31", "val": -40000000, "form": "10-K", "filed": "2024-03-01" }
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations": {
+                        "units": {
+                            "USD": [
+                                { "start": "2026-01-01", "end": "2026-03-31", "val": -25000000, "form": "10-Q", "filed": "2026-05-06" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let snap = parse_company_facts_json("0001112223", &payload).unwrap();
+        assert_eq!(snap.cash_and_equivalents, Some(dec!(100000000)));
+        assert_eq!(snap.marketable_securities, Some(dec!(350000000)));
+        assert_eq!(snap.quarterly_operating_burn, Some(dec!(25000000)));
+        assert_eq!(snap.period_end_date, NaiveDate::from_ymd_opt(2026, 3, 31));
     }
 }

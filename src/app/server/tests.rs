@@ -1185,4 +1185,50 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
     assert_eq!(matrix[0]["filing_count"], 2);
     assert_eq!(matrix[0]["runway"]["tier"], "healthy");
     assert_eq!(matrix[0]["cik"], "0001607678");
+
+    // 9. Text-only override note edit preserves override_updated_at anchor
+    let prev_override_ts = after_resync["financials"]["override_updated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, note_only) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/runway"),
+        Some(json!({
+            "override_cash": "600000000",
+            "stated_runway_note": "Cash into 2029 (updated note)",
+            "shelf_atm_notes": "$500M S-3ASR"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        note_only["financials"]["override_updated_at"].as_str(),
+        Some(prev_override_ts.as_str())
+    );
+
+    // 10. Changing CIK to a different issuer clears stale entity_name, synced_at, and filings
+    let (status, new_cik) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/external-ids/sec-cik"),
+        Some(json!({ "cik": "0000320193" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new_cik["cik"], "0000320193");
+
+    let (status, after_cik_change) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{aid}/filings"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_cik_change["cik"], "0000320193");
+    assert!(after_cik_change["entity_name"].is_null());
+    assert!(after_cik_change["synced_at"].is_null());
+    assert!(after_cik_change["filings"].as_array().unwrap().is_empty());
 }

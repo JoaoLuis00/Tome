@@ -205,6 +205,14 @@ impl Store {
         Ok(inserted)
     }
 
+    pub fn delete_sec_filings_for_asset(&self, asset_id: AssetId) -> Result<usize, StorageError> {
+        let rows = self.conn.execute(
+            "DELETE FROM sec_filings WHERE asset_id = ?1",
+            params![asset_id.to_string()],
+        )?;
+        Ok(rows)
+    }
+
     pub fn count_sec_filings_by_asset(&self) -> Result<HashMap<AssetId, usize>, StorageError> {
         let mut stmt = self
             .conn

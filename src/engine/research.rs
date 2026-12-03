@@ -23,7 +23,7 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
     let (total_cash, cash_is_override) = match fin.override_cash {
         Some(override_val) => (Some(override_val), true),
         None => match (fin.cash_and_equivalents, fin.marketable_securities) {
-            (Some(c), Some(m)) => (Some(c + m), false),
+            (Some(c), Some(m)) => (c.checked_add(m), false),
             (Some(c), None) => (Some(c), false),
             (None, Some(m)) => (Some(m), false),
             (None, None) => (None, false),
@@ -45,7 +45,7 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
             None,
         ),
         Some(burn) => {
-            let monthly = (burn / MONTHS_PER_QUARTER).round_dp(2);
+            let monthly = burn.checked_div(MONTHS_PER_QUARTER).map(|v| v.round_dp(2));
             match total_cash {
                 Some(cash) => {
                     let anchor_date = if cash_is_override {
@@ -56,42 +56,62 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
                         fin.period_end_date.unwrap_or(today)
                     };
 
-                    let mut months = if cash <= Decimal::ZERO {
-                        Decimal::ZERO
+                    let months_opt = if cash <= Decimal::ZERO {
+                        let mut z = Decimal::ZERO;
+                        z.rescale(1);
+                        Some(z)
                     } else {
-                        ((cash * MONTHS_PER_QUARTER) / burn).round_dp(1)
-                    };
-                    months.rescale(1);
-
-                    let tier = if months < CRITICAL_RUNWAY_MONTHS {
-                        RunwayTier::Critical
-                    } else if months < WATCH_RUNWAY_MONTHS {
-                        RunwayTier::Watch
-                    } else {
-                        RunwayTier::Healthy
-                    };
-
-                    let cash_out_date = if months <= MAX_PROJECTED_MONTHS {
-                        (months * AVG_DAYS_PER_MONTH)
-                            .round()
-                            .to_i64()
-                            .and_then(|days| anchor_date.checked_add_signed(Duration::days(days)))
-                    } else {
-                        None
+                        cash.checked_mul(MONTHS_PER_QUARTER)
+                            .and_then(|num| num.checked_div(burn))
+                            .map(|raw| {
+                                let mut m = raw.round_dp(1);
+                                m.rescale(1);
+                                m
+                            })
                     };
 
-                    (
-                        RunwayStatus::Burning,
-                        tier,
-                        Some(monthly),
-                        Some(months),
-                        cash_out_date,
-                    )
+                    match months_opt {
+                        Some(months) => {
+                            let tier = if months < CRITICAL_RUNWAY_MONTHS {
+                                RunwayTier::Critical
+                            } else if months < WATCH_RUNWAY_MONTHS {
+                                RunwayTier::Watch
+                            } else {
+                                RunwayTier::Healthy
+                            };
+
+                            let cash_out_date = if months <= MAX_PROJECTED_MONTHS {
+                                months
+                                    .checked_mul(AVG_DAYS_PER_MONTH)
+                                    .and_then(|d| d.round().to_i64())
+                                    .and_then(|days| {
+                                        anchor_date.checked_add_signed(Duration::days(days))
+                                    })
+                            } else {
+                                None
+                            };
+
+                            (
+                                RunwayStatus::Burning,
+                                tier,
+                                monthly,
+                                Some(months),
+                                cash_out_date,
+                            )
+                        }
+                        None => (
+                            RunwayStatus::Burning,
+                            RunwayTier::Healthy,
+                            monthly,
+                            None,
+                            None,
+                        ),
+                    }
                 }
                 None => (
                     RunwayStatus::Burning,
                     RunwayTier::Unknown,
-                    Some(monthly),
+                    monthly,
                     None,
                     None,
                 ),
@@ -127,7 +147,9 @@ fn compute_dilution_pct(current: Option<Decimal>, prior: Option<Decimal>) -> Opt
     if before <= Decimal::ZERO || now < Decimal::ZERO {
         return None;
     }
-    let mut pct = (((now - before) / before) * dec!(100)).round_dp(2);
+    let diff = now.checked_sub(before)?;
+    let ratio = diff.checked_div(before)?;
+    let mut pct = ratio.checked_mul(dec!(100))?.round_dp(2);
     pct.rescale(2);
     Some(pct)
 }
@@ -246,5 +268,18 @@ mod tests {
         let huge = compute_runway(&fin, today);
         assert_eq!(huge.tier, RunwayTier::Healthy);
         assert_eq!(huge.cash_out_date, None);
+
+        // Extreme Decimal values never panic on checked arithmetic overflow.
+        let mut extreme = base_fin();
+        extreme.override_cash = Some(Decimal::MAX);
+        extreme.override_quarterly_burn = Some(dec!(0.00000000000000000001));
+        extreme.shares_outstanding = Some(Decimal::MAX);
+        extreme.shares_1y_ago = Some(dec!(0.00000000000000000001));
+        let overflowed = compute_runway(&extreme, today);
+        assert_eq!(overflowed.status, RunwayStatus::Burning);
+        assert_eq!(overflowed.tier, RunwayTier::Healthy);
+        assert_eq!(overflowed.runway_months, None);
+        assert_eq!(overflowed.cash_out_date, None);
+        assert_eq!(overflowed.dilution_1y_pct, None);
     }
 }

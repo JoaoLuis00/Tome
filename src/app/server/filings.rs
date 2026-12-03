@@ -119,13 +119,25 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         .await?;
 
     let now = Utc::now();
-    let metadata_json = result
-        .entity_name
-        .as_deref()
-        .map(|name| json!({ "entity_name": name }).to_string());
 
-    let (new_filings, filings) = {
+    let (new_filings, filings, resolved_entity_name) = {
         let store = state.lock_store()?;
+        let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+        let cik_changed = existing_ext
+            .as_ref()
+            .is_some_and(|e| e.external_id != result.cik);
+        if cik_changed {
+            store.delete_sec_filings_for_asset(asset_id)?;
+        }
+
+        let prev_entity_name = if cik_changed {
+            None
+        } else {
+            extract_cik_info(existing_ext.as_ref()).1
+        };
+        let entity_name = result.entity_name.clone().or(prev_entity_name);
+        let metadata_json = build_cik_metadata(entity_name.as_deref(), Some(now));
+
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
             provider: PROVIDER_SEC_CIK.to_string(),
@@ -135,13 +147,13 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         })?;
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
-        (new_count, cached)
+        (new_count, cached, entity_name)
     };
 
     Ok(Json(FilingsSyncResponse {
         asset_id,
         cik: result.cik,
-        entity_name: result.entity_name,
+        entity_name: resolved_entity_name,
         total_filings: filings.len(),
         new_filings,
         filings,
@@ -178,21 +190,41 @@ pub(super) async fn put_sec_cik<P: MarketDataProvider>(
     let store = state.lock_store()?;
     ensure_asset_exists(&store, asset_id)?;
 
+    let existing = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+
     match &cleaned {
         Some(cik) => {
-            let existing_meta = store
-                .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
-                .and_then(|e| e.metadata_json);
+            let cik_changed =
+                existing.as_ref().map(|e| e.external_id.as_str()) != Some(cik.as_str());
+            if cik_changed {
+                store.delete_sec_filings_for_asset(asset_id)?;
+            }
+            let metadata_json = if cik_changed {
+                None
+            } else {
+                existing.as_ref().and_then(|e| e.metadata_json.clone())
+            };
+            let synced_at = if cik_changed {
+                Utc::now()
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.synced_at)
+                    .unwrap_or_else(Utc::now)
+            };
             store.upsert_asset_external_id(&AssetExternalId {
                 asset_id,
                 provider: PROVIDER_SEC_CIK.to_string(),
                 external_id: cik.clone(),
-                metadata_json: existing_meta,
-                synced_at: Utc::now(),
+                metadata_json,
+                synced_at,
             })?;
         }
         None => {
             store.delete_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+            if existing.is_some() {
+                store.delete_sec_filings_for_asset(asset_id)?;
+            }
         }
     }
 
@@ -293,6 +325,9 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         if let Some(ccy) = requested_ccy {
             fin.reporting_currency = ccy;
         }
+        let numeric_override_changed = fin.override_cash != override_cash
+            || fin.override_quarterly_burn != override_quarterly_burn;
+
         fin.override_cash = override_cash;
         fin.override_quarterly_burn = override_quarterly_burn;
         fin.stated_runway_note = stated_runway_note;
@@ -302,7 +337,13 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
             || fin.override_quarterly_burn.is_some()
             || fin.stated_runway_note.is_some()
             || fin.shelf_atm_notes.is_some();
-        fin.override_updated_at = if has_any_override { Some(now) } else { None };
+        fin.override_updated_at = if !has_any_override {
+            None
+        } else if numeric_override_changed || fin.override_updated_at.is_none() {
+            Some(now)
+        } else {
+            fin.override_updated_at
+        };
 
         store.upsert_biotech_financials(&fin)?;
         (cik, entity_name, fin)
@@ -354,13 +395,25 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
 
     let now = Utc::now();
     let today = now.date_naive();
-    let metadata_json = snap
-        .entity_name
-        .as_deref()
-        .map(|name| json!({ "entity_name": name }).to_string());
 
-    let financials = {
+    let (financials, resolved_entity_name) = {
         let store = state.lock_store()?;
+        let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+        let cik_changed = existing_ext
+            .as_ref()
+            .is_some_and(|e| e.external_id != snap.cik);
+        if cik_changed {
+            store.delete_sec_filings_for_asset(asset_id)?;
+        }
+
+        let (_, prev_entity_name, prev_filings_synced_at) = if cik_changed {
+            (None, None, None)
+        } else {
+            extract_cik_info(existing_ext.as_ref())
+        };
+        let entity_name = snap.entity_name.clone().or(prev_entity_name);
+        let metadata_json = build_cik_metadata(entity_name.as_deref(), prev_filings_synced_at);
+
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
             provider: PROVIDER_SEC_CIK.to_string(),
@@ -368,14 +421,15 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
             metadata_json,
             synced_at: now,
         })?;
-        store.merge_xbrl_financials(asset_id, &snap, now)?
+        let fin = store.merge_xbrl_financials(asset_id, &snap, now)?;
+        (fin, entity_name)
     };
 
     let summary = compute_runway(&financials, today);
     Ok(Json(AssetRunwayResponse {
         asset_id,
         cik: Some(snap.cik),
-        entity_name: snap.entity_name,
+        entity_name: resolved_entity_name,
         financials: Some(financials),
         summary: Some(summary),
     }))
@@ -401,7 +455,7 @@ pub(super) struct BiotechMatrixRow {
 }
 
 /// Cached-first bulk rollup across all held, watchlisted, and researched assets.
-/// Performs zero network I/O and avoids N+1 queries.
+/// Performs zero network I/O, using bulk research rollups and local SQLite cache lookups.
 pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<Vec<BiotechMatrixRow>>, ApiError> {
@@ -534,22 +588,44 @@ fn ensure_asset_exists(store: &Store, asset_id: AssetId) -> Result<(), ApiError>
     require_asset(store, asset_id).map(|_| ())
 }
 
+fn build_cik_metadata(
+    entity_name: Option<&str>,
+    filings_synced_at: Option<DateTime<Utc>>,
+) -> Option<String> {
+    let mut map = serde_json::Map::new();
+    if let Some(name) = entity_name.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("entity_name".into(), json!(name));
+    }
+    if let Some(ts) = filings_synced_at {
+        map.insert("filings_synced_at".into(), json!(ts.to_rfc3339()));
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(map).to_string())
+    }
+}
+
 fn extract_cik_info(
     ext: Option<&AssetExternalId>,
 ) -> (Option<String>, Option<String>, Option<DateTime<Utc>>) {
     let Some(e) = ext else {
         return (None, None, None);
     };
-    let entity_name = e
+    let meta = e
         .metadata_json
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .and_then(|v| {
-            v.get("entity_name")
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-        });
-    (Some(e.external_id.clone()), entity_name, Some(e.synced_at))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let entity_name = meta
+        .as_ref()
+        .and_then(|v| v.get("entity_name").and_then(|n| n.as_str()))
+        .map(str::to_string);
+    let filings_synced_at = meta
+        .as_ref()
+        .and_then(|v| v.get("filings_synced_at").and_then(|n| n.as_str()))
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    (Some(e.external_id.clone()), entity_name, filings_synced_at)
 }
 
 fn parse_optional_non_negative_decimal(
