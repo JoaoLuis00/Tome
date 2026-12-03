@@ -4,17 +4,28 @@
 //! 1Y/3Y share dilution. Phase 6C (rNPV-lite), 6D (13F QoQ diff), and 6E
 //! (alert evaluation) will extend this module.
 
+use std::str::FromStr;
+
 use chrono::{Duration, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 
-use crate::domain::research::{BiotechFinancials, RunwayStatus, RunwaySummary, RunwayTier};
+use crate::domain::asset::Currency;
+use crate::domain::research::{
+    BiotechFinancials, ClinicalTrial, ClinicalTrialSearchHit, DrugProgram,
+    PipelineValuationSummary, ProgramStage, ProgramValuation, RunwayStatus, RunwaySummary,
+    RunwayTier, TrialDiff,
+};
+use crate::market_data::FxRates;
 
 const MONTHS_PER_QUARTER: Decimal = dec!(3);
 const AVG_DAYS_PER_MONTH: Decimal = dec!(30.4375);
 const CRITICAL_RUNWAY_MONTHS: Decimal = dec!(12);
 const WATCH_RUNWAY_MONTHS: Decimal = dec!(18);
 const MAX_PROJECTED_MONTHS: Decimal = dec!(600);
+
+pub const DEFAULT_OWNERSHIP_PCT: Decimal = dec!(100);
+pub const DEFAULT_PEAK_SALES_MULTIPLE: Decimal = dec!(3.0);
 
 /// Computes effective cash, burn rate, runway months, projected cash-out date,
 /// runway health tier, and 1Y/3Y share dilution from cached XBRL data and any
@@ -154,6 +165,207 @@ fn compute_dilution_pct(current: Option<Decimal>, prior: Option<Decimal>) -> Opt
     Some(pct)
 }
 
+/// Converts a value in `from` currency into `Currency::Usd` using cached FX rates.
+fn to_usd(amount: Decimal, from: Currency, fx: &FxRates) -> Option<Decimal> {
+    if from == Currency::Usd {
+        return Some(amount);
+    }
+    let rate = fx.rate(from, Currency::Usd)?;
+    if rate <= Decimal::ZERO {
+        return None;
+    }
+    amount.checked_mul(rate)
+}
+
+/// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd`) after aligning
+/// currencies via cached FX rates. Returns `None` if market cap, cash currency support,
+/// or a needed FX rate is missing.
+pub fn compute_enterprise_value_usd(
+    market_cap: Option<Decimal>,
+    market_cap_currency: Currency,
+    total_cash: Option<Decimal>,
+    cash_currency_code: Option<&str>,
+    fx: &FxRates,
+) -> Option<Decimal> {
+    let mc = market_cap?;
+    if mc <= Decimal::ZERO {
+        return None;
+    }
+    let mc_usd = to_usd(mc, market_cap_currency, fx)?;
+
+    let cash_usd = match total_cash {
+        Some(cash) => {
+            if cash < Decimal::ZERO {
+                return None;
+            }
+            let cash_ccy = match cash_currency_code.map(str::trim).filter(|s| !s.is_empty()) {
+                None => Currency::Usd,
+                Some(code) => Currency::from_str(code).ok()?,
+            };
+            to_usd(cash, cash_ccy, fx)?
+        }
+        None => Decimal::ZERO,
+    };
+
+    let mut ev = mc_usd.checked_sub(cash_usd)?.round_dp(2);
+    ev.rescale(2);
+    Some(ev)
+}
+
+/// Computes pure `Decimal` rNPV-lite pipeline valuations for each program and the asset-level
+/// aggregate compared against Enterprise Value (USD).
+///
+/// Discontinued programs are excluded from the active count and valuation totals.
+pub fn compute_pipeline_valuation(
+    programs: &[DrugProgram],
+    enterprise_value_usd: Option<Decimal>,
+) -> PipelineValuationSummary {
+    let mut active_program_count = 0usize;
+    let mut valued_program_count = 0usize;
+    let mut total_risk_adj = Decimal::ZERO;
+    let mut total_value = Decimal::ZERO;
+    let mut any_valued = false;
+    let mut overflowed = false;
+    let mut valuations = Vec::with_capacity(programs.len());
+
+    // Prefer an explicitly flagged active lead program; otherwise fall back to highest active stage.
+    let lead_stage = programs
+        .iter()
+        .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
+        .max_by_key(|p| p.stage.rank())
+        .or_else(|| {
+            programs
+                .iter()
+                .filter(|p| p.stage != ProgramStage::Discontinued)
+                .max_by_key(|p| p.stage.rank())
+        })
+        .map(|p| p.stage);
+
+    for p in programs {
+        let active = p.stage != ProgramStage::Discontinued;
+        if active {
+            active_program_count += 1;
+        }
+
+        let (eff_own, eff_mult, risk_adj, est_val) =
+            match (p.peak_sales_usd, p.probability_of_success) {
+                (Some(peak), Some(pos))
+                    if peak >= Decimal::ZERO && (Decimal::ZERO..=dec!(100)).contains(&pos) =>
+                {
+                    let ownership = p.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
+                    let multiple = p.peak_sales_multiple.unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
+                    if !(Decimal::ZERO..=dec!(100)).contains(&ownership) || multiple < Decimal::ZERO
+                    {
+                        (None, None, None, None)
+                    } else {
+                        let calc = peak
+                            .checked_mul(pos)
+                            .and_then(|v| v.checked_div(dec!(100)))
+                            .and_then(|v| v.checked_mul(ownership))
+                            .and_then(|v| v.checked_div(dec!(100)));
+                        match calc {
+                            Some(ra_raw) => {
+                                let mut ra = ra_raw.round_dp(2);
+                                ra.rescale(2);
+                                let ev_opt = ra_raw.checked_mul(multiple).map(|v| {
+                                    let mut r = v.round_dp(2);
+                                    r.rescale(2);
+                                    r
+                                });
+                                (Some(ownership), Some(multiple), Some(ra), ev_opt)
+                            }
+                            None => (Some(ownership), Some(multiple), None, None),
+                        }
+                    }
+                }
+                _ => (None, None, None, None),
+            };
+
+        let included = active && est_val.is_some();
+        if included {
+            valued_program_count += 1;
+            any_valued = true;
+            if let (Some(ra), Some(val)) = (risk_adj, est_val) {
+                match (total_risk_adj.checked_add(ra), total_value.checked_add(val)) {
+                    (Some(next_ra), Some(next_val)) => {
+                        total_risk_adj = next_ra;
+                        total_value = next_val;
+                    }
+                    _ => overflowed = true,
+                }
+            }
+        }
+
+        valuations.push(ProgramValuation {
+            program_id: p.id,
+            included_in_total: included,
+            effective_ownership_pct: eff_own,
+            effective_multiple: eff_mult,
+            risk_adjusted_peak_sales_usd: risk_adj,
+            estimated_value_usd: est_val,
+        });
+    }
+
+    let (total_risk_adjusted_peak_sales_usd, total_pipeline_value_usd) =
+        if any_valued && !overflowed {
+            total_risk_adj.rescale(2);
+            total_value.rescale(2);
+            (Some(total_risk_adj), Some(total_value))
+        } else {
+            (None, None)
+        };
+
+    let pipeline_to_ev_ratio = match (total_pipeline_value_usd, enterprise_value_usd) {
+        (Some(pipe), Some(ev)) if ev > Decimal::ZERO => pipe.checked_div(ev).map(|v| {
+            let mut r = v.round_dp(2);
+            r.rescale(2);
+            r
+        }),
+        _ => None,
+    };
+
+    PipelineValuationSummary {
+        active_program_count,
+        valued_program_count,
+        lead_stage,
+        total_risk_adjusted_peak_sales_usd,
+        total_pipeline_value_usd,
+        enterprise_value_usd,
+        pipeline_to_ev_ratio,
+        programs: valuations,
+    }
+}
+
+/// Pure diff comparing a tracked `ClinicalTrial` against a fresh ClinicalTrials.gov hit.
+pub fn diff_clinical_trial(existing: &ClinicalTrial, fresh: &ClinicalTrialSearchHit) -> TrialDiff {
+    let old_status_trim = existing.overall_status.trim();
+    let new_status_trim = fresh.overall_status.trim();
+    let status_changed = !old_status_trim.is_empty()
+        && !new_status_trim.is_empty()
+        && !old_status_trim.eq_ignore_ascii_case(new_status_trim);
+    let primary_completion_changed = existing.primary_completion_date.is_some()
+        && existing.primary_completion_date != fresh.primary_completion_date;
+
+    TrialDiff {
+        trial_id: existing.id,
+        nct_id: existing.nct_id.clone(),
+        status_changed,
+        old_status: if status_changed {
+            Some(old_status_trim.to_string())
+        } else {
+            None
+        },
+        new_status: new_status_trim.to_string(),
+        primary_completion_changed,
+        old_primary_completion_date: if primary_completion_changed {
+            existing.primary_completion_date
+        } else {
+            None
+        },
+        new_primary_completion_date: fresh.primary_completion_date,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -281,5 +493,320 @@ mod tests {
         assert_eq!(overflowed.runway_months, None);
         assert_eq!(overflowed.cash_out_date, None);
         assert_eq!(overflowed.dilution_1y_pct, None);
+    }
+
+    #[test]
+    fn pipeline_valuation_computes_rnpv_lite_and_excludes_discontinued() {
+        use crate::domain::research::{DrugModality, DrugProgram};
+        use crate::ids::DrugProgramId;
+
+        let asset_id = AssetId::new();
+        let now = Utc::now();
+        let lead = DrugProgram {
+            id: DrugProgramId::new(),
+            asset_id,
+            name: "VK2735".into(),
+            modality: DrugModality::Peptide,
+            mechanism_of_action: "GLP-1/GIP dual agonist".into(),
+            indication: "Obesity".into(),
+            stage: ProgramStage::Phase2,
+            is_lead: true,
+            partner_name: None,
+            peak_sales_usd: Some(dec!(4_000_000_000)),
+            probability_of_success: Some(dec!(45)),
+            ownership_pct: Some(dec!(100)),
+            peak_sales_multiple: Some(dec!(3.0)),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            position: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let partner = DrugProgram {
+            id: DrugProgramId::new(),
+            asset_id,
+            name: "VK2809".into(),
+            modality: DrugModality::SmallMolecule,
+            mechanism_of_action: "TR-beta agonist".into(),
+            indication: "MASH".into(),
+            stage: ProgramStage::Phase2_3,
+            is_lead: false,
+            partner_name: Some("BigPharma".into()),
+            peak_sales_usd: Some(dec!(1_000_000_000)),
+            probability_of_success: Some(dec!(50)),
+            ownership_pct: Some(dec!(20)), // 20% royalty/ownership
+            peak_sales_multiple: None,     // defaults to 3.0x
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            position: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let discontinued = DrugProgram {
+            id: DrugProgramId::new(),
+            asset_id,
+            name: "OLD-01".into(),
+            modality: DrugModality::SmallMolecule,
+            mechanism_of_action: String::new(),
+            indication: "Legacy".into(),
+            stage: ProgramStage::Discontinued,
+            is_lead: false,
+            partner_name: None,
+            peak_sales_usd: Some(dec!(2_000_000_000)),
+            probability_of_success: Some(dec!(80)),
+            ownership_pct: Some(dec!(100)),
+            peak_sales_multiple: Some(dec!(4.0)),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            position: 2,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // EV = $3.8B -> Lead risk-adj = $1.8B * 3 = $5.4B; Partner risk-adj = $100M * 3 = $300M -> Total = $5.7B
+        let summary =
+            compute_pipeline_valuation(&[lead, partner, discontinued], Some(dec!(3_800_000_000)));
+        assert_eq!(summary.active_program_count, 2);
+        assert_eq!(summary.valued_program_count, 2);
+        assert_eq!(summary.lead_stage, Some(ProgramStage::Phase2));
+        assert_eq!(
+            summary.total_risk_adjusted_peak_sales_usd,
+            Some(dec!(1_900_000_000.00))
+        );
+        assert_eq!(
+            summary.total_pipeline_value_usd,
+            Some(dec!(5_700_000_000.00))
+        );
+        assert_eq!(summary.pipeline_to_ev_ratio, Some(dec!(1.50)));
+        assert!(!summary.programs[2].included_in_total);
+    }
+
+    #[test]
+    fn enterprise_value_converts_eur_cash_and_market_cap_to_usd() {
+        let mut fx = FxRates::new();
+        fx.insert(Currency::Eur, Currency::Usd, dec!(1.10));
+
+        // 1B EUR market cap ($1.1B) - 200M EUR cash ($220M) = $880M EV
+        let ev = compute_enterprise_value_usd(
+            Some(dec!(1_000_000_000)),
+            Currency::Eur,
+            Some(dec!(200_000_000)),
+            Some("EUR"),
+            &fx,
+        );
+        assert_eq!(ev, Some(dec!(880_000_000.00)));
+
+        // Missing FX rate returns None rather than mixing currencies.
+        let missing = compute_enterprise_value_usd(
+            Some(dec!(1_000_000_000)),
+            Currency::Gbp,
+            Some(dec!(100_000_000)),
+            Some("USD"),
+            &fx,
+        );
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn trial_diff_detects_status_and_date_shifts() {
+        use crate::domain::research::DatePrecision;
+        use crate::ids::ClinicalTrialId;
+
+        let now = Utc::now();
+        let existing = ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: AssetId::new(),
+            program_id: None,
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE Phase 2".into(),
+            phase: "Phase 2".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec!["Obesity".into()],
+            interventions: vec!["VK2735".into()],
+            enrollment: Some(176),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: NaiveDate::from_ymd_opt(2026, 12, 31),
+            prev_status: None,
+            prev_primary_completion_date: None,
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT06068946".into()),
+            last_synced_at: Some(now),
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let fresh = ClinicalTrialSearchHit {
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE Phase 2".into(),
+            sponsor: "Viking Therapeutics".into(),
+            phase: "Phase 2".into(),
+            overall_status: "ACTIVE_NOT_RECRUITING".into(),
+            conditions: vec!["Obesity".into()],
+            interventions: vec!["VK2735".into()],
+            enrollment: Some(180),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: NaiveDate::from_ymd_opt(2027, 3, 31),
+        };
+
+        let diff = diff_clinical_trial(&existing, &fresh);
+        assert!(diff.has_changes());
+        assert!(diff.status_changed);
+        assert_eq!(diff.old_status.as_deref(), Some("RECRUITING"));
+        assert_eq!(diff.new_status, "ACTIVE_NOT_RECRUITING");
+        assert!(diff.primary_completion_changed);
+        assert_eq!(
+            diff.old_primary_completion_date,
+            NaiveDate::from_ymd_opt(2026, 6, 30)
+        );
+        assert_eq!(
+            diff.new_primary_completion_date,
+            NaiveDate::from_ymd_opt(2026, 9, 30)
+        );
+    }
+
+    #[test]
+    fn catalyst_fuzzy_date_resolution_and_nct_normalization() {
+        use crate::domain::research::{DatePrecision, normalize_nct_id, resolve_catalyst_date};
+
+        assert_eq!(normalize_nct_id(" nct06068946 ").unwrap(), "NCT06068946");
+        assert!(normalize_nct_id("NCT123").is_err());
+
+        let (d_q, l_q) =
+            resolve_catalyst_date(DatePrecision::Quarter, None, Some("q3 2026")).unwrap();
+        assert_eq!(d_q, NaiveDate::from_ymd_opt(2026, 9, 30).unwrap());
+        assert_eq!(l_q, "Q3 2026");
+
+        let (d_h, l_h) = resolve_catalyst_date(DatePrecision::Half, None, Some("H2 2026")).unwrap();
+        assert_eq!(d_h, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
+        assert_eq!(l_h, "2H 2026");
+
+        let (d_m, l_m) =
+            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02")).unwrap();
+        assert_eq!(d_m, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
+        assert_eq!(l_m, "Feb 2026");
+
+        let (d_y, l_y) = resolve_catalyst_date(DatePrecision::Year, None, Some("2027")).unwrap();
+        assert_eq!(d_y, NaiveDate::from_ymd_opt(2027, 12, 31).unwrap());
+        assert_eq!(l_y, "2027");
+
+        // All-zero NCT IDs and malformed/invalid catalyst date labels are rejected.
+        assert!(normalize_nct_id("NCT00000000").is_err());
+        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-99")).is_err());
+        assert!(
+            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-garbage")).is_err()
+        );
+        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("+2026-+02")).is_err());
+        assert!(
+            resolve_catalyst_date(
+                DatePrecision::Quarter,
+                Some(NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()),
+                Some("Q5 2026"),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_catalyst_date(
+                DatePrecision::Exact,
+                Some(NaiveDate::from_ymd_opt(2500, 1, 1).unwrap()),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn enterprise_value_rejects_unsupported_currency_negative_cash_and_non_positive_fx() {
+        let mut fx = FxRates::new();
+        fx.insert(Currency::Eur, Currency::Usd, dec!(0));
+
+        // Unsupported XBRL currency (e.g. DKK / CNY) must return None instead of 1:1 USD.
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(1_000_000_000)),
+                Currency::Usd,
+                Some(dec!(5_000_000_000)),
+                Some("CNY"),
+                &fx,
+            ),
+            None
+        );
+
+        // Negative cash must not inflate EV.
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(500_000_000)),
+                Currency::Usd,
+                Some(dec!(-50_000_000)),
+                Some("USD"),
+                &fx,
+            ),
+            None
+        );
+
+        // Zero/non-positive FX rate must return None.
+        assert_eq!(
+            compute_enterprise_value_usd(Some(dec!(500_000_000)), Currency::Eur, None, None, &fx,),
+            None
+        );
+    }
+
+    #[test]
+    fn trial_diff_is_case_insensitive_and_does_not_leak_stale_prev_fields() {
+        use crate::domain::research::{ClinicalTrial, ClinicalTrialSearchHit, DatePrecision};
+        use crate::ids::ClinicalTrialId;
+
+        let now = Utc::now();
+        let existing = ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: AssetId::new(),
+            program_id: None,
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            phase: "Phase 2".into(),
+            overall_status: "recruiting".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: Some(180),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: None,
+            prev_status: Some("NOT_YET_RECRUITING".into()),
+            prev_primary_completion_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT06068946".into()),
+            last_synced_at: Some(now),
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let fresh = ClinicalTrialSearchHit {
+            nct_id: "NCT06068946".into(),
+            brief_title: "VENTURE".into(),
+            sponsor: "Viking".into(),
+            phase: "Phase 2".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: Some(180),
+            primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+            primary_completion_precision: Some(DatePrecision::Month),
+            completion_date: None,
+        };
+
+        let diff = diff_clinical_trial(&existing, &fresh);
+        assert!(!diff.status_changed);
+        assert_eq!(diff.old_status, None);
+        assert!(diff.primary_completion_changed);
+        assert_eq!(
+            diff.old_primary_completion_date,
+            NaiveDate::from_ymd_opt(2026, 6, 30)
+        );
     }
 }

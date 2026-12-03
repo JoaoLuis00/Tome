@@ -7,13 +7,16 @@
     type AnalystAction,
     type AnalystRating,
     type AssetThesis,
+    type CatalystDraft,
     type Conviction,
     type NoteCategory,
     type ResearchNote,
     type ThesisStance,
   } from '../../lib/researchTypes';
   import type { Asset, AssetFundamentals, QuoteSummary } from '../../lib/types';
+  import TickerCatalystsView from './TickerCatalystsView.svelte';
   import TickerFilingsRunway from './TickerFilingsRunway.svelte';
+  import TickerPipelineView from './TickerPipelineView.svelte';
 
   type SubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
 
@@ -22,16 +25,30 @@
     quote: QuoteSummary | null;
     fundamentals: AssetFundamentals | null;
     initialSubTab?: SubTab;
+    onCatalystsChanged?: () => void;
     onToast?: (msg: string) => void;
   }
 
-  let { asset, quote, fundamentals, initialSubTab = 'thesis', onToast }: Props = $props();
+  let {
+    asset,
+    quote,
+    fundamentals,
+    initialSubTab = 'thesis',
+    onCatalystsChanged,
+    onToast,
+  }: Props = $props();
 
   let subTab = $state<SubTab>('thesis');
+  let pendingCatalystDraft = $state<CatalystDraft | null>(null);
 
   $effect(() => {
     subTab = initialSubTab;
   });
+
+  function handleCreateCatalystFromTrial(draft: CatalystDraft) {
+    pendingCatalystDraft = draft;
+    subTab = 'catalysts';
+  }
 
   // ---- Living Thesis state ----
   let stance = $state<ThesisStance>('watching');
@@ -365,7 +382,7 @@
       class:active={subTab === 'pipeline'}
       onclick={() => (subTab = 'pipeline')}
     >
-      Pipeline &amp; Trials <span class="soon-tag">6C</span>
+      Pipeline &amp; Trials
     </button>
     <button
       type="button"
@@ -373,7 +390,7 @@
       class:active={subTab === 'catalysts'}
       onclick={() => (subTab = 'catalysts')}
     >
-      Catalysts <span class="soon-tag">6C</span>
+      Catalysts
     </button>
     <button
       type="button"
@@ -846,29 +863,19 @@
     {:else if subTab === 'filings'}
       <TickerFilingsRunway {asset} {onToast} />
     {:else if subTab === 'pipeline'}
-      <section class="res-card">
-        <div class="empty-state" style="padding:28px">
-          <div style="color:var(--fg);font-weight:600">
-            Drug Pipeline, ClinicalTrials.gov &amp; rNPV-lite (Milestone 6C)
-          </div>
-          <div style="font-size:13px;max-width:480px">
-            Curated drug programs, selective ClinicalTrials.gov v2 NCT trial sync &amp; status diff
-            alerts, and rNPV-lite vs EV valuation will live here in Milestone 6C.
-          </div>
-        </div>
-      </section>
+      <TickerPipelineView
+        {asset}
+        {onToast}
+        onCreateCatalystFromTrial={handleCreateCatalystFromTrial}
+      />
     {:else}
-      <section class="res-card">
-        <div class="empty-state" style="padding:28px">
-          <div style="color:var(--fg);font-weight:600">
-            Clinical &amp; FDA Catalyst Tracker (Milestone 6C)
-          </div>
-          <div style="font-size:13px;max-width:480px">
-            Exact and fuzzy catalyst windows (e.g. Q3 2026 / 2H 2026), PDUFA &amp; readout
-            countdowns, outcome logs, and chart overlays will live here in Milestone 6C.
-          </div>
-        </div>
-      </section>
+      <TickerCatalystsView
+        {asset}
+        draft={pendingCatalystDraft}
+        onDraftConsumed={() => (pendingCatalystDraft = null)}
+        onChanged={onCatalystsChanged}
+        {onToast}
+      />
     {/if}
   </div>
 </div>

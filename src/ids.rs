@@ -132,6 +132,9 @@ macro_rules! define_uuid_id {
 define_uuid_id!(WatchlistId);
 define_uuid_id!(ResearchNoteId);
 define_uuid_id!(AnalystRatingId);
+define_uuid_id!(DrugProgramId);
+define_uuid_id!(ClinicalTrialId);
+define_uuid_id!(CatalystId);
 
 #[cfg(test)]
 mod tests {

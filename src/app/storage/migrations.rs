@@ -288,6 +288,97 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             PRAGMA user_version = 7;",
         )?;
         tx.commit()?;
+        version = 7;
+    }
+
+    if version < 8 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE drug_programs (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                modality TEXT NOT NULL DEFAULT 'other',
+                mechanism_of_action TEXT NOT NULL DEFAULT '',
+                indication TEXT NOT NULL DEFAULT '',
+                stage TEXT NOT NULL DEFAULT 'preclinical',
+                is_lead INTEGER NOT NULL DEFAULT 0,
+                partner_name TEXT,
+                peak_sales_usd TEXT,
+                probability_of_success TEXT,
+                ownership_pct TEXT,
+                peak_sales_multiple TEXT,
+                source TEXT NOT NULL DEFAULT 'manual',
+                external_id TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_drug_programs_asset
+                ON drug_programs(asset_id, position, name);
+
+            CREATE TABLE clinical_trials (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                nct_id TEXT NOT NULL,
+                brief_title TEXT NOT NULL DEFAULT '',
+                phase TEXT NOT NULL DEFAULT '',
+                overall_status TEXT NOT NULL DEFAULT '',
+                conditions_json TEXT NOT NULL DEFAULT '[]',
+                interventions_json TEXT NOT NULL DEFAULT '[]',
+                enrollment INTEGER,
+                primary_completion_date TEXT,
+                primary_completion_precision TEXT,
+                completion_date TEXT,
+                prev_status TEXT,
+                prev_primary_completion_date TEXT,
+                source TEXT NOT NULL DEFAULT 'clinicaltrials_gov',
+                external_id TEXT,
+                last_synced_at TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(asset_id, nct_id)
+            );
+
+            CREATE INDEX idx_clinical_trials_program
+                ON clinical_trials(program_id);
+
+            CREATE TABLE catalysts (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                trial_id TEXT REFERENCES clinical_trials(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                catalyst_type TEXT NOT NULL DEFAULT 'other',
+                date_precision TEXT NOT NULL DEFAULT 'exact',
+                target_date TEXT NOT NULL,
+                date_label TEXT NOT NULL,
+                impact TEXT NOT NULL DEFAULT 'medium',
+                outcome TEXT NOT NULL DEFAULT 'upcoming',
+                outcome_notes TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'manual',
+                external_id TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_catalysts_asset_date
+                ON catalysts(asset_id, target_date ASC, created_at ASC);
+            CREATE INDEX idx_catalysts_target_date
+                ON catalysts(target_date ASC);
+            CREATE INDEX idx_catalysts_program
+                ON catalysts(program_id);
+            CREATE INDEX idx_catalysts_trial
+                ON catalysts(trial_id);
+
+            PRAGMA user_version = 8;",
+        )?;
+        tx.commit()?;
     }
 
     Ok(())

@@ -182,10 +182,26 @@ pub enum Command {
         json: bool,
     },
 
-    /// Sync and inspect investment research data (SEC EDGAR filings, XBRL cash runway).
+    /// Sync and inspect investment research data (SEC EDGAR filings, XBRL cash runway, clinical trials).
     Research {
         #[command(subcommand)]
         action: ResearchCommand,
+    },
+
+    /// Print upcoming clinical, regulatory, and corporate catalysts across held and watched assets.
+    Catalysts {
+        /// Restrict output to currently held positions only.
+        #[arg(long)]
+        held: bool,
+        /// Limit to catalysts occurring within the next N days (e.g. `--days 90`).
+        #[arg(long)]
+        days: Option<i64>,
+        /// Include resolved/past catalysts (by default only upcoming catalysts are shown).
+        #[arg(long)]
+        all: bool,
+        /// Output as JSON instead of an aligned table.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Start the self-hosted HTTP API server.
@@ -279,7 +295,7 @@ pub enum TxCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ResearchCommand {
-    /// Refresh SEC EDGAR filings and XBRL cash runway for a registered ticker.
+    /// Refresh SEC EDGAR filings, XBRL cash runway, and tracked ClinicalTrials.gov studies.
     Sync {
         /// Ticker or Yahoo symbol (must already be registered in Tome).
         ticker: String,
@@ -287,14 +303,17 @@ pub enum ResearchCommand {
         #[arg(long)]
         exchange: Option<String>,
         /// Optional 10-digit SEC CIK override (saved for future syncs).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "trials_only")]
         cik: Option<String>,
-        /// Sync SEC filings only (skip XBRL company facts).
-        #[arg(long, conflicts_with = "runway_only")]
+        /// Sync SEC filings only (skip XBRL company facts and clinical trials).
+        #[arg(long, conflicts_with_all = ["runway_only", "trials_only"])]
         filings_only: bool,
-        /// Sync XBRL cash runway only (skip SEC filings list).
-        #[arg(long, conflicts_with = "filings_only")]
+        /// Sync XBRL cash runway only (skip SEC filings and clinical trials).
+        #[arg(long, conflicts_with_all = ["filings_only", "trials_only"])]
         runway_only: bool,
+        /// Sync tracked ClinicalTrials.gov NCT studies only (skip SEC EDGAR).
+        #[arg(long, conflicts_with_all = ["filings_only", "runway_only"])]
+        trials_only: bool,
         /// Output sync result as JSON.
         #[arg(long)]
         json: bool,

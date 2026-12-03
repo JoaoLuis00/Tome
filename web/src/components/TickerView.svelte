@@ -30,7 +30,7 @@
   import { computeEma, computeSma } from '../lib/indicators';
   import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
   import { researchApi } from '../lib/researchApi';
-  import type { SecFiling } from '../lib/researchTypes';
+  import type { AssetCatalystRow, SecFiling } from '../lib/researchTypes';
   import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
@@ -91,6 +91,9 @@
   let researchSubTab = $state<'thesis' | 'pipeline' | 'catalysts' | 'filings'>('thesis');
   let dockFilings = $state<SecFiling[]>([]);
   let dockFilingsLoading = $state(false);
+  let assetCatalysts = $state<AssetCatalystRow[]>([]);
+  let catalystsLoading = $state(false);
+  let catalystsRev = $state(0);
   let range = $state<ChartRange>('1y');
   let chartMode = $state<'candles' | 'line'>('candles');
   let showEma = $state(true);
@@ -99,6 +102,7 @@
   let showAvgCost = $state(true);
   let showMeanTarget = $state(false);
   let showMarkers = $state(true);
+  let showCatalysts = $state(true);
   let dockTab = $state<'notes' | 'filings' | 'catalysts'>('notes');
 
   let candles = $state<Candle[]>([]);
@@ -144,6 +148,11 @@
     return (num(position.valuation.unrealized_pnl) / basis) * 100;
   });
 
+  const nextUpcomingCatalyst = $derived.by(() => {
+    const upcoming = assetCatalysts.filter((c) => c.outcome === 'upcoming');
+    return upcoming.length > 0 ? upcoming[0] : null;
+  });
+
   // Load saved ticker notes from localStorage (with fallback to legacy key)
   $effect(() => {
     const key = `tome:notes:${asset.id}`;
@@ -176,6 +185,29 @@
       })
       .finally(() => {
         if (!cancelled) dockFilingsLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Fetch cached catalysts for Next Catalyst strip, historical chart markers, and bottom dock
+  $effect(() => {
+    const aid = asset.id;
+    const _tick = refreshTick;
+    const _rev = catalystsRev;
+    let cancelled = false;
+    catalystsLoading = true;
+    researchApi
+      .listAssetCatalysts(aid)
+      .then((rows) => {
+        if (!cancelled) assetCatalysts = rows;
+      })
+      .catch(() => {
+        if (!cancelled) assetCatalysts = [];
+      })
+      .finally(() => {
+        if (!cancelled) catalystsLoading = false;
       });
     return () => {
       cancelled = true;
@@ -364,10 +396,12 @@
     const avgOn = showAvgCost;
     const targetOn = showMeanTarget;
     const markersOn = showMarkers;
+    const catalystsOn = showCatalysts;
     const avg = avgCostPrice;
     const meanTarget =
       targetOn && fundamentals?.target_mean ? num(fundamentals.target_mean) : null;
     const txs = assetTxs;
+    const cats = assetCatalysts;
     const intraday = range === '1d' || range === '1w';
 
     const pal = themePalette(t);
@@ -520,18 +554,15 @@
       );
     }
 
-    // Execution markers (match Buy/Sell tx dates to nearest candle <= +3 days)
-    if (markersOn && deduped.length > 0 && txs.length > 0) {
+    // Execution + historical catalyst markers (combined and sorted ascending by timestamp)
+    if (deduped.length > 0 && (markersOn || catalystsOn)) {
       const markers: SeriesMarker<Time>[] = [];
-      for (const tx of [...txs].reverse()) {
-        const isBuy = 'Buy' in tx.transaction_type;
-        const isSell = 'Sell' in tx.transaction_type;
-        if (!isBuy && !isSell) continue;
+      const firstTs = deduped[0].timestamp;
+      const lastTs = deduped[deduped.length - 1].timestamp;
 
-        const targetTs = Math.floor(Date.parse(`${tx.date}T16:00:00Z`) / 1000);
-        if (targetTs < deduped[0].timestamp - 86400 * 3) continue;
-        if (targetTs > deduped[deduped.length - 1].timestamp + 86400 * 3) continue;
-
+      const snapToCandle = (isoDate: string): Candle | null => {
+        const targetTs = Math.floor(Date.parse(`${isoDate}T16:00:00Z`) / 1000);
+        if (targetTs < firstTs - 86400 * 3 || targetTs > lastTs + 86400 * 3) return null;
         let best = deduped[0];
         let bestDiff = Math.abs(best.timestamp - targetTs);
         for (const c of deduped) {
@@ -541,14 +572,62 @@
             bestDiff = diff;
           }
         }
-        markers.push({
-          time: best.timestamp as UTCTimestamp,
-          position: isBuy ? 'belowBar' : 'aboveBar',
-          color: isBuy ? pal.up : pal.down,
-          shape: isBuy ? 'arrowUp' : 'arrowDown',
-          text: isBuy ? 'B' : 'S',
-        });
+        return best;
+      };
+
+      if (markersOn && txs.length > 0) {
+        for (const tx of [...txs].reverse()) {
+          const isBuy = 'Buy' in tx.transaction_type;
+          const isSell = 'Sell' in tx.transaction_type;
+          if (!isBuy && !isSell) continue;
+          const best = snapToCandle(tx.date);
+          if (!best) continue;
+          markers.push({
+            time: best.timestamp as UTCTimestamp,
+            position: isBuy ? 'belowBar' : 'aboveBar',
+            color: isBuy ? pal.up : pal.down,
+            shape: isBuy ? 'arrowUp' : 'arrowDown',
+            text: isBuy ? 'B' : 'S',
+          });
+        }
       }
+
+      if (catalystsOn && cats.length > 0) {
+        const maxSnapSec = intraday ? 43200 : 86400 * 3;
+        for (const cat of cats) {
+          if (cat.outcome === 'cancelled') continue;
+          if (cat.date_precision !== 'exact') continue;
+          if (cat.outcome === 'upcoming' && cat.days_until > 0) continue;
+          const targetTs = Math.floor(Date.parse(`${cat.target_date}T16:00:00Z`) / 1000);
+          if (targetTs < firstTs - maxSnapSec || targetTs > lastTs + (intraday ? maxSnapSec : 86400)) {
+            continue;
+          }
+          const best = snapToCandle(cat.target_date);
+          if (!best || Math.abs(best.timestamp - targetTs) > maxSnapSec) continue;
+          const color =
+            cat.outcome === 'hit'
+              ? pal.up
+              : cat.outcome === 'miss'
+                ? pal.down
+                : cat.impact === 'binary'
+                  ? '#f59e0b'
+                  : pal.ema;
+          const tag =
+            cat.catalyst_type === 'pdufa'
+              ? 'PDUFA'
+              : cat.catalyst_type.includes('readout')
+                ? 'DATA'
+                : 'CAT';
+          markers.push({
+            time: best.timestamp as UTCTimestamp,
+            position: 'aboveBar',
+            color,
+            shape: 'circle',
+            text: cat.outcome === 'upcoming' ? tag : `${tag}:${cat.outcome.toUpperCase()}`,
+          });
+        }
+      }
+
       markers.sort((a, b) => Number(a.time) - Number(b.time));
       if (markers.length > 0) {
         markersPlugin = createSeriesMarkers(mainSeries, markers);
@@ -785,6 +864,16 @@
             Trades
           </button>
         {/if}
+        {#if assetCatalysts.length > 0}
+          <button
+            class="ind-chip"
+            class:on={showCatalysts}
+            onclick={() => (showCatalysts = !showCatalysts)}
+            title="Show catalyst markers on chart"
+          >
+            Catalysts
+          </button>
+        {/if}
       {/if}
 
       <span class="v-sep"></span>
@@ -820,6 +909,7 @@
       {quote}
       {fundamentals}
       initialSubTab={researchSubTab}
+      onCatalystsChanged={() => (catalystsRev += 1)}
       {onToast}
     />
   {/if}
@@ -830,6 +920,36 @@
     style="--inspector-w:{inspectorWidth}px;{viewMode === 'research' ? 'display:none' : ''}"
   >
     <div class="ta-center">
+      {#if nextUpcomingCatalyst}
+        <button
+          type="button"
+          class="next-cat-strip"
+          onclick={() => {
+            researchSubTab = 'catalysts';
+            viewMode = 'research';
+          }}
+          title="Open Catalysts in Research Mode"
+        >
+          <span class="micro-label" style="color:var(--accent)">Next Catalyst</span>
+          <span class="mono" style="font-weight:600">{nextUpcomingCatalyst.date_label}</span>
+          <span
+            class="countdown-pill"
+            class:soon={nextUpcomingCatalyst.days_until >= 0 && nextUpcomingCatalyst.days_until <= 30}
+            class:overdue={nextUpcomingCatalyst.days_until < 0}
+          >
+            {#if nextUpcomingCatalyst.days_until === 0}
+              Today
+            {:else if nextUpcomingCatalyst.days_until > 0}
+              in {nextUpcomingCatalyst.days_until}d
+            {:else}
+              {Math.abs(nextUpcomingCatalyst.days_until)}d overdue
+            {/if}
+          </span>
+          <span class="impact-pill {nextUpcomingCatalyst.impact}">{nextUpcomingCatalyst.impact}</span>
+          <span class="next-cat-title">{nextUpcomingCatalyst.title}</span>
+          <span class="insp-link" style="margin-left:auto">Open ↗</span>
+        </button>
+      {/if}
       <div class="chart-stage">
         {#if hoverBar}
           {@const barUp = hoverBar.c >= hoverBar.o}
@@ -994,11 +1114,81 @@
               {/if}
             </div>
           {:else}
-            <div class="empty-state" style="padding:24px">
-              <div style="color:var(--fg);font-weight:500">Catalysts &amp; Clinical Pipeline (Phase 6)</div>
-              <div style="font-size:13px">
-                Earnings dates, PDUFA readouts, and custom catalyst reminders will live here in Phase 6.
+            <div style="display:flex;flex-direction:column;height:100%;gap:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span class="micro-label">Catalysts ({assetCatalysts.length})</span>
+                <div style="display:flex;gap:12px">
+                  <button
+                    type="button"
+                    class="insp-link"
+                    onclick={() => {
+                      researchSubTab = 'pipeline';
+                      viewMode = 'research';
+                    }}
+                  >
+                    Open Pipeline ↗
+                  </button>
+                  <button
+                    type="button"
+                    class="insp-link"
+                    onclick={() => {
+                      researchSubTab = 'catalysts';
+                      viewMode = 'research';
+                    }}
+                  >
+                    Open Catalysts ↗
+                  </button>
+                </div>
               </div>
+              {#if catalystsLoading}
+                <div class="empty-state" style="padding:18px">Loading catalysts…</div>
+              {:else if assetCatalysts.length === 0}
+                <div class="empty-state" style="padding:18px">
+                  <div style="color:var(--fg);font-weight:500">No catalysts tracked yet</div>
+                  <div style="font-size:12.5px">
+                    Open <strong>Research → Catalysts</strong> to add exact PDUFA dates or fuzzy
+                    windows (Q3 2026 / 2H 2026).
+                  </div>
+                </div>
+              {:else}
+                <div style="overflow:auto;flex:1">
+                  <table class="data-table">
+                    <tbody>
+                      {#each [...assetCatalysts]
+                        .sort((a, b) => {
+                          const aUp = a.outcome === 'upcoming' ? 0 : 1;
+                          const bUp = b.outcome === 'upcoming' ? 0 : 1;
+                          if (aUp !== bUp) return aUp - bUp;
+                          return aUp === 0
+                            ? a.target_date.localeCompare(b.target_date)
+                            : b.target_date.localeCompare(a.target_date);
+                        })
+                        .slice(0, 10) as c (c.id)}
+                        <tr>
+                          <td class="mono" style="width:94px;white-space:nowrap">{c.date_label}</td>
+                          <td style="width:74px">
+                            <span class="impact-pill {c.impact}">{c.impact}</span>
+                          </td>
+                          <td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:280px">
+                            {c.title}
+                          </td>
+                          <td class="num mono" style="width:86px;white-space:nowrap">
+                            {#if c.outcome !== 'upcoming'}
+                              <span class="outcome-pill {c.outcome}">{c.outcome}</span>
+                            {:else if c.days_until === 0}
+                              Today
+                            {:else if c.days_until > 0}
+                              in {c.days_until}d
+                            {:else}
+                              {Math.abs(c.days_until)}d late
+                            {/if}
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
             </div>
           {/if}
         </div>

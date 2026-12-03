@@ -1,0 +1,1067 @@
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import type { Asset } from '../../lib/types';
+  import type {
+    CatalystDraft,
+    CatalystType,
+    ClinicalTrial,
+    ClinicalTrialSearchHit,
+    DrugModality,
+    DrugProgram,
+    PipelineValuationSummary,
+    ProgramStage,
+    ProgramValuation,
+  } from '../../lib/researchTypes';
+  import { researchApi } from '../../lib/researchApi';
+  import { assetSymbol } from '../../lib/format';
+
+  interface Props {
+    asset: Asset;
+    onToast?: (msg: string) => void;
+    onCreateCatalystFromTrial?: (draft: CatalystDraft) => void;
+  }
+
+  let { asset, onToast, onCreateCatalystFromTrial }: Props = $props();
+
+  const sym = $derived(assetSymbol(asset));
+
+  const MODALITIES: { value: DrugModality; label: string }[] = [
+    { value: 'small_molecule', label: 'Small Molecule' },
+    { value: 'antibody', label: 'Antibody (mAb)' },
+    { value: 'adc', label: 'ADC' },
+    { value: 'peptide', label: 'Peptide' },
+    { value: 'mrna', label: 'mRNA' },
+    { value: 'rnai', label: 'RNAi' },
+    { value: 'gene_therapy', label: 'Gene Therapy' },
+    { value: 'cell_therapy', label: 'Cell Therapy' },
+    { value: 'other', label: 'Other' },
+  ];
+
+  const STAGES: { value: ProgramStage; label: string }[] = [
+    { value: 'preclinical', label: 'Preclinical' },
+    { value: 'phase1', label: 'Phase 1' },
+    { value: 'phase1_2', label: 'Phase 1/2' },
+    { value: 'phase2', label: 'Phase 2' },
+    { value: 'phase2_3', label: 'Phase 2/3' },
+    { value: 'phase3', label: 'Phase 3' },
+    { value: 'filed', label: 'NDA / BLA Filed' },
+    { value: 'approved', label: 'Approved' },
+    { value: 'discontinued', label: 'Discontinued' },
+  ];
+
+  // Pipeline state
+  let programs = $state<DrugProgram[]>([]);
+  let valuation = $state<PipelineValuationSummary | null>(null);
+  let loadingPrograms = $state(false);
+  let programFormOpen = $state(false);
+  let editingProgramId = $state<string | null>(null);
+  let savingProgram = $state(false);
+  let programError = $state<string | null>(null);
+
+  let pName = $state('');
+  let pModality = $state<DrugModality>('small_molecule');
+  let pStage = $state<ProgramStage>('phase2');
+  let pIsLead = $state(false);
+  let pIndication = $state('');
+  let pMoa = $state('');
+  let pPartner = $state('');
+  let pPeakSalesM = $state(''); // Entered in $M for ergonomics, converted to raw USD on submit
+  let pPos = $state('');
+  let pOwnership = $state('100');
+  let pMultiple = $state('3.0');
+  let pNotes = $state('');
+
+  // Tracked clinical trials state
+  let trials = $state<ClinicalTrial[]>([]);
+  let loadingTrials = $state(false);
+  let syncingTrials = $state(false);
+  let quickNct = $state('');
+  let trackingNct = $state(false);
+  let trialsError = $state<string | null>(null);
+
+  // ClinicalTrials.gov discovery modal state
+  let discoverOpen = $state(false);
+  let discoverSponsor = $state('');
+  let discoverQuery = $state('');
+  let discoverProgramId = $state('');
+  let discoverLoading = $state(false);
+  let discoverError = $state<string | null>(null);
+  let discoverHits = $state<ClinicalTrialSearchHit[]>([]);
+  let trackingHitNct = $state<string | null>(null);
+
+  function parseOptionalNum(raw?: string | null): number | null {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  let deletingProgramId = $state<string | null>(null);
+  let deletingTrialId = $state<string | null>(null);
+  let discoverSearchSeq = 0;
+
+  const pipelineToEvRatio = $derived(parseOptionalNum(valuation?.pipeline_to_ev_ratio));
+
+  const valuationMap = $derived.by(() => {
+    const map = new Map<string, ProgramValuation>();
+    for (const v of valuation?.programs ?? []) {
+      map.set(v.program_id, v);
+    }
+    return map;
+  });
+
+  const trackedNctSet = $derived(new Set(trials.map((t) => t.nct_id.toUpperCase())));
+
+  let lastAssetId: string | null = null;
+  $effect(() => {
+    const id = asset.id;
+    if (id !== lastAssetId) {
+      lastAssetId = id;
+      untrack(() => {
+        discoverSearchSeq += 1;
+        resetProgramForm();
+        discoverOpen = false;
+        discoverLoading = false;
+        discoverHits = [];
+        void loadAll(id);
+      });
+    }
+  });
+
+  async function loadAll(assetId: string) {
+    loadingPrograms = true;
+    loadingTrials = true;
+    trialsError = null;
+    try {
+      const [progRes, trialsRes] = await Promise.all([
+        researchApi.listPrograms(assetId),
+        researchApi.listTrials(assetId),
+      ]);
+      if (assetId !== asset.id) return;
+      programs = progRes.programs;
+      valuation = progRes.valuation;
+      trials = trialsRes;
+    } catch (err) {
+      if (assetId !== asset.id) return;
+      trialsError = err instanceof Error ? err.message : 'Failed to load pipeline data';
+    } finally {
+      if (assetId !== asset.id) return;
+      loadingPrograms = false;
+      loadingTrials = false;
+    }
+  }
+
+  async function refreshPrograms() {
+    const res = await researchApi.listPrograms(asset.id);
+    programs = res.programs;
+    valuation = res.valuation;
+  }
+
+  function resetProgramForm() {
+    editingProgramId = null;
+    programFormOpen = false;
+    programError = null;
+    pName = '';
+    pModality = 'small_molecule';
+    pStage = 'phase2';
+    pIsLead = false;
+    pIndication = '';
+    pMoa = '';
+    pPartner = '';
+    pPeakSalesM = '';
+    pPos = '';
+    pOwnership = '100';
+    pMultiple = '3.0';
+    pNotes = '';
+  }
+
+  function openNewProgram() {
+    resetProgramForm();
+    pIsLead = programs.length === 0;
+    programFormOpen = true;
+  }
+
+  function openEditProgram(p: DrugProgram) {
+    editingProgramId = p.id;
+    programFormOpen = true;
+    programError = null;
+    pName = p.name;
+    pModality = p.modality;
+    pStage = p.stage;
+    pIsLead = p.is_lead;
+    pIndication = p.indication;
+    pMoa = p.mechanism_of_action;
+    pPartner = p.partner_name ?? '';
+    const peakNum = parseOptionalNum(p.peak_sales_usd);
+    pPeakSalesM = peakNum !== null ? String(Math.round((peakNum / 1e6) * 100) / 100) : '';
+    pPos = p.probability_of_success ?? '';
+    pOwnership = p.ownership_pct ?? '100';
+    pMultiple = p.peak_sales_multiple ?? '3.0';
+    pNotes = p.notes;
+  }
+
+  function trimInput(val: string | number | null | undefined): string {
+    return String(val ?? '').trim();
+  }
+
+  function parseMillionsToUsdStr(raw: string): string | null {
+    const trimmed = trimInput(raw);
+    if (!trimmed) return null;
+    const v = Number(trimmed);
+    if (!Number.isFinite(v) || v < 0) return null;
+    return String(Math.round(v * 1e6));
+  }
+
+  async function submitProgram(e: SubmitEvent) {
+    e.preventDefault();
+    const nameStr = trimInput(pName);
+    if (!nameStr) {
+      programError = 'Program name is required.';
+      return;
+    }
+    const peakRaw = trimInput(pPeakSalesM);
+    const peakUsd = peakRaw ? parseMillionsToUsdStr(peakRaw) : null;
+    if (peakRaw && peakUsd === null) {
+      programError = 'Peak sales ($M) must be a valid non-negative number.';
+      return;
+    }
+    const posRaw = trimInput(pPos);
+    const ownRaw = trimInput(pOwnership);
+    const multRaw = trimInput(pMultiple);
+
+    savingProgram = true;
+    programError = null;
+    try {
+      const payload = {
+        name: nameStr,
+        modality: pModality,
+        mechanism_of_action: trimInput(pMoa),
+        indication: trimInput(pIndication),
+        stage: pStage,
+        is_lead: pIsLead,
+        partner_name: trimInput(pPartner) || null,
+        peak_sales_usd: peakUsd,
+        probability_of_success: posRaw || null,
+        ownership_pct: ownRaw || null,
+        peak_sales_multiple: multRaw || null,
+        notes: trimInput(pNotes),
+      };
+      if (editingProgramId) {
+        await researchApi.updateProgram(editingProgramId, payload);
+        onToast?.(`Updated program ${payload.name}`);
+      } else {
+        await researchApi.createProgram(asset.id, payload);
+        onToast?.(`Added program ${payload.name}`);
+      }
+      resetProgramForm();
+      await refreshPrograms();
+    } catch (err) {
+      programError = err instanceof Error ? err.message : 'Failed to save program';
+    } finally {
+      savingProgram = false;
+    }
+  }
+
+  async function removeProgram(p: DrugProgram) {
+    if (deletingProgramId) return;
+    if (!confirm(`Delete program "${p.name}"? Linked trials and catalysts will be unlinked.`)) {
+      return;
+    }
+    deletingProgramId = p.id;
+    try {
+      await researchApi.deleteProgram(p.id);
+      if (editingProgramId === p.id) {
+        resetProgramForm();
+      }
+      onToast?.(`Removed program ${p.name}`);
+      await Promise.all([
+        refreshPrograms(),
+        researchApi.listTrials(asset.id).then((t) => (trials = t)),
+      ]);
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to delete program');
+    } finally {
+      deletingProgramId = null;
+    }
+  }
+
+  async function handleQuickTrack(e: SubmitEvent) {
+    e.preventDefault();
+    const raw = quickNct.trim().toUpperCase();
+    if (!raw) return;
+    trackingNct = true;
+    trialsError = null;
+    try {
+      const created = await researchApi.trackTrial(asset.id, { nct_id: raw });
+      trials = [...trials, created];
+      quickNct = '';
+      onToast?.(`Tracking ${created.nct_id}`);
+    } catch (err) {
+      trialsError = err instanceof Error ? err.message : 'Failed to track NCT trial';
+    } finally {
+      trackingNct = false;
+    }
+  }
+
+  async function handleSyncTrials() {
+    syncingTrials = true;
+    trialsError = null;
+    try {
+      const res = await researchApi.syncTrials(asset.id);
+      trials = res.trials;
+      if (res.errors.length > 0) {
+        trialsError = `Some trials failed to sync: ${res.errors.join('; ')}`;
+      }
+      onToast?.(
+        `Synced ${res.synced} trial${res.synced === 1 ? '' : 's'}${res.changed > 0 ? ` (${res.changed} changed!)` : ''}`,
+      );
+    } catch (err) {
+      trialsError = err instanceof Error ? err.message : 'ClinicalTrials.gov sync failed';
+    } finally {
+      syncingTrials = false;
+    }
+  }
+
+  async function handleTrialProgramChange(
+    trial: ClinicalTrial,
+    programId: string,
+    selectEl?: HTMLSelectElement,
+  ) {
+    const prevValue = trial.program_id ?? '';
+    try {
+      const updated = await researchApi.updateTrial(trial.id, {
+        program_id: programId || null,
+      });
+      trials = trials.map((t) => (t.id === updated.id ? updated : t));
+    } catch (err) {
+      if (selectEl) {
+        selectEl.value = prevValue;
+      }
+      onToast?.(err instanceof Error ? err.message : 'Failed to update trial link');
+    }
+  }
+
+  async function removeTrial(trial: ClinicalTrial) {
+    if (deletingTrialId) return;
+    if (!confirm(`Untrack trial ${trial.nct_id}? Linked catalysts will remain with the trial unlinked.`)) {
+      return;
+    }
+    deletingTrialId = trial.id;
+    try {
+      await researchApi.deleteTrial(trial.id);
+      trials = trials.filter((t) => t.id !== trial.id);
+      onToast?.(`Untracked ${trial.nct_id}`);
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to untrack trial');
+    } finally {
+      deletingTrialId = null;
+    }
+  }
+
+  function closeDiscoverModal() {
+    discoverSearchSeq += 1;
+    discoverOpen = false;
+    discoverLoading = false;
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && discoverOpen) {
+      e.preventDefault();
+      closeDiscoverModal();
+    }
+  }
+
+  function openDiscoverModal() {
+    discoverSponsor = asset.name;
+    discoverQuery = '';
+    discoverProgramId = programs[0]?.id ?? '';
+    discoverError = null;
+    discoverOpen = true;
+    void runDiscoverSearch();
+  }
+
+  async function runDiscoverSearch(e?: SubmitEvent) {
+    e?.preventDefault();
+    if (!discoverSponsor.trim() && !discoverQuery.trim()) {
+      discoverError = 'Enter a sponsor name, drug/keyword, or NCT ID.';
+      return;
+    }
+    const seq = ++discoverSearchSeq;
+    discoverLoading = true;
+    discoverError = null;
+    try {
+      const hits = await researchApi.searchClinicalTrials({
+        sponsor: discoverSponsor.trim() || undefined,
+        q: discoverQuery.trim() || undefined,
+        limit: 25,
+      });
+      if (seq !== discoverSearchSeq) return;
+      discoverHits = hits;
+    } catch (err) {
+      if (seq !== discoverSearchSeq) return;
+      discoverError = err instanceof Error ? err.message : 'ClinicalTrials.gov search failed';
+      discoverHits = [];
+    } finally {
+      if (seq !== discoverSearchSeq) return;
+      discoverLoading = false;
+    }
+  }
+
+  async function trackSearchHit(hit: ClinicalTrialSearchHit) {
+    trackingHitNct = hit.nct_id;
+    discoverError = null;
+    try {
+      const created = await researchApi.trackTrial(asset.id, {
+        nct_id: hit.nct_id,
+        program_id: discoverProgramId || null,
+        brief_title: hit.brief_title,
+        phase: hit.phase,
+        overall_status: hit.overall_status,
+        conditions: hit.conditions,
+        interventions: hit.interventions,
+        enrollment: hit.enrollment ?? null,
+        primary_completion_date: hit.primary_completion_date ?? null,
+        primary_completion_precision: hit.primary_completion_precision ?? null,
+        completion_date: hit.completion_date ?? null,
+      });
+      trials = [...trials, created];
+      onToast?.(`Tracked ${created.nct_id}`);
+    } catch (err) {
+      discoverError = err instanceof Error ? err.message : `Failed to track ${hit.nct_id}`;
+    } finally {
+      trackingHitNct = null;
+    }
+  }
+
+  function inferCatalystTypeFromPhase(phase: string): CatalystType {
+    const p = phase.toLowerCase();
+    if (p.includes('3')) return 'phase3_readout';
+    if (p.includes('2')) return 'phase2_readout';
+    if (p.includes('1')) return 'phase1_readout';
+    return 'other';
+  }
+
+  function createCatalystForTrial(trial: ClinicalTrial) {
+    const progName = programs.find((p) => p.id === trial.program_id)?.name;
+    const prefix = progName ? `${progName}: ` : '';
+    const title = `${prefix}${trial.brief_title || trial.nct_id} Primary Readout`;
+    const prec = trial.primary_completion_precision ?? 'exact';
+    onCreateCatalystFromTrial?.({
+      title: title.slice(0, 140),
+      catalyst_type: inferCatalystTypeFromPhase(trial.phase),
+      date_precision: prec,
+      target_date: trial.primary_completion_date ?? null,
+      date_label: null,
+      impact: trial.phase.includes('3') || trial.phase.includes('2') ? 'binary' : 'high',
+      program_id: trial.program_id ?? null,
+      trial_id: trial.id,
+      notes: `ClinicalTrials.gov ${trial.nct_id} (${trial.overall_status || 'status unknown'})`,
+    });
+  }
+
+  function fmtUsdCompact(raw?: string | null): string {
+    const v = parseOptionalNum(raw);
+    if (v === null) return '—';
+    const abs = Math.abs(v);
+    const sign = v < 0 ? '-' : '';
+    if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+    if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
+    if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
+    return `${sign}$${abs.toFixed(0)}`;
+  }
+
+  function stageLabel(s?: ProgramStage | null): string {
+    return STAGES.find((x) => x.value === s)?.label ?? '—';
+  }
+
+  function modalityLabel(m: DrugModality): string {
+    return MODALITIES.find((x) => x.value === m)?.label ?? m;
+  }
+
+  function formatTrialDate(date?: string | null, prec?: string | null): string {
+    if (!date) return '—';
+    if (prec === 'month') return date.slice(0, 7);
+    if (prec === 'year') return date.slice(0, 4);
+    return date;
+  }
+
+  function statusClass(status: string): string {
+    const s = status.toUpperCase();
+    if (s.includes('RECRUITING') && !s.includes('NOT')) return 'active';
+    if (s.includes('ACTIVE')) return 'active';
+    if (s === 'COMPLETED') return 'done';
+    if (s.includes('TERMINATED') || s.includes('WITHDRAWN') || s.includes('SUSPENDED')) {
+      return 'halted';
+    }
+    return 'neutral';
+  }
+</script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
+
+<!-- 1. rNPV-LITE VS EV KPI STRIP -->
+<section class="res-card">
+  <div class="res-card-head">
+    <span class="micro-label">Pipeline Valuation (rNPV-lite vs EV) · {sym}</span>
+    <span class="field-hint">
+      Risk-Adj Peak Sales = Peak × PoS × Ownership · Default Multiple 3.0×
+    </span>
+  </div>
+
+  <div class="runway-kpi-grid">
+    <div class="runway-kpi">
+      <div class="runway-kpi-head">Active Programs</div>
+      <div class="runway-kpi-val mono">{valuation?.active_program_count ?? programs.length}</div>
+      <div class="runway-kpi-sub">
+        {#if valuation?.lead_stage}
+          Lead: <span class="stage-pill {valuation.lead_stage}">{stageLabel(valuation.lead_stage)}</span>
+        {:else}
+          No active programs
+        {/if}
+      </div>
+    </div>
+
+    <div class="runway-kpi">
+      <div class="runway-kpi-head">Risk-Adj. Peak Sales</div>
+      <div class="runway-kpi-val mono">
+        {fmtUsdCompact(valuation?.total_risk_adjusted_peak_sales_usd)}
+      </div>
+      <div class="runway-kpi-sub">
+        {valuation?.valued_program_count ?? 0} valued program{(valuation?.valued_program_count ?? 0) === 1 ? '' : 's'}
+      </div>
+    </div>
+
+    <div class="runway-kpi">
+      <div class="runway-kpi-head">Est. Pipeline Value</div>
+      <div class="runway-kpi-val mono">
+        {fmtUsdCompact(valuation?.total_pipeline_value_usd)}
+      </div>
+      <div class="runway-kpi-sub">Sum of active rNPV-lite</div>
+    </div>
+
+    <div class="runway-kpi">
+      <div class="runway-kpi-head">Enterprise Value (USD)</div>
+      <div class="runway-kpi-val mono">
+        {fmtUsdCompact(valuation?.enterprise_value_usd)}
+      </div>
+      <div class="runway-kpi-sub">Market Cap − Effective Cash</div>
+    </div>
+
+    <div class="runway-kpi">
+      <div class="runway-kpi-head">Pipeline / EV</div>
+      <div
+        class="runway-kpi-val mono"
+        class:up={pipelineToEvRatio !== null && pipelineToEvRatio >= 1.2}
+        class:down={pipelineToEvRatio !== null && pipelineToEvRatio < 0.7}
+      >
+        {#if valuation?.pipeline_to_ev_ratio}
+          {valuation.pipeline_to_ev_ratio}×
+        {:else}
+          —
+        {/if}
+      </div>
+      <div class="runway-kpi-sub">
+        {#if pipelineToEvRatio !== null}
+          {pipelineToEvRatio >= 1 ? 'Implied upside vs EV' : 'Trading above rNPV-lite'}
+        {:else}
+          Add peak sales &amp; PoS
+        {/if}
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 2. DRUG PROGRAMS -->
+<section class="res-card">
+  <div class="res-card-head">
+    <span class="micro-label">Drug Programs ({programs.length})</span>
+    <button
+      type="button"
+      class="btn btn-primary"
+      onclick={() => (programFormOpen ? resetProgramForm() : openNewProgram())}
+    >
+      {programFormOpen ? 'Cancel' : '+ Add Program'}
+    </button>
+  </div>
+
+  {#if programFormOpen}
+    <form class="override-drawer" onsubmit={submitProgram}>
+      <div class="form-grid-4">
+        <label class="res-field">
+          <span class="micro-label">Program Name *</span>
+          <input class="input" placeholder="e.g. VK2735" bind:value={pName} required />
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Stage</span>
+          <select class="input" bind:value={pStage}>
+            {#each STAGES as s}
+              <option value={s.value}>{s.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Modality</span>
+          <select class="input" bind:value={pModality}>
+            {#each MODALITIES as m}
+              <option value={m.value}>{m.label}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Indication</span>
+          <input class="input" placeholder="e.g. Obesity / MASH" bind:value={pIndication} />
+        </label>
+      </div>
+
+      <div class="override-grid-2">
+        <label class="res-field">
+          <span class="micro-label">Mechanism of Action</span>
+          <input class="input" placeholder="e.g. Dual GLP-1 / GIP agonist" bind:value={pMoa} />
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Partner (Optional)</span>
+          <input class="input" placeholder="e.g. Roche / Wholly owned" bind:value={pPartner} />
+        </label>
+      </div>
+
+      <div class="form-grid-4">
+        <label class="res-field">
+          <span class="micro-label">Peak Sales ($M USD)</span>
+          <input
+            class="input mono"
+            type="text"
+            inputmode="decimal"
+            placeholder="e.g. 4000"
+            bind:value={pPeakSalesM}
+          />
+        </label>
+        <label class="res-field">
+          <span class="micro-label">PoS (0–100%)</span>
+          <input
+            class="input mono"
+            type="text"
+            inputmode="decimal"
+            placeholder="e.g. 45"
+            bind:value={pPos}
+          />
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Ownership %</span>
+          <input
+            class="input mono"
+            type="text"
+            inputmode="decimal"
+            placeholder="100"
+            bind:value={pOwnership}
+          />
+        </label>
+        <label class="res-field">
+          <span class="micro-label">Peak Sales Multiple (×)</span>
+          <input
+            class="input mono"
+            type="text"
+            inputmode="decimal"
+            placeholder="3.0"
+            bind:value={pMultiple}
+          />
+        </label>
+      </div>
+
+      <div class="override-grid-2" style="align-items:end">
+        <label class="res-field">
+          <span class="micro-label">Notes</span>
+          <input class="input" placeholder="Differentiation, dosing, IP expiry…" bind:value={pNotes} />
+        </label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+          <label class="lead-check">
+            <input type="checkbox" bind:checked={pIsLead} />
+            <span>Lead program</span>
+          </label>
+          <button type="submit" class="btn btn-primary" disabled={savingProgram}>
+            {savingProgram ? 'Saving…' : editingProgramId ? 'Save Changes' : 'Create Program'}
+          </button>
+        </div>
+      </div>
+
+      {#if programError}
+        <div class="form-error">{programError}</div>
+      {/if}
+    </form>
+  {/if}
+
+  {#if loadingPrograms}
+    <div class="empty-state" style="padding:20px">Loading drug programs…</div>
+  {:else if programs.length === 0}
+    <div class="empty-state" style="padding:22px">
+      No drug programs tracked for {sym} yet. Add your first candidate to track stage, modality, and
+      rNPV-lite vs EV.
+    </div>
+  {:else}
+    <div style="overflow-x:auto">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Program</th>
+            <th>Stage</th>
+            <th>Indication / MoA</th>
+            <th>Modality</th>
+            <th class="num">Peak Sales</th>
+            <th class="num">PoS / Own</th>
+            <th class="num">rNPV-lite</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each programs as p (p.id)}
+            {@const pv = valuationMap.get(p.id)}
+            <tr class:row-muted={p.stage === 'discontinued'}>
+              <td>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong>{p.name}</strong>
+                  {#if p.is_lead}
+                    <span class="pf-tag">LEAD</span>
+                  {/if}
+                </div>
+                {#if p.partner_name}
+                  <div class="field-hint">Partner: {p.partner_name}</div>
+                {/if}
+              </td>
+              <td>
+                <span class="stage-pill {p.stage}">{stageLabel(p.stage)}</span>
+              </td>
+              <td>
+                <div>{p.indication || '—'}</div>
+                {#if p.mechanism_of_action}
+                  <div class="field-hint">{p.mechanism_of_action}</div>
+                {/if}
+                {#if p.notes}
+                  <div class="field-hint">{p.notes}</div>
+                {/if}
+              </td>
+              <td><span class="journal-cat">{modalityLabel(p.modality)}</span></td>
+              <td class="num mono">{fmtUsdCompact(p.peak_sales_usd)}</td>
+              <td class="num mono">
+                {#if p.probability_of_success}
+                  {p.probability_of_success}%
+                  {#if p.ownership_pct && p.ownership_pct !== '100'}
+                    · {p.ownership_pct}%
+                  {/if}
+                {:else}
+                  —
+                {/if}
+              </td>
+              <td class="num mono">
+                {#if pv?.estimated_value_usd}
+                  <div><strong>{fmtUsdCompact(pv.estimated_value_usd)}</strong></div>
+                  <div class="field-hint">
+                    {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                  </div>
+                {:else}
+                  —
+                {/if}
+              </td>
+              <td class="num" style="white-space:nowrap">
+                <button type="button" class="btn" onclick={() => openEditProgram(p)}>Edit</button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Delete program"
+                  aria-label="Delete program"
+                  disabled={deletingProgramId === p.id}
+                  onclick={() => removeProgram(p)}
+                >
+                  ×
+                </button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+</section>
+
+<!-- 3. TRACKED CLINICAL TRIALS (CLINICALTRIALS.GOV V2) -->
+<section class="res-card">
+  <div class="res-card-head">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span class="micro-label">Tracked Clinical Trials ({trials.length})</span>
+      <span class="field-hint">Selective ClinicalTrials.gov v2 NCT tracking &amp; diff monitor</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn btn-primary" onclick={openDiscoverModal}>
+        Discover on ClinicalTrials.gov
+      </button>
+      <button
+        type="button"
+        class="btn"
+        disabled={syncingTrials || trials.length === 0}
+        onclick={handleSyncTrials}
+      >
+        {syncingTrials ? 'Syncing…' : 'Sync Trials'}
+      </button>
+    </div>
+  </div>
+
+  <form class="cik-editor-bar" onsubmit={handleQuickTrack}>
+    <span class="micro-label">Quick Track NCT</span>
+    <input
+      class="input mono"
+      style="max-width:170px"
+      placeholder="NCT06068946"
+      bind:value={quickNct}
+    />
+    <button type="submit" class="btn" disabled={trackingNct || !quickNct.trim()}>
+      {trackingNct ? 'Fetching…' : 'Track NCT'}
+    </button>
+  </form>
+
+  {#if trialsError}
+    <div class="form-error">{trialsError}</div>
+  {/if}
+
+  {#if loadingTrials}
+    <div class="empty-state" style="padding:20px">Loading tracked trials…</div>
+  {:else if trials.length === 0}
+    <div class="empty-state" style="padding:22px">
+      No NCT trials tracked for {sym} yet. Click <strong>Discover on ClinicalTrials.gov</strong> to
+      search by sponsor or paste an NCT ID above.
+    </div>
+  {:else}
+    <div style="overflow-x:auto">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>NCT ID &amp; Study</th>
+            <th>Program</th>
+            <th>Phase / N</th>
+            <th>Status</th>
+            <th>Primary Completion</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each trials as t (t.id)}
+            {@const statusShifted = Boolean(t.prev_status && t.prev_status !== t.overall_status)}
+            {@const dateShifted = Boolean(
+              t.prev_primary_completion_date &&
+                t.prev_primary_completion_date !== t.primary_completion_date,
+            )}
+            <tr>
+              <td style="min-width:240px">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <a
+                    class="mono filing-link"
+                    href={`https://clinicaltrials.gov/study/${t.nct_id}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t.nct_id} ↗
+                  </a>
+                </div>
+                <div style="font-size:12.5px;margin-top:2px">{t.brief_title || '—'}</div>
+                {#if t.conditions.length > 0}
+                  <div class="field-hint">{t.conditions.slice(0, 3).join(', ')}</div>
+                {/if}
+              </td>
+              <td>
+                <select
+                  class="input"
+                  style="min-width:130px;padding:4px 6px;font-size:12px"
+                  value={t.program_id ?? ''}
+                  onchange={(e) => {
+                    const sel = e.currentTarget as HTMLSelectElement;
+                    void handleTrialProgramChange(t, sel.value, sel);
+                  }}
+                >
+                  <option value="">Unlinked</option>
+                  {#each programs as p}
+                    <option value={p.id}>{p.name}</option>
+                  {/each}
+                </select>
+              </td>
+              <td style="white-space:nowrap">
+                <div>{t.phase || '—'}</div>
+                {#if t.enrollment}
+                  <div class="field-hint mono">N = {t.enrollment.toLocaleString()}</div>
+                {/if}
+              </td>
+              <td>
+                <span class="trial-status-pill {statusClass(t.overall_status)}">
+                  {t.overall_status || 'UNKNOWN'}
+                </span>
+                {#if statusShifted}
+                  <div class="diff-badge" title="Status changed on sync">
+                    was {t.prev_status}
+                  </div>
+                {/if}
+              </td>
+              <td class="mono" style="white-space:nowrap">
+                <div>{formatTrialDate(t.primary_completion_date, t.primary_completion_precision)}</div>
+                {#if dateShifted}
+                  <div class="diff-badge" title="Primary completion date shifted on sync">
+                    was {t.prev_primary_completion_date}
+                  </div>
+                {/if}
+              </td>
+              <td class="num" style="white-space:nowrap">
+                <button
+                  type="button"
+                  class="btn"
+                  title="Pre-fill a catalyst from this trial"
+                  onclick={() => createCatalystForTrial(t)}
+                >
+                  + Catalyst
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  title="Untrack trial"
+                  aria-label="Untrack trial"
+                  disabled={deletingTrialId === t.id}
+                  onclick={() => removeTrial(t)}
+                >
+                  ×
+                </button>
+              </td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+</section>
+
+<!-- CLINICALTRIALS.GOV DISCOVERY MODAL -->
+{#if discoverOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" onclick={closeDiscoverModal}>
+    <div
+      class="modal modal-wide"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      aria-label={`Discover Trials for ${sym}`}
+      onclick={(e) => e.stopPropagation()}
+    >
+      <div class="modal-head">
+        <div>
+          <span class="micro-label">ClinicalTrials.gov v2 Importer</span>
+          <div style="font-size:15px;font-weight:600;margin-top:2px">
+            Discover Trials for {sym}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="Close"
+          onclick={closeDiscoverModal}
+        >
+          ×
+        </button>
+      </div>
+
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+        <form class="form-grid-4" style="align-items:end" onsubmit={runDiscoverSearch}>
+          <label class="res-field">
+            <span class="micro-label">Sponsor</span>
+            <input
+              class="input"
+              placeholder="e.g. Viking Therapeutics"
+              bind:value={discoverSponsor}
+            />
+          </label>
+          <label class="res-field">
+            <span class="micro-label">Drug / Condition / NCT</span>
+            <input class="input" placeholder="Optional filter…" bind:value={discoverQuery} />
+          </label>
+          <label class="res-field">
+            <span class="micro-label">Attach to Program</span>
+            <select class="input" bind:value={discoverProgramId}>
+              <option value="">None</option>
+              {#each programs as p}
+                <option value={p.id}>{p.name}</option>
+              {/each}
+            </select>
+          </label>
+          <div>
+            <button type="submit" class="btn btn-primary" disabled={discoverLoading}>
+              {discoverLoading ? 'Searching…' : 'Search'}
+            </button>
+          </div>
+        </form>
+
+        {#if discoverError}
+          <div class="form-error">{discoverError}</div>
+        {/if}
+
+        <div style="max-height:420px;overflow-y:auto;border:1px solid var(--border);border-radius:8px">
+          {#if discoverLoading}
+            <div class="empty-state" style="padding:28px">Querying ClinicalTrials.gov API v2…</div>
+          {:else if discoverHits.length === 0}
+            <div class="empty-state" style="padding:28px">
+              No studies returned. Try shortening the sponsor name (e.g. removing "Inc." or
+              "Therapeutics") or searching by drug code.
+            </div>
+          {:else}
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>NCT / Study</th>
+                  <th>Phase</th>
+                  <th>Status</th>
+                  <th>Prim. Comp.</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each discoverHits as hit (hit.nct_id)}
+                  {@const alreadyTracked = trackedNctSet.has(hit.nct_id.toUpperCase())}
+                  <tr>
+                    <td>
+                      <div style="display:flex;align-items:center;gap:8px">
+                        <span class="mono" style="font-weight:600">{hit.nct_id}</span>
+                        <span class="field-hint">{hit.sponsor}</span>
+                      </div>
+                      <div style="font-size:12.5px;margin-top:2px">{hit.brief_title}</div>
+                      {#if hit.interventions.length > 0}
+                        <div class="field-hint">{hit.interventions.slice(0, 3).join(', ')}</div>
+                      {/if}
+                    </td>
+                    <td style="white-space:nowrap">{hit.phase || '—'}</td>
+                    <td>
+                      <span class="trial-status-pill {statusClass(hit.overall_status)}">
+                        {hit.overall_status || '—'}
+                      </span>
+                    </td>
+                    <td class="mono" style="white-space:nowrap">
+                      {formatTrialDate(hit.primary_completion_date, hit.primary_completion_precision)}
+                    </td>
+                    <td class="num" style="white-space:nowrap">
+                      {#if alreadyTracked}
+                        <span class="scope-pill held">Tracked ✓</span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          disabled={trackingHitNct === hit.nct_id}
+                          onclick={() => trackSearchHit(hit)}
+                        >
+                          {trackingHitNct === hit.nct_id ? 'Tracking…' : 'Track'}
+                        </button>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn" onclick={closeDiscoverModal}>Close</button>
+      </div>
+    </div>
+  </div>
+{/if}

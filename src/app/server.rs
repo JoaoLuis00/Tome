@@ -9,6 +9,7 @@ mod assets;
 mod filings;
 mod market;
 mod performance;
+mod pipeline;
 mod portfolios;
 mod research;
 mod snapshot;
@@ -36,7 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 #[folder = "web/dist"]
 struct WebAssets;
 
-use crate::app::research_providers::SecEdgarProvider;
+use crate::app::research_providers::{ClinicalTrialsGovProvider, SecEdgarProvider};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
@@ -44,8 +45,9 @@ use crate::errors::{AssetError, EngineError, Error, MarketDataError, Transaction
 use crate::ids::{AssetId, PortfolioId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::{
-    AnalystRatingsProvider, FilingsProvider, NoopAnalystRatingsProvider, NoopFilingsProvider,
-    NoopXbrlFinancialsProvider, ResearchDataError, XbrlFinancialsProvider,
+    AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, NoopAnalystRatingsProvider,
+    NoopClinicalTrialsProvider, NoopFilingsProvider, NoopXbrlFinancialsProvider, ResearchDataError,
+    XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
@@ -55,6 +57,7 @@ pub struct ResearchServices {
     pub analyst_ratings: Arc<dyn AnalystRatingsProvider>,
     pub filings: Arc<dyn FilingsProvider>,
     pub xbrl: Arc<dyn XbrlFinancialsProvider>,
+    pub clinical_trials: Arc<dyn ClinicalTrialsProvider>,
 }
 
 impl Default for ResearchServices {
@@ -63,19 +66,22 @@ impl Default for ResearchServices {
             analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
             filings: Arc::new(NoopFilingsProvider),
             xbrl: Arc::new(NoopXbrlFinancialsProvider),
+            clinical_trials: Arc::new(NoopClinicalTrialsProvider),
         }
     }
 }
 
 impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
-    /// rate limiter and CIK ticker cache across filings & XBRL calls).
+    /// rate limiter and CIK ticker cache across filings & XBRL calls, plus
+    /// `ClinicalTrialsGovProvider` for API v2 study discovery & NCT syncing).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         Self {
             analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
             filings: Arc::clone(&sec) as Arc<dyn FilingsProvider>,
             xbrl: sec as Arc<dyn XbrlFinancialsProvider>,
+            clinical_trials: Arc::new(ClinicalTrialsGovProvider::new()),
         }
     }
 }
@@ -233,6 +239,7 @@ impl From<ResearchDataError> for ApiError {
     fn from(err: ResearchDataError) -> Self {
         match err {
             ResearchDataError::NotConfigured(msg) => ApiError::Unprocessable(msg),
+            ResearchDataError::NotFound { .. } => ApiError::NotFound(err.to_string()),
             ResearchDataError::FetchFailed { .. } | ResearchDataError::ProviderUnavailable(_) => {
                 ApiError::BadGateway(err.to_string())
             }
@@ -397,6 +404,42 @@ where
         .route(
             "/api/assets/{id}/runway/sync",
             post(filings::sync_runway::<P>),
+        )
+        .route(
+            "/api/assets/{id}/programs",
+            get(pipeline::list_programs::<P>).post(pipeline::create_program::<P>),
+        )
+        .route(
+            "/api/programs/{program_id}",
+            patch(pipeline::update_program::<P>).delete(pipeline::delete_program::<P>),
+        )
+        .route(
+            "/api/clinicaltrials/search",
+            get(pipeline::search_clinical_trials::<P>),
+        )
+        .route(
+            "/api/assets/{id}/trials",
+            get(pipeline::list_trials::<P>).post(pipeline::track_trial::<P>),
+        )
+        .route(
+            "/api/assets/{id}/trials/sync",
+            post(pipeline::sync_trials::<P>),
+        )
+        .route(
+            "/api/trials/{trial_id}",
+            patch(pipeline::update_trial::<P>).delete(pipeline::delete_trial::<P>),
+        )
+        .route(
+            "/api/catalysts",
+            get(pipeline::list_cross_portfolio_catalysts::<P>),
+        )
+        .route(
+            "/api/assets/{id}/catalysts",
+            get(pipeline::list_asset_catalysts::<P>).post(pipeline::create_catalyst::<P>),
+        )
+        .route(
+            "/api/catalysts/{catalyst_id}",
+            patch(pipeline::update_catalyst::<P>).delete(pipeline::delete_catalyst::<P>),
         )
         .route(
             "/api/research/overview",
