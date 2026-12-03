@@ -232,6 +232,62 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             PRAGMA user_version = 6;",
         )?;
         tx.commit()?;
+        version = 6;
+    }
+
+    if version < 7 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE asset_external_ids (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                metadata_json TEXT,
+                synced_at TEXT NOT NULL,
+                PRIMARY KEY (asset_id, provider)
+            );
+
+            CREATE TABLE sec_filings (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                accession_number TEXT NOT NULL,
+                form_type TEXT NOT NULL,
+                category TEXT NOT NULL,
+                filing_date TEXT NOT NULL,
+                report_date TEXT,
+                primary_document TEXT,
+                description TEXT,
+                sec_url TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'sec_edgar',
+                PRIMARY KEY (asset_id, accession_number)
+            );
+
+            CREATE INDEX idx_sec_filings_asset_date
+                ON sec_filings(asset_id, filing_date DESC, accession_number DESC);
+            CREATE INDEX idx_sec_filings_asset_category
+                ON sec_filings(asset_id, category, filing_date DESC);
+
+            CREATE TABLE biotech_financials (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                reporting_currency TEXT NOT NULL DEFAULT 'USD',
+                cash_and_equivalents TEXT,
+                marketable_securities TEXT,
+                quarterly_operating_burn TEXT,
+                rd_expense_ttm TEXT,
+                shares_outstanding TEXT,
+                shares_1y_ago TEXT,
+                shares_3y_ago TEXT,
+                period_end_date TEXT,
+                xbrl_synced_at TEXT,
+                override_cash TEXT,
+                override_quarterly_burn TEXT,
+                stated_runway_note TEXT,
+                shelf_atm_notes TEXT,
+                override_updated_at TEXT
+            );
+
+            PRAGMA user_version = 7;",
+        )?;
+        tx.commit()?;
     }
 
     Ok(())

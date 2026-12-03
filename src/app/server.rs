@@ -6,6 +6,7 @@
 //! `rust_decimal` precision for web and native clients.
 
 mod assets;
+mod filings;
 mod market;
 mod performance;
 mod portfolios;
@@ -16,13 +17,14 @@ mod tests;
 mod transactions;
 mod watchlist;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Duration;
 use rust_embed::Embed;
@@ -34,25 +36,60 @@ use tower_http::cors::{Any, CorsLayer};
 #[folder = "web/dist"]
 struct WebAssets;
 
+use crate::app::research_providers::SecEdgarProvider;
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, PortfolioId};
 use crate::market_data::MarketDataProvider;
-use crate::research_data::{AnalystRatingsProvider, NoopAnalystRatingsProvider};
+use crate::research_data::{
+    AnalystRatingsProvider, FilingsProvider, NoopAnalystRatingsProvider, NoopFilingsProvider,
+    NoopXbrlFinancialsProvider, ResearchDataError, XbrlFinancialsProvider,
+};
 
 /// Non-generic container of swappable research providers (avoids generic bloat
 /// on `AppState` as 6A–6E providers plug in).
 #[derive(Clone)]
 pub struct ResearchServices {
     pub analyst_ratings: Arc<dyn AnalystRatingsProvider>,
+    pub filings: Arc<dyn FilingsProvider>,
+    pub xbrl: Arc<dyn XbrlFinancialsProvider>,
 }
 
 impl Default for ResearchServices {
     fn default() -> Self {
         Self {
             analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+            filings: Arc::new(NoopFilingsProvider),
+            xbrl: Arc::new(NoopXbrlFinancialsProvider),
+        }
+    }
+}
+
+impl ResearchServices {
+    /// Constructs the default free live providers (`SecEdgarProvider` sharing one
+    /// rate limiter and CIK ticker cache across filings & XBRL calls).
+    pub fn live() -> Self {
+        let sec = Arc::new(SecEdgarProvider::new());
+        Self {
+            analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+            filings: Arc::clone(&sec) as Arc<dyn FilingsProvider>,
+            xbrl: sec as Arc<dyn XbrlFinancialsProvider>,
+        }
+    }
+}
+
+/// RAII guard that releases an in-flight sync key when dropped.
+pub(super) struct SyncGuard {
+    in_flight: Arc<Mutex<HashSet<(AssetId, &'static str)>>>,
+    key: (AssetId, &'static str),
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.key);
         }
     }
 }
@@ -63,6 +100,7 @@ pub struct AppState<P: MarketDataProvider> {
     store: Arc<Mutex<Store>>,
     provider: Arc<P>,
     research: ResearchServices,
+    in_flight_syncs: Arc<Mutex<HashSet<(AssetId, &'static str)>>>,
     default_cache_ttl: Duration,
 }
 
@@ -72,6 +110,7 @@ impl<P: MarketDataProvider> Clone for AppState<P> {
             store: Arc::clone(&self.store),
             provider: Arc::clone(&self.provider),
             research: self.research.clone(),
+            in_flight_syncs: Arc::clone(&self.in_flight_syncs),
             default_cache_ttl: self.default_cache_ttl,
         }
     }
@@ -83,6 +122,7 @@ impl<P: MarketDataProvider> AppState<P> {
             store: Arc::new(Mutex::new(store)),
             provider: Arc::new(provider),
             research: ResearchServices::default(),
+            in_flight_syncs: Arc::new(Mutex::new(HashSet::new())),
             default_cache_ttl,
         }
     }
@@ -100,6 +140,27 @@ impl<P: MarketDataProvider> AppState<P> {
         self.store
             .lock()
             .map_err(|_| ApiError::Internal("database lock poisoned".into()))
+    }
+
+    pub(super) fn try_begin_sync(
+        &self,
+        asset_id: AssetId,
+        kind: &'static str,
+    ) -> Result<SyncGuard, ApiError> {
+        let mut set = self
+            .in_flight_syncs
+            .lock()
+            .map_err(|_| ApiError::Internal("sync tracker lock poisoned".into()))?;
+        let key = (asset_id, kind);
+        if !set.insert(key) {
+            return Err(ApiError::Conflict(format!(
+                "{kind} sync is already in progress for this asset"
+            )));
+        }
+        Ok(SyncGuard {
+            in_flight: Arc::clone(&self.in_flight_syncs),
+            key,
+        })
     }
 }
 
@@ -162,6 +223,17 @@ impl From<MarketDataError> for ApiError {
                 ApiError::Unprocessable(err.to_string())
             }
             MarketDataError::FetchFailed { .. } | MarketDataError::ProviderUnavailable(_) => {
+                ApiError::BadGateway(err.to_string())
+            }
+        }
+    }
+}
+
+impl From<ResearchDataError> for ApiError {
+    fn from(err: ResearchDataError) -> Self {
+        match err {
+            ResearchDataError::NotConfigured(msg) => ApiError::Unprocessable(msg),
+            ResearchDataError::FetchFailed { .. } | ResearchDataError::ProviderUnavailable(_) => {
                 ApiError::BadGateway(err.to_string())
             }
         }
@@ -309,9 +381,30 @@ where
             "/api/analyst-ratings/{rating_id}",
             delete(research::delete_analyst_rating::<P>),
         )
+        .route("/api/assets/{id}/filings", get(filings::list_filings::<P>))
+        .route(
+            "/api/assets/{id}/filings/sync",
+            post(filings::sync_filings::<P>),
+        )
+        .route(
+            "/api/assets/{id}/external-ids/sec-cik",
+            put(filings::put_sec_cik::<P>),
+        )
+        .route(
+            "/api/assets/{id}/runway",
+            get(filings::get_runway::<P>).put(filings::put_runway::<P>),
+        )
+        .route(
+            "/api/assets/{id}/runway/sync",
+            post(filings::sync_runway::<P>),
+        )
         .route(
             "/api/research/overview",
             get(research::get_research_overview::<P>),
+        )
+        .route(
+            "/api/research/matrix",
+            get(filings::get_research_matrix::<P>),
         )
         .route(
             "/api/settings",

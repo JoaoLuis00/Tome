@@ -13,18 +13,25 @@
     type ThesisStance,
   } from '../../lib/researchTypes';
   import type { Asset, AssetFundamentals, QuoteSummary } from '../../lib/types';
+  import TickerFilingsRunway from './TickerFilingsRunway.svelte';
+
+  type SubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
 
   interface Props {
     asset: Asset;
     quote: QuoteSummary | null;
     fundamentals: AssetFundamentals | null;
+    initialSubTab?: SubTab;
     onToast?: (msg: string) => void;
   }
 
-  let { asset, quote, fundamentals, onToast }: Props = $props();
+  let { asset, quote, fundamentals, initialSubTab = 'thesis', onToast }: Props = $props();
 
-  type SubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
   let subTab = $state<SubTab>('thesis');
+
+  $effect(() => {
+    subTab = initialSubTab;
+  });
 
   // ---- Living Thesis state ----
   let stance = $state<ThesisStance>('watching');
@@ -374,7 +381,7 @@
       class:active={subTab === 'filings'}
       onclick={() => (subTab = 'filings')}
     >
-      Filings &amp; Runway <span class="soon-tag">6B</span>
+      Filings &amp; Runway
     </button>
   </div>
 
@@ -837,26 +844,7 @@
         {/if}
       </section>
     {:else if subTab === 'filings'}
-      <section class="res-card">
-        <div class="empty-state" style="padding:28px">
-          <div style="color:var(--fg);font-weight:600">
-            SEC EDGAR Filings &amp; Cash Runway (Milestone 6B)
-          </div>
-          <div style="font-size:13px;max-width:480px">
-            Automated 10-K/Q, 8-K, S-3/424B5 dilution filings, XBRL cash &amp; burn runway
-            calculations, and manual pro-forma overrides will live here in Milestone 6B.
-          </div>
-          <a
-            class="btn"
-            href="https://www.sec.gov/edgar/search/#/q={encodeURIComponent(asset.ticker)}"
-            target="_blank"
-            rel="noopener noreferrer"
-            style="text-decoration:none"
-          >
-            Search {asset.ticker} on SEC EDGAR ↗
-          </a>
-        </div>
-      </section>
+      <TickerFilingsRunway {asset} {onToast} />
     {:else if subTab === 'pipeline'}
       <section class="res-card">
         <div class="empty-state" style="padding:28px">

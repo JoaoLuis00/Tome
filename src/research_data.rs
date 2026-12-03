@@ -8,10 +8,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use chrono::NaiveDate;
+use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::domain::asset::Asset;
-use crate::domain::research::AnalystRating;
+use crate::domain::research::{AnalystRating, SecFiling};
 use crate::ids::AssetId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -86,6 +88,189 @@ impl AnalystRatingsProvider for MockAnalystRatingsProvider {
     ) -> BoxFuture<'a, Result<Vec<AnalystRating>, ResearchDataError>> {
         let items = self.ratings.get(&asset.id()).cloned().unwrap_or_default();
         Box::pin(async move { Ok(items) })
+    }
+}
+
+// ---- Phase 6B: SEC Filings & XBRL Financials Provider Traits ----
+
+/// Output of syncing SEC / regulatory filings for a single asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilingsSyncResult {
+    /// 10-digit zero-padded SEC CIK (or provider-specific issuer identifier).
+    pub cik: String,
+    pub entity_name: Option<String>,
+    pub filings: Vec<SecFiling>,
+}
+
+/// Normalized XBRL financial figures extracted for a single asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XbrlFinancialsSnapshot {
+    pub cik: String,
+    pub entity_name: Option<String>,
+    pub reporting_currency: String,
+    pub cash_and_equivalents: Option<Decimal>,
+    pub marketable_securities: Option<Decimal>,
+    /// Positive = cash burned per quarter; <= 0 = cash-flow positive.
+    pub quarterly_operating_burn: Option<Decimal>,
+    pub rd_expense_ttm: Option<Decimal>,
+    pub shares_outstanding: Option<Decimal>,
+    pub shares_1y_ago: Option<Decimal>,
+    pub shares_3y_ago: Option<Decimal>,
+    pub period_end_date: Option<NaiveDate>,
+}
+
+/// Regulatory filings provider (Day 1: free `SecEdgarProvider`; future: global/EU paid aggregator).
+pub trait FilingsProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_filings<'a>(
+        &'a self,
+        asset: &'a Asset,
+        cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>>;
+}
+
+/// XBRL / fundamental cash & burn provider (Day 1: free `SecEdgarProvider`; future: paid biotech vendor).
+pub trait XbrlFinancialsProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_xbrl_financials<'a>(
+        &'a self,
+        asset: &'a Asset,
+        cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<XbrlFinancialsSnapshot, ResearchDataError>>;
+}
+
+/// No-op provider used in tests or when filings sync is intentionally disabled.
+#[derive(Debug, Default)]
+pub struct NoopFilingsProvider;
+
+impl FilingsProvider for NoopFilingsProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_filings<'a>(
+        &'a self,
+        _asset: &'a Asset,
+        _cik_override: Option<&'a str>,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no SEC filings provider is configured".into(),
+            ))
+        })
+    }
+}
+
+/// No-op provider used in tests or when XBRL sync is intentionally disabled.
+#[derive(Debug, Default)]
+pub struct NoopXbrlFinancialsProvider;
+
+impl XbrlFinancialsProvider for NoopXbrlFinancialsProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_xbrl_financials<'a>(
+        &'a self,
+        _asset: &'a Asset,
+        _cik_override: Option<&'a str>,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<XbrlFinancialsSnapshot, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no XBRL financials provider is configured".into(),
+            ))
+        })
+    }
+}
+
+/// Offline in-memory mock implementing both `FilingsProvider` and `XbrlFinancialsProvider`.
+#[derive(Debug, Default, Clone)]
+pub struct MockResearchProvider {
+    filings: HashMap<AssetId, FilingsSyncResult>,
+    xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
+    require_user_agent: bool,
+}
+
+impl MockResearchProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn require_user_agent(mut self, required: bool) -> Self {
+        self.require_user_agent = required;
+        self
+    }
+
+    pub fn with_filings(mut self, asset_id: AssetId, result: FilingsSyncResult) -> Self {
+        self.filings.insert(asset_id, result);
+        self
+    }
+
+    pub fn with_xbrl(mut self, asset_id: AssetId, snapshot: XbrlFinancialsSnapshot) -> Self {
+        self.xbrl.insert(asset_id, snapshot);
+        self
+    }
+}
+
+impl FilingsProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_sec"
+    }
+
+    fn fetch_filings<'a>(
+        &'a self,
+        asset: &'a Asset,
+        _cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let res = self.filings.get(&asset.id()).cloned();
+        let ticker = asset.ticker().as_str().to_string();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            res.ok_or_else(|| ResearchDataError::FetchFailed {
+                provider: "mock_sec".into(),
+                reason: format!("no mock filings configured for {ticker}"),
+            })
+        })
+    }
+}
+
+impl XbrlFinancialsProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_sec"
+    }
+
+    fn fetch_xbrl_financials<'a>(
+        &'a self,
+        asset: &'a Asset,
+        _cik_override: Option<&'a str>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<XbrlFinancialsSnapshot, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let res = self.xbrl.get(&asset.id()).cloned();
+        let ticker = asset.ticker().as_str().to_string();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            res.ok_or_else(|| ResearchDataError::FetchFailed {
+                provider: "mock_sec".into(),
+                reason: format!("no mock XBRL snapshot configured for {ticker}"),
+            })
+        })
     }
 }
 

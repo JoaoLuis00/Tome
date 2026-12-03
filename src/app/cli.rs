@@ -5,6 +5,7 @@ mod args;
 mod format;
 mod manage;
 mod reports;
+mod research;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::app::market_data::YahooFinanceProvider;
-use crate::app::server::{self, AppState};
+use crate::app::server::{self, AppState, ResearchServices};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
@@ -26,8 +27,9 @@ use crate::engine::portfolio_engine::build_holdings;
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, PortfolioId, TransactionId};
 use crate::market_data::MarketDataProvider;
+use crate::research_data::ResearchDataError;
 
-pub use args::{AssetCommand, Cli, Command, PortfolioCommand, TxCommand};
+pub use args::{AssetCommand, Cli, Command, PortfolioCommand, ResearchCommand, TxCommand};
 
 use format::{format_money, format_qty, short_id};
 
@@ -64,6 +66,12 @@ pub enum CliError {
 
     #[error("unsupported performance range '{0}' (expected 1m, 3m, 6m, ytd, 1y, or all)")]
     InvalidPerformanceRange(String),
+
+    #[error("{0}")]
+    InvalidInput(String),
+
+    #[error(transparent)]
+    Research(#[from] ResearchDataError),
 
     #[error("JSON serialization failed: {0}")]
     Json(#[from] serde_json::Error),
@@ -106,6 +114,7 @@ impl From<MarketDataError> for CliError {
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     let store = Store::open(&cli.db)?;
     let provider = YahooFinanceProvider::new()?;
+    let research_services = ResearchServices::live();
 
     if let Command::Serve {
         host,
@@ -115,13 +124,14 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     {
         let addr = SocketAddr::new(host, port);
         println!("Tome API listening on http://{addr}");
-        let state = AppState::new(store, provider, Duration::minutes(ttl_mins));
+        let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
+            .with_research_services(research_services);
         server::serve(addr, state).await?;
         return Ok(());
     }
 
     let mut stdout = std::io::stdout().lock();
-    execute_with(cli, &store, &provider, &mut stdout).await
+    execute_with_research(cli, &store, &provider, &research_services, &mut stdout).await
 }
 
 /// Core CLI dispatcher with injected store, market data provider, and output
@@ -130,6 +140,19 @@ pub async fn execute_with<P: MarketDataProvider, W: Write>(
     cli: Cli,
     store: &Store,
     provider: &P,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let services = ResearchServices::default();
+    execute_with_research(cli, store, provider, &services, out).await
+}
+
+/// CLI dispatcher with injected research providers for offline testing of
+/// `tome research ...` commands.
+pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
+    cli: Cli,
+    store: &Store,
+    provider: &P,
+    research_services: &ResearchServices,
     out: &mut W,
 ) -> Result<(), CliError> {
     match cli.command {
@@ -285,6 +308,9 @@ pub async fn execute_with<P: MarketDataProvider, W: Write>(
                 out,
             )
             .await
+        }
+        Command::Research { action } => {
+            research::handle_research(action, store, research_services, out).await
         }
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;

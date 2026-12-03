@@ -3,6 +3,7 @@
   import { researchApi } from '../../lib/researchApi';
   import type { ResearchOverviewRow, ThesisStance } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
+  import BiotechMatrix from './BiotechMatrix.svelte';
 
   interface Props {
     refreshTick: number;
@@ -11,6 +12,7 @@
 
   let { refreshTick, onOpenAsset }: Props = $props();
 
+  let hubTab = $state<'matrix' | 'coverage'>('matrix');
   let rows = $state<ResearchOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -60,13 +62,33 @@
       <span class="micro-label">Cross-Portfolio Workbench</span>
       <h1 class="hub-title">Research Hub</h1>
     </div>
-    <span class="dim mono" style="font-size:12px">
-      {rows.length} researched ticker{rows.length === 1 ? '' : 's'}
-    </span>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <div class="mode-seg" role="tablist" aria-label="Research Hub Sections">
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={hubTab === 'matrix'}
+          onclick={() => (hubTab = 'matrix')}
+        >
+          Biotech Matrix
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={hubTab === 'coverage'}
+          onclick={() => (hubTab = 'coverage')}
+        >
+          Theses &amp; Coverage ({rows.length})
+        </button>
+      </div>
+    </div>
   </div>
 
-  <!-- Active 6A Coverage Table -->
-  <section class="res-card">
+  {#if hubTab === 'matrix'}
+    <BiotechMatrix {refreshTick} {onOpenAsset} />
+  {:else}
+    <!-- Active 6A Coverage Table -->
+    <section class="res-card">
     <div class="res-card-head">
       <span class="micro-label">Active Research Coverage &amp; Theses</span>
       {#if loading}
@@ -167,18 +189,10 @@
       </div>
     {/if}
   </section>
+  {/if}
 
-  <!-- Upcoming Research Hub Modules (6B–6E) -->
+  <!-- Upcoming Research Hub Modules (6C–6E) -->
   <div class="hub-roadmap-grid">
-    <div class="hub-slot-card">
-      <div class="hub-slot-title">
-        <span>Biotech Runway &amp; Dilution Matrix</span>
-        <span class="ccy-tag mono">6B</span>
-      </div>
-      <span class="field-hint">
-        Cross-portfolio cash, quarterly burn, runway months, 1Y/3Y dilution, and SEC EDGAR filings.
-      </span>
-    </div>
     <div class="hub-slot-card">
       <div class="hub-slot-title">
         <span>Catalyst Calendar &amp; Timeline</span>

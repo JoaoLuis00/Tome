@@ -454,3 +454,102 @@ async fn performance_command_prints_metrics_and_json_and_serves_offline() {
     assert_eq!(parsed["twr_pct"], "25.00");
     assert!(!parsed["series"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn research_sync_and_runway_cli_commands_work_offline() {
+    use std::sync::Arc;
+
+    use chrono::NaiveDate;
+
+    use super::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::research::{FilingCategory, SecFiling};
+    use crate::research_data::{
+        FilingsSyncResult, MockResearchProvider, NoopAnalystRatingsProvider, XbrlFinancialsSnapshot,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeCLI test@example.com")
+        .unwrap();
+
+    let mock_sec = Arc::new(
+        MockResearchProvider::new()
+            .require_user_agent(true)
+            .with_filings(
+                vktx.id(),
+                FilingsSyncResult {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics, Inc.".into()),
+                    filings: vec![SecFiling {
+                        asset_id: vktx.id(),
+                        accession_number: "0001607678-26-000010".into(),
+                        form_type: "10-Q".into(),
+                        category: FilingCategory::Financial,
+                        filing_date: NaiveDate::from_ymd_opt(2026, 4, 28).unwrap(),
+                        report_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+                        primary_document: Some("q1.htm".into()),
+                        description: Some("Form 10-Q".into()),
+                        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000010/q1.htm".into(),
+                        source: "mock_sec".into(),
+                    }],
+                },
+            )
+            .with_xbrl(
+                vktx.id(),
+                XbrlFinancialsSnapshot {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics, Inc.".into()),
+                    reporting_currency: "USD".into(),
+                    cash_and_equivalents: Some(dec!(360_000_000)),
+                    marketable_securities: None,
+                    quarterly_operating_burn: Some(dec!(60_000_000)),
+                    rd_expense_ttm: Some(dec!(140_000_000)),
+                    shares_outstanding: Some(dec!(110_000_000)),
+                    shares_1y_ago: Some(dec!(100_000_000)),
+                    shares_3y_ago: None,
+                    period_end_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+                },
+            ),
+    );
+
+    let services = ResearchServices {
+        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        filings: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::FilingsProvider>,
+        xbrl: mock_sec as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
+    };
+
+    let cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let sync_out = String::from_utf8(buf).unwrap();
+    assert!(sync_out.contains("0001607678"));
+    assert!(sync_out.contains("1 cached (1 new)"));
+    assert!(sync_out.contains("18.0 months"));
+
+    let runway_cli = Cli::try_parse_from(["tome", "research", "runway", "VKTX", "--json"]).unwrap();
+    let mut buf2 = Vec::new();
+    execute_with_research(
+        runway_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf2,
+    )
+    .await
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&buf2).unwrap();
+    assert_eq!(parsed["cik"], "0001607678");
+    assert_eq!(parsed["summary"]["runway_months"], "18.0");
+    assert_eq!(parsed["summary"]["dilution_1y_pct"], "10.00");
+}
