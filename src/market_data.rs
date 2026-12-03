@@ -118,10 +118,7 @@ impl HistoricalFxRates {
         self
     }
 
-    fn lookup_series(
-        map: &BTreeMap<NaiveDate, Decimal>,
-        date: NaiveDate,
-    ) -> Option<Decimal> {
+    fn lookup_series(map: &BTreeMap<NaiveDate, Decimal>, date: NaiveDate) -> Option<Decimal> {
         map.range(..=date)
             .next_back()
             .map(|(_, v)| *v)
@@ -280,6 +277,20 @@ pub struct AssetFundamentals {
     pub average_volume: Option<u64>,
     pub sector: Option<String>,
     pub industry: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub target_low: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub target_mean: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub target_median: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub target_high: Option<Decimal>,
+    #[serde(default)]
+    pub recommendation_key: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub recommendation_mean: Option<Decimal>,
+    #[serde(default)]
+    pub analyst_count: Option<u64>,
     pub as_of: DateTime<Utc>,
 }
 
@@ -300,6 +311,13 @@ impl AssetFundamentals {
             average_volume: None,
             sector: None,
             industry: None,
+            target_low: None,
+            target_mean: None,
+            target_median: None,
+            target_high: None,
+            recommendation_key: None,
+            recommendation_mean: None,
+            analyst_count: None,
             as_of,
         }
     }
@@ -698,10 +716,7 @@ impl MarketDataProvider for MockProvider {
             .daily_prices
             .get(&asset.id())
             .ok_or(MarketDataError::NotFound(asset.id()))?;
-        Ok(series
-            .range(start..=end)
-            .map(|(&d, &p)| (d, p))
-            .collect())
+        Ok(series.range(start..=end).map(|(&d, &p)| (d, p)).collect())
     }
 
     async fn daily_fx_rates(
@@ -715,10 +730,7 @@ impl MarketDataProvider for MockProvider {
             return Ok(BTreeMap::new());
         }
         if let Some(series) = self.daily_fx.get(&(from, to)) {
-            return Ok(series
-                .range(start..=end)
-                .map(|(&d, &r)| (d, r))
-                .collect());
+            return Ok(series.range(start..=end).map(|(&d, &r)| (d, r)).collect());
         }
         if let Some(inverse) = self.daily_fx.get(&(to, from)) {
             return Ok(inverse
@@ -860,9 +872,6 @@ mod tests {
             fx.rate_on_or_before(Currency::Usd, Currency::Eur, d2),
             Some(dec!(0.8))
         );
-        assert_eq!(
-            fx.rate_on_or_before(Currency::Gbp, Currency::Usd, d1),
-            None
-        );
+        assert_eq!(fx.rate_on_or_before(Currency::Gbp, Currency::Usd, d1), None);
     }
 }

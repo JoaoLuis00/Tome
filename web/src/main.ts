@@ -1,5 +1,6 @@
 import { mount } from 'svelte';
 import './styles.css';
+import './styles/research.css';
 import App from './App.svelte';
 
 const target = document.getElementById('app');

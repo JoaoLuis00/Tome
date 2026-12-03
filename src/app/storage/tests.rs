@@ -13,6 +13,16 @@ fn store() -> Store {
     Store::open_in_memory().unwrap()
 }
 
+fn sample_asset(ticker: &str, exchange: &str) -> Asset {
+    Asset::new(
+        Ticker::new(ticker),
+        format!("{ticker} Corp."),
+        exchange,
+        Currency::Usd,
+        AssetType::Stock,
+    )
+}
+
 fn apple() -> Asset {
     Asset::new(
         Ticker::new("AAPL"),
@@ -254,4 +264,218 @@ fn daily_price_cache_widens_meta_range_and_filters_by_date() {
         subset,
         BTreeMap::from([(d2, dec!(192.0)), (d3, dec!(195.25))])
     );
+}
+
+#[test]
+fn migration_v5_to_v6_preserves_existing_watchlist_items() {
+    use rusqlite::{Connection, params};
+
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE portfolios (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_currency TEXT NOT NULL);
+         CREATE TABLE assets (
+             id TEXT PRIMARY KEY, ticker TEXT NOT NULL, exchange TEXT NOT NULL, name TEXT NOT NULL,
+             currency TEXT NOT NULL, asset_type TEXT NOT NULL, yahoo_symbol TEXT, isin TEXT,
+             sector TEXT, industry TEXT, country TEXT, UNIQUE(ticker, exchange)
+         );
+         CREATE TABLE watchlist_items (
+             asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+             position INTEGER NOT NULL DEFAULT 0,
+             added_at TEXT NOT NULL
+         );
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+
+    let asset = sample_asset("VKTX", "NASDAQ");
+    conn.execute(
+        "INSERT INTO assets (id, ticker, exchange, name, currency, asset_type)
+         VALUES (?1, 'VKTX', 'NASDAQ', 'Viking Therapeutics', 'USD', 'stock')",
+        params![asset.id().to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO watchlist_items (asset_id, position, added_at)
+         VALUES (?1, 3, '2026-01-01T00:00:00+00:00')",
+        params![asset.id().to_string()],
+    )
+    .unwrap();
+
+    super::migrations::migrate(&conn).unwrap();
+    let store = Store { conn };
+
+    let watchlists = store.list_watchlists().unwrap();
+    assert_eq!(watchlists.len(), 1);
+    assert_eq!(watchlists[0].name, "Watchlist");
+
+    let members = store.list_watchlist_members(watchlists[0].id).unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].id(), asset.id());
+
+    // Legacy watchlist_items table was dropped cleanly.
+    let legacy_exists: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='watchlist_items'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_exists, 0);
+}
+
+#[test]
+fn research_foundation_storage_round_trip() {
+    use crate::domain::research::{
+        AnalystAction, AnalystRating, AssetThesis, Conviction, NoteCategory, ResearchNote,
+        ThesisStance,
+    };
+    use crate::ids::{AnalystRatingId, ResearchNoteId};
+    use crate::market_data::AssetFundamentals;
+
+    let store = store();
+    let vktx = sample_asset("VKTX", "NASDAQ");
+    let mrna = sample_asset("MRNA", "NASDAQ");
+    store.upsert_asset(&vktx).unwrap();
+    store.upsert_asset(&mrna).unwrap();
+
+    // Multiple watchlists
+    let bio = store.create_watchlist("Biotech Core").unwrap();
+    store.add_watchlist_member(bio.id, vktx.id()).unwrap();
+    store.add_watchlist_member(bio.id, mrna.id()).unwrap();
+    assert_eq!(store.list_watchlist_members(bio.id).unwrap().len(), 2);
+    assert!(store.rename_watchlist(bio.id, "Biotech Focus").unwrap());
+    assert_eq!(
+        store.get_watchlist(bio.id).unwrap().unwrap().name,
+        "Biotech Focus"
+    );
+
+    // Living thesis upsert
+    let thesis = AssetThesis {
+        asset_id: vktx.id(),
+        stance: ThesisStance::Bullish,
+        conviction: Conviction::High,
+        fair_value: Some(dec!(85.50)),
+        body_md: "## Overview\nDual GLP-1/GIP agonist.".into(),
+        updated_at: Utc::now(),
+    };
+    store.upsert_thesis(&thesis).unwrap();
+    let loaded_thesis = store.get_thesis(vktx.id()).unwrap().unwrap();
+    assert_eq!(loaded_thesis.stance, ThesisStance::Bullish);
+    assert_eq!(loaded_thesis.fair_value, Some(dec!(85.50)));
+
+    // Dated research journal with category filter
+    let now = Utc::now();
+    let n1 = ResearchNote {
+        id: ResearchNoteId::new(),
+        asset_id: vktx.id(),
+        note_date: NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+        category: NoteCategory::TrialData,
+        title: "Phase 2 VENTURE readout".into(),
+        body_md: "Strong weight loss efficacy.".into(),
+        filing_accession: None,
+        program_id: None,
+        catalyst_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let n2 = ResearchNote {
+        id: ResearchNoteId::new(),
+        asset_id: vktx.id(),
+        note_date: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+        category: NoteCategory::Filing,
+        title: "10-K review".into(),
+        body_md: "Cash runway > 24m.".into(),
+        filing_accession: Some("0001234-26-000001".into()),
+        program_id: None,
+        catalyst_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_research_note(&n1).unwrap();
+    store.upsert_research_note(&n2).unwrap();
+    let all_notes = store.list_research_notes(vktx.id(), None).unwrap();
+    assert_eq!(all_notes.len(), 2);
+    assert_eq!(all_notes[0].id, n2.id); // newer note_date first
+    let trial_notes = store
+        .list_research_notes(vktx.id(), Some(NoteCategory::TrialData))
+        .unwrap();
+    assert_eq!(trial_notes.len(), 1);
+    assert_eq!(trial_notes[0].id, n1.id);
+
+    // Analyst ratings: manual row + external provider upsert safety
+    let manual = AnalystRating {
+        id: AnalystRatingId::new(),
+        asset_id: vktx.id(),
+        firm: "Leerink Partners".into(),
+        rating: "Outperform".into(),
+        action: AnalystAction::Reiterated,
+        price_target: Some(dec!(95)),
+        prior_price_target: Some(dec!(90)),
+        rating_date: NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+        source: "manual".into(),
+        external_id: None,
+        notes: Some("Raised PT after competitor update".into()),
+        created_at: now,
+    };
+    let vendor_v1 = AnalystRating {
+        id: AnalystRatingId::new(),
+        asset_id: vktx.id(),
+        firm: "Jefferies".into(),
+        rating: "Buy".into(),
+        action: AnalystAction::Maintained,
+        price_target: Some(dec!(100)),
+        prior_price_target: None,
+        rating_date: NaiveDate::from_ymd_opt(2026, 3, 3).unwrap(),
+        source: "fmp".into(),
+        external_id: Some("ext-42".into()),
+        notes: None,
+        created_at: now,
+    };
+    let mut vendor_v2 = vendor_v1.clone();
+    vendor_v2.id = AnalystRatingId::new();
+    vendor_v2.price_target = Some(dec!(110));
+
+    store.upsert_analyst_rating(&manual).unwrap();
+    store.upsert_analyst_rating(&vendor_v1).unwrap();
+    store.upsert_analyst_rating(&vendor_v2).unwrap();
+
+    let ratings = store.list_analyst_ratings(vktx.id()).unwrap();
+    assert_eq!(ratings.len(), 2);
+    assert_eq!(ratings[0].firm, "Jefferies");
+    assert_eq!(ratings[0].price_target, Some(dec!(110)));
+    assert_eq!(ratings[1].firm, "Leerink Partners");
+
+    // Settings
+    store
+        .set_setting("sec_user_agent", "TomeResearch me@example.com")
+        .unwrap();
+    assert_eq!(
+        store.get_setting("sec_user_agent").unwrap().as_deref(),
+        Some("TomeResearch me@example.com")
+    );
+
+    // Legacy fundamentals_cache JSON without analyst consensus fields deserializes cleanly
+    let legacy_json = r#"{
+        "symbol": "VKTX",
+        "market_cap": 5000000000,
+        "trailing_pe": null,
+        "forward_pe": null,
+        "trailing_eps": null,
+        "dividend_yield_pct": null,
+        "beta": "1.15",
+        "price_to_book": null,
+        "price_to_sales": null,
+        "profit_margin_pct": null,
+        "revenue_growth_pct": null,
+        "average_volume": 1200000,
+        "sector": "Healthcare",
+        "industry": "Biotechnology",
+        "as_of": "2026-01-01T00:00:00Z"
+    }"#;
+    let parsed: AssetFundamentals = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.symbol, "VKTX");
+    assert_eq!(parsed.target_mean, None);
+    assert_eq!(parsed.analyst_count, None);
 }

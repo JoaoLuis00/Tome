@@ -1,14 +1,21 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { assetSymbol, fmtMoney, fmtPct, signClass } from '../lib/format';
+  import type { WatchlistSummary } from '../lib/researchTypes';
   import type { Asset, QuoteSummary, SearchResult, SnapshotPositionEntry, WatchlistItem } from '../lib/types';
 
   interface Props {
+    watchlists: WatchlistSummary[];
+    activeWatchlistId: string | null;
     watchlist: WatchlistItem[];
     positions: SnapshotPositionEntry[];
     quotesByAssetId: Record<string, QuoteSummary>;
     activeTabId: string;
     refreshing: boolean;
+    onSelectWatchlist: (id: string) => void;
+    onCreateWatchlist: (name: string) => Promise<boolean>;
+    onRenameWatchlist: (id: string, name: string) => Promise<boolean>;
+    onDeleteWatchlist: (id: string) => Promise<void>;
     onOpenAsset: (asset: Asset) => void;
     onAddWatchSymbol: (symbol: string) => Promise<void>;
     onRemoveWatchAsset: (assetId: string) => Promise<void>;
@@ -16,11 +23,17 @@
   }
 
   let {
+    watchlists,
+    activeWatchlistId,
     watchlist,
     positions,
     quotesByAssetId,
     activeTabId,
     refreshing,
+    onSelectWatchlist,
+    onCreateWatchlist,
+    onRenameWatchlist,
+    onDeleteWatchlist,
     onOpenAsset,
     onAddWatchSymbol,
     onRemoveWatchAsset,
@@ -28,10 +41,39 @@
   }: Props = $props();
 
   let adding = $state(false);
+  let managingLists = $state(false);
+  let listMode = $state<'create' | 'rename'>('create');
+  let listNameInput = $state('');
+  let listBusy = $state(false);
   let input = $state('');
   let matches = $state<SearchResult[]>([]);
   let busy = $state(false);
   let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const activeWatchlist = $derived(
+    watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0] ?? null,
+  );
+
+  async function submitListForm(e: Event) {
+    e.preventDefault();
+    const trimmed = listNameInput.trim();
+    if (!trimmed) return;
+    listBusy = true;
+    try {
+      let ok = false;
+      if (listMode === 'create') {
+        ok = await onCreateWatchlist(trimmed);
+      } else if (activeWatchlist) {
+        ok = await onRenameWatchlist(activeWatchlist.id, trimmed);
+      }
+      if (ok) {
+        listNameInput = '';
+        managingLists = false;
+      }
+    } finally {
+      listBusy = false;
+    }
+  }
 
   function onInput(value: string) {
     input = value;
@@ -70,9 +112,31 @@
 </script>
 
 <aside class="rail">
-  <div class="rail-head">
-    <span class="micro-label">Watchlist</span>
-    <div style="display:flex;gap:4px">
+  <div class="rail-wl-head">
+    <select
+      class="rail-wl-select"
+      value={activeWatchlistId ?? ''}
+      onchange={(e) => onSelectWatchlist((e.currentTarget as HTMLSelectElement).value)}
+      aria-label="Select watchlist"
+    >
+      {#each watchlists as wl (wl.id)}
+        <option value={wl.id}>{wl.name}</option>
+      {/each}
+    </select>
+    <div style="display:flex;gap:3px;flex-shrink:0">
+      <button
+        class="icon-btn sm"
+        class:active={managingLists}
+        onclick={() => {
+          managingLists = !managingLists;
+          adding = false;
+          listMode = 'create';
+          listNameInput = '';
+        }}
+        title="Manage watchlists (new / rename / delete)"
+      >
+        ⋯
+      </button>
       <button
         class="icon-btn sm"
         onclick={onRefreshQuotes}
@@ -86,15 +150,79 @@
         class:active={adding}
         onclick={() => {
           adding = !adding;
+          managingLists = false;
           input = '';
           matches = [];
         }}
-        title="Add ticker to Watchlist"
+        title="Add ticker to {activeWatchlist?.name ?? 'Watchlist'}"
       >
         +
       </button>
     </div>
   </div>
+
+  {#if managingLists}
+    <div class="rail-wl-manage">
+      <div class="rail-wl-actions">
+        <button
+          type="button"
+          class="btn"
+          style="padding:2px 7px;font-size:11px"
+          class:btn-primary={listMode === 'create'}
+          onclick={() => {
+            listMode = 'create';
+            listNameInput = '';
+          }}
+        >
+          + New
+        </button>
+        <button
+          type="button"
+          class="btn"
+          style="padding:2px 7px;font-size:11px"
+          class:btn-primary={listMode === 'rename'}
+          onclick={() => {
+            listMode = 'rename';
+            listNameInput = activeWatchlist?.name ?? '';
+          }}
+        >
+          Rename
+        </button>
+        {#if watchlists.length > 1 && activeWatchlist}
+          <button
+            type="button"
+            class="btn"
+            style="padding:2px 7px;font-size:11px;color:var(--down)"
+            onclick={async () => {
+              if (!activeWatchlist) return;
+              if (!confirm(`Delete watchlist "${activeWatchlist.name}"?`)) return;
+              await onDeleteWatchlist(activeWatchlist.id);
+              managingLists = false;
+            }}
+          >
+            Delete
+          </button>
+        {/if}
+      </div>
+      <form onsubmit={submitListForm} style="display:flex;gap:4px">
+        <input
+          class="input"
+          style="height:28px;font-size:12px;flex:1"
+          bind:value={listNameInput}
+          placeholder={listMode === 'create' ? 'New list name…' : 'Rename list…'}
+          disabled={listBusy}
+        />
+        <button
+          type="submit"
+          class="btn btn-primary"
+          style="padding:2px 8px;font-size:11.5px"
+          disabled={listBusy}
+        >
+          {listMode === 'create' ? 'Add' : 'Save'}
+        </button>
+      </form>
+    </div>
+  {/if}
 
   {#if adding}
     <div class="rail-add-bar">

@@ -1,6 +1,9 @@
-use rusqlite::Connection;
+use chrono::Utc;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use super::StorageError;
+use crate::ids::WatchlistId;
+
+use super::{DEFAULT_WATCHLIST_NAME, StorageError};
 
 pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
     let mut version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
@@ -137,6 +140,98 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             PRAGMA user_version = 5;
             COMMIT;",
         )?;
+        version = 5;
+    }
+
+    if version < 6 {
+        let default_wl_id = WatchlistId::new().to_string();
+        let now = Utc::now().to_rfc3339();
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE watchlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE watchlist_members (
+                watchlist_id TEXT NOT NULL REFERENCES watchlists(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL DEFAULT 0,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (watchlist_id, asset_id)
+            );
+
+            CREATE TABLE asset_theses (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                stance TEXT NOT NULL,
+                conviction TEXT NOT NULL,
+                fair_value TEXT,
+                body_md TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE research_notes (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                note_date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body_md TEXT NOT NULL DEFAULT '',
+                filing_accession TEXT,
+                program_id TEXT,
+                catalyst_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_research_notes_asset_date
+                ON research_notes(asset_id, note_date DESC, id DESC);
+
+            CREATE TABLE analyst_ratings (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                firm TEXT NOT NULL,
+                rating TEXT NOT NULL,
+                action TEXT NOT NULL,
+                price_target TEXT,
+                prior_price_target TEXT,
+                rating_date TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual',
+                external_id TEXT,
+                notes TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_analyst_ratings_asset_date
+                ON analyst_ratings(asset_id, rating_date DESC, id DESC);
+
+            CREATE UNIQUE INDEX idx_analyst_ratings_external
+                ON analyst_ratings(asset_id, source, external_id)
+                WHERE external_id IS NOT NULL;
+
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+
+        tx.execute(
+            "INSERT INTO watchlists (id, name, position, created_at)
+             VALUES (?1, ?2, 0, ?3)",
+            params![default_wl_id, DEFAULT_WATCHLIST_NAME, now],
+        )?;
+        tx.execute(
+            "INSERT INTO watchlist_members (watchlist_id, asset_id, position, added_at)
+             SELECT ?1, asset_id, position, added_at FROM watchlist_items",
+            params![default_wl_id],
+        )?;
+        tx.execute_batch(
+            "DROP TABLE watchlist_items;
+            PRAGMA user_version = 6;",
+        )?;
+        tx.commit()?;
     }
 
     Ok(())

@@ -23,6 +23,10 @@ fn finite_decimal(val: Option<f64>, dp: u32) -> Option<Decimal> {
     Decimal::from_f64_retain(v).map(|d| d.round_dp(dp))
 }
 
+fn positive_finite_decimal(val: Option<f64>, dp: u32) -> Option<Decimal> {
+    finite_decimal(val.filter(|&x| x > 0.0), dp)
+}
+
 fn ratio_to_pct(val: Option<f64>) -> Option<Decimal> {
     let v = val.filter(|x| x.is_finite())?;
     Decimal::from_f64_retain(v * 100.0).map(|d| d.round_dp(2))
@@ -208,6 +212,19 @@ impl YahooFinanceProvider {
         out.industry = profile
             .and_then(|p| p.industry.clone())
             .filter(|s| !s.trim().is_empty());
+        out.target_low = positive_finite_decimal(fin.and_then(|f| f.target_low_price), 2);
+        out.target_mean = positive_finite_decimal(fin.and_then(|f| f.target_mean_price), 2);
+        out.target_median = positive_finite_decimal(fin.and_then(|f| f.target_median_price), 2);
+        out.target_high = positive_finite_decimal(fin.and_then(|f| f.target_high_price), 2);
+        out.recommendation_key = fin
+            .and_then(|f| f.recommendation_key.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "none");
+        out.recommendation_mean =
+            positive_finite_decimal(fin.and_then(|f| f.recommendation_mean), 2);
+        out.analyst_count = fin
+            .and_then(|f| f.number_of_analyst_opinions)
+            .filter(|&n| n > 0);
 
         Ok(out)
     }
@@ -593,8 +610,13 @@ impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
             let fetched_at = Utc::now();
             for (asset, series) in fetched {
                 let sym = asset.market_symbol();
-                self.store
-                    .upsert_daily_prices(sym, &series, buffered_start, fetch_end, fetched_at)?;
+                self.store.upsert_daily_prices(
+                    sym,
+                    &series,
+                    buffered_start,
+                    fetch_end,
+                    fetched_at,
+                )?;
                 let trimmed = series
                     .range(buffered_start..=end)
                     .map(|(&d, &p)| (d, p))
@@ -848,7 +870,10 @@ mod tests {
         let d2 = NaiveDate::from_ymd_opt(2024, 5, 2).unwrap();
 
         let provider = MockProvider::new()
-            .with_daily_closes(apple.id(), BTreeMap::from([(d1, dec!(170)), (d2, dec!(175))]))
+            .with_daily_closes(
+                apple.id(),
+                BTreeMap::from([(d1, dec!(170)), (d2, dec!(175))]),
+            )
             .with_daily_fx(
                 Currency::Eur,
                 Currency::Usd,
@@ -864,10 +889,14 @@ mod tests {
 
         assert_eq!(prices[&apple.id()][&d1], dec!(170));
         assert_eq!(prices[&apple.id()][&d2], dec!(175));
-        assert_eq!(fx.rate_on_or_before(Currency::Eur, Currency::Usd, d2), Some(dec!(1.08)));
+        assert_eq!(
+            fx.rate_on_or_before(Currency::Eur, Currency::Usd, d2),
+            Some(dec!(1.08))
+        );
 
         let empty = MockProvider::new();
-        let offline = CachedMarketData::new(&store, &empty, Duration::seconds(0)).with_offline(true);
+        let offline =
+            CachedMarketData::new(&store, &empty, Duration::seconds(0)).with_offline(true);
         let cached_prices = offline.daily_prices(&[&apple], d1, d2).await.unwrap();
         let cached_fx = offline
             .daily_fx_rates(&[(Currency::Eur, Currency::Usd)], d1, d2)
@@ -879,5 +908,15 @@ mod tests {
             cached_fx.rate_on_or_before(Currency::Eur, Currency::Usd, d1),
             Some(dec!(1.07))
         );
+    }
+
+    #[test]
+    fn positive_finite_decimal_filters_non_positive_and_non_finite() {
+        assert_eq!(positive_finite_decimal(None, 2), None);
+        assert_eq!(positive_finite_decimal(Some(0.0), 2), None);
+        assert_eq!(positive_finite_decimal(Some(-12.5), 2), None);
+        assert_eq!(positive_finite_decimal(Some(f64::NAN), 2), None);
+        assert_eq!(positive_finite_decimal(Some(f64::INFINITY), 2), None);
+        assert_eq!(positive_finite_decimal(Some(98.456), 2), Some(dec!(98.46)));
     }
 }

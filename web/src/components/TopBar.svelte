@@ -17,6 +17,7 @@
     onOpenSymbolTab: (symbol: string) => void;
     onWatchSymbol: (symbol: string) => void;
     onGoOverview: () => void;
+    onOpenSettings: () => void;
   }
 
   let {
@@ -34,6 +35,7 @@
     onOpenSymbolTab,
     onWatchSymbol,
     onGoOverview,
+    onOpenSettings,
   }: Props = $props();
 
   let query = $state('');
@@ -248,6 +250,15 @@
       aria-label="Toggle Theme"
     >
       {theme === 'dark' ? '☀' : '☾'}
+    </button>
+
+    <button
+      class="icon-btn"
+      onclick={onOpenSettings}
+      title="Research & App Settings"
+      aria-label="Settings"
+    >
+      ⚙
     </button>
 
     <button class="btn btn-primary" onclick={() => onOpenTrade()}>+ Trade</button>

@@ -10,5 +10,6 @@ pub mod errors;
 pub mod performance;
 pub mod portfolio;
 pub mod position;
+pub mod research;
 pub mod snapshot;
 pub mod transaction;

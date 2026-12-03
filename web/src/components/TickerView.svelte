@@ -29,6 +29,7 @@
   } from '../lib/format';
   import { computeEma, computeSma } from '../lib/indicators';
   import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
+  import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
     AssetFundamentals,
@@ -54,6 +55,7 @@
     onToggleWatch: (asset: Asset) => void;
     onOpenTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend' | 'split', price?: string) => void;
     onViewTransactions: (ticker: string) => void;
+    onToast?: (msg: string) => void;
   }
 
   let {
@@ -70,6 +72,7 @@
     onToggleWatch,
     onOpenTrade,
     onViewTransactions,
+    onToast,
   }: Props = $props();
 
   const RANGES: { id: ChartRange; label: string }[] = [
@@ -82,12 +85,14 @@
     { id: 'all', label: 'ALL' },
   ];
 
+  let viewMode = $state<'chart' | 'research'>('chart');
   let range = $state<ChartRange>('1y');
   let chartMode = $state<'candles' | 'line'>('candles');
   let showEma = $state(true);
   let showSma = $state(true);
   let showVol = $state(true);
   let showAvgCost = $state(true);
+  let showMeanTarget = $state(false);
   let showMarkers = $state(true);
   let dockTab = $state<'notes' | 'filings' | 'catalysts'>('notes');
 
@@ -325,8 +330,11 @@
     const smaOn = showSma;
     const volOn = showVol;
     const avgOn = showAvgCost;
+    const targetOn = showMeanTarget;
     const markersOn = showMarkers;
     const avg = avgCostPrice;
+    const meanTarget =
+      targetOn && fundamentals?.target_mean ? num(fundamentals.target_mean) : null;
     const txs = assetTxs;
     const intraday = range === '1d' || range === '1w';
 
@@ -376,6 +384,7 @@
     let mainSeries: ISeriesApi<'Candlestick'> | ISeriesApi<'Line'>;
     let markersPlugin: ISeriesMarkersPluginApi<Time> | null = null;
     let avgPriceLine: IPriceLine | null = null;
+    let targetPriceLine: IPriceLine | null = null;
 
     if (mode === 'candles') {
       mainSeries = chart.addSeries(CandlestickSeries, {
@@ -415,6 +424,17 @@
         lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
         title: 'AVG COST',
+      });
+    }
+
+    if (targetOn && meanTarget !== null && meanTarget > 0 && deduped.length > 0) {
+      targetPriceLine = mainSeries.createPriceLine({
+        price: meanTarget,
+        color: pal.up,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dotted,
+        axisLabelVisible: true,
+        title: 'MEAN PT',
       });
     }
 
@@ -548,6 +568,7 @@
     return () => {
       ro.disconnect();
       if (avgPriceLine) mainSeries.removePriceLine(avgPriceLine);
+      if (targetPriceLine) mainSeries.removePriceLine(targetPriceLine);
       if (markersPlugin) markersPlugin.setMarkers([]);
       chart.remove();
     };
@@ -584,6 +605,61 @@
     if (sec && ind) return `${sec} · ${ind}`;
     return sec || ind || null;
   });
+
+  const consensusInfo = $derived.by(() => {
+    const f = fundamentals;
+    if (!f) return null;
+    const rawLow = f.target_low ? num(f.target_low) : null;
+    const rawMean = f.target_mean ? num(f.target_mean) : null;
+    const rawHigh = f.target_high ? num(f.target_high) : null;
+    const low = rawLow !== null && rawLow > 0 ? rawLow : null;
+    const mean = rawMean !== null && rawMean > 0 ? rawMean : null;
+    const high = rawHigh !== null && rawHigh > 0 ? rawHigh : null;
+    const hasAny =
+      low !== null || mean !== null || high !== null || Boolean(f.recommendation_key) || Boolean(f.analyst_count);
+    if (!hasAny) return null;
+
+    const cur =
+      quote?.price != null
+        ? num(quote.price)
+        : position?.valuation.market_price != null
+          ? num(position.valuation.market_price)
+          : null;
+
+    const upsidePct = mean !== null && cur !== null && cur > 0 ? ((mean - cur) / cur) * 100 : null;
+    let pricePos: number | null = null;
+    let meanPos: number | null = null;
+    if (low !== null && high !== null && high > low) {
+      if (cur !== null) pricePos = Math.min(100, Math.max(0, ((cur - low) / (high - low)) * 100));
+      if (mean !== null) meanPos = Math.min(100, Math.max(0, ((mean - low) / (high - low)) * 100));
+    }
+
+    const key = f.recommendation_key ?? '';
+    const badgeLabel =
+      key === 'strong_buy'
+        ? 'Strong Buy'
+        : key === 'buy'
+          ? 'Buy'
+          : key === 'hold'
+            ? 'Hold'
+            : key === 'underperform'
+              ? 'Underperform'
+              : key === 'sell'
+                ? 'Sell'
+                : key
+                  ? key.replaceAll('_', ' ')
+                  : null;
+    const badgeClass =
+      key === 'strong_buy' || key === 'buy'
+        ? 'bullish'
+        : key === 'sell' || key === 'underperform'
+          ? 'bearish'
+          : key === 'hold'
+            ? 'neutral'
+            : '';
+
+    return { low, mean, high, upsidePct, pricePos, meanPos, badgeLabel, badgeClass, count: f.analyst_count };
+  });
 </script>
 
 <div class="view-scroll">
@@ -606,44 +682,77 @@
     </div>
 
     <div class="ta-controls">
-      <div class="tf-group">
-        {#each RANGES as r (r.id)}
-          <button
-            class="tf-btn mono"
-            class:active={range === r.id}
-            onclick={() => (range = r.id)}
-          >
-            {r.label}
-          </button>
-        {/each}
+      <div class="mode-seg" role="tablist" aria-label="Ticker Workspace Mode">
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={viewMode === 'chart'}
+          onclick={() => (viewMode = 'chart')}
+        >
+          Chart
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={viewMode === 'research'}
+          onclick={() => (viewMode = 'research')}
+        >
+          Research
+        </button>
       </div>
 
-      <span class="v-sep"></span>
+      {#if viewMode === 'chart'}
+        <span class="v-sep"></span>
 
-      <button
-        class="ind-chip on"
-        onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
-      >
-        {chartMode === 'candles' ? 'Candles' : 'Line'}
-      </button>
-      <button class="ind-chip ema" class:on={showEma} onclick={() => (showEma = !showEma)}>
-        EMA 20
-      </button>
-      <button class="ind-chip sma" class:on={showSma} onclick={() => (showSma = !showSma)}>
-        SMA 50
-      </button>
-      <button class="ind-chip" class:on={showVol} onclick={() => (showVol = !showVol)}>
-        Vol
-      </button>
-      {#if avgCostPrice !== null}
-        <button class="ind-chip" class:on={showAvgCost} onclick={() => (showAvgCost = !showAvgCost)}>
-          Avg Cost
+        <div class="tf-group">
+          {#each RANGES as r (r.id)}
+            <button
+              class="tf-btn mono"
+              class:active={range === r.id}
+              onclick={() => (range = r.id)}
+            >
+              {r.label}
+            </button>
+          {/each}
+        </div>
+
+        <span class="v-sep"></span>
+
+        <button
+          class="ind-chip on"
+          onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
+        >
+          {chartMode === 'candles' ? 'Candles' : 'Line'}
         </button>
-      {/if}
-      {#if assetTxs.length > 0}
-        <button class="ind-chip" class:on={showMarkers} onclick={() => (showMarkers = !showMarkers)}>
-          Trades
+        <button class="ind-chip ema" class:on={showEma} onclick={() => (showEma = !showEma)}>
+          EMA 20
         </button>
+        <button class="ind-chip sma" class:on={showSma} onclick={() => (showSma = !showSma)}>
+          SMA 50
+        </button>
+        <button class="ind-chip" class:on={showVol} onclick={() => (showVol = !showVol)}>
+          Vol
+        </button>
+        {#if avgCostPrice !== null}
+          <button class="ind-chip" class:on={showAvgCost} onclick={() => (showAvgCost = !showAvgCost)}>
+            Avg Cost
+          </button>
+        {/if}
+        {#if consensusInfo?.mean != null}
+          <button
+            class="ind-chip"
+            class:on={showMeanTarget}
+            onclick={() => (showMeanTarget = !showMeanTarget)}
+            title="Show Wall Street mean price target line"
+          >
+            Mean PT
+          </button>
+        {/if}
+        {#if assetTxs.length > 0}
+          <button class="ind-chip" class:on={showMarkers} onclick={() => (showMarkers = !showMarkers)}>
+            Trades
+          </button>
+        {/if}
       {/if}
 
       <span class="v-sep"></span>
@@ -672,8 +781,16 @@
     </div>
   </div>
 
-  <!-- WORKBENCH BODY: CHART + BOTTOM DOCK | RIGHT INSPECTOR -->
-  <div class="ta-body" style="--inspector-w:{inspectorWidth}px">
+  <!-- FULL-PANE RESEARCH MODE (kept separate; Chart body stays mounted below with `hidden`) -->
+  {#if viewMode === 'research'}
+    <TickerResearchView {asset} {quote} {fundamentals} {onToast} />
+  {/if}
+
+  <!-- WORKBENCH BODY: CHART + BOTTOM DOCK | RIGHT INSPECTOR (kept mounted to preserve zoom/pan) -->
+  <div
+    class="ta-body"
+    style="--inspector-w:{inspectorWidth}px;{viewMode === 'research' ? 'display:none' : ''}"
+  >
     <div class="ta-center">
       <div class="chart-stage">
         {#if hoverBar}
@@ -763,14 +880,20 @@
           {#if dockTab === 'notes'}
             <div class="notes-wrap">
               <div style="display:flex;justify-content:space-between;align-items:center">
-                <span class="micro-label">Thesis &amp; TA Notes for {sym}</span>
-                <span class="dim" style="font-size:11.5px">Auto-saved locally</span>
+                <span class="micro-label">Quick Scratchpad for {sym}</span>
+                <button
+                  type="button"
+                  class="insp-link mono"
+                  onclick={() => (viewMode = 'research')}
+                >
+                  Open Living Thesis &amp; Journal ↗
+                </button>
               </div>
               <textarea
                 class="notes-textarea"
                 value={noteText}
                 oninput={(e) => saveNotes((e.currentTarget as HTMLTextAreaElement).value)}
-                placeholder="Write entry thesis, key support/resistance levels, valuation targets, or risk notes for {sym}…"
+                placeholder="Quick local TA scratchpad (or switch to Research mode for full persisted Living Thesis & Journal)…"
               ></textarea>
             </div>
           {:else if dockTab === 'filings'}
@@ -938,6 +1061,61 @@
             </div>
           {/if}
         </div>
+
+        {#if consensusInfo}
+          <div class="insp-divider"></div>
+          <div class="consensus-box">
+            <div class="consensus-head">
+              <span class="micro-label">Analyst Consensus</span>
+              {#if consensusInfo.badgeLabel}
+                <span class="consensus-pill {consensusInfo.badgeClass}">
+                  {consensusInfo.badgeLabel}
+                </span>
+              {/if}
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px">
+              <span class="mono" style="font-weight:600">
+                {consensusInfo.mean !== null
+                  ? fmtMoney(consensusInfo.mean, asset.currency)
+                  : '—'}
+                {#if consensusInfo.upsidePct !== null}
+                  <span class={signClass(consensusInfo.upsidePct)} style="margin-left:4px;font-weight:500">
+                    ({fmtPct(consensusInfo.upsidePct)})
+                  </span>
+                {/if}
+              </span>
+              {#if consensusInfo.count}
+                <span class="dim mono" style="font-size:11px">
+                  {consensusInfo.count} analyst{consensusInfo.count === 1 ? '' : 's'}
+                </span>
+              {/if}
+            </div>
+            {#if consensusInfo.low !== null && consensusInfo.high !== null}
+              <div class="target-bar-wrap">
+                <div class="target-bar-track">
+                  {#if consensusInfo.meanPos !== null}
+                    <span
+                      class="target-bar-mean"
+                      style="left:{consensusInfo.meanPos}%"
+                      title="Mean target"
+                    ></span>
+                  {/if}
+                  {#if consensusInfo.pricePos !== null}
+                    <span
+                      class="target-bar-price"
+                      style="left:{consensusInfo.pricePos}%"
+                      title="Current price"
+                    ></span>
+                  {/if}
+                </div>
+                <div class="target-bar-labels mono">
+                  <span>{fmtMoney(consensusInfo.low, asset.currency)}</span>
+                  <span>{fmtMoney(consensusInfo.high, asset.currency)}</span>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <div class="insp-section insp-position">

@@ -9,6 +9,7 @@ mod assets;
 mod market;
 mod performance;
 mod portfolios;
+mod research;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Duration;
 use rust_embed::Embed;
@@ -39,12 +40,29 @@ use crate::domain::portfolio::Portfolio;
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
 use crate::ids::{AssetId, PortfolioId};
 use crate::market_data::MarketDataProvider;
+use crate::research_data::{AnalystRatingsProvider, NoopAnalystRatingsProvider};
+
+/// Non-generic container of swappable research providers (avoids generic bloat
+/// on `AppState` as 6A–6E providers plug in).
+#[derive(Clone)]
+pub struct ResearchServices {
+    pub analyst_ratings: Arc<dyn AnalystRatingsProvider>,
+}
+
+impl Default for ResearchServices {
+    fn default() -> Self {
+        Self {
+            analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        }
+    }
+}
 
 /// Shared server state. `Store` sits behind a standard `Mutex` and is only
 /// ever locked for brief synchronous SQLite operations (never across `.await`).
 pub struct AppState<P: MarketDataProvider> {
     store: Arc<Mutex<Store>>,
     provider: Arc<P>,
+    research: ResearchServices,
     default_cache_ttl: Duration,
 }
 
@@ -53,6 +71,7 @@ impl<P: MarketDataProvider> Clone for AppState<P> {
         Self {
             store: Arc::clone(&self.store),
             provider: Arc::clone(&self.provider),
+            research: self.research.clone(),
             default_cache_ttl: self.default_cache_ttl,
         }
     }
@@ -63,8 +82,18 @@ impl<P: MarketDataProvider> AppState<P> {
         Self {
             store: Arc::new(Mutex::new(store)),
             provider: Arc::new(provider),
+            research: ResearchServices::default(),
             default_cache_ttl,
         }
+    }
+
+    pub fn with_research_services(mut self, research: ResearchServices) -> Self {
+        self.research = research;
+        self
+    }
+
+    pub fn research_services(&self) -> &ResearchServices {
+        &self.research
     }
 
     fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Store>, ApiError> {
@@ -242,6 +271,51 @@ where
         .route(
             "/api/watchlist/{asset_id}",
             delete(watchlist::remove_watchlist_item::<P>),
+        )
+        .route(
+            "/api/watchlists",
+            get(watchlist::list_watchlists::<P>).post(watchlist::create_watchlist::<P>),
+        )
+        .route(
+            "/api/watchlists/{id}",
+            patch(watchlist::rename_watchlist::<P>).delete(watchlist::delete_watchlist::<P>),
+        )
+        .route(
+            "/api/watchlists/{id}/items",
+            get(watchlist::list_watchlist_items::<P>).post(watchlist::add_watchlist_member::<P>),
+        )
+        .route(
+            "/api/watchlists/{id}/items/{asset_id}",
+            post(watchlist::add_watchlist_member_by_path::<P>)
+                .delete(watchlist::remove_watchlist_member::<P>),
+        )
+        .route(
+            "/api/assets/{id}/thesis",
+            get(research::get_thesis::<P>).put(research::put_thesis::<P>),
+        )
+        .route(
+            "/api/assets/{id}/notes",
+            get(research::list_notes::<P>).post(research::create_note::<P>),
+        )
+        .route(
+            "/api/notes/{note_id}",
+            patch(research::update_note::<P>).delete(research::delete_note::<P>),
+        )
+        .route(
+            "/api/assets/{id}/analyst-ratings",
+            get(research::list_analyst_ratings::<P>).post(research::create_analyst_rating::<P>),
+        )
+        .route(
+            "/api/analyst-ratings/{rating_id}",
+            delete(research::delete_analyst_rating::<P>),
+        )
+        .route(
+            "/api/research/overview",
+            get(research::get_research_overview::<P>),
+        )
+        .route(
+            "/api/settings",
+            get(research::get_settings::<P>).put(research::put_settings::<P>),
         )
         .fallback(serve_static)
         .layer(cors)

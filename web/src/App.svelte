@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { api } from './lib/api';
   import { assetSymbol } from './lib/format';
+  import { researchApi } from './lib/researchApi';
+  import type { WatchlistSummary } from './lib/researchTypes';
   import { readStoredSize, saveStoredSize, startResizeDrag } from './lib/resize';
   import type {
     Asset,
@@ -11,8 +13,10 @@
     TransactionEntry,
     WatchlistItem,
   } from './lib/types';
+  import ResearchHubView from './components/hub/ResearchHubView.svelte';
   import OverviewView from './components/OverviewView.svelte';
   import PortfolioModal from './components/PortfolioModal.svelte';
+  import SettingsModal from './components/SettingsModal.svelte';
   import TabBar from './components/TabBar.svelte';
   import TickerView from './components/TickerView.svelte';
   import TopBar from './components/TopBar.svelte';
@@ -29,6 +33,8 @@
   let transactions = $state<TransactionEntry[]>([]);
   let txLoading = $state(false);
 
+  let watchlists = $state<WatchlistSummary[]>([]);
+  let activeWatchlistId = $state<string | null>(null);
   let watchlist = $state<WatchlistItem[]>([]);
   let quotesByAssetId = $state<Record<string, QuoteSummary>>({});
   let assetsById = $state<Record<string, Asset>>({});
@@ -52,6 +58,7 @@
     price?: string;
   }>({ open: false });
   let portfolioModalOpen = $state(false);
+  let settingsModalOpen = $state(false);
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -92,7 +99,7 @@
   const watchedSet = $derived(new Set(watchlist.map((w) => w.asset.id)));
 
   const activeTickerAsset = $derived(
-    activeTab !== 'OVERVIEW' && activeTab !== 'TRANSACTIONS'
+    activeTab !== 'OVERVIEW' && activeTab !== 'TRANSACTIONS' && activeTab !== 'RESEARCH'
       ? assetsById[activeTab] ?? null
       : null,
   );
@@ -166,18 +173,44 @@
     }
   }
 
-  async function loadWatchlist(opts: { silent?: boolean } = {}) {
+  async function loadWatchlists(): Promise<string | null> {
+    try {
+      const lists = await researchApi.listWatchlists();
+      watchlists = lists;
+      const saved = localStorage.getItem('tome:watchlistId');
+      const nextId =
+        lists.find((w) => w.id === activeWatchlistId)?.id ??
+        lists.find((w) => w.id === saved)?.id ??
+        lists[0]?.id ??
+        null;
+      activeWatchlistId = nextId;
+      if (nextId) localStorage.setItem('tome:watchlistId', nextId);
+      return nextId;
+    } catch {
+      return activeWatchlistId;
+    }
+  }
+
+  async function loadWatchlist(opts: { silent?: boolean; watchlistId?: string | null } = {}) {
+    const wid = opts.watchlistId ?? activeWatchlistId ?? (await loadWatchlists());
+    if (!wid) {
+      watchlist = [];
+      return;
+    }
+
     // Cached first
     if (!opts.silent) {
       try {
-        const cached = await api.listWatchlist({ offline: true });
-        watchlist = cached;
-        registerAssets(cached.map((w) => w.asset));
-        const qNext = { ...quotesByAssetId };
-        for (const w of cached) {
-          if (w.quote) qNext[w.asset.id] = w.quote;
+        const cached = await researchApi.listWatchlistItems(wid, { offline: true });
+        if (activeWatchlistId === wid) {
+          watchlist = cached;
+          registerAssets(cached.map((w) => w.asset));
+          const qNext = { ...quotesByAssetId };
+          for (const w of cached) {
+            if (w.quote) qNext[w.asset.id] = w.quote;
+          }
+          quotesByAssetId = qNext;
         }
-        quotesByAssetId = qNext;
       } catch {
         // Ignore
       }
@@ -185,17 +218,70 @@
 
     if (!offline) {
       try {
-        const live = await api.listWatchlist({ offline: false, ttlSecs: 45 });
-        watchlist = live;
-        registerAssets(live.map((w) => w.asset));
-        const qNext = { ...quotesByAssetId };
-        for (const w of live) {
-          if (w.quote) qNext[w.asset.id] = w.quote;
+        const live = await researchApi.listWatchlistItems(wid, { offline: false, ttlSecs: 45 });
+        if (activeWatchlistId === wid) {
+          watchlist = live;
+          registerAssets(live.map((w) => w.asset));
+          const qNext = { ...quotesByAssetId };
+          for (const w of live) {
+            if (w.quote) qNext[w.asset.id] = w.quote;
+          }
+          quotesByAssetId = qNext;
         }
-        quotesByAssetId = qNext;
       } catch {
         // Keep existing watchlist
       }
+    }
+  }
+
+  async function handleSelectWatchlist(id: string) {
+    activeWatchlistId = id;
+    localStorage.setItem('tome:watchlistId', id);
+    await loadWatchlist({ watchlistId: id });
+  }
+
+  async function handleCreateWatchlist(name: string): Promise<boolean> {
+    try {
+      const created = await researchApi.createWatchlist(name);
+      watchlists = [...watchlists, created];
+      activeWatchlistId = created.id;
+      localStorage.setItem('tome:watchlistId', created.id);
+      watchlist = [];
+      showToast(`Created watchlist "${created.name}"`);
+      return true;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to create watchlist');
+      return false;
+    }
+  }
+
+  async function handleRenameWatchlist(id: string, name: string): Promise<boolean> {
+    try {
+      const renamed = await researchApi.renameWatchlist(id, name);
+      watchlists = watchlists.map((w) => (w.id === id ? renamed : w));
+      showToast(`Renamed watchlist to "${renamed.name}"`);
+      return true;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to rename watchlist');
+      return false;
+    }
+  }
+
+  async function handleDeleteWatchlist(id: string) {
+    try {
+      await researchApi.deleteWatchlist(id);
+      watchlists = watchlists.filter((w) => w.id !== id);
+      const next = watchlists[0]?.id ?? null;
+      activeWatchlistId = next;
+      if (next) {
+        localStorage.setItem('tome:watchlistId', next);
+        await loadWatchlist({ watchlistId: next });
+      } else {
+        watchlist = [];
+      }
+      showToast('Watchlist deleted');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete watchlist');
     }
   }
 
@@ -267,23 +353,30 @@
   }
 
   async function addWatchSymbol(symbol: string) {
+    const wid = activeWatchlistId ?? (await loadWatchlists());
+    if (!wid) return;
     try {
-      const item = await api.addWatchlist({ symbol });
+      const item = await researchApi.addWatchlistItem(wid, { symbol });
       registerAssets([item.asset]);
       if (item.quote) mergeQuote(item.asset.id, item.quote);
-      if (!watchlist.some((w) => w.asset.id === item.asset.id)) {
+      if (activeWatchlistId === wid && !watchlist.some((w) => w.asset.id === item.asset.id)) {
         watchlist = [...watchlist, item];
       }
-      showToast(`Pinned ${assetSymbol(item.asset)} to Watchlist`);
+      const listName = watchlists.find((w) => w.id === wid)?.name ?? 'Watchlist';
+      showToast(`Pinned ${assetSymbol(item.asset)} to ${listName}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : `Failed to watch ${symbol}`);
     }
   }
 
   async function removeWatchAsset(assetId: string) {
+    const wid = activeWatchlistId;
+    if (!wid) return;
     try {
-      await api.removeWatchlist(assetId);
-      watchlist = watchlist.filter((w) => w.asset.id !== assetId);
+      await researchApi.removeWatchlistItem(wid, assetId);
+      if (activeWatchlistId === wid) {
+        watchlist = watchlist.filter((w) => w.asset.id !== assetId);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to remove from watchlist');
     }
@@ -394,16 +487,23 @@
     onOpenSymbolTab={openSymbolTab}
     onWatchSymbol={addWatchSymbol}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
+    onOpenSettings={() => (settingsModalOpen = true)}
   />
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
     {#if railOpen}
       <WatchlistRail
+        {watchlists}
+        {activeWatchlistId}
         {watchlist}
         positions={snapshot?.positions ?? []}
         {quotesByAssetId}
         activeTabId={activeTab}
         {refreshing}
+        onSelectWatchlist={handleSelectWatchlist}
+        onCreateWatchlist={handleCreateWatchlist}
+        onRenameWatchlist={handleRenameWatchlist}
+        onDeleteWatchlist={handleDeleteWatchlist}
         onOpenAsset={openAssetTab}
         onAddWatchSymbol={addWatchSymbol}
         onRemoveWatchAsset={removeWatchAsset}
@@ -464,6 +564,8 @@
           onNewTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
+      {:else if activeTab === 'RESEARCH'}
+        <ResearchHubView {refreshTick} onOpenAsset={openAssetTab} />
       {:else if activeTab === 'TRANSACTIONS'}
         <TransactionsView
           {transactions}
@@ -496,6 +598,7 @@
               txFilterPrefill = ticker;
               activeTab = 'TRANSACTIONS';
             }}
+            onToast={showToast}
           />
         {/key}
       {/if}
@@ -535,6 +638,13 @@
       }
       showToast('Portfolio deleted');
     }}
+  />
+{/if}
+
+{#if settingsModalOpen}
+  <SettingsModal
+    onClose={() => (settingsModalOpen = false)}
+    onSaved={() => showToast('Settings saved')}
   />
 {/if}
 
