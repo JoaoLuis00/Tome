@@ -20,6 +20,7 @@ jobs:
   frontend:
     name: Frontend Check & Build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +42,7 @@ jobs:
   backend:
     name: Backend Lint & Test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -48,13 +50,13 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Check formatting
+        run: cargo fmt --check
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Ensure rust-embed folder exists
         run: mkdir -p web/dist
-
-      - name: Check formatting
-        run: cargo fmt --check
 
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings

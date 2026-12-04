@@ -10,19 +10,21 @@ Notes on adding automated CI and lightweight UI testing to Tome in a way that fi
 
 ---
 
-## Staged Rollout (Option B)
+## Staged Rollout
 
 ### Stage 1 — Core GitHub Actions CI *(implemented)*
 
 Add `.github/workflows/ci.yml` running on pushes to `main`, pull requests, and manual `workflow_dispatch`:
 
-- **Frontend check & build** (Node + npm cache):
+- **Frontend check & build** (Node 22 + npm cache):
+  - `npm --prefix web ci`
   - `npm --prefix web run check` (`svelte-check`)
   - `npm --prefix web run build` (`vite build`)
-- **Backend lint & tests** (Rust + Cargo cache):
+- **Backend lint & tests** (Rust stable + Cargo cache):
   - `cargo fmt --check`
-  - `cargo clippy --all-targets -- -D warnings`
-  - `cargo test` (offline suite using `Store::open_in_memory()` and `MockProvider`)
+  - `mkdir -p web/dist` (required by `rust-embed` on a fresh checkout)
+  - `cargo clippy --all-targets --locked -- -D warnings`
+  - `cargo test --locked` (offline suite using `Store::open_in_memory()` and `MockProvider`)
 
 ### Stage 2 — Playwright E2E Smoke Suite *(after Phase 6D & 6E UI settles)*
 
@@ -36,7 +38,7 @@ Use **Playwright** (free, open-source TypeScript runner — the standard web equ
   - Unexpected HTTP 4xx/5xx responses from `/api/*`
 - **Layout-resilient locators:** Use only accessible/semantic locators (`getByRole`, `getByLabel`, `getByPlaceholder`) — never brittle CSS class selectors or deep DOM paths — so visual redesigns do not break tests.
 - **CI triggers & artifacts:**
-  - Run in a second GitHub Actions job on PRs touching `web/**` or `src/app/server/**` (plus `workflow_dispatch` on demand).
+  - Run in a dedicated E2E GitHub Actions job on PRs touching `web/**`, `src/app/server.rs`, or `src/app/server/**` (plus `workflow_dispatch` on demand).
   - Upload Playwright HTML report / trace ZIPs as workflow artifacts **on failure only** (`trace: 'retain-on-failure'`).
 
 #### Target Smoke Journeys (~6–8 tests total)
@@ -48,4 +50,4 @@ Use **Playwright** (free, open-source TypeScript runner — the standard web equ
 6. **Settings & Dossier Export (6E):** Save settings, verify Alert Policy Matrix persistence, trigger dossier export.
 
 #### Optional: Pure-TS Unit Tests (`vitest`)
-If pure frontend utilities grow more complex (`web/src/lib/format.ts`, `indicators.ts`, safe markdown rendering), add minimal `vitest` tests strictly for pure functions — no DOM rendering or API mocking.
+If pure frontend utilities grow more complex (`web/src/lib/format.ts`, `indicators.ts`, `markdown.ts`), add minimal `vitest` tests strictly for pure functions — no DOM rendering or API mocking.
