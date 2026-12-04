@@ -102,13 +102,22 @@ mod tests {
 
     #[test]
     fn performance_range_parses_aliases_and_clamps_start_dates() {
-        assert_eq!(PerformanceRange::parse("1m"), Some(PerformanceRange::Month1));
+        assert_eq!(
+            PerformanceRange::parse("1m"),
+            Some(PerformanceRange::Month1)
+        );
         assert_eq!(
             PerformanceRange::parse("1MO"),
             Some(PerformanceRange::Month1)
         );
-        assert_eq!(PerformanceRange::parse("3m"), Some(PerformanceRange::Month3));
-        assert_eq!(PerformanceRange::parse("6mo"), Some(PerformanceRange::Month6));
+        assert_eq!(
+            PerformanceRange::parse("3m"),
+            Some(PerformanceRange::Month3)
+        );
+        assert_eq!(
+            PerformanceRange::parse("6mo"),
+            Some(PerformanceRange::Month6)
+        );
         assert_eq!(PerformanceRange::parse("YTD"), Some(PerformanceRange::Ytd));
         assert_eq!(PerformanceRange::parse("1y"), Some(PerformanceRange::Year1));
         assert_eq!(PerformanceRange::parse("max"), Some(PerformanceRange::All));

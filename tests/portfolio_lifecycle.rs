@@ -323,16 +323,31 @@ async fn multi_currency_historical_performance_end_to_end() {
     let provider = MockProvider::new()
         .with_daily_closes(
             nvda.id(),
-            BTreeMap::from([(d1, dec!(1000)), (d2, dec!(110)), (d3, dec!(120)), (d4, dec!(130))]),
+            BTreeMap::from([
+                (d1, dec!(1000)),
+                (d2, dec!(110)),
+                (d3, dec!(120)),
+                (d4, dec!(130)),
+            ]),
         )
         .with_daily_closes(
             vwce.id(),
-            BTreeMap::from([(d1, dec!(100)), (d2, dec!(105)), (d3, dec!(108)), (d4, dec!(110))]),
+            BTreeMap::from([
+                (d1, dec!(100)),
+                (d2, dec!(105)),
+                (d3, dec!(108)),
+                (d4, dec!(110)),
+            ]),
         )
         .with_daily_fx(
             Currency::Eur,
             Currency::Usd,
-            BTreeMap::from([(d1, dec!(1.10)), (d2, dec!(1.15)), (d3, dec!(1.18)), (d4, dec!(1.20))]),
+            BTreeMap::from([
+                (d1, dec!(1.10)),
+                (d2, dec!(1.15)),
+                (d3, dec!(1.18)),
+                (d4, dec!(1.20)),
+            ]),
         );
 
     let cache = CachedMarketData::new(&store, &provider, Duration::minutes(60));
