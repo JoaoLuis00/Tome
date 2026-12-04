@@ -489,7 +489,12 @@ mod tests {
         list.iter().map(|a| (a.id(), a.clone())).collect()
     }
 
-    fn tx(portfolio: PortfolioId, asset: AssetId, date: NaiveDate, kind: TransactionType) -> Transaction {
+    fn tx(
+        portfolio: PortfolioId,
+        asset: AssetId,
+        date: NaiveDate,
+        kind: TransactionType,
+    ) -> Transaction {
         Transaction::new(portfolio, asset, date, kind, None).unwrap()
     }
 
@@ -740,7 +745,11 @@ mod tests {
         )];
         let daily_prices = HashMap::from([(
             aapl.id(),
-            BTreeMap::from([(d_start, dec!(100)), (d_window, dec!(200)), (d_end, dec!(220))]),
+            BTreeMap::from([
+                (d_start, dec!(100)),
+                (d_window, dec!(200)),
+                (d_end, dec!(220)),
+            ]),
         )]);
 
         let perf = compute_performance(

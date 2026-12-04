@@ -12,7 +12,7 @@ Notes on adding automated CI and lightweight UI testing to Tome in a way that fi
 
 ## Staged Rollout (Option B)
 
-### Stage 1 — Core GitHub Actions CI *(quick win, anytime)*
+### Stage 1 — Core GitHub Actions CI *(implemented)*
 
 Add `.github/workflows/ci.yml` running on pushes to `main`, pull requests, and manual `workflow_dispatch`:
 
