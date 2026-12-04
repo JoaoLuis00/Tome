@@ -254,6 +254,7 @@ async fn end_to_end_api_multi_currency_transactions_holdings_and_cached_snapshot
         provider: Arc::new(priced),
         research: super::ResearchServices::default(),
         in_flight_syncs: Arc::clone(&state.in_flight_syncs),
+        in_flight_fund_syncs: Arc::clone(&state.in_flight_fund_syncs),
         default_cache_ttl: Duration::minutes(15),
     };
     let priced_app = router(priced_state);
@@ -291,6 +292,7 @@ async fn end_to_end_api_multi_currency_transactions_holdings_and_cached_snapshot
         provider: Arc::new(MockProvider::new()),
         research: super::ResearchServices::default(),
         in_flight_syncs: Arc::clone(&state.in_flight_syncs),
+        in_flight_fund_syncs: Arc::clone(&state.in_flight_fund_syncs),
         default_cache_ttl: Duration::seconds(0),
     };
     let offline_app = router(offline_state);
@@ -493,6 +495,7 @@ async fn watchlist_quote_and_history_endpoints_cache_and_serve_offline() {
         provider: Arc::new(MockProvider::new()),
         research: super::ResearchServices::default(),
         in_flight_syncs: Arc::clone(&state.in_flight_syncs),
+        in_flight_fund_syncs: Arc::clone(&state.in_flight_fund_syncs),
         default_cache_ttl: Duration::seconds(0),
     });
     let (status, off_hist) = send_json(
@@ -661,6 +664,7 @@ async fn performance_endpoint_computes_caches_and_serves_offline() {
         provider: Arc::new(MockProvider::new()),
         research: super::ResearchServices::default(),
         in_flight_syncs: Arc::clone(&state.in_flight_syncs),
+        in_flight_fund_syncs: Arc::clone(&state.in_flight_fund_syncs),
         default_cache_ttl: Duration::seconds(0),
     });
     let (status, off_perf) = send_json(
@@ -1048,7 +1052,10 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::FilingsProvider>,
         xbrl: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
-        clinical_trials: mock_sec as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
+        clinical_trials: Arc::clone(&mock_sec)
+            as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
+        institutional_holdings: mock_sec
+            as Arc<dyn crate::research_data::InstitutionalHoldingsProvider>,
     };
 
     let app = router(
@@ -1297,7 +1304,10 @@ async fn pipeline_trials_sync_catalysts_and_matrix_enrichment_flow() {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
         xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: mock as Arc<dyn ClinicalTrialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<
+            dyn crate::research_data::InstitutionalHoldingsProvider,
+        >,
     };
 
     let app = router(
@@ -1506,7 +1516,10 @@ async fn pipeline_patch_clears_nullable_fields_and_validates_inputs() {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
         xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: mock as Arc<dyn ClinicalTrialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<
+            dyn crate::research_data::InstitutionalHoldingsProvider,
+        >,
     };
     let app = router(
         AppState::new(store, sample_provider(), Duration::minutes(15))
@@ -1659,4 +1672,302 @@ async fn pipeline_patch_clears_nullable_fields_and_validates_inputs() {
 
     let (status, _) = send_json(&app, Method::GET, "/api/catalysts?days=999999999", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
+    use chrono::{NaiveDate, Utc};
+
+    use crate::app::server::ResearchServices;
+    use crate::domain::funds::{CusipTickerMapping, FundSearchHit, PutCall};
+    use crate::domain::research::BiotechFinancials;
+    use crate::research_data::{
+        ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
+        InstitutionalHoldingsProvider, MockResearchProvider, NoopAnalystRatingsProvider,
+        XbrlFinancialsProvider,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeTest test@example.com")
+        .unwrap();
+
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    let wl = store.get_or_create_default_watchlist().unwrap();
+    store.add_watchlist_member(wl.id, vktx.id()).unwrap();
+    store
+        .upsert_biotech_financials(&BiotechFinancials {
+            asset_id: vktx.id(),
+            reporting_currency: "USD".into(),
+            cash_and_equivalents: Some(dec!(800_000_000)),
+            marketable_securities: None,
+            quarterly_operating_burn: Some(dec!(40_000_000)),
+            rd_expense_ttm: None,
+            shares_outstanding: Some(dec!(100_000_000)),
+            shares_1y_ago: None,
+            shares_3y_ago: None,
+            period_end_date: NaiveDate::from_ymd_opt(2025, 12, 31),
+            xbrl_synced_at: None,
+            override_cash: None,
+            override_quarterly_burn: None,
+            stated_runway_note: None,
+            shelf_atm_notes: None,
+            override_updated_at: None,
+        })
+        .unwrap();
+
+    let baker = store.find_tracked_fund("Baker Bros").unwrap().unwrap();
+    let ra = store.find_tracked_fund("RA Capital").unwrap().unwrap();
+
+    let mock = Arc::new(
+        MockResearchProvider::new()
+            .require_user_agent(true)
+            .with_13f_filings(
+                "0001263508",
+                vec![
+                    Fetched13fFiling {
+                        accession_number: "0001263508-25-000010".into(),
+                        period_of_report: NaiveDate::from_ymd_opt(2025, 9, 30).unwrap(),
+                        filing_date: NaiveDate::from_ymd_opt(2025, 11, 14).unwrap(),
+                        is_amendment: false,
+                        amendment_type: None,
+                        holdings: vec![
+                            Fetched13fHolding {
+                                cusip: "92686J106".into(),
+                                put_call: PutCall::Equity,
+                                issuer_name: "VIKING THERAPEUTICS INC".into(),
+                                title_of_class: "COM".into(),
+                                shares: dec!(2_000_000),
+                                value_usd: dec!(100_000_000),
+                            },
+                            Fetched13fHolding {
+                                cusip: "111111111".into(),
+                                put_call: PutCall::Equity,
+                                issuer_name: "EXITED BIO".into(),
+                                title_of_class: "COM".into(),
+                                shares: dec!(500_000),
+                                value_usd: dec!(20_000_000),
+                            },
+                        ],
+                    },
+                    Fetched13fFiling {
+                        accession_number: "0001263508-26-000011".into(),
+                        period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                        filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+                        is_amendment: false,
+                        amendment_type: None,
+                        holdings: vec![
+                            Fetched13fHolding {
+                                cusip: "92686J106".into(),
+                                put_call: PutCall::Equity,
+                                issuer_name: "VIKING THERAPEUTICS INC".into(),
+                                title_of_class: "COM".into(),
+                                shares: dec!(3_000_000),
+                                value_usd: dec!(180_000_000),
+                            },
+                            Fetched13fHolding {
+                                cusip: "222222222".into(),
+                                put_call: PutCall::Equity,
+                                issuer_name: "UNMAPPED BIOTECH".into(),
+                                title_of_class: "COM".into(),
+                                shares: dec!(1_000_000),
+                                value_usd: dec!(20_000_000),
+                            },
+                        ],
+                    },
+                ],
+            )
+            .with_13f_filings(
+                "0001346824",
+                vec![Fetched13fFiling {
+                    accession_number: "0001346824-26-000001".into(),
+                    period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                    filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+                    is_amendment: false,
+                    amendment_type: None,
+                    holdings: vec![Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "VIKING THERAPEUTICS INC".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(2_000_000),
+                        value_usd: dec!(120_000_000),
+                    }],
+                }],
+            )
+            .with_cusip_mapping(CusipTickerMapping {
+                cusip: "92686J106".into(),
+                ticker: Some("VKTX".into()),
+                exchange: Some("US".into()),
+                figi: Some("BBG0063Q".into()),
+                name: Some("VIKING THERAPEUTICS INC".into()),
+                source: "openfigi".into(),
+                updated_at: Utc::now(),
+            })
+            .with_manager_hits(vec![FundSearchHit {
+                cik: "0001657335".into(),
+                name: "AVIDITY PARTNERS MANAGEMENT LP".into(),
+            }]),
+    );
+
+    let services = ResearchServices {
+        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
+    };
+    let app = router(
+        AppState::new(store, sample_provider(), Duration::minutes(15))
+            .with_research_services(services),
+    );
+
+    // 1. Pre-seeded funds list
+    let (status, funds) = send_json(&app, Method::GET, "/api/funds", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(funds.as_array().unwrap().len(), 9);
+
+    // 2. Search SEC managers
+    let (status, hits) = send_json(&app, Method::GET, "/api/funds/search?q=avidity", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits[0]["cik"], "0001657335");
+
+    // 3. Create & delete custom fund (+ duplicate 409)
+    let (status, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/funds",
+        Some(json!({
+            "cik": "1657335",
+            "name": "Avidity Partners Management LP",
+            "short_name": "Avidity"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["cik"], "0001657335");
+    let custom_id = created["id"].as_str().unwrap();
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/funds",
+        Some(json!({ "cik": "0001657335", "name": "Dup" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/funds/{custom_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 4. Sync Baker Bros & RA Capital
+    let (status, sync1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/funds/{}/sync", baker.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sync1["filings_synced"], 2);
+    assert_eq!(sync1["quarters_synced"], 2);
+    assert_eq!(sync1["cusips_resolved"], 1);
+    assert_eq!(sync1["unmapped_cusips"], 2); // 111111111 + 222222222
+
+    let (status, sync2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/funds/{}/sync", ra.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sync2["filings_synced"], 1);
+
+    // 5. Baker Bros holdings QoQ diff
+    let (status, h_resp) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/funds/{}/holdings", baker.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(h_resp["available_periods"].as_array().unwrap().len(), 2);
+    assert_eq!(h_resp["summary"]["added_count"], 1);
+    assert_eq!(h_resp["summary"]["new_count"], 1);
+    assert_eq!(h_resp["summary"]["exited_count"], 1);
+    let vktx_row = h_resp["summary"]["holdings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["cusip"] == "92686J106")
+        .unwrap();
+    assert_eq!(vktx_row["action"], "added");
+    assert_eq!(vktx_row["share_delta_pct"], "50.00");
+    assert_eq!(
+        vktx_row["portfolio_weight_pct"]
+            .as_str()
+            .unwrap()
+            .parse::<Decimal>()
+            .unwrap(),
+        dec!(90)
+    );
+
+    // 6. Manual CUSIP override maps 222222222 -> UNMP
+    let (status, mapped) = send_json(
+        &app,
+        Method::PUT,
+        "/api/funds/cusip-map/222222222",
+        Some(json!({ "ticker": "unmp", "exchange": "NASDAQ" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mapped["ticker"], "UNMP");
+    assert_eq!(mapped["source"], "manual");
+
+    // 7. Smart Money Consensus ranks VKTX #1 with 2 tracked funds
+    let (status, consensus) = send_json(&app, Method::GET, "/api/funds/consensus", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(consensus["synced_funds_count"], 2);
+    assert_eq!(consensus["rows"][0]["ticker"], "VKTX");
+    assert_eq!(consensus["rows"][0]["holders_count"], 2);
+
+    // 8. Per-ticker fund ownership includes % of shares outstanding (5M / 100M = 5.00%)
+    let (status, own) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{}/fund-ownership", vktx.id()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own["holders_count"], 2);
+    assert_eq!(own["added_or_new_count"], 1);
+    assert_eq!(own["total_pct_of_shares_outstanding"], "5.00");
+
+    // 9. Biotech Matrix includes tracked_funds_count & tracked_funds_added_count
+    let (status, matrix) = send_json(&app, Method::GET, "/api/research/matrix", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = matrix
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["asset"]["ticker"] == "VKTX")
+        .unwrap();
+    assert_eq!(row["tracked_funds_count"], 2);
+    assert_eq!(row["tracked_funds_added_count"], 1);
 }

@@ -525,7 +525,10 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::FilingsProvider>,
         xbrl: Arc::clone(&mock_sec) as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
-        clinical_trials: mock_sec as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
+        clinical_trials: Arc::clone(&mock_sec)
+            as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
+        institutional_holdings: mock_sec
+            as Arc<dyn crate::research_data::InstitutionalHoldingsProvider>,
     };
 
     let cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX"]).unwrap();
@@ -669,7 +672,10 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
         filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
         xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: mock as Arc<dyn ClinicalTrialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<
+            dyn crate::research_data::InstitutionalHoldingsProvider,
+        >,
     };
 
     // 1. `tome catalysts --held --days 90` table + json
@@ -802,4 +808,115 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
     let partial_json: serde_json::Value = serde_json::from_slice(&partial_buf).unwrap();
     assert_eq!(partial_json["trials_synced"], 1);
     assert_eq!(partial_json["trial_errors"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cli_funds_list_add_sync_and_consensus() {
+    use std::sync::Arc;
+
+    use chrono::{NaiveDate, Utc};
+
+    use super::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::funds::{CusipTickerMapping, PutCall};
+    use crate::research_data::{
+        ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
+        InstitutionalHoldingsProvider, MockResearchProvider, NoopAnalystRatingsProvider,
+        XbrlFinancialsProvider,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeCliTest cli@example.com")
+        .unwrap();
+
+    let mock = Arc::new(
+        MockResearchProvider::new()
+            .require_user_agent(true)
+            .with_13f_filings(
+                "0001263508",
+                vec![Fetched13fFiling {
+                    accession_number: "0001263508-26-000001".into(),
+                    period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                    filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+                    is_amendment: false,
+                    amendment_type: None,
+                    holdings: vec![Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "VIKING THERAPEUTICS INC".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(2_500_000),
+                        value_usd: dec!(150_000_000),
+                    }],
+                }],
+            )
+            .with_cusip_mapping(CusipTickerMapping {
+                cusip: "92686J106".into(),
+                ticker: Some("VKTX".into()),
+                exchange: Some("US".into()),
+                figi: None,
+                name: Some("VIKING THERAPEUTICS".into()),
+                source: "openfigi".into(),
+                updated_at: Utc::now(),
+            }),
+    );
+
+    let services = ResearchServices {
+        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
+    };
+
+    // 1. `tome funds list`
+    let list_cli = Cli::try_parse_from(["tome", "funds", "list"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(list_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("Baker Bros"));
+    assert!(out.contains("0001263508"));
+
+    // 2. `tome funds add`
+    let add_cli = Cli::try_parse_from([
+        "tome",
+        "funds",
+        "add",
+        "--cik",
+        "1657335",
+        "--name",
+        "Avidity Partners LP",
+        "--short-name",
+        "Avidity",
+    ])
+    .unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(add_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("0001657335"));
+
+    // 3. `tome funds sync --fund "Baker Bros"`
+    let sync_cli = Cli::try_parse_from(["tome", "funds", "sync", "--fund", "Baker Bros"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(sync_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("1 filings (1 quarters)"));
+    assert!(out.contains("1 CUSIPs mapped"));
+
+    // 4. `tome funds consensus`
+    let cons_cli = Cli::try_parse_from(["tome", "funds", "consensus"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(cons_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("VKTX"));
+    assert!(out.contains("Baker Bros"));
 }

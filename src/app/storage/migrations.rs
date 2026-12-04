@@ -1,7 +1,7 @@
 use chrono::Utc;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
-use crate::ids::WatchlistId;
+use crate::ids::{TrackedFundId, WatchlistId};
 
 use super::{DEFAULT_WATCHLIST_NAME, StorageError};
 
@@ -378,6 +378,98 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
 
             PRAGMA user_version = 8;",
         )?;
+        tx.commit()?;
+        version = 8;
+    }
+
+    if version < 9 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE tracked_funds (
+                id TEXT PRIMARY KEY,
+                cik TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                short_name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'biotech_specialist',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE fund_13f_filings (
+                id TEXT PRIMARY KEY,
+                fund_id TEXT NOT NULL REFERENCES tracked_funds(id) ON DELETE CASCADE,
+                accession_number TEXT NOT NULL UNIQUE,
+                period_of_report TEXT NOT NULL,
+                filing_date TEXT NOT NULL,
+                is_amendment INTEGER NOT NULL DEFAULT 0,
+                amendment_type TEXT,
+                total_value_usd TEXT NOT NULL DEFAULT '0',
+                synced_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_fund_13f_filings_fund_period
+                ON fund_13f_filings(fund_id, period_of_report DESC, filing_date DESC);
+
+            CREATE TABLE fund_13f_holdings (
+                filing_id TEXT NOT NULL REFERENCES fund_13f_filings(id) ON DELETE CASCADE,
+                cusip TEXT NOT NULL,
+                put_call TEXT NOT NULL DEFAULT 'equity',
+                issuer_name TEXT NOT NULL,
+                title_of_class TEXT NOT NULL DEFAULT '',
+                shares TEXT NOT NULL,
+                value_usd TEXT NOT NULL,
+                asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
+                PRIMARY KEY (filing_id, cusip, put_call)
+            );
+
+            CREATE INDEX idx_fund_13f_holdings_cusip
+                ON fund_13f_holdings(cusip);
+            CREATE INDEX idx_fund_13f_holdings_asset
+                ON fund_13f_holdings(asset_id);
+
+            CREATE TABLE cusip_ticker_map (
+                cusip TEXT PRIMARY KEY,
+                ticker TEXT,
+                exchange TEXT,
+                figi TEXT,
+                name TEXT,
+                source TEXT NOT NULL DEFAULT 'openfigi',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_cusip_ticker_map_ticker
+                ON cusip_ticker_map(ticker);",
+        )?;
+
+        let now = Utc::now().to_rfc3339();
+        const SEED_BIOTECH_FUNDS: &[(&str, &str, &str)] = &[
+            ("0001263508", "Baker Bros. Advisors LP", "Baker Bros"),
+            ("0001346824", "RA Capital Management, L.P.", "RA Capital"),
+            ("0001224962", "Perceptive Advisors LLC", "Perceptive"),
+            ("0001055951", "OrbiMed Advisors LLC", "OrbiMed"),
+            ("0001493215", "RTW Investments, LP", "RTW"),
+            (
+                "0001009258",
+                "Deerfield Management Company, L.P.",
+                "Deerfield",
+            ),
+            ("0001583977", "Cormorant Asset Management, LP", "Cormorant"),
+            ("0001587114", "EcoR1 Capital, LLC", "EcoR1"),
+            ("0001056807", "BVF Inc.", "BVF"),
+        ];
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO tracked_funds
+                    (id, cik, name, short_name, category, enabled, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'biotech_specialist', 1, ?5)",
+            )?;
+            for (cik, name, short_name) in SEED_BIOTECH_FUNDS {
+                let id = TrackedFundId::new().to_string();
+                stmt.execute(params![id, cik, name, short_name, &now])?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 9;")?;
         tx.commit()?;
     }
 

@@ -1,0 +1,785 @@
+//! REST API handlers for specialist hedge funds, SEC Form 13F-HR syncing,
+//! CUSIP-to-ticker overrides, Smart Money Consensus, and per-ticker fund ownership.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use super::filings::resolve_sec_user_agent;
+use super::{ApiError, AppState};
+use crate::app::storage::Store;
+use crate::domain::funds::{
+    CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundCategory, FundQuarterSummary,
+    FundSearchHit, SmartMoneyConsensusRow, TickerFundOwnershipSummary, TrackedFund,
+    normalize_cusip,
+};
+use crate::domain::research::normalize_sec_cik;
+use crate::engine::funds::{
+    FundLatestQuarter, compute_asset_fund_counts, compute_fund_quarter_diff,
+    compute_smart_money_consensus, compute_ticker_fund_ownership,
+    resolve_effective_quarter_holdings,
+};
+use crate::ids::{AssetId, TrackedFundId};
+use crate::market_data::MarketDataProvider;
+
+const KEY_OPENFIGI_API_KEY: &str = "openfigi_api_key";
+const ENV_OPENFIGI_API_KEY: &str = "TOME_OPENFIGI_API_KEY";
+
+pub(crate) fn resolve_openfigi_api_key(store: &Store) -> Result<Option<String>, ApiError> {
+    if let Ok(env_val) = std::env::var(ENV_OPENFIGI_API_KEY) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Some(db_val) = store.get_setting(KEY_OPENFIGI_API_KEY)? {
+        let trimmed = db_val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+// ---- Shared Cached-First Bulk Quarter Computation ----
+
+pub(super) struct ComputedFundLatest {
+    pub fund: TrackedFund,
+    pub summary: FundQuarterSummary,
+}
+
+/// Bulk-loads all enabled tracked funds' latest effective quarters (with QoQ diff against
+/// their prior synced quarter) in a handful of SQL queries — zero N+1 queries or network I/O.
+pub(super) fn load_latest_fund_quarters(
+    store: &Store,
+) -> Result<(Vec<TrackedFund>, Vec<ComputedFundLatest>), ApiError> {
+    let funds = store.list_tracked_funds()?;
+    let all_filings = store.list_all_fund_13f_filings()?;
+    if all_filings.is_empty() {
+        return Ok((funds, Vec::new()));
+    }
+
+    let mut filings_by_fund: HashMap<TrackedFundId, Vec<Fund13fFiling>> = HashMap::new();
+    for f in all_filings {
+        filings_by_fund.entry(f.fund_id).or_default().push(f);
+    }
+
+    type PeriodBatch = (NaiveDate, Vec<Fund13fFiling>);
+
+    // Only load holdings for the latest 2 periods per enabled fund.
+    let mut needed_filing_ids = Vec::new();
+    let mut selected_by_fund: HashMap<TrackedFundId, (PeriodBatch, Option<PeriodBatch>)> =
+        HashMap::new();
+
+    for fund in &funds {
+        if !fund.enabled {
+            continue;
+        }
+        let Some(fund_filings) = filings_by_fund.get(&fund.id) else {
+            continue;
+        };
+        let mut by_period: BTreeMap<NaiveDate, Vec<Fund13fFiling>> = BTreeMap::new();
+        for f in fund_filings {
+            by_period
+                .entry(f.period_of_report)
+                .or_default()
+                .push(f.clone());
+        }
+        let mut periods_desc: Vec<PeriodBatch> = by_period.into_iter().rev().collect();
+        if periods_desc.is_empty() {
+            continue;
+        }
+        let cur_batch = periods_desc.remove(0);
+        for f in &cur_batch.1 {
+            needed_filing_ids.push(f.id);
+        }
+        let prior = if !periods_desc.is_empty() {
+            let p_batch = periods_desc.remove(0);
+            for f in &p_batch.1 {
+                needed_filing_ids.push(f.id);
+            }
+            Some(p_batch)
+        } else {
+            None
+        };
+        selected_by_fund.insert(fund.id, (cur_batch, prior));
+    }
+
+    if needed_filing_ids.is_empty() {
+        return Ok((funds, Vec::new()));
+    }
+
+    let holdings_by_filing = store.list_fund_13f_holdings_for_filings(&needed_filing_ids)?;
+    let cusip_map = store.list_all_cusip_mappings()?;
+    let ticker_to_asset = build_ticker_to_asset_map(store)?;
+
+    let mut computed = Vec::new();
+    for fund in &funds {
+        let Some(((cur_period, cur_filings), prior_opt)) = selected_by_fund.get(&fund.id) else {
+            continue;
+        };
+        let cur_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = cur_filings
+            .iter()
+            .map(|f| {
+                let slice = holdings_by_filing
+                    .get(&f.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (f, slice)
+            })
+            .collect();
+        let Some((filing_date, cur_effective)) = resolve_effective_quarter_holdings(&cur_pairs)
+        else {
+            continue;
+        };
+
+        let (prior_period, prior_effective) = match prior_opt {
+            Some((p_period, p_filings)) => {
+                let p_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = p_filings
+                    .iter()
+                    .map(|f| {
+                        let slice = holdings_by_filing
+                            .get(&f.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        (f, slice)
+                    })
+                    .collect();
+                let resolved = resolve_effective_quarter_holdings(&p_pairs).map(|(_, h)| h);
+                (Some(*p_period), resolved)
+            }
+            None => (None, None),
+        };
+
+        let summary = compute_fund_quarter_diff(
+            *cur_period,
+            filing_date,
+            &cur_effective,
+            prior_period,
+            prior_effective.as_deref(),
+            &cusip_map,
+            &ticker_to_asset,
+        );
+        computed.push(ComputedFundLatest {
+            fund: fund.clone(),
+            summary,
+        });
+    }
+
+    Ok((funds, computed))
+}
+
+pub(super) fn compute_matrix_fund_counts(
+    store: &Store,
+    assets: &[(AssetId, String)],
+) -> Result<HashMap<AssetId, (usize, usize)>, ApiError> {
+    let (_funds, latest) = load_latest_fund_quarters(store)?;
+    let refs: Vec<FundLatestQuarter<'_>> = latest
+        .iter()
+        .map(|item| FundLatestQuarter {
+            fund: &item.fund,
+            summary: &item.summary,
+        })
+        .collect();
+    Ok(compute_asset_fund_counts(assets, &refs))
+}
+
+fn build_ticker_to_asset_map(store: &Store) -> Result<HashMap<String, AssetId>, ApiError> {
+    let assets = store.list_assets()?;
+    let mut map = HashMap::with_capacity(assets.len());
+    for a in assets {
+        map.entry(a.ticker().as_str().to_ascii_uppercase())
+            .or_insert_with(|| a.id());
+    }
+    Ok(map)
+}
+
+// ---- Request & Response DTOs ----
+
+#[derive(Serialize)]
+pub(super) struct TrackedFundSummary {
+    #[serde(flatten)]
+    fund: TrackedFund,
+    filing_count: usize,
+    quarter_count: usize,
+    latest_period: Option<NaiveDate>,
+    latest_filing_date: Option<NaiveDate>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    latest_total_value_usd: Option<Decimal>,
+    latest_position_count: usize,
+    last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreateFundRequest {
+    cik: String,
+    name: String,
+    short_name: Option<String>,
+    category: Option<FundCategory>,
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdateFundRequest {
+    name: Option<String>,
+    short_name: Option<String>,
+    category: Option<FundCategory>,
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SearchFundsQuery {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SyncFundQuery {
+    quarters: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FundSyncResponse {
+    fund_id: TrackedFundId,
+    cik: String,
+    filings_synced: usize,
+    quarters_synced: usize,
+    holdings_saved: usize,
+    cusips_resolved: usize,
+    unmapped_cusips: usize,
+    cusip_warning: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct FundHoldingsQuery {
+    period: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FundHoldingsResponse {
+    fund: TrackedFund,
+    available_periods: Vec<NaiveDate>,
+    summary: Option<FundQuarterSummary>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ConsensusQuery {
+    equity_only: Option<bool>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SmartMoneyConsensusResponse {
+    synced_funds_count: usize,
+    total_enabled_funds: usize,
+    rows: Vec<SmartMoneyConsensusRow>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct PutCusipMappingRequest {
+    ticker: Option<String>,
+    exchange: Option<String>,
+    name: Option<String>,
+}
+
+// ---- Handlers ----
+
+pub(super) async fn list_funds<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+) -> Result<Json<Vec<TrackedFundSummary>>, ApiError> {
+    let store = state.lock_store()?;
+    let funds = store.list_tracked_funds()?;
+    let all_filings = store.list_all_fund_13f_filings()?;
+
+    let mut by_fund: HashMap<TrackedFundId, Vec<Fund13fFiling>> = HashMap::new();
+    for f in all_filings {
+        by_fund.entry(f.fund_id).or_default().push(f);
+    }
+
+    // Bulk load latest period filings' holdings to report accurate effective position count & total value.
+    let mut latest_filing_ids = Vec::new();
+    let mut latest_period_filings: HashMap<TrackedFundId, Vec<Fund13fFiling>> = HashMap::new();
+    for fund in &funds {
+        if let Some(list) = by_fund.get(&fund.id)
+            && let Some(max_period) = list.iter().map(|f| f.period_of_report).max()
+        {
+            let matching: Vec<Fund13fFiling> = list
+                .iter()
+                .filter(|f| f.period_of_report == max_period)
+                .cloned()
+                .collect();
+            for f in &matching {
+                latest_filing_ids.push(f.id);
+            }
+            latest_period_filings.insert(fund.id, matching);
+        }
+    }
+    let holdings_map = store.list_fund_13f_holdings_for_filings(&latest_filing_ids)?;
+
+    let mut out = Vec::with_capacity(funds.len());
+    for fund in funds {
+        let filings = by_fund.get(&fund.id);
+        let filing_count = filings.map_or(0, Vec::len);
+        let quarter_count = filings
+            .map(|list| {
+                list.iter()
+                    .map(|f| f.period_of_report)
+                    .collect::<HashSet<_>>()
+                    .len()
+            })
+            .unwrap_or(0);
+        let last_synced_at = filings.and_then(|list| list.iter().map(|f| f.synced_at).max());
+
+        let (latest_period, latest_filing_date, latest_total_value_usd, latest_position_count) =
+            if let Some(latest_list) = latest_period_filings.get(&fund.id) {
+                let pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = latest_list
+                    .iter()
+                    .map(|f| {
+                        let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                        (f, slice)
+                    })
+                    .collect();
+                if let Some((filing_date, effective)) = resolve_effective_quarter_holdings(&pairs) {
+                    let total_val: Decimal = effective.iter().map(|h| h.value_usd).sum();
+                    (
+                        Some(latest_list[0].period_of_report),
+                        Some(filing_date),
+                        Some(total_val),
+                        effective.len(),
+                    )
+                } else {
+                    (None, None, None, 0)
+                }
+            } else {
+                (None, None, None, 0)
+            };
+
+        out.push(TrackedFundSummary {
+            fund,
+            filing_count,
+            quarter_count,
+            latest_period,
+            latest_filing_date,
+            latest_total_value_usd,
+            latest_position_count,
+            last_synced_at,
+        });
+    }
+
+    Ok(Json(out))
+}
+
+pub(super) async fn create_fund<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Json(req): Json<CreateFundRequest>,
+) -> Result<(StatusCode, Json<TrackedFund>), ApiError> {
+    let cik = normalize_sec_cik(&req.cik).map_err(ApiError::BadRequest)?;
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("fund name cannot be empty".into()));
+    }
+    let short_name = req
+        .short_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+        .to_string();
+
+    let store = state.lock_store()?;
+    if store.get_tracked_fund_by_cik(&cik)?.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "fund with CIK {cik} is already tracked"
+        )));
+    }
+
+    let fund = TrackedFund {
+        id: TrackedFundId::new(),
+        cik,
+        name: name.to_string(),
+        short_name,
+        category: req.category.unwrap_or_default(),
+        enabled: req.enabled.unwrap_or(true),
+        created_at: Utc::now(),
+    };
+    store.create_tracked_fund(&fund)?;
+    Ok((StatusCode::CREATED, Json(fund)))
+}
+
+pub(super) async fn update_fund<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<TrackedFundId>,
+    Json(req): Json<UpdateFundRequest>,
+) -> Result<Json<TrackedFund>, ApiError> {
+    if let Some(ref name) = req.name
+        && name.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest("fund name cannot be empty".into()));
+    }
+    if let Some(ref short_name) = req.short_name
+        && short_name.trim().is_empty()
+    {
+        return Err(ApiError::BadRequest("short_name cannot be empty".into()));
+    }
+    let store = state.lock_store()?;
+    let updated = store
+        .update_tracked_fund(
+            id,
+            req.name.as_deref(),
+            req.short_name.as_deref(),
+            req.category,
+            req.enabled,
+        )?
+        .ok_or_else(|| ApiError::NotFound(format!("tracked fund {id} not found")))?;
+    Ok(Json(updated))
+}
+
+pub(super) async fn delete_fund<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<TrackedFundId>,
+) -> Result<StatusCode, ApiError> {
+    let store = state.lock_store()?;
+    if !store.delete_tracked_fund(id)? {
+        return Err(ApiError::NotFound(format!("tracked fund {id} not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn search_funds<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Query(query): Query<SearchFundsQuery>,
+) -> Result<Json<Vec<FundSearchHit>>, ApiError> {
+    let q = query.q.as_deref().unwrap_or("").trim().to_string();
+    if q.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let ua = {
+        let store = state.lock_store()?;
+        resolve_sec_user_agent(&store)?
+    };
+    let hits = state
+        .research
+        .institutional_holdings
+        .search_managers(&q, &ua)
+        .await?;
+    Ok(Json(hits))
+}
+
+pub(super) async fn sync_fund<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<TrackedFundId>,
+    Query(query): Query<SyncFundQuery>,
+) -> Result<Json<FundSyncResponse>, ApiError> {
+    let _guard = state.try_begin_fund_sync(id)?;
+    let max_quarters = query.quarters.unwrap_or(4).clamp(1, 8);
+
+    let (fund, ua, openfigi_key, existing_cusip_map) = {
+        let store = state.lock_store()?;
+        let fund = store
+            .get_tracked_fund(id)?
+            .ok_or_else(|| ApiError::NotFound(format!("tracked fund {id} not found")))?;
+        let ua = resolve_sec_user_agent(&store)?;
+        let openfigi_key = resolve_openfigi_api_key(&store)?;
+        let cusip_map = store.list_all_cusip_mappings()?;
+        (fund, ua, openfigi_key, cusip_map)
+    };
+
+    // Fetch 13F-HR filings over HTTP without holding SQLite lock.
+    let fetched = state
+        .research
+        .institutional_holdings
+        .fetch_13f_filings(&fund.cik, max_quarters, &ua)
+        .await?;
+
+    // Prioritize uncached CUSIPs by descending USD value so largest holdings map first.
+    let mut cusip_max_value: HashMap<String, Decimal> = HashMap::new();
+    let mut holdings_saved = 0_usize;
+    let mut distinct_quarters = HashSet::new();
+    for f in &fetched {
+        distinct_quarters.insert(f.period_of_report);
+        holdings_saved += f.holdings.len();
+        for h in &f.holdings {
+            if !existing_cusip_map.contains_key(&h.cusip) {
+                cusip_max_value
+                    .entry(h.cusip.clone())
+                    .and_modify(|v| {
+                        if h.value_usd > *v {
+                            *v = h.value_usd;
+                        }
+                    })
+                    .or_insert(h.value_usd);
+            }
+        }
+    }
+    let mut uncached_cusips: Vec<(String, Decimal)> = cusip_max_value.into_iter().collect();
+    uncached_cusips.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let cusips_to_resolve: Vec<String> = uncached_cusips.into_iter().map(|(c, _)| c).collect();
+
+    let (resolved_mappings, cusip_warning) = if cusips_to_resolve.is_empty() {
+        (Vec::new(), None)
+    } else {
+        match state
+            .research
+            .institutional_holdings
+            .resolve_cusips(&cusips_to_resolve, openfigi_key.as_deref())
+            .await
+        {
+            Ok(m) => (m, None),
+            Err(err) => (
+                Vec::new(),
+                Some(format!(
+                    "13F filings synced, but OpenFIGI CUSIP mapping skipped: {err}"
+                )),
+            ),
+        }
+    };
+
+    let cusips_resolved = resolved_mappings
+        .iter()
+        .filter(|m| m.ticker.is_some())
+        .count();
+
+    let (filings_synced, unmapped_cusips) = {
+        let store = state.lock_store()?;
+        if !resolved_mappings.is_empty() {
+            store.upsert_cusip_mappings(&resolved_mappings, true)?;
+        }
+        let updated_cusip_map = store.list_all_cusip_mappings()?;
+        let ticker_to_asset = build_ticker_to_asset_map(&store)?;
+        let saved =
+            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusip_map, &ticker_to_asset)?;
+        store.relink_fund_holding_assets()?;
+
+        let all_cusips: HashSet<&str> = fetched
+            .iter()
+            .flat_map(|f| f.holdings.iter().map(|h| h.cusip.as_str()))
+            .collect();
+        let unmapped = all_cusips
+            .iter()
+            .filter(|c| {
+                updated_cusip_map
+                    .get(**c)
+                    .and_then(|m| m.ticker.as_ref())
+                    .is_none()
+            })
+            .count();
+        (saved, unmapped)
+    };
+
+    Ok(Json(FundSyncResponse {
+        fund_id: fund.id,
+        cik: fund.cik,
+        filings_synced,
+        quarters_synced: distinct_quarters.len(),
+        holdings_saved,
+        cusips_resolved,
+        unmapped_cusips,
+        cusip_warning,
+    }))
+}
+
+pub(super) async fn get_fund_holdings<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<TrackedFundId>,
+    Query(query): Query<FundHoldingsQuery>,
+) -> Result<Json<FundHoldingsResponse>, ApiError> {
+    let requested_period = match query
+        .period
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+            ApiError::BadRequest(format!("invalid period '{raw}': expected YYYY-MM-DD"))
+        })?),
+        None => None,
+    };
+
+    let store = state.lock_store()?;
+    let fund = store
+        .get_tracked_fund(id)?
+        .ok_or_else(|| ApiError::NotFound(format!("tracked fund {id} not found")))?;
+    let filings = store.list_fund_13f_filings(id)?;
+
+    let mut by_period: BTreeMap<NaiveDate, Vec<Fund13fFiling>> = BTreeMap::new();
+    for f in filings {
+        by_period.entry(f.period_of_report).or_default().push(f);
+    }
+    let available_periods: Vec<NaiveDate> = by_period.keys().rev().copied().collect();
+    if available_periods.is_empty() {
+        return Ok(Json(FundHoldingsResponse {
+            fund,
+            available_periods,
+            summary: None,
+        }));
+    }
+
+    let selected_period = match requested_period {
+        Some(p) if by_period.contains_key(&p) => p,
+        Some(p) => {
+            return Err(ApiError::NotFound(format!(
+                "no 13F filing cached for period {p}"
+            )));
+        }
+        None => available_periods[0],
+    };
+
+    let prior_period = available_periods
+        .iter()
+        .copied()
+        .find(|p| *p < selected_period);
+
+    let mut filing_ids = Vec::new();
+    if let Some(cur_list) = by_period.get(&selected_period) {
+        filing_ids.extend(cur_list.iter().map(|f| f.id));
+    }
+    if let Some(pp) = prior_period
+        && let Some(prev_list) = by_period.get(&pp)
+    {
+        filing_ids.extend(prev_list.iter().map(|f| f.id));
+    }
+
+    let holdings_map = store.list_fund_13f_holdings_for_filings(&filing_ids)?;
+    let cusip_map = store.list_all_cusip_mappings()?;
+    let ticker_to_asset = build_ticker_to_asset_map(&store)?;
+
+    let cur_list = &by_period[&selected_period];
+    let cur_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = cur_list
+        .iter()
+        .map(|f| {
+            let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+            (f, slice)
+        })
+        .collect();
+    let Some((filing_date, cur_effective)) = resolve_effective_quarter_holdings(&cur_pairs) else {
+        return Ok(Json(FundHoldingsResponse {
+            fund,
+            available_periods,
+            summary: None,
+        }));
+    };
+
+    let prior_effective = prior_period.and_then(|pp| {
+        let prev_list = by_period.get(&pp)?;
+        let prev_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = prev_list
+            .iter()
+            .map(|f| {
+                let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                (f, slice)
+            })
+            .collect();
+        resolve_effective_quarter_holdings(&prev_pairs).map(|(_, h)| h)
+    });
+
+    let summary = compute_fund_quarter_diff(
+        selected_period,
+        filing_date,
+        &cur_effective,
+        prior_period,
+        prior_effective.as_deref(),
+        &cusip_map,
+        &ticker_to_asset,
+    );
+
+    Ok(Json(FundHoldingsResponse {
+        fund,
+        available_periods,
+        summary: Some(summary),
+    }))
+}
+
+pub(super) async fn get_funds_consensus<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Query(query): Query<ConsensusQuery>,
+) -> Result<Json<SmartMoneyConsensusResponse>, ApiError> {
+    let equity_only = query.equity_only.unwrap_or(true);
+    let store = state.lock_store()?;
+    let (funds, latest) = load_latest_fund_quarters(&store)?;
+    let total_enabled_funds = funds.iter().filter(|f| f.enabled).count();
+    let synced_funds_count = latest.len();
+
+    let refs: Vec<FundLatestQuarter<'_>> = latest
+        .iter()
+        .map(|item| FundLatestQuarter {
+            fund: &item.fund,
+            summary: &item.summary,
+        })
+        .collect();
+    let rows = compute_smart_money_consensus(&refs, equity_only);
+
+    Ok(Json(SmartMoneyConsensusResponse {
+        synced_funds_count,
+        total_enabled_funds,
+        rows,
+    }))
+}
+
+pub(super) async fn put_cusip_mapping<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(raw_cusip): Path<String>,
+    Json(req): Json<PutCusipMappingRequest>,
+) -> Result<Json<CusipTickerMapping>, ApiError> {
+    let cusip = normalize_cusip(&raw_cusip).map_err(ApiError::BadRequest)?;
+    let ticker = req
+        .ticker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let mapping = CusipTickerMapping {
+        cusip,
+        ticker,
+        exchange: req
+            .exchange
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        figi: None,
+        name: req
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        source: "manual".into(),
+        updated_at: Utc::now(),
+    };
+
+    let store = state.lock_store()?;
+    store.upsert_cusip_mappings(std::slice::from_ref(&mapping), false)?;
+    store.relink_fund_holding_assets()?;
+    Ok(Json(mapping))
+}
+
+pub(super) async fn get_asset_fund_ownership<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(asset_id): Path<AssetId>,
+) -> Result<Json<TickerFundOwnershipSummary>, ApiError> {
+    let store = state.lock_store()?;
+    let asset = store
+        .get_asset(asset_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
+    let shares_outstanding = store
+        .get_biotech_financials(asset_id)?
+        .and_then(|fin| fin.shares_outstanding);
+
+    let (_funds, latest) = load_latest_fund_quarters(&store)?;
+    let refs: Vec<FundLatestQuarter<'_>> = latest
+        .iter()
+        .map(|item| FundLatestQuarter {
+            fund: &item.fund,
+            summary: &item.summary,
+        })
+        .collect();
+    let summary = compute_ticker_fund_ownership(
+        asset.id(),
+        asset.ticker().as_str(),
+        shares_outstanding,
+        &refs,
+    );
+    Ok(Json(summary))
+}

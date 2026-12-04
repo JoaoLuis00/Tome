@@ -1,0 +1,581 @@
+//! SQLite persistence for tracked specialist hedge funds, Form 13F-HR filings,
+//! holdings, and cached CUSIP-to-ticker mappings.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rust_decimal::Decimal;
+
+use super::{StorageError, Store, invalid, parse_required_decimal};
+use crate::domain::funds::{
+    AmendmentType, CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundCategory, PutCall,
+    TrackedFund, normalize_cusip,
+};
+use crate::domain::research::normalize_sec_cik;
+use crate::ids::{AssetId, FundFilingId, TrackedFundId};
+use crate::research_data::Fetched13fFiling;
+
+impl Store {
+    pub fn list_tracked_funds(&self) -> Result<Vec<TrackedFund>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, cik, name, short_name, category, enabled, created_at
+             FROM tracked_funds
+             ORDER BY enabled DESC, short_name ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], map_tracked_fund_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tracked_fund(&self, id: TrackedFundId) -> Result<Option<TrackedFund>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, cik, name, short_name, category, enabled, created_at
+                 FROM tracked_funds WHERE id = ?1",
+                params![id.to_string()],
+                map_tracked_fund_row,
+            )
+            .optional()
+            .map_err(StorageError::from)
+    }
+
+    pub fn get_tracked_fund_by_cik(&self, cik: &str) -> Result<Option<TrackedFund>, StorageError> {
+        let norm = normalize_sec_cik(cik).map_err(StorageError::InvalidData)?;
+        self.conn
+            .query_row(
+                "SELECT id, cik, name, short_name, category, enabled, created_at
+                 FROM tracked_funds WHERE cik = ?1",
+                params![norm],
+                map_tracked_fund_row,
+            )
+            .optional()
+            .map_err(StorageError::from)
+    }
+
+    /// Find a tracked fund by normalized CIK, short name, or full name (case-insensitive).
+    pub fn find_tracked_fund(&self, query: &str) -> Result<Option<TrackedFund>, StorageError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Ok(norm) = normalize_sec_cik(trimmed)
+            && let Some(fund) = self.get_tracked_fund_by_cik(&norm)?
+        {
+            return Ok(Some(fund));
+        }
+        let funds = self.list_tracked_funds()?;
+        let q_lower = trimmed.to_ascii_lowercase();
+        if let Some(exact) = funds.iter().find(|f| {
+            f.short_name.to_ascii_lowercase() == q_lower || f.name.to_ascii_lowercase() == q_lower
+        }) {
+            return Ok(Some(exact.clone()));
+        }
+        Ok(funds.into_iter().find(|f| {
+            f.short_name.to_ascii_lowercase().contains(&q_lower)
+                || f.name.to_ascii_lowercase().contains(&q_lower)
+        }))
+    }
+
+    pub fn create_tracked_fund(&self, fund: &TrackedFund) -> Result<(), StorageError> {
+        let cik = normalize_sec_cik(&fund.cik).map_err(StorageError::InvalidData)?;
+        self.conn.execute(
+            "INSERT INTO tracked_funds (id, cik, name, short_name, category, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                fund.id.to_string(),
+                cik,
+                fund.name.trim(),
+                fund.short_name.trim(),
+                fund.category.as_str(),
+                if fund.enabled { 1_i64 } else { 0_i64 },
+                fund.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_tracked_fund(
+        &self,
+        id: TrackedFundId,
+        name: Option<&str>,
+        short_name: Option<&str>,
+        category: Option<FundCategory>,
+        enabled: Option<bool>,
+    ) -> Result<Option<TrackedFund>, StorageError> {
+        let Some(mut fund) = self.get_tracked_fund(id)? else {
+            return Ok(None);
+        };
+        if let Some(v) = name {
+            fund.name = v.trim().to_string();
+        }
+        if let Some(v) = short_name {
+            fund.short_name = v.trim().to_string();
+        }
+        if let Some(v) = category {
+            fund.category = v;
+        }
+        if let Some(v) = enabled {
+            fund.enabled = v;
+        }
+        self.conn.execute(
+            "UPDATE tracked_funds
+             SET name = ?2, short_name = ?3, category = ?4, enabled = ?5
+             WHERE id = ?1",
+            params![
+                fund.id.to_string(),
+                fund.name,
+                fund.short_name,
+                fund.category.as_str(),
+                if fund.enabled { 1_i64 } else { 0_i64 },
+            ],
+        )?;
+        Ok(Some(fund))
+    }
+
+    pub fn delete_tracked_fund(&self, id: TrackedFundId) -> Result<bool, StorageError> {
+        let rows = self.conn.execute(
+            "DELETE FROM tracked_funds WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Persist a batch of fetched 13F-HR / 13F-HR/A filings and their holdings for one fund
+    /// in a single `BEGIN IMMEDIATE` transaction, idempotently upserting by `accession_number`.
+    pub fn save_fund_13f_filings(
+        &self,
+        fund_id: TrackedFundId,
+        fetched: &[Fetched13fFiling],
+        cusip_map: &HashMap<String, CusipTickerMapping>,
+        ticker_to_asset: &HashMap<String, AssetId>,
+    ) -> Result<usize, StorageError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        let fund_id_str = fund_id.to_string();
+        let mut saved = 0_usize;
+
+        for filing in fetched {
+            let total_value: Decimal = filing.holdings.iter().map(|h| h.value_usd).sum();
+            let existing_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM fund_13f_filings WHERE accession_number = ?1",
+                    params![filing.accession_number],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let filing_id_str = match existing_id {
+                Some(id) => {
+                    tx.execute(
+                        "UPDATE fund_13f_filings
+                         SET fund_id = ?2, period_of_report = ?3, filing_date = ?4,
+                             is_amendment = ?5, amendment_type = ?6, total_value_usd = ?7,
+                             synced_at = ?8
+                         WHERE id = ?1",
+                        params![
+                            &id,
+                            &fund_id_str,
+                            filing.period_of_report.format("%Y-%m-%d").to_string(),
+                            filing.filing_date.format("%Y-%m-%d").to_string(),
+                            if filing.is_amendment { 1_i64 } else { 0_i64 },
+                            filing.amendment_type.map(AmendmentType::as_str),
+                            total_value.to_string(),
+                            &now,
+                        ],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM fund_13f_holdings WHERE filing_id = ?1",
+                        params![&id],
+                    )?;
+                    id
+                }
+                None => {
+                    let id = FundFilingId::new().to_string();
+                    tx.execute(
+                        "INSERT INTO fund_13f_filings
+                            (id, fund_id, accession_number, period_of_report, filing_date,
+                             is_amendment, amendment_type, total_value_usd, synced_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            &id,
+                            &fund_id_str,
+                            &filing.accession_number,
+                            filing.period_of_report.format("%Y-%m-%d").to_string(),
+                            filing.filing_date.format("%Y-%m-%d").to_string(),
+                            if filing.is_amendment { 1_i64 } else { 0_i64 },
+                            filing.amendment_type.map(AmendmentType::as_str),
+                            total_value.to_string(),
+                            &now,
+                        ],
+                    )?;
+                    id
+                }
+            };
+
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO fund_13f_holdings
+                        (filing_id, cusip, put_call, issuer_name, title_of_class, shares, value_usd, asset_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(filing_id, cusip, put_call) DO UPDATE SET
+                        issuer_name = excluded.issuer_name,
+                        title_of_class = excluded.title_of_class,
+                        shares = excluded.shares,
+                        value_usd = excluded.value_usd,
+                        asset_id = excluded.asset_id",
+                )?;
+                for h in &filing.holdings {
+                    let asset_id = cusip_map
+                        .get(&h.cusip)
+                        .and_then(|m| m.ticker.as_ref())
+                        .and_then(|t| ticker_to_asset.get(&t.to_ascii_uppercase()))
+                        .map(ToString::to_string);
+                    stmt.execute(params![
+                        &filing_id_str,
+                        &h.cusip,
+                        h.put_call.as_str(),
+                        &h.issuer_name,
+                        &h.title_of_class,
+                        h.shares.to_string(),
+                        h.value_usd.to_string(),
+                        asset_id,
+                    ])?;
+                }
+            }
+            saved += 1;
+        }
+
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn list_fund_13f_filings(
+        &self,
+        fund_id: TrackedFundId,
+    ) -> Result<Vec<Fund13fFiling>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fund_id, accession_number, period_of_report, filing_date,
+                    is_amendment, amendment_type, total_value_usd, synced_at
+             FROM fund_13f_filings
+             WHERE fund_id = ?1
+             ORDER BY period_of_report DESC, filing_date DESC, accession_number DESC",
+        )?;
+        let rows = stmt.query_map(params![fund_id.to_string()], map_filing_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_fund_13f_filings(&self) -> Result<Vec<Fund13fFiling>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fund_id, accession_number, period_of_report, filing_date,
+                    is_amendment, amendment_type, total_value_usd, synced_at
+             FROM fund_13f_filings
+             ORDER BY fund_id ASC, period_of_report DESC, filing_date DESC, accession_number DESC",
+        )?;
+        let rows = stmt.query_map([], map_filing_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_fund_13f_holdings(
+        &self,
+        filing_id: FundFilingId,
+    ) -> Result<Vec<Fund13fHolding>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT filing_id, cusip, put_call, issuer_name, title_of_class, shares, value_usd, asset_id
+             FROM fund_13f_holdings
+             WHERE filing_id = ?1
+             ORDER BY cusip ASC, put_call ASC",
+        )?;
+        let rows = stmt.query_map(params![filing_id.to_string()], map_holding_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Bulk-load holdings for a slice of filing IDs to avoid N+1 SQL queries.
+    pub fn list_fund_13f_holdings_for_filings(
+        &self,
+        filing_ids: &[FundFilingId],
+    ) -> Result<HashMap<FundFilingId, Vec<Fund13fHolding>>, StorageError> {
+        let mut map: HashMap<FundFilingId, Vec<Fund13fHolding>> = HashMap::new();
+        if filing_ids.is_empty() {
+            return Ok(map);
+        }
+
+        // Chunk by 400 to stay safely below SQLite's variable limit.
+        for chunk in filing_ids.chunks(400) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT filing_id, cusip, put_call, issuer_name, title_of_class, shares, value_usd, asset_id
+                 FROM fund_13f_holdings
+                 WHERE filing_id IN ({placeholders})
+                 ORDER BY filing_id ASC, cusip ASC, put_call ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let id_strings: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let params_vec: Vec<&dyn rusqlite::ToSql> = id_strings
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            let rows = stmt.query_map(params_vec.as_slice(), map_holding_row)?;
+            for row in rows {
+                let holding = row?;
+                map.entry(holding.filing_id).or_default().push(holding);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn list_all_cusip_mappings(
+        &self,
+    ) -> Result<HashMap<String, CusipTickerMapping>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cusip, ticker, exchange, figi, name, source, updated_at
+             FROM cusip_ticker_map",
+        )?;
+        let rows = stmt.query_map([], map_cusip_row)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let m = row?;
+            out.insert(m.cusip.clone(), m);
+        }
+        Ok(out)
+    }
+
+    /// Upsert CUSIP-to-ticker mappings in a single transaction.
+    /// When `preserve_manual` is true, existing rows with `source = 'manual'` are not overwritten.
+    pub fn upsert_cusip_mappings(
+        &self,
+        mappings: &[CusipTickerMapping],
+        preserve_manual: bool,
+    ) -> Result<usize, StorageError> {
+        if mappings.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let sql = if preserve_manual {
+            "INSERT INTO cusip_ticker_map (cusip, ticker, exchange, figi, name, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(cusip) DO UPDATE SET
+                ticker = excluded.ticker,
+                exchange = excluded.exchange,
+                figi = excluded.figi,
+                name = excluded.name,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+             WHERE cusip_ticker_map.source != 'manual'"
+        } else {
+            "INSERT INTO cusip_ticker_map (cusip, ticker, exchange, figi, name, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(cusip) DO UPDATE SET
+                ticker = excluded.ticker,
+                exchange = excluded.exchange,
+                figi = excluded.figi,
+                name = excluded.name,
+                source = excluded.source,
+                updated_at = excluded.updated_at"
+        };
+
+        let mut count = 0_usize;
+        {
+            let mut stmt = tx.prepare(sql)?;
+            for m in mappings {
+                let cusip = normalize_cusip(&m.cusip).map_err(StorageError::InvalidData)?;
+                let ticker = m
+                    .ticker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_uppercase);
+                count += stmt.execute(params![
+                    cusip,
+                    ticker,
+                    m.exchange.as_deref(),
+                    m.figi.as_deref(),
+                    m.name.as_deref(),
+                    &m.source,
+                    m.updated_at.to_rfc3339(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Re-link `fund_13f_holdings.asset_id` whenever `cusip_ticker_map.ticker` matches
+    /// an asset's ticker in `assets` (case-insensitive).
+    pub fn relink_fund_holding_assets(&self) -> Result<usize, StorageError> {
+        let updated = self.conn.execute(
+            "UPDATE fund_13f_holdings
+             SET asset_id = (
+                 SELECT a.id
+                 FROM cusip_ticker_map m
+                 JOIN assets a ON UPPER(a.ticker) = UPPER(m.ticker)
+                 WHERE m.cusip = fund_13f_holdings.cusip
+                   AND m.ticker IS NOT NULL
+                 LIMIT 1
+             )
+             WHERE cusip IN (SELECT cusip FROM cusip_ticker_map WHERE ticker IS NOT NULL)",
+            [],
+        )?;
+        Ok(updated)
+    }
+}
+
+fn map_tracked_fund_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedFund> {
+    let id_str: String = row.get(0)?;
+    let cik: String = row.get(1)?;
+    let name: String = row.get(2)?;
+    let short_name: String = row.get(3)?;
+    let cat_str: String = row.get(4)?;
+    let enabled_i: i64 = row.get(5)?;
+    let created_str: String = row.get(6)?;
+
+    let id = id_str.parse::<TrackedFundId>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let category = cat_str.parse::<FundCategory>().unwrap_or_default();
+    let created_at = DateTime::parse_from_rfc3339(&created_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    Ok(TrackedFund {
+        id,
+        cik,
+        name,
+        short_name,
+        category,
+        enabled: enabled_i != 0,
+        created_at,
+    })
+}
+
+fn map_filing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fund13fFiling> {
+    let id_str: String = row.get(0)?;
+    let fund_id_str: String = row.get(1)?;
+    let accession_number: String = row.get(2)?;
+    let period_str: String = row.get(3)?;
+    let filing_date_str: String = row.get(4)?;
+    let is_amend_i: i64 = row.get(5)?;
+    let amend_type_opt: Option<String> = row.get(6)?;
+    let total_val_str: Option<String> = row.get(7)?;
+    let synced_str: String = row.get(8)?;
+
+    let id = id_str.parse::<FundFilingId>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let fund_id = fund_id_str.parse::<TrackedFundId>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let period_of_report = NaiveDate::parse_from_str(&period_str, "%Y-%m-%d").map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let filing_date = NaiveDate::parse_from_str(&filing_date_str, "%Y-%m-%d").map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let amendment_type = amend_type_opt.and_then(|s| s.parse::<AmendmentType>().ok());
+    let total_value_usd =
+        parse_required_decimal(total_val_str, "total_value_usd").map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let synced_at = DateTime::parse_from_rfc3339(&synced_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    Ok(Fund13fFiling {
+        id,
+        fund_id,
+        accession_number,
+        period_of_report,
+        filing_date,
+        is_amendment: is_amend_i != 0,
+        amendment_type,
+        total_value_usd,
+        synced_at,
+    })
+}
+
+fn map_holding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fund13fHolding> {
+    let filing_id_str: String = row.get(0)?;
+    let cusip: String = row.get(1)?;
+    let put_call_str: String = row.get(2)?;
+    let issuer_name: String = row.get(3)?;
+    let title_of_class: String = row.get(4)?;
+    let shares_str: Option<String> = row.get(5)?;
+    let value_str: Option<String> = row.get(6)?;
+    let asset_id_opt: Option<String> = row.get(7)?;
+
+    let filing_id = filing_id_str.parse::<FundFilingId>().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let put_call = put_call_str.parse::<PutCall>().unwrap_or(PutCall::Equity);
+    let shares = parse_required_decimal(shares_str, "shares").map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let value_usd = parse_required_decimal(value_str, "value_usd").map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let asset_id = asset_id_opt
+        .map(|s| s.parse::<AssetId>().map_err(invalid))
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    Ok(Fund13fHolding {
+        filing_id,
+        cusip,
+        put_call,
+        issuer_name,
+        title_of_class,
+        shares,
+        value_usd,
+        asset_id,
+    })
+}
+
+fn map_cusip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CusipTickerMapping> {
+    let cusip: String = row.get(0)?;
+    let ticker: Option<String> = row.get(1)?;
+    let exchange: Option<String> = row.get(2)?;
+    let figi: Option<String> = row.get(3)?;
+    let name: Option<String> = row.get(4)?;
+    let source: String = row.get(5)?;
+    let updated_str: String = row.get(6)?;
+
+    let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+
+    Ok(CusipTickerMapping {
+        cusip,
+        ticker,
+        exchange,
+        figi,
+        name,
+        source,
+        updated_at,
+    })
+}

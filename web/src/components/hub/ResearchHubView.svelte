@@ -5,6 +5,7 @@
   import type { Asset } from '../../lib/types';
   import BiotechMatrix from './BiotechMatrix.svelte';
   import CatalystCalendar from './CatalystCalendar.svelte';
+  import HedgeFundsView from './HedgeFundsView.svelte';
 
   interface Props {
     refreshTick: number;
@@ -13,7 +14,7 @@
 
   let { refreshTick, onOpenAsset }: Props = $props();
 
-  let hubTab = $state<'matrix' | 'catalysts' | 'coverage'>('matrix');
+  let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'coverage'>('matrix');
   let rows = $state<ResearchOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -88,6 +89,16 @@
         <button
           type="button"
           role="tab"
+          aria-selected={hubTab === 'funds'}
+          class="mode-seg-btn"
+          class:active={hubTab === 'funds'}
+          onclick={() => (hubTab = 'funds')}
+        >
+          Hedge Funds (13F)
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={hubTab === 'coverage'}
           class="mode-seg-btn"
           class:active={hubTab === 'coverage'}
@@ -103,6 +114,8 @@
     <BiotechMatrix {refreshTick} {onOpenAsset} />
   {:else if hubTab === 'catalysts'}
     <CatalystCalendar {refreshTick} {onOpenAsset} />
+  {:else if hubTab === 'funds'}
+    <HedgeFundsView {refreshTick} {onOpenAsset} />
   {:else}
     <!-- Active 6A Coverage Table -->
     <section class="res-card">
@@ -208,24 +221,15 @@
   </section>
   {/if}
 
-  <!-- Upcoming Research Hub Modules (6D–6E) -->
+  <!-- Upcoming Research Hub Modules (6E) -->
   <div class="hub-roadmap-grid">
-    <div class="hub-slot-card">
-      <div class="hub-slot-title">
-        <span>Specialist Hedge Funds (13F)</span>
-        <span class="ccy-tag mono">6D</span>
-      </div>
-      <span class="field-hint">
-        Quarterly SEC 13F-HR positions &amp; QoQ changes for tracked biotech specialist funds.
-      </span>
-    </div>
     <div class="hub-slot-card">
       <div class="hub-slot-title">
         <span>Alerts Inbox &amp; Weekly Digest</span>
         <span class="ccy-tag mono">6E</span>
       </div>
       <span class="field-hint">
-        Breaking PRs, 8-K/dilution filings, trial shifts, and Portfolio-first weekly briefings.
+        Breaking PRs, 8-K/dilution filings, trial shifts, 13F updates, and Portfolio-first weekly briefings.
       </span>
     </div>
   </div>

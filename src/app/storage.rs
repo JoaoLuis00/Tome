@@ -5,6 +5,7 @@
 
 mod cache;
 mod filings;
+mod funds;
 mod migrations;
 mod pipeline;
 mod portfolio;

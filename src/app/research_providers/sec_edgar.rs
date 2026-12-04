@@ -72,7 +72,28 @@ impl SecEdgarProvider {
         *last = Some(Instant::now());
     }
 
-    async fn fetch_json(&self, url: &str, user_agent: &str) -> Result<Value, ResearchDataError> {
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub(crate) async fn fetch_json(
+        &self,
+        url: &str,
+        user_agent: &str,
+    ) -> Result<Value, ResearchDataError> {
+        let body = self.fetch_text(url, user_agent, "application/json").await?;
+        serde_json::from_str::<Value>(&body).map_err(|e| ResearchDataError::FetchFailed {
+            provider: "sec_edgar".into(),
+            reason: format!("failed to decode SEC EDGAR JSON: {e}"),
+        })
+    }
+
+    pub(crate) async fn fetch_text(
+        &self,
+        url: &str,
+        user_agent: &str,
+        accept: &'static str,
+    ) -> Result<String, ResearchDataError> {
         let ua = validate_user_agent(user_agent)?;
         self.wait_rate_limit().await;
 
@@ -83,7 +104,7 @@ impl SecEdgarProvider {
                 ResearchDataError::NotConfigured(format!("invalid SEC User-Agent header: {e}"))
             })?,
         );
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static(accept));
 
         let resp = self
             .client
@@ -109,11 +130,9 @@ impl SecEdgarProvider {
             });
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(ResearchDataError::FetchFailed {
+            return Err(ResearchDataError::NotFound {
                 provider: "sec_edgar".into(),
-                reason:
-                    "SEC EDGAR returned 404 (CIK or XBRL company facts not found for this issuer)"
-                        .into(),
+                resource: url.to_string(),
             });
         }
         if !status.is_success() {
@@ -123,11 +142,11 @@ impl SecEdgarProvider {
             });
         }
 
-        resp.json::<Value>()
+        resp.text()
             .await
             .map_err(|e| ResearchDataError::FetchFailed {
                 provider: "sec_edgar".into(),
-                reason: format!("failed to decode SEC EDGAR JSON: {e}"),
+                reason: format!("failed to read SEC EDGAR response body: {e}"),
             })
     }
 

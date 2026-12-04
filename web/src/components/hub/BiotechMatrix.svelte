@@ -34,6 +34,7 @@
     | 'runway'
     | 'dil1y'
     | 'rnpv'
+    | 'funds'
     | 'catalyst'
     | 'filings'
     | 'price';
@@ -191,6 +192,9 @@
             parseOptionalNum(b.pipeline_to_ev_ratio),
             dir,
           );
+          break;
+        case 'funds':
+          cmp = dir * (a.tracked_funds_count - b.tracked_funds_count);
           break;
         case 'catalyst':
           cmp = compareNullableNum(
@@ -432,6 +436,9 @@
             <th class="num sortable" onclick={() => toggleSort('rnpv')}>
               rNPV / EV{sortIndicator('rnpv')}
             </th>
+            <th class="num sortable" onclick={() => toggleSort('funds')}>
+              Funds{sortIndicator('funds')}
+            </th>
             <th class="sortable" onclick={() => toggleSort('catalyst')}>
               Next Catalyst{sortIndicator('catalyst')}
             </th>
@@ -575,6 +582,19 @@
                   {/if}
                 {:else if row.total_pipeline_value_usd}
                   <span>{fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}</span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono" style="white-space:nowrap">
+                {#if row.tracked_funds_count > 0}
+                  <span>{row.tracked_funds_count}</span>
+                  {#if row.tracked_funds_added_count > 0}
+                    <span class="up" style="margin-left:4px;font-size:11px" title="Funds added or initiated last quarter">
+                      +{row.tracked_funds_added_count}
+                    </span>
+                  {/if}
                 {:else}
                   <span class="dim">—</span>
                 {/if}

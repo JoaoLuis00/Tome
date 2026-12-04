@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use thiserror::Error;
 
 use crate::domain::asset::Asset;
+use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, SecFiling};
 use crate::ids::AssetId;
 
@@ -243,14 +244,107 @@ impl ClinicalTrialsProvider for NoopClinicalTrialsProvider {
     }
 }
 
-/// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`, and
-/// `ClinicalTrialsProvider`.
+/// Raw holding row returned by an `InstitutionalHoldingsProvider` (pre-persistence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched13fHolding {
+    pub cusip: String,
+    pub put_call: PutCall,
+    pub issuer_name: String,
+    pub title_of_class: String,
+    pub shares: Decimal,
+    pub value_usd: Decimal,
+}
+
+/// Raw quarterly Form 13F-HR (or 13F-HR/A) filing returned by an `InstitutionalHoldingsProvider`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched13fFiling {
+    pub accession_number: String,
+    pub period_of_report: NaiveDate,
+    pub filing_date: NaiveDate,
+    pub is_amendment: bool,
+    pub amendment_type: Option<AmendmentType>,
+    pub holdings: Vec<Fetched13fHolding>,
+}
+
+/// Institutional 13F holdings & CUSIP mapping provider (Day 1: free `Sec13fProvider`
+/// over `data.sec.gov` + cached OpenFIGI; future: WhaleWisdom / FMP full-market feed).
+pub trait InstitutionalHoldingsProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_13f_filings<'a>(
+        &'a self,
+        cik: &'a str,
+        max_quarters: usize,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>>;
+
+    fn resolve_cusips<'a>(
+        &'a self,
+        cusips: &'a [String],
+        openfigi_api_key: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CusipTickerMapping>, ResearchDataError>>;
+
+    fn search_managers<'a>(
+        &'a self,
+        query: &'a str,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FundSearchHit>, ResearchDataError>>;
+}
+
+/// Default no-op institutional holdings provider when no 13F source is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopInstitutionalHoldingsProvider;
+
+impl InstitutionalHoldingsProvider for NoopInstitutionalHoldingsProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_13f_filings<'a>(
+        &'a self,
+        _cik: &'a str,
+        _max_quarters: usize,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no institutional holdings (13F) provider is configured".into(),
+            ))
+        })
+    }
+
+    fn resolve_cusips<'a>(
+        &'a self,
+        _cusips: &'a [String],
+        _openfigi_api_key: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CusipTickerMapping>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn search_managers<'a>(
+        &'a self,
+        _query: &'a str,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FundSearchHit>, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no institutional holdings (13F) provider is configured".into(),
+            ))
+        })
+    }
+}
+
+/// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`,
+/// `ClinicalTrialsProvider`, and `InstitutionalHoldingsProvider`.
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
+    fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
+    cusip_mappings: HashMap<String, CusipTickerMapping>,
+    manager_hits: Vec<FundSearchHit>,
     require_user_agent: bool,
 }
 
@@ -286,6 +380,28 @@ impl MockResearchProvider {
     ) -> Self {
         self.trial_searches
             .insert(key.into().trim().to_ascii_lowercase(), hits);
+        self
+    }
+
+    pub fn with_13f_filings(
+        mut self,
+        cik: impl Into<String>,
+        filings: Vec<Fetched13fFiling>,
+    ) -> Self {
+        let normalized = crate::domain::research::normalize_sec_cik(&cik.into())
+            .unwrap_or_else(|_| String::new());
+        self.fund_13f.insert(normalized, filings);
+        self
+    }
+
+    pub fn with_cusip_mapping(mut self, mapping: CusipTickerMapping) -> Self {
+        self.cusip_mappings
+            .insert(mapping.cusip.to_ascii_uppercase(), mapping);
+        self
+    }
+
+    pub fn with_manager_hits(mut self, hits: Vec<FundSearchHit>) -> Self {
+        self.manager_hits = hits;
         self
     }
 }
@@ -429,6 +545,86 @@ impl ClinicalTrialsProvider for MockResearchProvider {
                 provider: "mock_clinicaltrials".into(),
                 resource: key,
             })
+        })
+    }
+}
+
+impl InstitutionalHoldingsProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_sec_13f"
+    }
+
+    fn fetch_13f_filings<'a>(
+        &'a self,
+        cik: &'a str,
+        max_quarters: usize,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let norm = crate::domain::research::normalize_sec_cik(cik).unwrap_or_else(|_| cik.into());
+        let filings = self.fund_13f.get(&norm).cloned();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            let Some(mut list) = filings else {
+                return Err(ResearchDataError::NotFound {
+                    provider: "mock_sec_13f".into(),
+                    resource: norm,
+                });
+            };
+            if max_quarters > 0 {
+                let mut distinct_periods: Vec<NaiveDate> =
+                    list.iter().map(|f| f.period_of_report).collect();
+                distinct_periods.sort();
+                distinct_periods.dedup();
+                distinct_periods.reverse();
+                distinct_periods.truncate(max_quarters);
+                list.retain(|f| distinct_periods.contains(&f.period_of_report));
+            }
+            Ok(list)
+        })
+    }
+
+    fn resolve_cusips<'a>(
+        &'a self,
+        cusips: &'a [String],
+        _openfigi_api_key: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<CusipTickerMapping>, ResearchDataError>> {
+        let resolved: Vec<CusipTickerMapping> = cusips
+            .iter()
+            .filter_map(|c| self.cusip_mappings.get(&c.to_ascii_uppercase()).cloned())
+            .collect();
+        Box::pin(async move { Ok(resolved) })
+    }
+
+    fn search_managers<'a>(
+        &'a self,
+        query: &'a str,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<FundSearchHit>, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let q = query.trim().to_ascii_lowercase();
+        let hits: Vec<FundSearchHit> = self
+            .manager_hits
+            .iter()
+            .filter(|h| {
+                q.is_empty()
+                    || h.name.to_ascii_lowercase().contains(&q)
+                    || h.cik.contains(&q)
+                    || h.cik.trim_start_matches('0').contains(&q)
+            })
+            .cloned()
+            .collect();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            Ok(hits)
         })
     }
 }
