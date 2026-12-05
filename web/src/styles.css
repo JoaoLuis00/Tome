@@ -153,7 +153,7 @@ textarea {
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
   gap: 12px;
-  z-index: 20;
+  z-index: 50;
 }
 
 .topbar-left,
@@ -363,14 +363,13 @@ textarea {
 .ticker-link {
   border: none;
   background: transparent;
-  padding: 0;
+  padding: 0 2px;
   font-size: 13.5px;
-  font-weight: 600;
-  color: var(--fg);
+  font-weight: 700;
+  color: var(--accent);
   cursor: pointer;
 }
 .ticker-link:hover {
-  color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -1349,7 +1348,9 @@ thead th {
   white-space: nowrap;
   z-index: 1;
 }
-thead th.right {
+thead th.right,
+thead th.num,
+tbody td.num {
   text-align: right;
 }
 

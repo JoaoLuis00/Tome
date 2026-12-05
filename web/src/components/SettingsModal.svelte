@@ -139,7 +139,7 @@
 
   async function handleSaveSettings(e: Event) {
     e.preventDefault();
-    if (!settings) return;
+    if (!settings || saving) return;
     if (secUaError) {
       tab = 'sources';
       error = secUaError;
@@ -292,6 +292,7 @@
   }
 
   async function handleSaveChannel() {
+    if (savingChannel) return;
     savingChannel = true;
     error = null;
     try {
@@ -350,11 +351,16 @@
     try {
       const cfg = JSON.parse(ch.config_json) as Record<string, unknown>;
       if (ch.kind === 'ntfy') {
-        const srv = typeof cfg.server === 'string' && cfg.server ? cfg.server : 'https://ntfy.sh';
+        const srv =
+          typeof cfg.server_url === 'string' && cfg.server_url ? cfg.server_url : 'https://ntfy.sh';
         const topic = typeof cfg.topic === 'string' ? cfg.topic : '';
         return `${srv.replace(/\/$/, '')}/${topic}`;
       }
-      if (ch.kind === 'discord' || ch.kind === 'webhook') {
+      if (ch.kind === 'discord') {
+        const url = typeof cfg.webhook_url === 'string' ? cfg.webhook_url : '';
+        return url || 'Configured endpoint';
+      }
+      if (ch.kind === 'webhook') {
         const url = typeof cfg.url === 'string' ? cfg.url : '';
         return url || 'Configured endpoint';
       }
@@ -435,7 +441,21 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && onClose()} />
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key !== 'Escape') return;
+    if (confirmDeleteChannelId) {
+      confirmDeleteChannelId = null;
+      return;
+    }
+    if (showAddChannel) {
+      showAddChannel = false;
+      resetChannelForm();
+      return;
+    }
+    onClose();
+  }}
+/>
 
 <div
   class="modal-backdrop"
@@ -874,6 +894,7 @@
                       class="input"
                       type="text"
                       bind:value={chName}
+                      disabled={savingChannel}
                       placeholder="e.g. Phone ntfy"
                     />
                   </div>
@@ -883,7 +904,7 @@
                       id="ch-kind"
                       class="input"
                       bind:value={chKind}
-                      disabled={editingChannelId !== null}
+                      disabled={editingChannelId !== null || savingChannel}
                     >
                       <option value="ntfy">ntfy</option>
                       <option value="discord">Discord Webhook</option>
@@ -897,7 +918,7 @@
                   <div class="settings-grid">
                     <div class="res-field">
                       <label for="ntfy-server">Server URL</label>
-                      <input id="ntfy-server" class="input mono" bind:value={chNtfyServer} />
+                      <input id="ntfy-server" class="input mono" bind:value={chNtfyServer} disabled={savingChannel} />
                     </div>
                     <div class="res-field">
                       <label for="ntfy-topic">Topic</label>
@@ -905,6 +926,7 @@
                         id="ntfy-topic"
                         class="input mono"
                         bind:value={chNtfyTopic}
+                        disabled={savingChannel}
                         placeholder="tome-biotech-alerts"
                       />
                     </div>
@@ -915,6 +937,7 @@
                         class="input mono"
                         type="password"
                         bind:value={chNtfyToken}
+                        disabled={savingChannel}
                         placeholder="tk_..."
                       />
                     </div>
@@ -927,6 +950,7 @@
                       class="input mono"
                       type="password"
                       bind:value={chDiscordUrl}
+                      disabled={savingChannel}
                       placeholder="https://discord.com/api/webhooks/..."
                     />
                   </div>
@@ -939,6 +963,7 @@
                         class="input mono"
                         type="password"
                         bind:value={chTgToken}
+                        disabled={savingChannel}
                         placeholder="123456:ABC-DEF..."
                       />
                     </div>
@@ -948,6 +973,7 @@
                         id="tg-chat"
                         class="input mono"
                         bind:value={chTgChatId}
+                        disabled={savingChannel}
                         placeholder="-100123456789"
                       />
                     </div>
@@ -960,6 +986,7 @@
                         id="wh-url"
                         class="input mono"
                         bind:value={chWebhookUrl}
+                        disabled={savingChannel}
                         placeholder="https://hooks.example.com/tome"
                       />
                     </div>
@@ -969,6 +996,7 @@
                         id="wh-hname"
                         class="input mono"
                         bind:value={chWebhookHdrName}
+                        disabled={savingChannel}
                         placeholder="X-Tome-Secret"
                       />
                     </div>
@@ -979,6 +1007,7 @@
                         class="input mono"
                         type="password"
                         bind:value={chWebhookHdrVal}
+                        disabled={savingChannel}
                       />
                     </div>
                   </div>

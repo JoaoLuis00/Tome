@@ -64,7 +64,25 @@
   let showSuggest = $state(false);
   let submitting = $state(false);
   let error = $state<string | null>(null);
+  let symbolFieldEl = $state<HTMLDivElement | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+
+  function dismissSuggest() {
+    searchSeq += 1;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    showSuggest = false;
+  }
+
+  $effect(() => {
+    return () => {
+      searchSeq += 1;
+      if (timer) clearTimeout(timer);
+    };
+  });
 
   const heldMatch = $derived.by(() => {
     const sym = symbol.trim().toUpperCase();
@@ -106,10 +124,13 @@
   function switchKind(next: 'buy' | 'sell' | 'dividend' | 'split') {
     kind = next;
     error = null;
+    dismissSuggest();
   }
 
   function onSymbolInput(val: string) {
     symbol = val;
+    searchSeq += 1;
+    const seq = searchSeq;
     if (timer) clearTimeout(timer);
     const trimmed = val.trim();
     if (!trimmed) {
@@ -119,9 +140,12 @@
     }
     timer = setTimeout(async () => {
       try {
-        searchResults = await api.searchAssets(trimmed, 6);
+        const res = await api.searchAssets(trimmed, 6);
+        if (seq !== searchSeq) return;
+        searchResults = res;
         showSuggest = searchResults.length > 0;
       } catch {
+        if (seq !== searchSeq) return;
         searchResults = [];
         showSuggest = false;
       }
@@ -130,7 +154,7 @@
 
   function pickResult(r: SearchResult) {
     symbol = r.symbol;
-    showSuggest = false;
+    dismissSuggest();
     searchResults = [];
   }
 
@@ -255,7 +279,16 @@
           <div class="error-banner">{error}</div>
         {/if}
 
-        <div class="field" style="position:relative">
+        <div
+          class="field"
+          style="position:relative"
+          bind:this={symbolFieldEl}
+          onfocusout={(e) => {
+            if (!symbolFieldEl?.contains(e.relatedTarget as Node | null)) {
+              dismissSuggest();
+            }
+          }}
+        >
           <label for="tx-symbol">Ticker / Yahoo symbol</label>
           <input
             bind:this={symbolInputEl}
@@ -273,6 +306,7 @@
                   type="button"
                   class="search-item"
                   style="width:100%;border:none;border-bottom:1px solid var(--border-subtle);background:transparent;text-align:left"
+                  onmousedown={(e) => e.preventDefault()}
                   onclick={() => pickResult(r)}
                 >
                   <div class="search-item-main">

@@ -151,6 +151,8 @@
     thesisLoading = true;
     thesisError = null;
     thesisSaveState = 'idle';
+    confirmDeleteNoteId = null;
+    confirmDeleteRatingId = null;
 
     Promise.all([
       researchApi.getThesis(aid),
@@ -315,16 +317,22 @@
   }
 
   let confirmDeleteNoteId = $state<string | null>(null);
+  let deletingNoteId = $state<string | null>(null);
   let confirmDeleteRatingId = $state<string | null>(null);
+  let deletingRatingId = $state<string | null>(null);
 
   async function removeNote(id: string) {
+    if (deletingNoteId) return;
+    deletingNoteId = id;
     try {
       await researchApi.deleteNote(id);
       notes = notes.filter((n) => n.id !== id);
-      confirmDeleteNoteId = null;
+      if (confirmDeleteNoteId === id) confirmDeleteNoteId = null;
       onToast?.('Journal entry deleted');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to delete entry');
+    } finally {
+      deletingNoteId = null;
     }
   }
 
@@ -363,13 +371,17 @@
   }
 
   async function removeRating(id: string) {
+    if (deletingRatingId) return;
+    deletingRatingId = id;
     try {
       await researchApi.deleteAnalystRating(id);
       ratings = ratings.filter((r) => r.id !== id);
-      confirmDeleteRatingId = null;
+      if (confirmDeleteRatingId === id) confirmDeleteRatingId = null;
       onToast?.('Rating removed');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to remove rating');
+    } finally {
+      deletingRatingId = null;
     }
   }
 </script>
@@ -741,13 +753,15 @@
                           <button
                             type="button"
                             class="btn btn-xs btn-danger"
+                            disabled={deletingRatingId === r.id}
                             onclick={() => removeRating(r.id)}
                           >
-                            Delete
+                            {deletingRatingId === r.id ? 'Deleting…' : 'Delete'}
                           </button>
                           <button
                             type="button"
                             class="btn btn-xs"
+                            disabled={deletingRatingId === r.id}
                             onclick={() => (confirmDeleteRatingId = null)}
                           >
                             Cancel
@@ -872,13 +886,15 @@
                         <button
                           type="button"
                           class="btn btn-xs btn-danger"
+                          disabled={deletingNoteId === n.id}
                           onclick={() => removeNote(n.id)}
                         >
-                          Delete
+                          {deletingNoteId === n.id ? 'Deleting…' : 'Delete'}
                         </button>
                         <button
                           type="button"
                           class="btn btn-xs"
+                          disabled={deletingNoteId === n.id}
                           onclick={() => (confirmDeleteNoteId = null)}
                         >
                           Cancel

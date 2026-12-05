@@ -55,13 +55,23 @@
   let searchInput = $state<HTMLInputElement | null>(null);
   let searchWrap = $state<HTMLDivElement | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
   const isMac =
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
 
+  $effect(() => {
+    return () => {
+      searchSeq += 1;
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  });
+
   function handleSearchInput(value: string) {
     query = value;
     highlightedIndex = 0;
+    searchSeq += 1;
+    const seq = searchSeq;
     if (debounceTimer) clearTimeout(debounceTimer);
     const trimmed = value.trim();
     if (!trimmed) {
@@ -71,23 +81,33 @@
       return;
     }
     open = true;
+    results = [];
     searching = true;
     debounceTimer = setTimeout(async () => {
       try {
-        results = await api.searchAssets(trimmed, 8);
+        const res = await api.searchAssets(trimmed, 8);
+        if (seq !== searchSeq) return;
+        results = res;
         highlightedIndex = 0;
       } catch {
+        if (seq !== searchSeq) return;
         results = [];
       } finally {
-        searching = false;
+        if (seq === searchSeq) searching = false;
       }
     }, 220);
   }
 
   function closeDropdown() {
+    searchSeq += 1;
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
     open = false;
     query = '';
     results = [];
+    searching = false;
     highlightedIndex = 0;
   }
 
@@ -103,7 +123,7 @@
       highlightedIndex = (highlightedIndex - 1 + results.length) % results.length;
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (results.length > 0) {
+      if (!searching && results.length > 0) {
         const picked = results[highlightedIndex] ?? results[0];
         if (picked) {
           const sym = picked.symbol;
@@ -122,6 +142,7 @@
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
       searchInput?.focus();
       searchInput?.select();

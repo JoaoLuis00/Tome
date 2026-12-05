@@ -203,9 +203,15 @@
         case 'price':
           cmp = num(qa?.price ?? a.valuation.market_price) - num(qb?.price ?? b.valuation.market_price);
           break;
-        case 'day':
-          cmp = num(qa?.day_change_pct) - num(qb?.day_change_pct);
+        case 'day': {
+          const da = qa?.day_change_pct;
+          const db = qb?.day_change_pct;
+          if (da == null && db == null) return 0;
+          if (da == null) return 1;
+          if (db == null) return -1;
+          cmp = num(da) - num(db);
           break;
+        }
         case 'shares':
           cmp = num(a.valuation.position.quantity) - num(b.valuation.position.quantity);
           break;
@@ -216,7 +222,7 @@
           cmp = num(a.valuation.base_market_value) - num(b.valuation.base_market_value);
           break;
         case 'pnl':
-          cmp = num(a.valuation.unrealized_pnl) - num(b.valuation.unrealized_pnl);
+          cmp = num(a.valuation.base_unrealized_pnl) - num(b.valuation.base_unrealized_pnl);
           break;
         case 'weight':
         default:
@@ -541,6 +547,7 @@
                 tabindex="0"
                 onclick={() => onOpenAsset(entry.asset)}
                 onkeydown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     onOpenAsset(entry.asset);

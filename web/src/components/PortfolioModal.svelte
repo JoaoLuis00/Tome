@@ -19,7 +19,8 @@
 
   let name = $state('');
   let currency = $state<Currency>('USD');
-  let busy = $state(false);
+  let busyAction = $state<'create' | 'rename' | 'delete' | null>(null);
+  const busy = $derived(busyAction !== null);
   let error = $state<string | null>(null);
   let confirmDeleteId = $state<string | null>(null);
   let editingId = $state<string | null>(null);
@@ -34,7 +35,7 @@
       error = 'Portfolio name is required.';
       return;
     }
-    busy = true;
+    busyAction = 'create';
     try {
       const created = await api.createPortfolio(trimmed, currency);
       name = '';
@@ -43,7 +44,7 @@
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to create portfolio';
     } finally {
-      busy = false;
+      busyAction = null;
     }
   }
 
@@ -73,7 +74,7 @@
       cancelRename();
       return;
     }
-    busy = true;
+    busyAction = 'rename';
     try {
       const updated = await api.renamePortfolio(p.id, trimmed);
       onRenamed(updated);
@@ -81,14 +82,14 @@
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to rename portfolio';
     } finally {
-      busy = false;
+      busyAction = null;
     }
   }
 
   async function executeDelete(p: Portfolio) {
     if (portfolios.length <= 1) return;
     error = null;
-    busy = true;
+    busyAction = 'delete';
     try {
       await api.deletePortfolio(p.id);
       await onDeleted(p.id);
@@ -96,7 +97,7 @@
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete portfolio';
     } finally {
-      busy = false;
+      busyAction = null;
     }
   }
 
@@ -105,6 +106,11 @@
       if (editingId) {
         e.preventDefault();
         cancelRename();
+        return;
+      }
+      if (confirmDeleteId) {
+        e.preventDefault();
+        confirmDeleteId = null;
         return;
       }
       onClose();
@@ -161,7 +167,7 @@
         <div style="display:flex;justify-content:flex-end">
           <button type="submit" class="btn btn-primary" disabled={busy}>
             <Icon name="plus" size={13} />
-            <span>{busy ? 'Creating…' : 'Create portfolio'}</span>
+            <span>{busyAction === 'create' ? 'Creating…' : 'Create portfolio'}</span>
           </button>
         </div>
       </form>

@@ -785,7 +785,7 @@
 }
 
 .scope-pill.held {
-  background: rgba(34, 197, 94, 0.15);
+  background: var(--up-soft);
   color: var(--up);
 }
 
@@ -925,12 +925,6 @@ th.sortable:hover {
   overflow-y: auto;
   flex: 1;
   min-height: 0;
-}
-
-.btn.sm {
-  height: 26px;
-  padding: 0 9px;
-  font-size: 12px;
 }
 
 select.input.sm {
@@ -1669,6 +1663,13 @@ textarea.input {
   overflow: auto;
   max-height: 70vh;
 }
+.matrix-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.matrix-table tbody td {
+  border-bottom: 1px solid var(--border-subtle);
+}
 .matrix-table thead th {
   position: sticky;
   top: 0;
@@ -1681,6 +1682,9 @@ textarea.input {
   left: 0;
   background: var(--bg-elev);
   border-right: 1px solid var(--border-subtle);
+}
+.matrix-table td:first-child {
+  z-index: 1;
 }
 .matrix-table thead th:first-child {
   z-index: 3;
@@ -1711,13 +1715,12 @@ textarea.input {
 }
 
 .fund-chip-btn {
-  border: 1px solid transparent;
   cursor: pointer;
   font-family: inherit;
 }
 .fund-chip-btn:hover {
   border-color: var(--accent-border);
-  filter: brightness(1.08);
+  background: var(--bg-hover);
 }
 
 .alert-item.clickable {
@@ -1743,19 +1746,6 @@ textarea.input {
   color: var(--fg-muted);
   white-space: pre-line;
   word-break: break-word;
-}
-
-.ticker-link {
-  border: none;
-  background: transparent;
-  padding: 0 2px;
-  color: var(--accent);
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.ticker-link:hover {
-  text-decoration: underline;
 }
 
 .digest-columns {
@@ -1891,8 +1881,7 @@ textarea.input {
   .digest-columns,
   .settings-grid,
   .override-grid,
-  .override-grid-2,
-  .cal-detail-grid {
+  .override-grid-2 {
     grid-template-columns: 1fr;
   }
 }
@@ -1903,6 +1892,12 @@ textarea.input {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .cal-detail-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .cal-detail-cell {

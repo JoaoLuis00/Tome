@@ -63,6 +63,25 @@
   let listInputEl = $state<HTMLInputElement | null>(null);
   let railEl = $state<HTMLElement | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+
+  function clearSearch() {
+    searchSeq += 1;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    matches = [];
+    hasSearched = false;
+    searchingMatches = false;
+  }
+
+  $effect(() => {
+    return () => {
+      searchSeq += 1;
+      if (timer) clearTimeout(timer);
+    };
+  });
 
   const activeWatchlist = $derived(
     watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0] ?? null,
@@ -73,9 +92,7 @@
     managingLists = false;
     confirmDeleteList = false;
     input = '';
-    matches = [];
-    hasSearched = false;
-    searchingMatches = false;
+    clearSearch();
     if (adding) {
       await tick();
       addInputEl?.focus();
@@ -85,6 +102,7 @@
   async function toggleManaging() {
     managingLists = !managingLists;
     adding = false;
+    clearSearch();
     confirmDeleteList = false;
     listMode = 'create';
     listNameInput = '';
@@ -97,6 +115,7 @@
   function handleWindowKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape' && (adding || managingLists)) {
       adding = false;
+      clearSearch();
       managingLists = false;
       confirmDeleteList = false;
     }
@@ -105,6 +124,7 @@
   function handleWindowPointerDown(e: PointerEvent) {
     if ((adding || managingLists) && railEl && !railEl.contains(e.target as Node)) {
       adding = false;
+      clearSearch();
       managingLists = false;
       confirmDeleteList = false;
     }
@@ -133,6 +153,8 @@
 
   function onInput(value: string) {
     input = value;
+    searchSeq += 1;
+    const seq = searchSeq;
     if (timer) clearTimeout(timer);
     const trimmed = value.trim();
     if (!trimmed) {
@@ -144,25 +166,27 @@
     searchingMatches = true;
     timer = setTimeout(async () => {
       try {
-        matches = await api.searchAssets(trimmed, 5);
+        const res = await api.searchAssets(trimmed, 5);
+        if (seq !== searchSeq) return;
+        matches = res;
         hasSearched = true;
       } catch {
+        if (seq !== searchSeq) return;
         matches = [];
         hasSearched = true;
       } finally {
-        searchingMatches = false;
+        if (seq === searchSeq) searchingMatches = false;
       }
     }, 220);
   }
 
   async function pickSymbol(symbol: string) {
     if (!symbol.trim()) return;
+    clearSearch();
     busy = true;
     try {
       await onAddWatchSymbol(symbol.trim().toUpperCase());
       input = '';
-      matches = [];
-      hasSearched = false;
       adding = false;
     } finally {
       busy = false;
@@ -180,7 +204,14 @@
     <select
       class="rail-wl-select"
       value={activeWatchlistId ?? ''}
-      onchange={(e) => onSelectWatchlist((e.currentTarget as HTMLSelectElement).value)}
+      onchange={(e) => {
+        const nextId = (e.currentTarget as HTMLSelectElement).value;
+        confirmDeleteList = false;
+        if (managingLists && listMode === 'rename') {
+          listNameInput = watchlists.find((w) => w.id === nextId)?.name ?? '';
+        }
+        onSelectWatchlist(nextId);
+      }}
       aria-label="Select watchlist"
     >
       {#each watchlists as wl (wl.id)}
@@ -365,6 +396,7 @@
           tabindex="0"
           onclick={() => onOpenAsset(item.asset)}
           onkeydown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               onOpenAsset(item.asset);

@@ -115,12 +115,13 @@
   }
 
   async function executeDelete(txId: string) {
+    if (deletingId) return;
     deletingId = txId;
     try {
       await onDelete(txId);
     } finally {
       deletingId = null;
-      confirmDeleteId = null;
+      if (confirmDeleteId === txId) confirmDeleteId = null;
     }
   }
 </script>
@@ -255,6 +256,7 @@
                     class="icon-btn sm row-delete-btn"
                     title="Delete transaction"
                     aria-label="Delete transaction"
+                    disabled={deletingId !== null}
                     onclick={() => (confirmDeleteId = tx.id)}
                   >
                     <Icon name="trash" size={13} />

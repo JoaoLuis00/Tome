@@ -59,6 +59,13 @@
   }
 
   $effect(() => {
+    const _u = unreadOnly;
+    const _s = scopeFilter;
+    const _k = kindFilter;
+    recentlyReadIds = new Set();
+  });
+
+  $effect(() => {
     const _tick = refreshTick;
     const _u = unreadOnly;
     const _s = scopeFilter;
@@ -120,6 +127,7 @@
       unreadCount = 0;
       onUnreadChange?.(0);
       const nowIso = new Date().toISOString();
+      recentlyReadIds = new Set();
       alerts = unreadOnly ? [] : alerts.map((a) => ({ ...a, read_at: a.read_at ?? nowIso }));
       onToast?.('All alerts marked as read');
     } catch (err) {
@@ -402,6 +410,7 @@
             tabindex={alert.asset_id ? 0 : undefined}
             onclick={() => alert.asset_id && handleOpenAlert(alert)}
             onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return;
               if (alert.asset_id && (e.key === 'Enter' || e.key === ' ')) {
                 e.preventDefault();
                 handleOpenAlert(alert);

@@ -40,6 +40,10 @@
       <div
         class="tab-wrap"
         class:active={activeTab === asset.id}
+        role="presentation"
+        onmousedown={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
         onauxclick={(e) => {
           if (e.button === 1) {
             e.preventDefault();

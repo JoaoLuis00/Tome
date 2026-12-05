@@ -266,6 +266,7 @@
   function openDetail(row: CrossPortfolioCatalystRow) {
     selectedRow = row;
     editingSelected = false;
+    confirmDeleteSelected = false;
     modalError = null;
     editTitle = row.catalyst.title;
     editImpact = row.catalyst.impact;
@@ -282,6 +283,7 @@
     editOutcome = c.outcome;
     editNotes = c.notes;
     editOutcomeNotes = c.outcome_notes;
+    confirmDeleteSelected = false;
     modalError = null;
     editingSelected = true;
   }
@@ -290,6 +292,7 @@
     if (!force && (savingEdit || deletingSelected)) return;
     selectedRow = null;
     editingSelected = false;
+    confirmDeleteSelected = false;
     modalError = null;
   }
 
@@ -321,6 +324,7 @@
       if (selectedRow?.catalyst.id === targetRow.catalyst.id) {
         selectedRow = { ...selectedRow, catalyst: updated };
         editingSelected = false;
+        confirmDeleteSelected = false;
       }
       reloadSeq += 1;
       onToast?.('Catalyst updated');
@@ -355,7 +359,11 @@
 <section class="res-card">
   <div class="res-card-head">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span class="micro-label">Cross-Portfolio Catalyst Calendar ({rows.length})</span>
+      <span class="micro-label">
+        Cross-Portfolio Catalyst Calendar ({searchQuery.trim()
+          ? `${visibleRows.length} of ${rows.length}`
+          : rows.length})
+      </span>
       {#if loading}
         <span class="dim" style="font-size:12px">Loading…</span>
       {/if}
@@ -436,7 +444,7 @@
     </div>
 
     <input
-      class="input input-sm"
+      class="input"
       style="max-width:210px"
       bind:value={searchQuery}
       placeholder="Search ticker, drug, catalyst…"
@@ -471,13 +479,22 @@
   {#if error}
     <div class="form-error">{error}</div>
   {:else if viewMode === 'timeline'}
-    {#if !loading && rows.length === 0}
+    {#if !loading && visibleRows.length === 0}
       <div class="empty-state" style="padding:28px">
-        <div style="color:var(--fg);font-weight:500">No matching catalysts</div>
-        <div style="font-size:13px">
-          Open any ticker's <strong>Research → Catalysts</strong> (or <strong>Pipeline &amp; Trials</strong>)
-          tab to track exact PDUFA dates or fuzzy quarterly readout windows.
-        </div>
+        {#if rows.length > 0 && searchQuery.trim()}
+          <div style="color:var(--fg);font-weight:500">
+            No catalysts match "{searchQuery.trim()}"
+          </div>
+          <div style="font-size:13px">
+            Clear the search filter to see all {rows.length} catalyst{rows.length === 1 ? '' : 's'}.
+          </div>
+        {:else}
+          <div style="color:var(--fg);font-weight:500">No matching catalysts</div>
+          <div style="font-size:13px">
+            Open any ticker's <strong>Research → Catalysts</strong> (or <strong>Pipeline &amp; Trials</strong>)
+            tab to track exact PDUFA dates or fuzzy quarterly readout windows.
+          </div>
+        {/if}
       </div>
     {:else}
       <div class="cal-timeline">

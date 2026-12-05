@@ -51,7 +51,9 @@
   function jumpToFundQuarter(fundId: string) {
     selectedFundId = fundId;
     selectedPeriod = '';
-    subView = 'quarter';
+    actionFilter = 'all';
+    quarterQuery = '';
+    switchSubView('quarter');
   }
 
   let subView = $state<SubView>('quarter');

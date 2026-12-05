@@ -22,6 +22,7 @@
     unreadAlerts?: number;
     activePortfolioName?: string;
     activePortfolioAssetIds?: string[];
+    activePortfolioLoading?: boolean;
     watchlists?: WatchlistSummary[];
     activeWatchlistId?: string | null;
     onTabChange?: (tab: HubTab) => void;
@@ -39,6 +40,7 @@
     unreadAlerts = 0,
     activePortfolioName = 'Portfolio',
     activePortfolioAssetIds = [],
+    activePortfolioLoading = false,
     watchlists = [],
     activeWatchlistId = null,
     onTabChange,
@@ -171,6 +173,7 @@
       {refreshTick}
       {activePortfolioName}
       {activePortfolioAssetIds}
+      {activePortfolioLoading}
       {watchlists}
       {activeWatchlistId}
       {onOpenAsset}

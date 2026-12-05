@@ -24,6 +24,7 @@
     refreshTick: number;
     activePortfolioName?: string;
     activePortfolioAssetIds?: string[];
+    activePortfolioLoading?: boolean;
     watchlists?: WatchlistSummary[];
     activeWatchlistId?: string | null;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
@@ -33,6 +34,7 @@
     refreshTick,
     activePortfolioName = 'Portfolio',
     activePortfolioAssetIds = [],
+    activePortfolioLoading = false,
     watchlists = [],
     activeWatchlistId = null,
     onOpenAsset,
@@ -57,12 +59,15 @@
 
   let rows = $state<BiotechMatrixRow[]>([]);
   let loading = $state(true);
+  let hasLoaded = $state(false);
   let error = $state<string | null>(null);
 
   let scopeFilter = $state<ScopeFilter>('portfolio');
   let selectedWatchlistId = $state<string>('ALL');
   let selectedWatchlistAssetIds = $state<Set<string> | null>(null);
+  let loadedWatchlistId = $state<string | null>(null);
   let watchlistFilterLoading = $state(false);
+  let watchlistError = $state<string | null>(null);
   let tierFilter = $state<TierFilter>('all');
   let query = $state('');
   let sortKey = $state<SortKey>('runway');
@@ -70,14 +75,16 @@
 
   const activePortfolioSet = $derived(new Set(activePortfolioAssetIds));
 
-  // Sync default watchlist picker when switching into Watchlist scope
+  // Sync default watchlist picker if the selected watchlist is removed
   $effect(() => {
     if (
       selectedWatchlistId !== 'ALL' &&
-      watchlists.length > 0 &&
       !watchlists.some((w) => w.id === selectedWatchlistId)
     ) {
-      selectedWatchlistId = activeWatchlistId ?? 'ALL';
+      selectedWatchlistId =
+        activeWatchlistId && watchlists.some((w) => w.id === activeWatchlistId)
+          ? activeWatchlistId
+          : 'ALL';
     }
   });
 
@@ -87,21 +94,25 @@
     const _tick = refreshTick;
     if (scope !== 'watchlist' || wid === 'ALL') {
       selectedWatchlistAssetIds = null;
+      loadedWatchlistId = null;
       watchlistFilterLoading = false;
+      watchlistError = null;
       return;
     }
     let cancelled = false;
     watchlistFilterLoading = true;
+    watchlistError = null;
     researchApi
       .listWatchlistItems(wid, { offline: true })
       .then((items) => {
         if (!cancelled) {
           selectedWatchlistAssetIds = new Set(items.map((it) => it.asset.id));
+          loadedWatchlistId = wid;
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          selectedWatchlistAssetIds = new Set();
+          watchlistError = err instanceof Error ? err.message : 'Failed to load watchlist items';
         }
       })
       .finally(() => {
@@ -120,7 +131,10 @@
     researchApi
       .getResearchMatrix()
       .then((data) => {
-        if (!cancelled) rows = data;
+        if (!cancelled) {
+          rows = data;
+          hasLoaded = true;
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -520,9 +534,9 @@
     />
   </div>
 
-  {#if error}
-    <div class="form-error">{error}</div>
-  {:else if loading || watchlistFilterLoading}
+  {#if error || (scopeFilter === 'watchlist' && watchlistError)}
+    <div class="form-error">{error ?? watchlistError}</div>
+  {:else if (loading && !hasLoaded) || (scopeFilter === 'portfolio' && activePortfolioLoading) || (scopeFilter === 'watchlist' && selectedWatchlistId !== 'ALL' && watchlistFilterLoading && loadedWatchlistId !== selectedWatchlistId)}
     <div class="empty-state" style="padding:24px">Loading matrix…</div>
   {:else if scopedRows.length === 0}
     <div class="empty-state" style="padding:28px">
@@ -624,6 +638,7 @@
               tabindex="0"
               onclick={() => onOpenAsset(row.asset)}
               onkeydown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onOpenAsset(row.asset);

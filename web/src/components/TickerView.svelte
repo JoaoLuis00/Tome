@@ -143,7 +143,9 @@
   let catalystsLoading = $state(false);
   let catalystsError = $state<string | null>(null);
   let catalystsRev = $state(0);
-  let dockRetryTick = $state(0);
+  let filingsRetryTick = $state(0);
+  let pipelineRetryTick = $state(0);
+  let catalystsRetryTick = $state(0);
   let chartRetryTick = $state(0);
   let range = $state<ChartRange>(readStoredRange());
   let chartMode = $state<'candles' | 'line'>(
@@ -192,12 +194,18 @@
     sma?: number;
   } | null>(null);
 
+  let candlesKey = '';
   let savedRangeKey = '';
   let savedLogicalRange: { from: number; to: number } | null = null;
 
+  function chartPricePrecision(sample: number): number {
+    if (asset.currency === 'JPY') return 0;
+    return Math.abs(sample) > 0 && Math.abs(sample) < 1 ? 4 : 2;
+  }
+
   function fmtBarPrice(v: number): string {
     if (!Number.isFinite(v)) return '—';
-    return Math.abs(v) > 0 && Math.abs(v) < 1 ? v.toFixed(4) : v.toFixed(2);
+    return v.toFixed(chartPricePrecision(v));
   }
 
   function fmtBarTime(ts: number, isIntraday: boolean): string {
@@ -260,7 +268,7 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick + dockRetryTick;
+    const _tick = refreshTick + filingsRetryTick;
     if (tab !== 'filings' || mode !== 'chart') return;
     let cancelled = false;
     dockFilingsLoading = true;
@@ -290,7 +298,7 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick + dockRetryTick;
+    const _tick = refreshTick + pipelineRetryTick;
     if (tab !== 'pipeline' || mode !== 'chart') return;
     let cancelled = false;
     dockPipelineLoading = true;
@@ -319,7 +327,7 @@
   // Fetch cached catalysts for Next Catalyst strip, historical chart markers, and bottom dock
   $effect(() => {
     const aid = asset.id;
-    const _tick = refreshTick + dockRetryTick;
+    const _tick = refreshTick + catalystsRetryTick;
     const _rev = catalystsRev;
     let cancelled = false;
     catalystsLoading = true;
@@ -433,11 +441,19 @@
     let cancelled = false;
 
     async function loadHistory() {
+      const targetKey = `${aid}:${r}`;
       chartError = null;
+      loadingChart = false;
+      if (candlesKey !== targetKey) {
+        candles = [];
+        hoverBar = null;
+        candlesKey = targetKey;
+      }
       let hadCache = false;
       try {
         const cached = await api.getAssetHistory(aid, r, true);
         if (!cancelled && cached.candles.length > 0) {
+          candlesKey = targetKey;
           candles = cached.candles;
           hadCache = true;
         }
@@ -447,6 +463,7 @@
 
       if (isOffline) {
         if (!hadCache && !cancelled) {
+          candlesKey = targetKey;
           candles = [];
           chartError = 'No cached chart data for this timeframe (offline mode).';
         }
@@ -457,6 +474,7 @@
       try {
         const live = await api.getAssetHistory(aid, r, false);
         if (!cancelled) {
+          candlesKey = targetKey;
           candles = live.candles;
           if (live.candles.length === 0) {
             chartError = 'No historical data returned for this symbol.';
@@ -464,6 +482,7 @@
         }
       } catch (err) {
         if (!cancelled && !hadCache) {
+          candlesKey = targetKey;
           candles = [];
           chartError = err instanceof Error ? err.message : 'Failed to load chart history';
         }
@@ -547,6 +566,14 @@
     let avgPriceLine: IPriceLine | null = null;
     let targetPriceLine: IPriceLine | null = null;
 
+    const sampleClose = deduped.length > 0 ? Number(deduped[deduped.length - 1].close) : 10;
+    const pricePrecision = chartPricePrecision(Number.isFinite(sampleClose) ? sampleClose : 10);
+    const priceFormat = {
+      type: 'price' as const,
+      precision: pricePrecision,
+      minMove: Math.pow(10, -pricePrecision),
+    };
+
     if (mode === 'candles') {
       mainSeries = chart.addSeries(CandlestickSeries, {
         upColor: pal.up,
@@ -554,6 +581,7 @@
         borderVisible: false,
         wickUpColor: pal.up,
         wickDownColor: pal.down,
+        priceFormat,
       });
       mainSeries.setData(
         deduped.map((c) => ({
@@ -568,6 +596,7 @@
       mainSeries = chart.addSeries(LineSeries, {
         color: pal.line,
         lineWidth: 2,
+        priceFormat,
       });
       mainSeries.setData(
         deduped.map((c) => ({
@@ -763,7 +792,7 @@
       }
     });
 
-    const curKey = `${asset.id}:${range}`;
+    const curKey = `${asset.id}:${range}:${deduped.length}:${deduped[0]?.timestamp ?? 0}:${deduped[deduped.length - 1]?.timestamp ?? 0}`;
     if (savedRangeKey === curKey && savedLogicalRange && deduped.length > 0) {
       chart.timeScale().setVisibleLogicalRange(savedLogicalRange);
     } else {
@@ -1276,7 +1305,7 @@
               {#if dockFilingsError}
                 <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                   <span>{dockFilingsError}</span>
-                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                  <button type="button" class="btn btn-xs" onclick={() => (filingsRetryTick += 1)}>Retry</button>
                 </div>
               {:else if dockFilingsLoading}
                 <div class="dim" style="font-size:12px;padding:8px 0">Loading cached filings…</div>
@@ -1349,7 +1378,7 @@
               {#if catalystsError}
                 <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                   <span>{catalystsError}</span>
-                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                  <button type="button" class="btn btn-xs" onclick={() => (catalystsRetryTick += 1)}>Retry</button>
                 </div>
               {:else if catalystsLoading}
                 <div class="empty-state" style="padding:18px">Loading catalysts…</div>
@@ -1435,7 +1464,7 @@
               {#if dockPipelineError}
                 <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                   <span>{dockPipelineError}</span>
-                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                  <button type="button" class="btn btn-xs" onclick={() => (pipelineRetryTick += 1)}>Retry</button>
                 </div>
               {:else if dockPipelineLoading}
                 <div class="empty-state" style="padding:18px">Loading pipeline…</div>

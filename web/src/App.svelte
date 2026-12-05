@@ -175,26 +175,39 @@
           quotesByAssetId = qNext;
         }
       } catch (err) {
-        if (!paintedFromCache) {
+        if (activePortfolioId === pid && !paintedFromCache) {
           snapshotError = err instanceof Error ? err.message : 'Failed to load snapshot';
         }
       } finally {
-        snapshotLoading = false;
+        if (activePortfolioId === pid) {
+          snapshotLoading = false;
+        }
       }
-    } else {
+    } else if (activePortfolioId === pid) {
       snapshotLoading = false;
     }
   }
 
+  let txReqSeq = 0;
+
   async function loadTransactions(pid: string) {
+    txReqSeq += 1;
+    const seq = txReqSeq;
     txLoading = true;
     txError = null;
     try {
-      transactions = await api.listTransactions(pid);
+      const list = await api.listTransactions(pid);
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        transactions = list;
+      }
     } catch (err) {
-      txError = err instanceof Error ? err.message : 'Failed to load transactions';
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        txError = err instanceof Error ? err.message : 'Failed to load transactions';
+      }
     } finally {
-      txLoading = false;
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        txLoading = false;
+      }
     }
   }
 
@@ -420,6 +433,7 @@
       if (activeWatchlistId === wid && !watchlist.some((w) => w.asset.id === item.asset.id)) {
         watchlist = [...watchlist, item];
       }
+      refreshTick += 1;
       const listName = watchlists.find((w) => w.id === wid)?.name ?? 'Watchlist';
       showToast(`Pinned ${assetSymbol(item.asset)} to ${listName}`);
     } catch (err) {
@@ -435,6 +449,7 @@
       if (activeWatchlistId === wid) {
         watchlist = watchlist.filter((w) => w.asset.id !== assetId);
       }
+      refreshTick += 1;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to remove from watchlist');
     }
@@ -451,6 +466,9 @@
 
   async function handleSelectPortfolio(id: string) {
     activePortfolioId = id;
+    snapshot = null;
+    transactions = [];
+    txError = null;
     localStorage.setItem('tome:portfolioId', id);
     await Promise.all([loadPortfolioData(id), loadTransactions(id)]);
     refreshTick += 1;
@@ -666,7 +684,11 @@
           navTick={researchHubNavTick}
           {unreadAlerts}
           activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
-          activePortfolioAssetIds={snapshot?.positions.map((p) => p.asset.id) ?? []}
+          activePortfolioAssetIds={snapshot && snapshot.portfolio.id === activePortfolioId
+            ? snapshot.positions.map((p) => p.asset.id)
+            : []}
+          activePortfolioLoading={snapshotLoading ||
+            (activePortfolioId !== null && snapshot?.portfolio.id !== activePortfolioId)}
           {watchlists}
           {activeWatchlistId}
           onTabChange={(t) => (researchHubInitialTab = t)}
