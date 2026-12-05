@@ -29,8 +29,8 @@
     'var(--seg-4)',
     'var(--seg-5)',
     'var(--seg-6)',
-    '#a38a5e',
-    '#6d7582',
+    'var(--seg-7)',
+    'var(--seg-8)',
   ];
 
   let groupMode = $state<GroupMode>('asset');
@@ -107,33 +107,36 @@
 
   const centerNoun = $derived.by(() => {
     const n = slices.length;
-    if (groupMode === 'asset') return `${n} ASSET${n === 1 ? '' : 'S'}`;
-    if (groupMode === 'currency') return `${n} CCY${n === 1 ? '' : 'S'}`;
-    return `${n} TYPE${n === 1 ? '' : 'S'}`;
+    if (groupMode === 'asset') return `${n} asset${n === 1 ? '' : 's'}`;
+    if (groupMode === 'currency') return `${n} currenc${n === 1 ? 'y' : 'ies'}`;
+    return `${n} type${n === 1 ? '' : 's'}`;
   });
 </script>
 
 <div class="pane alloc-pane">
   <div class="pane-header">
-    <span class="micro-label">Allocation</span>
-    <div class="eq-mode-group">
+    <span class="pane-title">Allocation</span>
+    <div class="mode-seg compact" role="group" aria-label="Allocation grouping">
       <button
-        class="ind-chip"
-        class:on={groupMode === 'asset'}
+        type="button"
+        class="mode-seg-btn"
+        class:active={groupMode === 'asset'}
         onclick={() => (groupMode = 'asset')}
       >
         Asset
       </button>
       <button
-        class="ind-chip"
-        class:on={groupMode === 'currency'}
+        type="button"
+        class="mode-seg-btn"
+        class:active={groupMode === 'currency'}
         onclick={() => (groupMode = 'currency')}
       >
         Ccy
       </button>
       <button
-        class="ind-chip"
-        class:on={groupMode === 'type'}
+        type="button"
+        class="mode-seg-btn"
+        class:active={groupMode === 'type'}
         onclick={() => (groupMode = 'type')}
       >
         Type

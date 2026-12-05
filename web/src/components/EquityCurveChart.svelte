@@ -11,6 +11,7 @@
     type ISeriesApi,
     type Time,
   } from 'lightweight-charts';
+  import { CHART_FONT_FAMILY, getChartPalette } from '../lib/chartTheme';
   import { fmtMoney, fmtPct, num, signClass } from '../lib/format';
   import type {
     Currency,
@@ -56,39 +57,6 @@
 
   const series = $derived(performance?.series ?? []);
 
-  function palette(t: 'dark' | 'light') {
-    if (t === 'light') {
-      return {
-        bg: '#f3eee4',
-        text: '#766f65',
-        grid: '#e8e1d4',
-        border: '#d8cfc0',
-        up: '#1a7f6d',
-        upTop: 'rgba(26, 127, 109, 0.24)',
-        upBot: 'rgba(26, 127, 109, 0.01)',
-        down: '#c0403c',
-        downTop: 'rgba(192, 64, 60, 0.22)',
-        downBot: 'rgba(192, 64, 60, 0.01)',
-        basis: '#3262a8',
-        zero: '#9c9488',
-      };
-    }
-    return {
-      bg: '#16181c',
-      text: '#848c99',
-      grid: '#22262e',
-      border: '#2e333d',
-      up: '#2fb39a',
-      upTop: 'rgba(47, 179, 154, 0.26)',
-      upBot: 'rgba(47, 179, 154, 0.01)',
-      down: '#e86360',
-      downTop: 'rgba(232, 99, 96, 0.24)',
-      downBot: 'rgba(232, 99, 96, 0.01)',
-      basis: '#6e9ce6',
-      zero: '#606875',
-    };
-  }
-
   $effect(() => {
     const container = chartContainer;
     if (!container) return;
@@ -96,7 +64,7 @@
     const points = series;
     const activeMode = mode;
     const t = theme;
-    const pal = palette(t);
+    const pal = getChartPalette(t);
 
     if (points.length === 0) {
       hoverPoint = null;
@@ -120,9 +88,8 @@
       layout: {
         background: { type: ColorType.Solid, color: pal.bg },
         textColor: pal.text,
-        fontFamily:
-          "'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-        fontSize: 12,
+        fontFamily: CHART_FONT_FAMILY,
+        fontSize: 11.5,
         attributionLogo: false,
       },
       grid: {
@@ -255,19 +222,22 @@
 <div class="pane equity-pane">
   <div class="pane-header">
     <div class="eq-head-left">
-      <span class="micro-label">Equity Curve ({baseCurrency})</span>
-      <div class="eq-mode-group">
+      <span class="pane-title">Equity curve</span>
+      <span class="ccy-tag mono">{baseCurrency}</span>
+      <div class="mode-seg compact" role="group" aria-label="Equity chart mode">
         <button
-          class="ind-chip"
-          class:on={mode === 'value'}
+          type="button"
+          class="mode-seg-btn"
+          class:active={mode === 'value'}
           onclick={() => (mode = 'value')}
           title="Portfolio market value vs. cost basis"
         >
           Value
         </button>
         <button
-          class="ind-chip"
-          class:on={mode === 'twr'}
+          type="button"
+          class="mode-seg-btn"
+          class:active={mode === 'twr'}
           onclick={() => (mode = 'twr')}
           title="Cumulative Time-Weighted Return (%)"
         >
@@ -299,7 +269,7 @@
             class="eq-metric"
             title="Maximum peak-to-trough decline in TWR over the selected period"
           >
-            <span class="dim">MAX DD</span>
+            <span class="dim">Max DD</span>
             <span class="mono {signClass(performance.max_drawdown_pct)}">
               {performance.max_drawdown_pct != null ? fmtPct(performance.max_drawdown_pct, false) : '—'}
             </span>

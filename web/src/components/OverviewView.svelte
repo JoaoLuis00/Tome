@@ -21,6 +21,7 @@
   } from '../lib/types';
   import AllocationChart from './AllocationChart.svelte';
   import EquityCurveChart from './EquityCurveChart.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     portfolioId: string | null;
@@ -183,78 +184,90 @@
     </div>
   {/if}
 
-  <!-- TOP KPI LEDGER STRIP -->
-  <div class="ledger-strip">
-    <div class="ledger-cell">
-      <span class="micro-label">Net Worth ({baseCcy})</span>
+  <!-- TOP BALANCE SHEET LEDGER -->
+  <section class="ledger-strip" aria-label="Portfolio summary">
+    <div class="ledger-hero">
+      <div class="ledger-hero-head">
+        <h1 class="ledger-portfolio-name">
+          {snapshot?.portfolio.name ?? 'Portfolio'}
+        </h1>
+        <span class="ccy-tag mono">{baseCcy}</span>
+      </div>
       {#if snapshot}
         {@const parts = fmtMoneyParts(snapshot.total_market_value, baseCcy)}
-        <span class="ledger-val hero mono">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub mono {signClass(snapshot.total_return)}">
-          {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
-          {#if totalReturnPct !== null}
-            ({fmtPct(totalReturnPct)})
-          {/if}
-          total return
-        </span>
+        <div class="ledger-hero-row">
+          <span class="ledger-val hero mono">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="return-pill mono {signClass(snapshot.total_return)}">
+            {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
+            {#if totalReturnPct !== null}
+              <span>({fmtPct(totalReturnPct)})</span>
+            {/if}
+          </span>
+          <span class="ledger-sub">total return</span>
+        </div>
       {:else}
         <span class="ledger-val hero mono muted">{loading ? 'Loading…' : '—'}</span>
-        <span class="ledger-sub">&nbsp;</span>
       {/if}
     </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Cost Basis</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_cost_basis, baseCcy)}
-        <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
-        <span class="ledger-sub">{positions.length} open position{positions.length === 1 ? '' : 's'}</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+    <div class="ledger-metrics">
+      <div class="ledger-cell">
+        <span class="micro-label">Cost basis</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_cost_basis, baseCcy)}
+          <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
+          <span class="ledger-sub">
+            {positions.length} open position{positions.length === 1 ? '' : 's'}
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Unrealized P&amp;L</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_unrealized_pnl, baseCcy, true)}
-        <span class="ledger-val mono {signClass(snapshot.total_unrealized_pnl)}">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub mono {signClass(totalUnrealPct)}">
-          {totalUnrealPct !== null ? fmtPct(totalUnrealPct) : '—'}
-        </span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+      <div class="ledger-cell">
+        <span class="micro-label">Unrealized P&amp;L</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_unrealized_pnl, baseCcy, true)}
+          <span class="ledger-val mono {signClass(snapshot.total_unrealized_pnl)}">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="ledger-sub mono {signClass(totalUnrealPct)}">
+            {totalUnrealPct !== null ? fmtPct(totalUnrealPct) : '—'}
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Realized P&amp;L</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_realized_pnl, baseCcy, true)}
-        <span class="ledger-val mono {signClass(snapshot.total_realized_pnl)}">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub">Closed lots</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+      <div class="ledger-cell">
+        <span class="micro-label">Realized P&amp;L</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_realized_pnl, baseCcy, true)}
+          <span class="ledger-val mono {signClass(snapshot.total_realized_pnl)}">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="ledger-sub">Closed lots</span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Net Dividends</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_net_dividends, baseCcy)}
-        <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
-        <span class="ledger-sub">After tax ({fmtMoney(snapshot.total_dividend_tax, baseCcy)})</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
+      <div class="ledger-cell">
+        <span class="micro-label">Net dividends</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_net_dividends, baseCcy)}
+          <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
+          <span class="ledger-sub">
+            After {fmtMoney(snapshot.total_dividend_tax, baseCcy)} tax
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
     </div>
-  </div>
+  </section>
 
   <!-- MIDDLE EQUITY CURVE + INTERACTIVE ALLOCATION -->
   {#if showMidCharts}
@@ -331,27 +344,34 @@
   <!-- FULL-WIDTH HOLDINGS TABLE -->
   <div class="holdings-pane">
     <div class="pane-header">
-      <div style="display:flex;align-items:center;gap:12px">
-        <span class="micro-label">Holdings ({positions.length})</span>
+      <div class="pane-head-left">
+        <span class="pane-title">Holdings</span>
+        <span class="count-pill mono">{positions.length}</span>
         {#if snapshot}
-          <span class="dim mono" style="font-size:12px">
+          <span class="dim mono pane-timestamp">
             Updated {new Date(snapshot.generated_at).toLocaleTimeString()}
           </span>
         {/if}
       </div>
-      <button class="btn" onclick={onNewTrade}>+ Add Stock / Trade</button>
+      <button type="button" class="btn btn-sm" onclick={onNewTrade}>
+        <Icon name="plus" size={13} />
+        <span>Log trade</span>
+      </button>
     </div>
 
     {#if positions.length === 0 && !loading}
       <div class="empty-state">
-        <div style="font-size:16px;color:var(--fg);font-weight:500">
+        <h2 class="empty-title">
           No open positions in {snapshot?.portfolio.name ?? 'this portfolio'}
-        </div>
-        <div style="max-width:420px;font-size:13.5px">
-          Log your first Buy trade to track multi-currency cost basis, P&amp;L, and allocation, or
-          search any ticker in the top bar to open a live candlestick chart.
-        </div>
-        <button class="btn btn-primary" onclick={onNewTrade}>+ Log First Trade</button>
+        </h2>
+        <p class="empty-desc">
+          Log your first purchase to track multi-currency cost basis, P&amp;L, and allocation, or
+          search any ticker above to open its chart and research workspace.
+        </p>
+        <button type="button" class="btn btn-primary" onclick={onNewTrade}>
+          <Icon name="plus" size={13} />
+          <span>Log first trade</span>
+        </button>
       </div>
     {:else}
       <div class="table-wrap">
@@ -362,8 +382,8 @@
               <th class="right">Price</th>
               <th class="right">Day %</th>
               <th class="right">Shares</th>
-              <th class="right">Avg Cost</th>
-              <th class="right">Market Value</th>
+              <th class="right">Avg cost</th>
+              <th class="right">Market value</th>
               <th class="right">Unrealized P&amp;L</th>
               <th class="right">Weight</th>
               <th class="right">Actions</th>
@@ -375,6 +395,7 @@
               {@const sym = assetSymbol(entry.asset)}
               {@const foreign = entry.asset.currency !== baseCcy}
               {@const pct = posUnrealPct(entry)}
+              {@const wt = num(entry.allocation_pct)}
               <tr class="clickable" onclick={() => onOpenAsset(entry.asset)}>
                 <td>
                   <div class="ticker-cell">
@@ -406,34 +427,47 @@
                 <td class="right mono {signClass(entry.valuation.unrealized_pnl)}">
                   {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })}
                   {#if pct !== null}
-                    <span style="opacity:0.78;font-size:12px"> ({fmtPct(pct)})</span>
+                    <span class="pct-inline">({fmtPct(pct)})</span>
                   {/if}
                 </td>
-                <td class="right mono muted">{num(entry.allocation_pct).toFixed(1)}%</td>
+                <td class="right mono muted">
+                  <div class="weight-cell">
+                    <span class="weight-track" aria-hidden="true">
+                      <span class="weight-fill" style="width:{Math.min(100, Math.max(2, wt))}%"></span>
+                    </span>
+                    <span class="weight-num">{wt.toFixed(1)}%</span>
+                  </div>
+                </td>
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <td class="right" onclick={(e) => e.stopPropagation()}>
                   <span class="row-actions">
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Open in TA tab"
+                      title="Open {sym} workbench"
+                      aria-label="Open {sym} workbench"
                       onclick={() => onOpenAsset(entry.asset)}
                     >
-                      ↗
+                      <Icon name="arrow-up-right" size={13} />
                     </button>
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Buy more"
+                      title="Buy more {sym}"
+                      aria-label="Buy more {sym}"
                       onclick={() => onQuickTrade(sym, 'buy')}
                     >
-                      +
+                      <Icon name="plus" size={13} />
                     </button>
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Sell"
+                      title="Sell {sym}"
+                      aria-label="Sell {sym}"
                       onclick={() => onQuickTrade(sym, 'sell')}
                     >
-                      −
+                      <Icon name="minus" size={13} />
                     </button>
                   </span>
                 </td>

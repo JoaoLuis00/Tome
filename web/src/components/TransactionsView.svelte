@@ -1,6 +1,7 @@
 <script lang="ts">
   import { fmtMoney, fmtQty, num } from '../lib/format';
   import type { TransactionEntry } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     transactions: TransactionEntry[];
@@ -22,6 +23,16 @@
 
   let filterText = $state('');
   let filterKind = $state<'all' | 'buy' | 'sell' | 'dividend' | 'split'>('all');
+  let confirmDeleteId = $state<string | null>(null);
+  let deletingId = $state<string | null>(null);
+
+  const KIND_OPTIONS: { id: 'all' | 'buy' | 'sell' | 'dividend' | 'split'; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'buy', label: 'Buy' },
+    { id: 'sell', label: 'Sell' },
+    { id: 'dividend', label: 'Dividend' },
+    { id: 'split', label: 'Split' },
+  ];
 
   $effect(() => {
     if (initialFilter) {
@@ -58,7 +69,7 @@
     if ('Buy' in t) {
       const total = num(t.Buy.quantity) * num(t.Buy.price) + num(t.Buy.fee);
       return {
-        label: 'BUY',
+        label: 'Buy',
         cls: 'type-buy',
         qty: fmtQty(t.Buy.quantity),
         price: fmtMoney(t.Buy.price, tx.asset_currency),
@@ -69,7 +80,7 @@
     if ('Sell' in t) {
       const total = num(t.Sell.quantity) * num(t.Sell.price) - num(t.Sell.fee);
       return {
-        label: 'SELL',
+        label: 'Sell',
         cls: 'type-sell',
         qty: fmtQty(t.Sell.quantity),
         price: fmtMoney(t.Sell.price, tx.asset_currency),
@@ -80,7 +91,7 @@
     if ('Dividend' in t) {
       const net = num(t.Dividend.amount) - num(t.Dividend.tax);
       return {
-        label: 'DIV',
+        label: 'Div',
         cls: 'type-dividend',
         qty: '—',
         price: fmtMoney(t.Dividend.amount, tx.asset_currency),
@@ -89,7 +100,7 @@
       };
     }
     return {
-      label: 'SPLIT',
+      label: 'Split',
       cls: 'type-split',
       qty: `${t.Split.ratio}:1`,
       price: '—',
@@ -97,39 +108,64 @@
       total: '—',
     };
   }
+
+  async function executeDelete(txId: string) {
+    deletingId = txId;
+    try {
+      await onDelete(txId);
+    } finally {
+      deletingId = null;
+      confirmDeleteId = null;
+    }
+  }
 </script>
 
 <div class="view-scroll">
-  <div class="pane-header" style="height:46px;min-height:46px">
-    <div style="display:flex;align-items:center;gap:12px">
-      <span class="micro-label">Transaction Ledger ({filtered.length})</span>
+  <div class="pane-header ledger-bar">
+    <div class="ledger-bar-left">
+      <span class="pane-title">Transaction ledger</span>
+      <span class="count-pill mono">{filtered.length}</span>
       <input
-        class="input"
-        style="width:210px;height:30px;font-size:13px"
+        class="input input-sm ledger-filter-input"
         placeholder="Filter ticker or notes…"
         bind:value={filterText}
+        aria-label="Filter transactions by ticker or notes"
       />
-      <div class="tf-group">
-        {#each ['all', 'buy', 'sell', 'dividend', 'split'] as k (k)}
+      <div class="mode-seg compact" role="group" aria-label="Filter by transaction type">
+        {#each KIND_OPTIONS as opt (opt.id)}
           <button
-            class="tf-btn"
-            style="text-transform:uppercase"
-            class:active={filterKind === k}
-            onclick={() => (filterKind = k as typeof filterKind)}
+            type="button"
+            class="mode-seg-btn"
+            class:active={filterKind === opt.id}
+            onclick={() => (filterKind = opt.id)}
           >
-            {k}
+            {opt.label}
           </button>
         {/each}
       </div>
     </div>
-    <button class="btn btn-primary" onclick={onOpenTrade}>+ Log Trade</button>
+    <button type="button" class="btn btn-sm btn-primary" onclick={onOpenTrade}>
+      <Icon name="plus" size={13} />
+      <span>Log trade</span>
+    </button>
   </div>
 
   {#if loading && transactions.length === 0}
-    <div class="empty-state mono">Loading transactions…</div>
+    <div class="empty-state">Loading transactions…</div>
   {:else if filtered.length === 0}
     <div class="empty-state">
-      <span>No transactions match the current filter.</span>
+      <h2 class="empty-title">No matching transactions</h2>
+      <p class="empty-desc">
+        {transactions.length === 0
+          ? 'Log your first trade to build an auditable portfolio history.'
+          : 'Try clearing your ticker search or switching the type filter back to All.'}
+      </p>
+      {#if transactions.length === 0}
+        <button type="button" class="btn btn-primary" onclick={onOpenTrade}>
+          <Icon name="plus" size={13} />
+          <span>Log first trade</span>
+        </button>
+      {/if}
     </div>
   {:else}
     <div class="table-wrap">
@@ -155,30 +191,51 @@
               <td class="mono muted">{tx.date}</td>
               <td>
                 <button
-                  class="btn"
-                  style="border:none;padding:0;height:auto;font-weight:600;color:var(--fg)"
+                  type="button"
+                  class="ticker-link mono"
                   onclick={() => onOpenTickerById(tx.asset_id)}
                 >
-                  <span class="mono">{tx.asset_ticker}</span>
+                  {tx.asset_ticker}
                 </button>
               </td>
-              <td><span class="type-badge mono {r.cls}">{r.label}</span></td>
+              <td><span class="type-badge {r.cls}">{r.label}</span></td>
               <td class="right mono">{r.qty}</td>
               <td class="right mono">{r.price}</td>
               <td class="right mono muted">{r.fee}</td>
               <td class="right mono">{r.total}</td>
               <td class="right mono muted">{tx.fx_rate ?? '—'}</td>
-              <td class="muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis">
-                {tx.notes ?? '—'}
-              </td>
+              <td class="muted tx-notes">{tx.notes ?? '—'}</td>
               <td class="right">
-                <button
-                  class="icon-btn sm"
-                  title="Delete transaction"
-                  onclick={() => onDelete(tx.id)}
-                >
-                  ✕
-                </button>
+                {#if confirmDeleteId === tx.id}
+                  <span class="inline-confirm">
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-danger"
+                      disabled={deletingId === tx.id}
+                      onclick={() => executeDelete(tx.id)}
+                    >
+                      {deletingId === tx.id ? 'Deleting…' : 'Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      disabled={deletingId === tx.id}
+                      onclick={() => (confirmDeleteId = null)}
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                {:else}
+                  <button
+                    type="button"
+                    class="icon-btn sm row-delete-btn"
+                    title="Delete transaction"
+                    aria-label="Delete transaction"
+                    onclick={() => (confirmDeleteId = tx.id)}
+                  >
+                    <Icon name="trash" size={13} />
+                  </button>
+                {/if}
               </td>
             </tr>
           {/each}

@@ -82,69 +82,65 @@
 </script>
 
 <div class="hub-wrap">
-  <div class="hub-header">
-    <div>
-      <span class="micro-label">Cross-Portfolio Workbench</span>
-      <h1 class="hub-title">Research Hub</h1>
+  <header class="hub-header">
+    <h1 class="hub-title">Research Hub</h1>
+    <div class="hub-tabs" role="tablist" aria-label="Research Hub sections">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'matrix'}
+        class="hub-tab"
+        class:active={hubTab === 'matrix'}
+        onclick={() => (hubTab = 'matrix')}
+      >
+        Biotech Matrix
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'catalysts'}
+        class="hub-tab"
+        class:active={hubTab === 'catalysts'}
+        onclick={() => (hubTab = 'catalysts')}
+      >
+        Catalyst Calendar
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'funds'}
+        class="hub-tab"
+        class:active={hubTab === 'funds'}
+        onclick={() => (hubTab = 'funds')}
+      >
+        Hedge Funds (13F)
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'alerts'}
+        class="hub-tab"
+        class:active={hubTab === 'alerts'}
+        onclick={() => (hubTab = 'alerts')}
+      >
+        <span>Alerts</span>
+        {#if unreadAlerts > 0}
+          <span class="unread-badge mono">{unreadAlerts}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'coverage'}
+        class="hub-tab"
+        class:active={hubTab === 'coverage'}
+        onclick={() => (hubTab = 'coverage')}
+      >
+        <span>Theses &amp; Coverage</span>
+        <span class="hub-tab-count mono">{rows.length}</span>
+      </button>
     </div>
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <div class="mode-seg" role="tablist" aria-label="Research Hub Sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'matrix'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'matrix'}
-          onclick={() => (hubTab = 'matrix')}
-        >
-          Biotech Matrix
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'catalysts'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'catalysts'}
-          onclick={() => (hubTab = 'catalysts')}
-        >
-          Catalyst Calendar
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'funds'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'funds'}
-          onclick={() => (hubTab = 'funds')}
-        >
-          Hedge Funds (13F)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'alerts'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'alerts'}
-          onclick={() => (hubTab = 'alerts')}
-        >
-          Alerts
-          {#if unreadAlerts > 0}
-            <span class="unread-badge mono">{unreadAlerts}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'coverage'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'coverage'}
-          onclick={() => (hubTab = 'coverage')}
-        >
-          Theses &amp; Coverage ({rows.length})
-        </button>
-      </div>
-    </div>
-  </div>
+  </header>
 
   {#if hubTab === 'matrix'}
     <BiotechMatrix {refreshTick} {onOpenAsset} />

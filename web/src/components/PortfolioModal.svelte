@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import type { Currency, Portfolio } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     portfolios: Portfolio[];
@@ -18,6 +19,7 @@
   let currency = $state<Currency>('USD');
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let confirmDeleteId = $state<string | null>(null);
 
   async function handleCreate(e: SubmitEvent) {
     e.preventDefault();
@@ -40,29 +42,44 @@
     }
   }
 
-  async function handleDelete(p: Portfolio) {
+  async function executeDelete(p: Portfolio) {
     if (portfolios.length <= 1) return;
-    if (!confirm(`Delete portfolio "${p.name}" and all of its transactions?`)) return;
     error = null;
     busy = true;
     try {
       await api.deletePortfolio(p.id);
       await onDeleted(p.id);
+      confirmDeleteId = null;
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete portfolio';
     } finally {
       busy = false;
     }
   }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') onClose();
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={onClose}>
-  <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="modal"
+    role="dialog"
+    tabindex="-1"
+    aria-modal="true"
+    aria-label="Manage portfolios"
+    onclick={(e) => e.stopPropagation()}
+  >
     <div class="modal-head">
-      <span class="micro-label">Portfolios</span>
-      <button class="icon-btn sm" onclick={onClose}>✕</button>
+      <span class="pane-title">Portfolios</span>
+      <button type="button" class="icon-btn sm" onclick={onClose} aria-label="Close modal">
+        <Icon name="close" size={14} />
+      </button>
     </div>
 
     <form onsubmit={handleCreate}>
@@ -73,7 +90,7 @@
 
         <div class="field-row">
           <div class="field">
-            <label for="pf-name">New Portfolio Name</label>
+            <label for="pf-name">New portfolio name</label>
             <input
               id="pf-name"
               class="input"
@@ -82,7 +99,7 @@
             />
           </div>
           <div class="field">
-            <label for="pf-ccy">Base Currency</label>
+            <label for="pf-ccy">Base currency</label>
             <select id="pf-ccy" class="input mono" bind:value={currency}>
               {#each CURRENCIES as c (c)}
                 <option value={c}>{c}</option>
@@ -93,16 +110,22 @@
 
         <div style="display:flex;justify-content:flex-end">
           <button type="submit" class="btn btn-primary" disabled={busy}>
-            {busy ? 'Creating…' : '+ Create Portfolio'}
+            <Icon name="plus" size={13} />
+            <span>{busy ? 'Creating…' : 'Create portfolio'}</span>
           </button>
         </div>
 
-        <div style="border-top:1px solid var(--border);padding-top:10px">
-          <span class="micro-label">Existing Portfolios ({portfolios.length})</span>
-          <div style="margin-top:8px;display:flex;flex-direction:column;border:1px solid var(--border)">
+        <div style="border-top:1px solid var(--border);padding-top:12px">
+          <div class="pane-head-left" style="margin-bottom:8px">
+            <span class="micro-label">Existing portfolios</span>
+            <span class="count-pill mono">{portfolios.length}</span>
+          </div>
+          <div
+            style="display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden"
+          >
             {#each portfolios as p (p.id)}
               <div
-                style="display:flex;align-items:center;justify-content:space-between;padding:7px 10px;border-bottom:1px solid var(--border)"
+                style="display:flex;align-items:center;justify-content:space-between;padding:8px 11px;border-bottom:1px solid var(--border-subtle)"
               >
                 <div style="display:flex;align-items:center;gap:8px">
                   <span style="font-weight:{p.id === activePortfolioId ? '600' : '400'}">
@@ -111,15 +134,35 @@
                   <span class="ccy-tag mono">{p.base_currency}</span>
                 </div>
                 {#if portfolios.length > 1}
-                  <button
-                    type="button"
-                    class="btn btn-danger"
-                    style="height:26px;font-size:12px"
-                    disabled={busy}
-                    onclick={() => handleDelete(p)}
-                  >
-                    Delete
-                  </button>
+                  {#if confirmDeleteId === p.id}
+                    <span class="inline-confirm">
+                      <button
+                        type="button"
+                        class="btn btn-xs btn-danger"
+                        disabled={busy}
+                        onclick={() => executeDelete(p)}
+                      >
+                        Confirm delete
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        disabled={busy}
+                        onclick={() => (confirmDeleteId = null)}
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-danger"
+                      disabled={busy}
+                      onclick={() => (confirmDeleteId = p.id)}
+                    >
+                      Delete
+                    </button>
+                  {/if}
                 {:else}
                   <span class="dim" style="font-size:12px">Primary</span>
                 {/if}

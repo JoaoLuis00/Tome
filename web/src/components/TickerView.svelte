@@ -17,6 +17,7 @@
     type UTCTimestamp,
   } from 'lightweight-charts';
   import { api } from '../lib/api';
+  import { CHART_FONT_FAMILY, getChartPalette } from '../lib/chartTheme';
   import {
     assetSymbol,
     currencySymbol,
@@ -37,6 +38,7 @@
     ResearchSubTab,
     SecFiling,
   } from '../lib/researchTypes';
+  import Icon from './Icon.svelte';
   import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
@@ -410,39 +412,6 @@
     };
   });
 
-  function themePalette(t: 'dark' | 'light') {
-    if (t === 'light') {
-      return {
-        bg: '#f3eee4',
-        text: '#766f65',
-        grid: '#e8e1d4',
-        border: '#d8cfc0',
-        up: '#1a7f6d',
-        down: '#c0403c',
-        line: '#22201d',
-        ema: '#3262a8',
-        sma: '#745fa8',
-        accent: '#4e4942',
-        volUp: 'rgba(26, 127, 109, 0.24)',
-        volDown: 'rgba(192, 64, 60, 0.24)',
-      };
-    }
-    return {
-      bg: '#16181c',
-      text: '#848c99',
-      grid: '#22262e',
-      border: '#2e333d',
-      up: '#2fb39a',
-      down: '#e86360',
-      line: '#e6e8ec',
-      ema: '#6e9ce6',
-      sma: '#9c8cd8',
-      accent: '#b4bac4',
-      volUp: 'rgba(47, 179, 154, 0.24)',
-      volDown: 'rgba(232, 99, 96, 0.24)',
-    };
-  }
-
   // Mount & reactively update TradingView lightweight-charts
   $effect(() => {
     const container = chartContainer;
@@ -465,7 +434,7 @@
     const cats = assetCatalysts;
     const intraday = range === '1d' || range === '1w';
 
-    const pal = themePalette(t);
+    const pal = getChartPalette(t);
 
     const chart: IChartApi = createChart(container, {
       width: container.clientWidth || 640,
@@ -473,9 +442,8 @@
       layout: {
         background: { type: ColorType.Solid, color: pal.bg },
         textColor: pal.text,
-        fontFamily:
-          "'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-        fontSize: 12.5,
+        fontFamily: CHART_FONT_FAMILY,
+        fontSize: 12,
         attributionLogo: false,
       },
       grid: {
@@ -671,7 +639,7 @@
               : cat.outcome === 'miss'
                 ? pal.down
                 : cat.impact === 'binary'
-                  ? '#f59e0b'
+                  ? pal.warn
                   : pal.ema;
           const tag =
             cat.catalyst_type === 'pdufa'
@@ -835,69 +803,119 @@
 </script>
 
 <div class="view-scroll">
-  <!-- TICKER HEADER & TA CONTROLS -->
+  <!-- TICKER HEADER & TWO-TIER WORKBENCH CONTROLS -->
   <div class="ta-header">
-    <div class="ta-id">
-      <span class="ta-sym mono">{sym}</span>
-      <span class="muted">{asset.name}</span>
-      <span class="ccy-tag mono">{asset.exchange}</span>
-      <span class="ccy-tag mono">{asset.currency}</span>
-      <span class="ta-price mono">
-        {quote ? fmtMoney(quote.price, asset.currency) : position ? fmtMoney(position.valuation.market_price, asset.currency) : '—'}
-      </span>
-      {#if quote?.day_change != null && quote?.day_change_pct != null}
-        <span class="ta-chg mono {signClass(quote.day_change)}">
-          {fmtMoney(quote.day_change, asset.currency, { signed: true })}
-          ({fmtPct(quote.day_change_pct)})
+    <div class="ta-header-primary">
+      <div class="ta-id">
+        <span class="ta-sym mono">{sym}</span>
+        <span class="ta-name">{asset.name}</span>
+        <span class="ccy-tag mono">{asset.exchange}</span>
+        <span class="ccy-tag mono">{asset.currency}</span>
+        <span class="ta-price-cluster">
+          <span class="ta-price mono">
+            {quote
+              ? fmtMoney(quote.price, asset.currency)
+              : position
+                ? fmtMoney(position.valuation.market_price, asset.currency)
+                : '—'}
+          </span>
+          {#if quote?.day_change != null && quote?.day_change_pct != null}
+            <span class="ta-chg mono {signClass(quote.day_change)}">
+              {fmtMoney(quote.day_change, asset.currency, { signed: true })}
+              ({fmtPct(quote.day_change_pct)})
+            </span>
+          {/if}
         </span>
-      {/if}
-    </div>
-
-    <div class="ta-controls">
-      <div class="mode-seg" role="tablist" aria-label="Ticker Workspace Mode">
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={viewMode === 'chart'}
-          onclick={() => (viewMode = 'chart')}
-        >
-          Chart
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={viewMode === 'research'}
-          onclick={() => (viewMode = 'research')}
-        >
-          Research
-        </button>
       </div>
 
-      <div class="export-group" title="Export complete research dossier">
-        <a
-          class="btn sm"
-          href={researchApi.dossierExportUrl(asset.id, 'md')}
-          download
-          style="text-decoration:none"
-        >
-          ↓ .md
-        </a>
-        <a
-          class="btn sm"
-          href={researchApi.dossierExportUrl(asset.id, 'json')}
-          download
-          style="text-decoration:none"
-        >
-          ↓ .json
-        </a>
-      </div>
+      <div class="ta-actions">
+        <div class="mode-seg" role="tablist" aria-label="Ticker workspace mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'chart'}
+            class="mode-seg-btn"
+            class:active={viewMode === 'chart'}
+            onclick={() => (viewMode = 'chart')}
+          >
+            Chart
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'research'}
+            class="mode-seg-btn"
+            class:active={viewMode === 'research'}
+            onclick={() => (viewMode = 'research')}
+          >
+            Research
+          </button>
+        </div>
 
-      {#if viewMode === 'chart'}
+        <div class="export-group" title="Export complete research dossier">
+          <a
+            class="btn btn-xs"
+            href={researchApi.dossierExportUrl(asset.id, 'md')}
+            download
+            style="text-decoration:none"
+          >
+            <Icon name="download" size={12} />
+            <span>MD</span>
+          </a>
+          <a
+            class="btn btn-xs"
+            href={researchApi.dossierExportUrl(asset.id, 'json')}
+            download
+            style="text-decoration:none"
+          >
+            <Icon name="download" size={12} />
+            <span>JSON</span>
+          </a>
+        </div>
+
         <span class="v-sep"></span>
 
-        <div class="tf-group">
+        <button
+          type="button"
+          class="btn btn-sm btn-buy"
+          onclick={() => onOpenTrade(sym, 'buy', quote?.price ?? position?.valuation.market_price)}
+        >
+          Buy
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-sell"
+          onclick={() => onOpenTrade(sym, 'sell', quote?.price ?? position?.valuation.market_price)}
+        >
+          Sell
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => onOpenTrade(sym, 'dividend')}
+        >
+          Div
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm"
+          class:active={watched}
+          onclick={() => onToggleWatch(asset)}
+          title={watched ? 'Remove from watchlist' : 'Pin to watchlist'}
+          aria-label={watched ? 'Remove from watchlist' : 'Pin to watchlist'}
+          aria-pressed={watched}
+        >
+          <Icon name={watched ? 'star-filled' : 'star'} size={14} />
+        </button>
+      </div>
+    </div>
+
+    {#if viewMode === 'chart'}
+      <div class="ta-toolbar">
+        <div class="tf-group" role="group" aria-label="Chart range">
           {#each RANGES as r (r.id)}
             <button
+              type="button"
               class="tf-btn mono"
               class:active={range === r.id}
               onclick={() => (range = r.id)}
@@ -909,77 +927,83 @@
 
         <span class="v-sep"></span>
 
-        <button
-          class="ind-chip on"
-          onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
-        >
-          {chartMode === 'candles' ? 'Candles' : 'Line'}
-        </button>
-        <button class="ind-chip ema" class:on={showEma} onclick={() => (showEma = !showEma)}>
-          EMA 20
-        </button>
-        <button class="ind-chip sma" class:on={showSma} onclick={() => (showSma = !showSma)}>
-          SMA 50
-        </button>
-        <button class="ind-chip" class:on={showVol} onclick={() => (showVol = !showVol)}>
-          Vol
-        </button>
-        {#if avgCostPrice !== null}
-          <button class="ind-chip" class:on={showAvgCost} onclick={() => (showAvgCost = !showAvgCost)}>
-            Avg Cost
-          </button>
-        {/if}
-        {#if consensusInfo?.mean != null}
+        <div class="ta-overlays">
           <button
-            class="ind-chip"
-            class:on={showMeanTarget}
-            onclick={() => (showMeanTarget = !showMeanTarget)}
-            title="Show Wall Street mean price target line"
+            type="button"
+            class="ind-chip on"
+            onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
           >
-            Mean PT
+            {chartMode === 'candles' ? 'Candles' : 'Line'}
           </button>
-        {/if}
-        {#if assetTxs.length > 0}
-          <button class="ind-chip" class:on={showMarkers} onclick={() => (showMarkers = !showMarkers)}>
-            Trades
-          </button>
-        {/if}
-        {#if assetCatalysts.length > 0}
           <button
-            class="ind-chip"
-            class:on={showCatalysts}
-            onclick={() => (showCatalysts = !showCatalysts)}
-            title="Show catalyst markers on chart"
+            type="button"
+            class="ind-chip ema"
+            class:on={showEma}
+            onclick={() => (showEma = !showEma)}
           >
-            Catalysts
+            EMA 20
           </button>
-        {/if}
-      {/if}
-
-      <span class="v-sep"></span>
-
-      <button
-        class="btn btn-buy"
-        onclick={() => onOpenTrade(sym, 'buy', quote?.price ?? position?.valuation.market_price)}
-      >
-        + Buy
-      </button>
-      <button
-        class="btn btn-sell"
-        onclick={() => onOpenTrade(sym, 'sell', quote?.price ?? position?.valuation.market_price)}
-      >
-        Sell
-      </button>
-      <button class="btn" onclick={() => onOpenTrade(sym, 'dividend')}>Div</button>
-      <button
-        class="icon-btn"
-        class:active={watched}
-        onclick={() => onToggleWatch(asset)}
-        title={watched ? 'Remove from Watchlist' : 'Pin to Watchlist'}
-      >
-        {watched ? '★' : '☆'}
-      </button>
-    </div>
+          <button
+            type="button"
+            class="ind-chip sma"
+            class:on={showSma}
+            onclick={() => (showSma = !showSma)}
+          >
+            SMA 50
+          </button>
+          <button
+            type="button"
+            class="ind-chip"
+            class:on={showVol}
+            onclick={() => (showVol = !showVol)}
+          >
+            Volume
+          </button>
+          {#if avgCostPrice !== null}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showAvgCost}
+              onclick={() => (showAvgCost = !showAvgCost)}
+            >
+              Avg cost
+            </button>
+          {/if}
+          {#if consensusInfo?.mean != null}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showMeanTarget}
+              onclick={() => (showMeanTarget = !showMeanTarget)}
+              title="Show Wall Street mean price target line"
+            >
+              Mean PT
+            </button>
+          {/if}
+          {#if assetTxs.length > 0}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showMarkers}
+              onclick={() => (showMarkers = !showMarkers)}
+            >
+              Trades
+            </button>
+          {/if}
+          {#if assetCatalysts.length > 0}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showCatalysts}
+              onclick={() => (showCatalysts = !showCatalysts)}
+              title="Show catalyst markers on chart"
+            >
+              Catalysts
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </div>
 
   <!-- FULL-PANE RESEARCH MODE (kept separate; Chart body stays mounted below with `hidden`) -->
@@ -1034,7 +1058,8 @@
         {#if hoverBar}
           {@const barUp = hoverBar.c >= hoverBar.o}
           <div class="ohlc-bar mono">
-            <strong>{sym} · {range.toUpperCase()}</strong>
+            <strong>{sym}</strong>
+            <span class="dim">{range.toUpperCase()}</span>
             <span>O <span class={barUp ? 'up' : 'down'}>{hoverBar.o.toFixed(2)}</span></span>
             <span>H <span class={barUp ? 'up' : 'down'}>{hoverBar.h.toFixed(2)}</span></span>
             <span>L <span class={barUp ? 'up' : 'down'}>{hoverBar.l.toFixed(2)}</span></span>

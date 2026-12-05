@@ -2,6 +2,7 @@
   import { api } from '../lib/api';
   import { todayIso } from '../lib/format';
   import type { CreateTransactionPayload, SearchResult } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     portfolioId: string;
@@ -139,15 +140,33 @@
       submitting = false;
     }
   }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') onClose();
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={onClose}>
-  <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="modal"
+    role="dialog"
+    tabindex="-1"
+    aria-modal="true"
+    aria-label="Log transaction"
+    onclick={(e) => e.stopPropagation()}
+  >
     <div class="modal-head">
-      <span class="micro-label">Log Transaction · {portfolioName}</span>
-      <button class="icon-btn sm" onclick={onClose}>✕</button>
+      <div class="pane-head-left">
+        <span class="pane-title">Log transaction</span>
+        <span class="ccy-tag">{portfolioName}</span>
+      </div>
+      <button type="button" class="icon-btn sm" onclick={onClose} aria-label="Close modal">
+        <Icon name="close" size={14} />
+      </button>
     </div>
 
     <form onsubmit={handleSubmit}>
@@ -314,7 +333,15 @@
       <div class="modal-foot">
         <button type="button" class="btn" onclick={onClose}>Cancel</button>
         <button type="submit" class="btn btn-primary" disabled={submitting}>
-          {submitting ? 'Saving…' : `Record ${kind.toUpperCase()}`}
+          {submitting
+            ? 'Saving…'
+            : kind === 'buy'
+              ? 'Log buy'
+              : kind === 'sell'
+                ? 'Log sell'
+                : kind === 'dividend'
+                  ? 'Log dividend'
+                  : 'Log split'}
         </button>
       </div>
     </form>

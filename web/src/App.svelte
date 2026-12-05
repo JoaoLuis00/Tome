@@ -42,7 +42,7 @@
   let activeTab = $state<string>('OVERVIEW');
   let txFilterPrefill = $state('');
 
-  const DEFAULT_RAIL_W = 197;
+  const DEFAULT_RAIL_W = 216;
   let railOpen = $state(true);
   let railWidth = $state(readStoredSize('tome:railWidth', DEFAULT_RAIL_W, 160, 460));
   let draggingRail = $state(false);
@@ -90,6 +90,10 @@
     theme = t;
     document.documentElement.setAttribute('data-theme', t);
     localStorage.setItem('tome:theme', t);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', t === 'dark' ? '#11151b' : '#f4f5f3');
+    }
   }
 
   function persistTabs(ids: string[]) {
@@ -562,6 +566,15 @@
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
     {#if railOpen}
+      <button
+        type="button"
+        class="rail-backdrop"
+        aria-label="Close watchlist drawer"
+        onclick={() => {
+          railOpen = false;
+          localStorage.setItem('tome:railOpen', 'false');
+        }}
+      ></button>
       <WatchlistRail
         {watchlists}
         {activeWatchlistId}
