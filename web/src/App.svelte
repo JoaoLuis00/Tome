@@ -395,6 +395,9 @@
     const idx = openTabIds.indexOf(assetId);
     openTabIds = openTabIds.filter((id) => id !== assetId);
     persistTabs(openTabIds);
+    if (tickerNavTarget?.assetId === assetId) {
+      tickerNavTarget = null;
+    }
     if (activeTab === assetId) {
       activeTab = openTabIds[idx] ?? openTabIds[idx - 1] ?? 'OVERVIEW';
     }
@@ -615,6 +618,7 @@
           if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
             researchHubInitialTab = 'matrix';
           }
+          tickerNavTarget = null;
           activeTab = id;
         }}
         onCloseTab={closeTab}
@@ -685,6 +689,11 @@
             navTick={
               tickerNavTarget?.assetId === activeTickerAsset.id ? tickerNavTarget.tick : 0
             }
+            onNavConsumed={() => {
+              if (tickerNavTarget?.assetId === activeTickerAsset.id) {
+                tickerNavTarget = null;
+              }
+            }}
             onQuoteLoaded={mergeQuote}
             onToggleWatch={toggleWatchAsset}
             onOpenTrade={(symbol, kind, price) =>

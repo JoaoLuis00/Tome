@@ -138,6 +138,8 @@
       untrack(() => {
         discoverSearchSeq += 1;
         resetProgramForm();
+        quickNct = '';
+        quickNctProgramId = '';
         discoverOpen = false;
         discoverLoading = false;
         discoverHits = [];
@@ -291,6 +293,9 @@
       if (editingProgramId === p.id) {
         resetProgramForm();
       }
+      if (quickNctProgramId === p.id) {
+        quickNctProgramId = '';
+      }
       onToast?.(`Removed program ${p.name}`);
       await Promise.all([
         refreshPrograms(),
@@ -310,9 +315,12 @@
     trackingNct = true;
     trialsError = null;
     try {
+      const validProgramId = programs.some((p) => p.id === quickNctProgramId)
+        ? quickNctProgramId
+        : null;
       const created = await researchApi.trackTrial(asset.id, {
         nct_id: raw,
-        program_id: quickNctProgramId || null,
+        program_id: validProgramId,
       });
       trials = [...trials, created];
       quickNct = '';

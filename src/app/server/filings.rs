@@ -402,8 +402,7 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         if let Some(ccy) = requested_ccy {
             fin.reporting_currency = ccy;
         }
-        let numeric_override_changed = fin.override_cash != override_cash
-            || fin.override_debt != override_debt
+        let runway_override_changed = fin.override_cash != override_cash
             || fin.override_quarterly_burn != override_quarterly_burn;
 
         fin.override_cash = override_cash;
@@ -419,7 +418,7 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
             || fin.shelf_atm_notes.is_some();
         fin.override_updated_at = if !has_any_override {
             None
-        } else if numeric_override_changed || fin.override_updated_at.is_none() {
+        } else if runway_override_changed || fin.override_updated_at.is_none() {
             Some(now)
         } else {
             fin.override_updated_at
@@ -625,8 +624,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         .filter(|a| included_ids.contains(&a.id()))
         .map(|a| a.market_symbol().trim().to_ascii_uppercase())
         .collect();
-    let mut quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
-    let mut fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
+    let quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
+    let fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
 
     let mut rows = Vec::new();
     for asset in assets {
@@ -635,8 +634,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             continue;
         }
         let sym_key = asset.market_symbol().trim().to_ascii_uppercase();
-        let quote = quote_map.remove(&sym_key);
-        let fundamentals = fundamentals_map.remove(&sym_key);
+        let quote = quote_map.get(&sym_key).cloned();
+        let fundamentals = fundamentals_map.get(&sym_key).cloned();
         let financials = fin_map.remove(&id);
         let runway = financials.as_ref().map(|f| compute_runway(f, today));
         let cik = cik_map.get(&id).map(|e| e.external_id.clone());

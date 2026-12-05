@@ -62,6 +62,7 @@
     initialViewMode?: 'chart' | 'research';
     initialResearchSubTab?: ResearchSubTab;
     navTick?: number;
+    onNavConsumed?: () => void;
     onQuoteLoaded: (assetId: string, quote: QuoteSummary) => void;
     onToggleWatch: (asset: Asset) => void;
     onOpenTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend' | 'split', price?: string) => void;
@@ -82,6 +83,7 @@
     initialViewMode,
     initialResearchSubTab,
     navTick = 0,
+    onNavConsumed,
     onQuoteLoaded,
     onToggleWatch,
     onOpenTrade,
@@ -109,6 +111,7 @@
       if (initialResearchSubTab) {
         researchSubTab = initialResearchSubTab;
       }
+      onNavConsumed?.();
     }
   });
   let dockFilings = $state<SecFiling[]>([]);
@@ -1284,8 +1287,14 @@
                     · {dockTrialsCount} tracked {dockTrialsCount === 1 ? 'trial' : 'trials'}
                   {/if})
                   {#if dockPipelineVal?.pipeline_to_ev_ratio}
-                    <span class="mono up" style="margin-left:8px">
-                      rNPV/EV {dockPipelineVal.pipeline_to_ev_ratio}x
+                    {@const ratio = Number(dockPipelineVal.pipeline_to_ev_ratio)}
+                    <span
+                      class="mono"
+                      class:up={Number.isFinite(ratio) && ratio >= 1.2}
+                      class:down={Number.isFinite(ratio) && ratio < 0.7}
+                      style="margin-left:8px"
+                    >
+                      rNPV/EV {dockPipelineVal.pipeline_to_ev_ratio}×
                     </span>
                   {/if}
                 </span>
@@ -1341,6 +1350,11 @@
                       {/each}
                     </tbody>
                   </table>
+                  {#if dockPrograms.length > 10}
+                    <div class="dim" style="font-size:11.5px;padding:6px 8px">
+                      Showing 10 of {dockPrograms.length} programs — open Pipeline &amp; Trials to view all.
+                    </div>
+                  {/if}
                 </div>
               {/if}
             </div>

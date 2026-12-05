@@ -116,11 +116,13 @@ impl Store {
         &self,
         symbols: &[String],
     ) -> Result<HashMap<String, QuoteSummary>, StorageError> {
-        let normalized: Vec<String> = symbols
+        let mut normalized: Vec<String> = symbols
             .iter()
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty())
             .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
         if normalized.is_empty() {
             return Ok(HashMap::new());
         }
@@ -243,11 +245,13 @@ impl Store {
         &self,
         symbols: &[String],
     ) -> Result<HashMap<String, AssetFundamentals>, StorageError> {
-        let normalized: Vec<String> = symbols
+        let mut normalized: Vec<String> = symbols
             .iter()
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty())
             .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
         if normalized.is_empty() {
             return Ok(HashMap::new());
         }

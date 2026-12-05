@@ -812,8 +812,7 @@
               <div class="channel-form-box">
                 {#if editingChannelId}
                   <div class="dim" style="font-size:12px;margin-bottom:8px">
-                    Editing channel — secrets showing <span class="mono">****</span> are preserved
-                    unless replaced.
+                    Editing channel — existing masked secrets are preserved unless replaced.
                   </div>
                 {/if}
                 <div class="settings-grid">

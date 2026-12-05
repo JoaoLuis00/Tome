@@ -193,7 +193,7 @@ pub enum Command {
         /// Restrict output to currently held positions only.
         #[arg(long)]
         held: bool,
-        /// Limit to catalysts occurring within the next N days (defaults to 90 unless `--all` is set).
+        /// Limit to catalysts occurring within the next N days (default shows overdue upcoming + next 90 days).
         #[arg(long)]
         days: Option<i64>,
         /// Include all dates and resolved/past catalysts (disables the default 90-day lookahead).

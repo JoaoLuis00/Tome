@@ -257,20 +257,35 @@
     editOutcomeNotes = row.catalyst.outcome_notes;
   }
 
-  function closeDetail() {
+  function beginEdit() {
+    if (!selectedRow) return;
+    const c = selectedRow.catalyst;
+    editTitle = c.title;
+    editImpact = c.impact;
+    editOutcome = c.outcome;
+    editNotes = c.notes;
+    editOutcomeNotes = c.outcome_notes;
+    modalError = null;
+    editingSelected = true;
+  }
+
+  function closeDetail(force = false) {
+    if (!force && (savingEdit || deletingSelected)) return;
     selectedRow = null;
     editingSelected = false;
     modalError = null;
   }
 
   function jumpToAsset(asset: Asset, target?: TickerNavTarget) {
-    closeDetail();
+    if (savingEdit || deletingSelected) return;
+    closeDetail(true);
     onOpenAsset(asset, target);
   }
 
   async function saveSelectedEdit(e: SubmitEvent) {
     e.preventDefault();
-    if (!selectedRow) return;
+    const targetRow = selectedRow;
+    if (!targetRow) return;
     const trimmedTitle = editTitle.trim();
     if (!trimmedTitle) {
       modalError = 'Catalyst title is required.';
@@ -279,15 +294,17 @@
     savingEdit = true;
     modalError = null;
     try {
-      const updated = await researchApi.updateCatalyst(selectedRow.catalyst.id, {
+      const updated = await researchApi.updateCatalyst(targetRow.catalyst.id, {
         title: trimmedTitle,
         impact: editImpact,
         outcome: editOutcome,
         notes: editNotes.trim(),
-        outcome_notes: editOutcomeNotes.trim(),
+        outcome_notes: editOutcome === 'upcoming' ? '' : editOutcomeNotes.trim(),
       });
-      selectedRow = { ...selectedRow, catalyst: updated };
-      editingSelected = false;
+      if (selectedRow?.catalyst.id === targetRow.catalyst.id) {
+        selectedRow = { ...selectedRow, catalyst: updated };
+        editingSelected = false;
+      }
       reloadSeq += 1;
       onToast?.('Catalyst updated');
     } catch (err) {
@@ -306,7 +323,7 @@
       const id = selectedRow.catalyst.id;
       await researchApi.deleteCatalyst(id);
       rows = rows.filter((r) => r.catalyst.id !== id);
-      closeDetail();
+      closeDetail(true);
       onToast?.('Catalyst deleted');
     } catch (err) {
       modalError = err instanceof Error ? err.message : 'Failed to delete catalyst';
@@ -570,7 +587,7 @@
   {@const sym = assetSymbol(row.asset)}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" onclick={closeDetail}>
+  <div class="modal-backdrop" onclick={() => closeDetail()}>
     <div
       class="modal modal-wide"
       style="max-width:620px"
@@ -599,7 +616,7 @@
             {c.title}
           </div>
         </div>
-        <button type="button" class="icon-btn sm" aria-label="Close" onclick={closeDetail}>×</button>
+        <button type="button" class="icon-btn sm" aria-label="Close" onclick={() => closeDetail()}>×</button>
       </div>
 
       <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
@@ -814,7 +831,7 @@
         </span>
         <div style="display:flex;gap:8px">
           {#if !editingSelected}
-            <button type="button" class="btn" onclick={() => (editingSelected = true)}>
+            <button type="button" class="btn" onclick={beginEdit}>
               Quick Edit
             </button>
           {/if}
@@ -826,7 +843,7 @@
           >
             Open {sym} Catalysts ↗
           </button>
-          <button type="button" class="btn" onclick={closeDetail}>Close</button>
+          <button type="button" class="btn" onclick={() => closeDetail()}>Close</button>
         </div>
       </div>
     </div>

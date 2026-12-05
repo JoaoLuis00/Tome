@@ -673,30 +673,24 @@ fn select_total_debt(
 
     let nc_fresh = noncurrent.is_some_and(|p| (target_end - p.end).num_days().abs() <= 7);
     let cur_fresh = current.is_some_and(|p| (target_end - p.end).num_days().abs() <= 7);
-    let comb_fresh = combined.is_some_and(|p| p.end == target_end);
+    let comb_fresh = combined.is_some_and(|p| (target_end - p.end).num_days().abs() <= 7);
 
-    if nc_fresh && cur_fresh {
-        let sum = noncurrent
+    let combined_val = comb_fresh.then(|| combined.unwrap().val.round_dp(0));
+    let split_val = if nc_fresh && cur_fresh {
+        noncurrent
             .unwrap()
             .val
-            .checked_add(current.unwrap().val)?
-            .round_dp(0);
-        return Some(sum);
-    }
+            .checked_add(current.unwrap().val)
+            .map(|sum| sum.round_dp(0))
+    } else if nc_fresh {
+        Some(noncurrent.unwrap().val.round_dp(0))
+    } else if cur_fresh {
+        Some(current.unwrap().val.round_dp(0))
+    } else {
+        None
+    };
 
-    if comb_fresh {
-        return Some(combined.unwrap().val.round_dp(0));
-    }
-
-    if nc_fresh {
-        return Some(noncurrent.unwrap().val.round_dp(0));
-    }
-
-    if cur_fresh {
-        return Some(current.unwrap().val.round_dp(0));
-    }
-
-    None
+    [combined_val, split_val].into_iter().flatten().max()
 }
 
 fn compute_quarterly_burn_from_ocf(points: &[XbrlPoint]) -> (Option<Decimal>, Option<NaiveDate>) {
@@ -1420,5 +1414,86 @@ mod tests {
         });
         let snap_retired = parse_company_facts_json("0002223335", &retired_debt).unwrap();
         assert_eq!(snap_retired.total_debt, None);
+
+        // A broader combined aggregate is not shadowed by partial noncurrent + current tags,
+        // and combined facts within 7 days of target_end still count as fresh.
+        let combined_beats_partial = serde_json::json!({
+            "entityName": "Multi-Tranche Biotech Inc.",
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 400000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "DebtAndCapitalLeaseObligations": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-30", "val": 500000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "ConvertibleLongTermNotesPayable": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 50000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebtCurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 50000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let snap_combined =
+            parse_company_facts_json("0002223336", &combined_beats_partial).unwrap();
+        assert_eq!(snap_combined.total_debt, Some(dec!(500000000)));
+
+        // When noncurrent + current (incl. short-term borrowings) exceeds a narrower LongTermDebt
+        // tag, the complete non-overlapping sum wins.
+        let split_beats_narrow = serde_json::json!({
+            "entityName": "ShortTerm Revolver Biotech Inc.",
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 400000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebt": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 100000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebtNoncurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 80000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "DebtCurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 40000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let snap_split = parse_company_facts_json("0002223337", &split_beats_narrow).unwrap();
+        assert_eq!(snap_split.total_debt, Some(dec!(120000000)));
     }
 }

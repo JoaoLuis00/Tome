@@ -672,20 +672,20 @@ pub(super) fn handle_catalysts<W: Write>(
         .map(|a| (a.id(), a))
         .collect();
 
-    let effective_days = match (days, include_all) {
-        (Some(d), _) => Some(d),
-        (None, false) => Some(90),
-        (None, true) => None,
-    };
-
-    let (from_date, to_date) = match effective_days {
-        Some(d) => {
+    let (from_date, to_date) = match (days, include_all) {
+        (Some(d), _) => {
             let end = Duration::try_days(d)
                 .and_then(|delta| today.checked_add_signed(delta))
                 .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
             (Some(today), Some(end))
         }
-        None => (None, None),
+        (None, false) => {
+            let end = Duration::try_days(90)
+                .and_then(|delta| today.checked_add_signed(delta))
+                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
+            (None, Some(end))
+        }
+        (None, true) => (None, None),
     };
 
     let filter = CatalystFilter {

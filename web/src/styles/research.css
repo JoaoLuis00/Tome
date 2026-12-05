@@ -1774,9 +1774,17 @@ textarea.input {
   margin-bottom: 10px;
 }
 
+@media (max-width: 960px) {
+  .override-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 720px) {
   .digest-columns,
   .settings-grid,
+  .override-grid,
+  .override-grid-2,
   .cal-detail-grid {
     grid-template-columns: 1fr;
   }
