@@ -38,6 +38,7 @@
   let showOverrides = $state(false);
   let ovCurrency = $state('USD');
   let ovCash = $state('');
+  let ovDebt = $state('');
   let ovBurn = $state('');
   let ovRunwayNote = $state('');
   let ovShelfNote = $state('');
@@ -84,6 +85,7 @@
     const fin = res?.financials;
     ovCurrency = fin?.reporting_currency || asset.currency || 'USD';
     ovCash = fin?.override_cash ?? '';
+    ovDebt = fin?.override_debt ?? '';
     ovBurn = fin?.override_quarterly_burn ?? '';
     ovRunwayNote = fin?.stated_runway_note ?? '';
     ovShelfNote = fin?.shelf_atm_notes ?? '';
@@ -258,6 +260,7 @@
       const res = await researchApi.saveRunwayOverrides(aid, {
         reporting_currency: ovCurrency.trim() || null,
         override_cash: ovCash.trim() || null,
+        override_debt: ovDebt.trim() || null,
         override_quarterly_burn: ovBurn.trim() || null,
         stated_runway_note: ovRunwayNote.trim() || null,
         shelf_atm_notes: ovShelfNote.trim() || null,
@@ -282,6 +285,7 @@
   async function handleClearOverrides() {
     const aid = asset.id;
     ovCash = '';
+    ovDebt = '';
     ovBurn = '';
     ovRunwayNote = '';
     ovShelfNote = '';
@@ -291,6 +295,7 @@
       const res = await researchApi.saveRunwayOverrides(aid, {
         reporting_currency: ovCurrency.trim() || null,
         override_cash: null,
+        override_debt: null,
         override_quarterly_burn: null,
         stated_runway_note: null,
         shelf_atm_notes: null,
@@ -465,6 +470,12 @@
           {:else}
             Manual entry
           {/if}
+          {#if summary.total_debt}
+            · Debt: <span class="mono">{fmtCompactMoney(summary.total_debt, ccy)}</span>
+            {#if summary.debt_is_override}
+              <span class="pf-tag mono" style="margin-left:3px">PF</span>
+            {/if}
+          {/if}
         </div>
       </div>
 
@@ -634,6 +645,23 @@
             inputmode="decimal"
             placeholder="e.g. 450000000 (blank = use XBRL)"
             bind:value={ovCash}
+          />
+        </div>
+        <div class="res-field">
+          <label class="micro-label" for="ov-debt" style="font-size:11px">
+            Pro-Forma Total Debt (EV)
+            {#if previewAmount(ovDebt, ovCurrency)}
+              <span class="muted mono" style="margin-left:6px">
+                ({previewAmount(ovDebt, ovCurrency)})
+              </span>
+            {/if}
+          </label>
+          <input
+            id="ov-debt"
+            class="input mono"
+            inputmode="decimal"
+            placeholder="e.g. 50000000 (blank = use XBRL)"
+            bind:value={ovDebt}
           />
         </div>
         <div class="res-field">

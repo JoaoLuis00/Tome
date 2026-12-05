@@ -76,6 +76,7 @@
   let loadingTrials = $state(false);
   let syncingTrials = $state(false);
   let quickNct = $state('');
+  let quickNctProgramId = $state('');
   let trackingNct = $state(false);
   let trialsError = $state<string | null>(null);
 
@@ -111,6 +112,24 @@
 
   const trackedNctSet = $derived(new Set(trials.map((t) => t.nct_id.toUpperCase())));
 
+  const trialsByProgram = $derived.by(() => {
+    const validIds = new Set(programs.map((p) => p.id));
+    const map = new Map<string, ClinicalTrial[]>();
+    for (const t of trials) {
+      if (t.program_id && validIds.has(t.program_id)) {
+        const list = map.get(t.program_id) ?? [];
+        list.push(t);
+        map.set(t.program_id, list);
+      }
+    }
+    return map;
+  });
+
+  const unlinkedTrials = $derived.by(() => {
+    const validIds = new Set(programs.map((p) => p.id));
+    return trials.filter((t) => !t.program_id || !validIds.has(t.program_id));
+  });
+
   let lastAssetId: string | null = null;
   $effect(() => {
     const id = asset.id;
@@ -119,6 +138,8 @@
       untrack(() => {
         discoverSearchSeq += 1;
         resetProgramForm();
+        quickNct = '';
+        quickNctProgramId = '';
         discoverOpen = false;
         discoverLoading = false;
         discoverHits = [];
@@ -272,6 +293,9 @@
       if (editingProgramId === p.id) {
         resetProgramForm();
       }
+      if (quickNctProgramId === p.id) {
+        quickNctProgramId = '';
+      }
       onToast?.(`Removed program ${p.name}`);
       await Promise.all([
         refreshPrograms(),
@@ -291,7 +315,13 @@
     trackingNct = true;
     trialsError = null;
     try {
-      const created = await researchApi.trackTrial(asset.id, { nct_id: raw });
+      const validProgramId = programs.some((p) => p.id === quickNctProgramId)
+        ? quickNctProgramId
+        : null;
+      const created = await researchApi.trackTrial(asset.id, {
+        nct_id: raw,
+        program_id: validProgramId,
+      });
       trials = [...trials, created];
       quickNct = '';
       onToast?.(`Tracking ${created.nct_id}`);
@@ -370,10 +400,10 @@
     }
   }
 
-  function openDiscoverModal() {
+  function openDiscoverModal(forProgramId?: string) {
     discoverSponsor = asset.name;
     discoverQuery = '';
-    discoverProgramId = programs[0]?.id ?? '';
+    discoverProgramId = forProgramId !== undefined ? forProgramId : (programs[0]?.id ?? '');
     discoverError = null;
     discoverOpen = true;
     void runDiscoverSearch();
@@ -543,7 +573,7 @@
       <div class="runway-kpi-val mono">
         {fmtUsdCompact(valuation?.enterprise_value_usd)}
       </div>
-      <div class="runway-kpi-sub">Market Cap − Effective Cash</div>
+      <div class="runway-kpi-sub">Market Cap − Cash + Debt</div>
     </div>
 
     <div class="runway-kpi">
@@ -570,18 +600,170 @@
   </div>
 </section>
 
-<!-- 2. DRUG PROGRAMS -->
+{#snippet trialsTable(list: ClinicalTrial[])}
+  <div style="overflow-x:auto">
+    <table class="data-table nested-trials-table">
+      <thead>
+        <tr>
+          <th>NCT ID &amp; Study</th>
+          <th>Program</th>
+          <th>Phase / N</th>
+          <th>Status</th>
+          <th>Primary Completion</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {#each list as t (t.id)}
+          {@const statusShifted = Boolean(t.prev_status && t.prev_status !== t.overall_status)}
+          {@const dateShifted = Boolean(
+            t.prev_primary_completion_date &&
+              t.prev_primary_completion_date !== t.primary_completion_date,
+          )}
+          <tr>
+            <td style="min-width:230px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <a
+                  class="mono filing-link"
+                  href={`https://clinicaltrials.gov/study/${t.nct_id}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {t.nct_id} ↗
+                </a>
+              </div>
+              <div style="font-size:12.5px;margin-top:2px">{t.brief_title || '—'}</div>
+              {#if t.conditions.length > 0}
+                <div class="field-hint">{t.conditions.slice(0, 3).join(', ')}</div>
+              {/if}
+            </td>
+            <td>
+              <select
+                class="input"
+                style="min-width:126px;padding:4px 6px;font-size:12px"
+                value={t.program_id ?? ''}
+                aria-label={`Linked program for ${t.nct_id}`}
+                onchange={(e) => {
+                  const sel = e.currentTarget as HTMLSelectElement;
+                  void handleTrialProgramChange(t, sel.value, sel);
+                }}
+              >
+                <option value="">Unlinked</option>
+                {#each programs as p}
+                  <option value={p.id}>{p.name}</option>
+                {/each}
+              </select>
+            </td>
+            <td style="white-space:nowrap">
+              <div>{t.phase || '—'}</div>
+              {#if t.enrollment}
+                <div class="field-hint mono">N = {t.enrollment.toLocaleString()}</div>
+              {/if}
+            </td>
+            <td>
+              <span class="trial-status-pill {statusClass(t.overall_status)}">
+                {t.overall_status || 'UNKNOWN'}
+              </span>
+              {#if statusShifted}
+                <div class="diff-badge" title="Status changed on sync">
+                  was {t.prev_status}
+                </div>
+              {/if}
+            </td>
+            <td class="mono" style="white-space:nowrap">
+              <div>{formatTrialDate(t.primary_completion_date, t.primary_completion_precision)}</div>
+              {#if dateShifted}
+                <div class="diff-badge" title="Primary completion date shifted on sync">
+                  was {t.prev_primary_completion_date}
+                </div>
+              {/if}
+            </td>
+            <td class="num" style="white-space:nowrap">
+              <button
+                type="button"
+                class="btn sm"
+                title="Pre-fill a catalyst from this trial"
+                onclick={() => createCatalystForTrial(t)}
+              >
+                + Catalyst
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm"
+                title="Untrack trial"
+                aria-label="Untrack trial"
+                disabled={deletingTrialId === t.id}
+                onclick={() => removeTrial(t)}
+              >
+                ×
+              </button>
+            </td>
+          </tr>
+        {/each}
+      </tbody>
+    </table>
+  </div>
+{/snippet}
+
+<!-- 2. DRUG PROGRAMS & NESTED CLINICAL TRIALS -->
 <section class="res-card">
   <div class="res-card-head">
-    <span class="micro-label">Drug Programs ({programs.length})</span>
-    <button
-      type="button"
-      class="btn btn-primary"
-      onclick={() => (programFormOpen ? resetProgramForm() : openNewProgram())}
-    >
-      {programFormOpen ? 'Cancel' : '+ Add Program'}
-    </button>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span class="micro-label">
+        Drug Programs &amp; Clinical Trials ({programs.length} program{programs.length === 1 ? '' : 's'} · {trials.length} trial{trials.length === 1 ? '' : 's'})
+      </span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn" onclick={() => openDiscoverModal()}>
+        Discover on ClinicalTrials.gov
+      </button>
+      <button
+        type="button"
+        class="btn"
+        disabled={syncingTrials || trials.length === 0}
+        onclick={handleSyncTrials}
+      >
+        {syncingTrials ? 'Syncing…' : 'Sync Trials'}
+      </button>
+      <button
+        type="button"
+        class="btn btn-primary"
+        onclick={() => (programFormOpen ? resetProgramForm() : openNewProgram())}
+      >
+        {programFormOpen ? 'Cancel' : '+ Add Program'}
+      </button>
+    </div>
   </div>
+
+  <form class="cik-editor-bar" onsubmit={handleQuickTrack}>
+    <span class="micro-label">Quick Track NCT</span>
+    <input
+      class="input mono"
+      style="max-width:160px"
+      placeholder="NCT06068946"
+      bind:value={quickNct}
+    />
+    {#if programs.length > 0}
+      <select
+        class="input"
+        style="max-width:180px;padding:4px 8px;font-size:12px"
+        bind:value={quickNctProgramId}
+        aria-label="Attach tracked NCT to program"
+      >
+        <option value="">Attach: Unlinked</option>
+        {#each programs as p (p.id)}
+          <option value={p.id}>Attach: {p.name}</option>
+        {/each}
+      </select>
+    {/if}
+    <button type="submit" class="btn" disabled={trackingNct || !quickNct.trim()}>
+      {trackingNct ? 'Fetching…' : 'Track NCT'}
+    </button>
+  </form>
+
+  {#if trialsError}
+    <div class="form-error">{trialsError}</div>
+  {/if}
 
   {#if programFormOpen}
     <form class="override-drawer" onsubmit={submitProgram}>
@@ -688,246 +870,145 @@
     </form>
   {/if}
 
-  {#if loadingPrograms}
-    <div class="empty-state" style="padding:20px">Loading drug programs…</div>
-  {:else if programs.length === 0}
+  {#if loadingPrograms || loadingTrials}
+    <div class="empty-state" style="padding:20px">Loading drug programs &amp; clinical trials…</div>
+  {:else if programs.length === 0 && trials.length === 0}
     <div class="empty-state" style="padding:22px">
-      No drug programs tracked for {sym} yet. Add your first candidate to track stage, modality, and
-      rNPV-lite vs EV.
+      No drug programs or clinical trials tracked for {sym} yet. Add your first candidate or click
+      <strong>Discover on ClinicalTrials.gov</strong> to pull NCT studies.
     </div>
   {:else}
-    <div style="overflow-x:auto">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>Program</th>
-            <th>Stage</th>
-            <th>Indication / MoA</th>
-            <th>Modality</th>
-            <th class="num">Peak Sales</th>
-            <th class="num">PoS / Own</th>
-            <th class="num">rNPV-lite</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each programs as p (p.id)}
-            {@const pv = valuationMap.get(p.id)}
-            <tr class:row-muted={p.stage === 'discontinued'}>
-              <td>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                  <strong>{p.name}</strong>
+    {#if programs.length > 0}
+      <div class="program-stack">
+        {#each programs as p (p.id)}
+          {@const pv = valuationMap.get(p.id)}
+          {@const linkedTrials = trialsByProgram.get(p.id) ?? []}
+          <div class="program-card" class:row-muted={p.stage === 'discontinued'}>
+            <div class="program-card-head">
+              <div class="program-card-main">
+                <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+                  <strong style="font-size:14px">{p.name}</strong>
                   {#if p.is_lead}
                     <span class="pf-tag">LEAD</span>
                   {/if}
+                  <span class="stage-pill {p.stage}">{stageLabel(p.stage)}</span>
+                  <span class="journal-cat">{modalityLabel(p.modality)}</span>
+                  {#if p.partner_name}
+                    <span class="field-hint">Partner: {p.partner_name}</span>
+                  {/if}
                 </div>
-                {#if p.partner_name}
-                  <div class="field-hint">Partner: {p.partner_name}</div>
-                {/if}
-              </td>
-              <td>
-                <span class="stage-pill {p.stage}">{stageLabel(p.stage)}</span>
-              </td>
-              <td>
-                <div>{p.indication || '—'}</div>
-                {#if p.mechanism_of_action}
-                  <div class="field-hint">{p.mechanism_of_action}</div>
+                {#if p.indication || p.mechanism_of_action}
+                  <div style="font-size:12.5px;margin-top:4px;color:var(--fg)">
+                    {#if p.indication}
+                      <span>{p.indication}</span>
+                    {/if}
+                    {#if p.indication && p.mechanism_of_action}
+                      <span class="dim"> · </span>
+                    {/if}
+                    {#if p.mechanism_of_action}
+                      <span class="muted">{p.mechanism_of_action}</span>
+                    {/if}
+                  </div>
                 {/if}
                 {#if p.notes}
-                  <div class="field-hint">{p.notes}</div>
+                  <div class="field-hint" style="margin-top:3px">{p.notes}</div>
                 {/if}
-              </td>
-              <td><span class="journal-cat">{modalityLabel(p.modality)}</span></td>
-              <td class="num mono">{fmtUsdCompact(p.peak_sales_usd)}</td>
-              <td class="num mono">
-                {#if p.probability_of_success}
-                  {p.probability_of_success}%
-                  {#if p.ownership_pct && p.ownership_pct !== '100'}
-                    · {p.ownership_pct}%
-                  {/if}
-                {:else}
-                  —
-                {/if}
-              </td>
-              <td class="num mono">
-                {#if pv?.estimated_value_usd}
-                  <div><strong>{fmtUsdCompact(pv.estimated_value_usd)}</strong></div>
-                  <div class="field-hint">
-                    {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
-                  </div>
-                {:else}
-                  —
-                {/if}
-              </td>
-              <td class="num" style="white-space:nowrap">
-                <button type="button" class="btn" onclick={() => openEditProgram(p)}>Edit</button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Delete program"
-                  aria-label="Delete program"
-                  disabled={deletingProgramId === p.id}
-                  onclick={() => removeProgram(p)}
-                >
-                  ×
-                </button>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
-</section>
+              </div>
 
-<!-- 3. TRACKED CLINICAL TRIALS (CLINICALTRIALS.GOV V2) -->
-<section class="res-card">
-  <div class="res-card-head">
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span class="micro-label">Tracked Clinical Trials ({trials.length})</span>
-      <span class="field-hint">Selective ClinicalTrials.gov v2 NCT tracking &amp; diff monitor</span>
-    </div>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-      <button type="button" class="btn btn-primary" onclick={openDiscoverModal}>
-        Discover on ClinicalTrials.gov
-      </button>
-      <button
-        type="button"
-        class="btn"
-        disabled={syncingTrials || trials.length === 0}
-        onclick={handleSyncTrials}
-      >
-        {syncingTrials ? 'Syncing…' : 'Sync Trials'}
-      </button>
-    </div>
-  </div>
-
-  <form class="cik-editor-bar" onsubmit={handleQuickTrack}>
-    <span class="micro-label">Quick Track NCT</span>
-    <input
-      class="input mono"
-      style="max-width:170px"
-      placeholder="NCT06068946"
-      bind:value={quickNct}
-    />
-    <button type="submit" class="btn" disabled={trackingNct || !quickNct.trim()}>
-      {trackingNct ? 'Fetching…' : 'Track NCT'}
-    </button>
-  </form>
-
-  {#if trialsError}
-    <div class="form-error">{trialsError}</div>
-  {/if}
-
-  {#if loadingTrials}
-    <div class="empty-state" style="padding:20px">Loading tracked trials…</div>
-  {:else if trials.length === 0}
-    <div class="empty-state" style="padding:22px">
-      No NCT trials tracked for {sym} yet. Click <strong>Discover on ClinicalTrials.gov</strong> to
-      search by sponsor or paste an NCT ID above.
-    </div>
-  {:else}
-    <div style="overflow-x:auto">
-      <table class="data-table">
-        <thead>
-          <tr>
-            <th>NCT ID &amp; Study</th>
-            <th>Program</th>
-            <th>Phase / N</th>
-            <th>Status</th>
-            <th>Primary Completion</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each trials as t (t.id)}
-            {@const statusShifted = Boolean(t.prev_status && t.prev_status !== t.overall_status)}
-            {@const dateShifted = Boolean(
-              t.prev_primary_completion_date &&
-                t.prev_primary_completion_date !== t.primary_completion_date,
-            )}
-            <tr>
-              <td style="min-width:240px">
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                  <a
-                    class="mono filing-link"
-                    href={`https://clinicaltrials.gov/study/${t.nct_id}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {t.nct_id} ↗
-                  </a>
+              <div class="program-card-metrics">
+                <div class="program-metric">
+                  <span class="micro-label" style="font-size:10px">Peak Sales</span>
+                  <span class="mono">{fmtUsdCompact(p.peak_sales_usd)}</span>
                 </div>
-                <div style="font-size:12.5px;margin-top:2px">{t.brief_title || '—'}</div>
-                {#if t.conditions.length > 0}
-                  <div class="field-hint">{t.conditions.slice(0, 3).join(', ')}</div>
-                {/if}
-              </td>
-              <td>
-                <select
-                  class="input"
-                  style="min-width:130px;padding:4px 6px;font-size:12px"
-                  value={t.program_id ?? ''}
-                  onchange={(e) => {
-                    const sel = e.currentTarget as HTMLSelectElement;
-                    void handleTrialProgramChange(t, sel.value, sel);
-                  }}
-                >
-                  <option value="">Unlinked</option>
-                  {#each programs as p}
-                    <option value={p.id}>{p.name}</option>
-                  {/each}
-                </select>
-              </td>
-              <td style="white-space:nowrap">
-                <div>{t.phase || '—'}</div>
-                {#if t.enrollment}
-                  <div class="field-hint mono">N = {t.enrollment.toLocaleString()}</div>
-                {/if}
-              </td>
-              <td>
-                <span class="trial-status-pill {statusClass(t.overall_status)}">
-                  {t.overall_status || 'UNKNOWN'}
-                </span>
-                {#if statusShifted}
-                  <div class="diff-badge" title="Status changed on sync">
-                    was {t.prev_status}
-                  </div>
-                {/if}
-              </td>
-              <td class="mono" style="white-space:nowrap">
-                <div>{formatTrialDate(t.primary_completion_date, t.primary_completion_precision)}</div>
-                {#if dateShifted}
-                  <div class="diff-badge" title="Primary completion date shifted on sync">
-                    was {t.prev_primary_completion_date}
-                  </div>
-                {/if}
-              </td>
-              <td class="num" style="white-space:nowrap">
-                <button
-                  type="button"
-                  class="btn"
-                  title="Pre-fill a catalyst from this trial"
-                  onclick={() => createCatalystForTrial(t)}
-                >
-                  + Catalyst
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  title="Untrack trial"
-                  aria-label="Untrack trial"
-                  disabled={deletingTrialId === t.id}
-                  onclick={() => removeTrial(t)}
-                >
-                  ×
-                </button>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+                <div class="program-metric">
+                  <span class="micro-label" style="font-size:10px">PoS / Own</span>
+                  <span class="mono">
+                    {#if p.probability_of_success}
+                      {p.probability_of_success}%{#if p.ownership_pct && p.ownership_pct !== '100'} · {p.ownership_pct}%{/if}
+                    {:else}
+                      —
+                    {/if}
+                  </span>
+                </div>
+                <div class="program-metric">
+                  <span class="micro-label" style="font-size:10px">rNPV-lite</span>
+                  {#if pv?.estimated_value_usd}
+                    <strong class="mono">{fmtUsdCompact(pv.estimated_value_usd)}</strong>
+                    <span class="field-hint mono" style="font-size:10px">
+                      {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                    </span>
+                  {:else}
+                    <span class="dim mono">—</span>
+                  {/if}
+                </div>
+                <div class="program-card-actions">
+                  <button
+                    type="button"
+                    class="btn sm"
+                    title="Discover & attach trials to {p.name}"
+                    onclick={() => openDiscoverModal(p.id)}
+                  >
+                    + Trial
+                  </button>
+                  <button type="button" class="btn sm" onclick={() => openEditProgram(p)}>
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn sm"
+                    title="Delete program"
+                    aria-label="Delete program"
+                    disabled={deletingProgramId === p.id}
+                    onclick={() => removeProgram(p)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="program-trials">
+              {#if linkedTrials.length > 0}
+                <div class="program-trials-head">
+                  <span class="micro-label" style="font-size:10.5px">
+                    Linked Trials ({linkedTrials.length})
+                  </span>
+                </div>
+                {@render trialsTable(linkedTrials)}
+              {:else}
+                <div class="program-trials-empty">
+                  <span class="dim" style="font-size:12px">No clinical trials linked to {p.name} yet.</span>
+                  <button
+                    type="button"
+                    class="insp-link"
+                    style="background:none;border:0;padding:0;cursor:pointer;font-size:12px"
+                    onclick={() => openDiscoverModal(p.id)}
+                  >
+                    Discover trials ↗
+                  </button>
+                </div>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if unlinkedTrials.length > 0}
+      <div class="unlinked-trials-box">
+        <div class="program-trials-head" style="justify-content:space-between">
+          <span class="micro-label" style="font-size:11px">
+            Unlinked Clinical Trials ({unlinkedTrials.length})
+          </span>
+          {#if programs.length > 0}
+            <span class="field-hint">
+              Select a drug program in the Program column to nest a trial under its candidate.
+            </span>
+          {/if}
+        </div>
+        {@render trialsTable(unlinkedTrials)}
+      </div>
+    {/if}
   {/if}
 </section>
 

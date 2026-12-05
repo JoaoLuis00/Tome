@@ -11,6 +11,7 @@
   import { researchApi } from '../../lib/researchApi';
   import type {
     BiotechMatrixRow,
+    Conviction,
     ProgramStage,
     RunwayTier,
     ThesisStance,
@@ -28,6 +29,7 @@
   type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
   type SortKey =
     | 'ticker'
+    | 'stance'
     | 'stage'
     | 'cash'
     | 'burn'
@@ -37,7 +39,8 @@
     | 'funds'
     | 'catalyst'
     | 'filings'
-    | 'price';
+    | 'price'
+    | 'upside';
 
   let rows = $state<BiotechMatrixRow[]>([]);
   let loading = $state(true);
@@ -152,6 +155,9 @@
         case 'ticker':
           cmp = dir * a.asset.ticker.localeCompare(b.asset.ticker);
           break;
+        case 'stance':
+          cmp = compareNullableNum(stanceScore(a), stanceScore(b), dir);
+          break;
         case 'stage':
           cmp = compareNullableNum(stageRank(a.lead_stage), stageRank(b.lead_stage), dir);
           break;
@@ -205,6 +211,9 @@
           break;
         case 'filings':
           cmp = dir * (a.filing_count - b.filing_count);
+          break;
+        case 'upside':
+          cmp = compareNullableNum(primaryUpside(a), primaryUpside(b), dir);
           break;
       }
       return cmp !== 0 ? cmp : a.asset.ticker.localeCompare(b.asset.ticker);
@@ -269,6 +278,33 @@
       default:
         return '—';
     }
+  }
+
+  function stanceScore(row: BiotechMatrixRow): number | null {
+    const t = row.thesis;
+    if (!t) return null;
+    const sRank: Record<ThesisStance, number> = {
+      bullish: 4,
+      watching: 3,
+      neutral: 2,
+      bearish: 1,
+    };
+    const cRank: Record<Conviction, number> = {
+      high: 5,
+      medium: 4,
+      low: 3,
+      speculative: 2,
+      pass: 1,
+    };
+    return (sRank[t.stance] ?? 0) * 10 + (cRank[t.conviction] ?? 0);
+  }
+
+  function primaryUpside(row: BiotechMatrixRow): number | null {
+    const price = row.quote?.price ?? null;
+    return (
+      calcUpside(row.thesis?.fair_value, price) ??
+      calcUpside(row.fundamentals?.target_mean, price)
+    );
   }
 
   function stanceClass(stance?: ThesisStance | null): string {
@@ -414,7 +450,9 @@
             <th class="sortable" onclick={() => toggleSort('ticker')}>
               Ticker{sortIndicator('ticker')}
             </th>
-            <th>Stance</th>
+            <th class="sortable" onclick={() => toggleSort('stance')}>
+              Stance / Conviction{sortIndicator('stance')}
+            </th>
             <th class="sortable" onclick={() => toggleSort('stage')}>
               Lead Stage{sortIndicator('stage')}
             </th>
@@ -445,7 +483,9 @@
             <th class="num sortable" onclick={() => toggleSort('filings')}>
               SEC{sortIndicator('filings')}
             </th>
-            <th class="num">FV / Street</th>
+            <th class="num sortable" onclick={() => toggleSort('upside')}>
+              FV / Street{sortIndicator('upside')}
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -480,6 +520,12 @@
                   <span class="consensus-pill {stanceClass(row.thesis.stance)}">
                     {row.thesis.stance}
                   </span>
+                  <div
+                    class="dim"
+                    style="font-size:11px;text-transform:capitalize;margin-top:2px"
+                  >
+                    {row.thesis.conviction}
+                  </div>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

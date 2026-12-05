@@ -801,11 +801,13 @@ pub fn build_asset_dossier(
     let pipeline_valuation = if !programs.is_empty() {
         let fx = load_cached_usd_fx(store)?;
         let total_cash = runway.as_ref().and_then(|r| r.total_cash);
+        let total_debt = runway.as_ref().and_then(|r| r.total_debt);
         let cash_ccy = runway.as_ref().map(|r| r.reporting_currency.as_str());
         let ev_usd = compute_enterprise_value_usd(
             market.as_ref().and_then(|m| m.market_cap),
             asset.currency(),
             total_cash,
+            total_debt,
             cash_ccy,
             &fx,
         );

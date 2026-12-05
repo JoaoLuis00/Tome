@@ -15,6 +15,7 @@ use crate::domain::funds::{
     Fund13fFiling, Fund13fHolding, FundCategory, TrackedFund, normalize_cusip,
 };
 use crate::domain::research::normalize_sec_cik;
+use crate::engine::alerts::{evaluate_fund_13f_alert, policy_map};
 use crate::engine::funds::{
     FundLatestQuarter, compute_fund_quarter_diff, compute_smart_money_consensus,
     resolve_effective_quarter_holdings,
@@ -45,6 +46,7 @@ struct FundSyncJsonItem {
     holdings_saved: usize,
     cusips_resolved: usize,
     unmapped_cusips: usize,
+    alerts_created: usize,
     cusip_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -267,6 +269,8 @@ async fn handle_sync<W: Write>(
             .iter()
             .map(|f| f.accession_number.clone())
             .collect();
+        let was_first_sync = known_accessions.is_empty();
+        let prev_max_period = existing_filings.iter().map(|f| f.period_of_report).max();
         let existing_ids: Vec<_> = existing_filings.iter().map(|f| f.id).collect();
         let existing_holdings = store.list_fund_13f_holdings_for_filings(&existing_ids)?;
         let mut cached_cusips: HashMap<String, Decimal> = HashMap::new();
@@ -304,6 +308,7 @@ async fn handle_sync<W: Write>(
                     holdings_saved: 0,
                     cusips_resolved: 0,
                     unmapped_cusips: 0,
+                    alerts_created: 0,
                     cusip_warning: None,
                     error: Some(err_msg),
                 });
@@ -380,6 +385,20 @@ async fn handle_sync<W: Write>(
             store.relink_fund_holding_assets()?;
         }
 
+        let mut alerts_created = 0_usize;
+        if !was_first_sync && filings_synced > 0 && fund.enabled {
+            let policies = policy_map(&store.list_alert_policies()?);
+            let now = Utc::now();
+            let all_fund_filings = store.list_fund_13f_filings(fund.id)?;
+            let cands: Vec<_> = all_fund_filings
+                .iter()
+                .filter(|f| !known_accessions.contains(&f.accession_number))
+                .filter(|f| prev_max_period.is_none_or(|max_p| f.period_of_report >= max_p))
+                .filter_map(|f| evaluate_fund_13f_alert(&fund, f, &policies, now))
+                .collect();
+            alerts_created = store.insert_alerts_deduped(&cands)?.len();
+        }
+
         let unmapped_cusips = all_fund_cusips
             .iter()
             .filter(|c| {
@@ -400,6 +419,7 @@ async fn handle_sync<W: Write>(
             holdings_saved,
             cusips_resolved,
             unmapped_cusips,
+            alerts_created,
             cusip_warning,
             error: None,
         });
@@ -417,9 +437,14 @@ async fn handle_sync<W: Write>(
                 )?;
                 continue;
             }
+            let alerts_suffix = if item.alerts_created > 0 {
+                format!(", {} new alerts", item.alerts_created)
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "{:<14} (CIK {}) — {} filings ({} quarters), {} holdings, {} CUSIPs mapped",
+                "{:<14} (CIK {}) — {} filings ({} quarters), {} holdings, {} CUSIPs mapped{alerts_suffix}",
                 item.short_name,
                 item.cik,
                 item.filings_synced,

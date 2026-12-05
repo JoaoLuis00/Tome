@@ -3,7 +3,7 @@
   import { api } from './lib/api';
   import { assetSymbol } from './lib/format';
   import { researchApi } from './lib/researchApi';
-  import type { WatchlistSummary } from './lib/researchTypes';
+  import type { ResearchSubTab, TickerNavTarget, WatchlistSummary } from './lib/researchTypes';
   import { readStoredSize, saveStoredSize, startResizeDrag } from './lib/resize';
   import type {
     Asset,
@@ -62,6 +62,12 @@
   let unreadAlerts = $state(0);
   let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
   let researchHubNavTick = $state(0);
+  let tickerNavTarget = $state<{
+    assetId: string;
+    viewMode: 'chart' | 'research';
+    researchSubTab: ResearchSubTab;
+    tick: number;
+  } | null>(null);
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -332,11 +338,21 @@
     }
   }
 
-  function openAssetTab(asset: Asset) {
+  function openAssetTab(asset: Asset, target?: TickerNavTarget) {
     registerAssets([asset]);
     if (!openTabIds.includes(asset.id)) {
       openTabIds = [...openTabIds, asset.id];
       persistTabs(openTabIds);
+    }
+    if (target) {
+      tickerNavTarget = {
+        assetId: asset.id,
+        viewMode: target.viewMode ?? (target.researchSubTab ? 'research' : 'chart'),
+        researchSubTab: target.researchSubTab ?? 'thesis',
+        tick: (tickerNavTarget?.tick ?? 0) + 1,
+      };
+    } else if (tickerNavTarget?.assetId === asset.id) {
+      tickerNavTarget = null;
     }
     activeTab = asset.id;
   }
@@ -379,6 +395,9 @@
     const idx = openTabIds.indexOf(assetId);
     openTabIds = openTabIds.filter((id) => id !== assetId);
     persistTabs(openTabIds);
+    if (tickerNavTarget?.assetId === assetId) {
+      tickerNavTarget = null;
+    }
     if (activeTab === assetId) {
       activeTab = openTabIds[idx] ?? openTabIds[idx - 1] ?? 'OVERVIEW';
     }
@@ -599,6 +618,7 @@
           if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
             researchHubInitialTab = 'matrix';
           }
+          tickerNavTarget = null;
           activeTab = id;
         }}
         onCloseTab={closeTab}
@@ -656,6 +676,24 @@
             {offline}
             {theme}
             {refreshTick}
+            initialViewMode={
+              tickerNavTarget?.assetId === activeTickerAsset.id
+                ? tickerNavTarget.viewMode
+                : undefined
+            }
+            initialResearchSubTab={
+              tickerNavTarget?.assetId === activeTickerAsset.id
+                ? tickerNavTarget.researchSubTab
+                : undefined
+            }
+            navTick={
+              tickerNavTarget?.assetId === activeTickerAsset.id ? tickerNavTarget.tick : 0
+            }
+            onNavConsumed={() => {
+              if (tickerNavTarget?.assetId === activeTickerAsset.id) {
+                tickerNavTarget = null;
+              }
+            }}
             onQuoteLoaded={mergeQuote}
             onToggleWatch={toggleWatchAsset}
             onOpenTrade={(symbol, kind, price) =>

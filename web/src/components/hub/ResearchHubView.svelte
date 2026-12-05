@@ -1,7 +1,7 @@
 <script lang="ts">
   import { assetSymbol, fmtMoney, fmtPct, num, signClass } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
-  import type { ResearchOverviewRow, ThesisStance } from '../../lib/researchTypes';
+  import type { ResearchOverviewRow, ThesisStance, TickerNavTarget } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import AlertsInbox from './AlertsInbox.svelte';
   import BiotechMatrix from './BiotechMatrix.svelte';
@@ -13,7 +13,7 @@
     initialTab?: 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
     navTick?: number;
     unreadAlerts?: number;
-    onOpenAsset: (asset: Asset) => void;
+    onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenAssetById?: (assetId: string) => void;
     onUnreadChange?: (count: number) => void;
     onToast?: (msg: string) => void;
@@ -149,7 +149,7 @@
   {#if hubTab === 'matrix'}
     <BiotechMatrix {refreshTick} {onOpenAsset} />
   {:else if hubTab === 'catalysts'}
-    <CatalystCalendar {refreshTick} {onOpenAsset} />
+    <CatalystCalendar {refreshTick} {onOpenAsset} {onToast} />
   {:else if hubTab === 'funds'}
     <HedgeFundsView {refreshTick} {onOpenAsset} />
   {:else if hubTab === 'alerts'}

@@ -1042,6 +1042,7 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
                     reporting_currency: "USD".into(),
                     cash_and_equivalents: Some(dec!(100_000_000)),
                     marketable_securities: Some(dec!(200_000_000)),
+                    total_debt: Some(dec!(50_000_000)),
                     quarterly_operating_burn: Some(dec!(60_000_000)), // 15.0m (Watch)
                     rd_expense_ttm: Some(dec!(180_000_000)),
                     shares_outstanding: Some(dec!(110_000_000)),
@@ -1712,6 +1713,7 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
             reporting_currency: "USD".into(),
             cash_and_equivalents: Some(dec!(800_000_000)),
             marketable_securities: None,
+            total_debt: None,
             quarterly_operating_burn: Some(dec!(40_000_000)),
             rd_expense_ttm: None,
             shares_outstanding: Some(dec!(100_000_000)),
@@ -1720,6 +1722,7 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
             period_end_date: NaiveDate::from_ymd_opt(2025, 12, 31),
             xbrl_synced_at: None,
             override_cash: None,
+            override_debt: None,
             override_quarterly_burn: None,
             stated_runway_note: None,
             shelf_atm_notes: None,
@@ -2674,4 +2677,123 @@ async fn phase_6e_pr6_review_regressions() {
         check_body["new_alerts"], 0,
         "first SEC filings sync baseline must not emit alerts on subsequent alert check"
     );
+}
+
+#[tokio::test]
+async fn pr8_regressions_debt_override_preserves_anchor_and_shared_symbol_cache_lookup() {
+    use crate::domain::research::{AssetThesis, BiotechFinancials, Conviction, ThesisStance};
+    use crate::market_data::{AssetFundamentals, QuoteSummary};
+
+    let store = Store::open_in_memory().unwrap();
+    let a1 = Asset::new(
+        Ticker::new("NVO"),
+        "Novo Nordisk NYSE",
+        "NYSE",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let a2 = Asset::new(
+        Ticker::new("NVO"),
+        "Novo Nordisk ARCA",
+        "ARCA",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&a1).unwrap();
+    store.upsert_asset(&a2).unwrap();
+
+    // Seed a historical pro-forma cash override anchored 90 days ago on a1.
+    let old_anchor = Utc::now() - Duration::days(90);
+    let mut fin = BiotechFinancials::empty(a1.id(), "USD");
+    fin.override_cash = Some(dec!(300_000_000));
+    fin.override_quarterly_burn = Some(dec!(60_000_000));
+    fin.override_updated_at = Some(old_anchor);
+    store.upsert_biotech_financials(&fin).unwrap();
+
+    // Seed financials and theses on both assets so they appear in Biotech Matrix and Research Overview.
+    let mut fin2 = BiotechFinancials::empty(a2.id(), "USD");
+    fin2.cash_and_equivalents = Some(dec!(100_000_000));
+    store.upsert_biotech_financials(&fin2).unwrap();
+
+    let now = Utc::now();
+    for aid in [a1.id(), a2.id()] {
+        store
+            .upsert_thesis(&AssetThesis {
+                asset_id: aid,
+                stance: ThesisStance::Bullish,
+                conviction: Conviction::High,
+                fair_value: Some(dec!(150)),
+                body_md: "GLP-1 leader".into(),
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    let wl = store.get_or_create_default_watchlist().unwrap();
+    store.add_watchlist_member(wl.id, a1.id()).unwrap();
+    store.add_watchlist_member(wl.id, a2.id()).unwrap();
+    store
+        .upsert_cached_quote("NVO", &QuoteSummary::from_price("NVO", dec!(125.00), now))
+        .unwrap();
+    store
+        .upsert_cached_fundamentals(
+            "NVO",
+            &AssetFundamentals {
+                symbol: "NVO".into(),
+                as_of: now,
+                market_cap: Some(500_000_000_000),
+                ..AssetFundamentals::empty("NVO", now)
+            },
+        )
+        .unwrap();
+
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15));
+    let app = router(state.clone());
+
+    // 1. Updating override_debt alone must NOT reset override_updated_at (cash_out_date anchor).
+    let (status, put_body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{}/runway", a1.id()),
+        Some(json!({
+            "override_cash": "300000000",
+            "override_debt": "50000000",
+            "override_quarterly_burn": "60000000"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(put_body["summary"]["total_debt"], "50000000");
+    assert_eq!(put_body["summary"]["debt_is_override"], true);
+    let updated_at_str = put_body["financials"]["override_updated_at"]
+        .as_str()
+        .unwrap();
+    let updated_at = chrono::DateTime::parse_from_rfc3339(updated_at_str)
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(
+        updated_at.date_naive(),
+        old_anchor.date_naive(),
+        "editing override_debt alone must not shift override_updated_at"
+    );
+
+    // 2. Both assets sharing market_symbol "NVO" receive cached quote and fundamentals
+    //    in both /api/research/matrix and /api/research/overview.
+    let (status, matrix) = send_json(&app, Method::GET, "/api/research/matrix", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let m_rows = matrix.as_array().unwrap();
+    assert_eq!(m_rows.len(), 2);
+    for row in m_rows {
+        assert_eq!(row["quote"]["price"], "125.00");
+        assert_eq!(row["fundamentals"]["market_cap"], 500_000_000_000_u64);
+    }
+
+    let (status, overview) = send_json(&app, Method::GET, "/api/research/overview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let o_rows = overview.as_array().unwrap();
+    assert_eq!(o_rows.len(), 2);
+    for row in o_rows {
+        assert_eq!(row["quote"]["price"], "125.00");
+        assert_eq!(row["fundamentals"]["market_cap"], 500_000_000_000_u64);
+    }
 }

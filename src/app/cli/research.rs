@@ -1,6 +1,6 @@
 //! CLI handlers for `tome research ...` (Phase 6B: SEC EDGAR filings & XBRL runway).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use chrono::{Duration, Utc};
@@ -9,12 +9,17 @@ use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier};
+use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
 use crate::app::server::ResearchServices;
 use crate::app::storage::{CatalystFilter, Store};
+use crate::domain::alerts::NewResearchAlert;
 use crate::domain::research::{
     AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, PROVIDER_SEC_CIK, RunwayStatus,
     RunwaySummary, TrialDiff, normalize_sec_cik,
+};
+use crate::engine::alerts::{
+    evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_sec_filing_alerts,
+    evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::dossier::render_dossier_markdown;
 use crate::engine::research::{compute_runway, diff_clinical_trial};
@@ -43,6 +48,7 @@ struct SyncJsonOutput {
     prs_new: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pr_error: Option<String>,
+    alerts_created: usize,
 }
 
 #[derive(Serialize)]
@@ -113,8 +119,13 @@ pub(super) async fn handle_research<W: Write>(
             let mut trial_diffs: Vec<TrialDiff> = Vec::new();
             let mut prs_fetched: Option<usize> = None;
             let mut prs_new: Option<usize> = None;
+            let mut alerts_created: usize = 0;
 
             let now = Utc::now();
+            let asset_scope = resolve_asset_scope(store, asset.id())?;
+            let alert_policies = policy_map(&store.list_alert_policies()?);
+            let alert_settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+            let eval_cfg = alert_settings.eval_config();
 
             if sync_filings {
                 let ua = user_agent.as_deref().unwrap_or("");
@@ -149,9 +160,16 @@ pub(super) async fn handle_research<W: Write>(
                     })
                     .unwrap_or_default();
 
-                if cik_changed {
+                let existing_accessions: HashSet<String> = if cik_changed {
                     store.delete_sec_filings_for_asset(asset.id())?;
-                }
+                    HashSet::new()
+                } else {
+                    store
+                        .list_sec_filings(asset.id(), None, None)?
+                        .into_iter()
+                        .map(|f| f.accession_number)
+                        .collect()
+                };
                 active_cik = Some(res.cik.clone());
                 stored_cik = Some(res.cik.clone());
                 if res.entity_name.is_some() {
@@ -187,8 +205,28 @@ pub(super) async fn handle_research<W: Write>(
                     synced_at: now,
                 })?;
                 let new_count = store.upsert_sec_filings_batch(&res.filings)?;
-                let total = store.list_sec_filings(asset.id(), None, None)?.len();
-                filings_total = Some(total);
+                let cached = store.list_sec_filings(asset.id(), None, None)?;
+                if !was_first_sync
+                    && !cik_changed
+                    && new_count > 0
+                    && let Some(scope) = asset_scope
+                {
+                    let newly_inserted: Vec<_> = cached
+                        .iter()
+                        .filter(|f| !existing_accessions.contains(&f.accession_number))
+                        .cloned()
+                        .collect();
+                    let cands = evaluate_sec_filing_alerts(
+                        &asset,
+                        scope,
+                        &newly_inserted,
+                        &alert_policies,
+                        &eval_cfg,
+                        now,
+                    );
+                    alerts_created += store.insert_alerts_deduped(&cands)?.len();
+                }
+                filings_total = Some(cached.len());
                 filings_new = Some(new_count);
             }
 
@@ -228,7 +266,20 @@ pub(super) async fn handle_research<W: Write>(
                     synced_at: now,
                 })?;
                 let fin = store.merge_xbrl_financials(asset.id(), &snap, now)?;
-                runway_summary = Some(compute_runway(&fin, now.date_naive()));
+                let summary = compute_runway(&fin, now.date_naive());
+                if let Some(scope) = asset_scope
+                    && let Some(cand) = evaluate_low_runway_alert(
+                        &asset,
+                        scope,
+                        &summary,
+                        &alert_policies,
+                        &eval_cfg,
+                        now,
+                    )
+                {
+                    alerts_created += store.insert_alerts_deduped(&[cand])?.len();
+                }
+                runway_summary = Some(summary);
             }
 
             let mut trial_errors = Vec::new();
@@ -279,6 +330,28 @@ pub(super) async fn handle_research<W: Write>(
                         std::collections::HashSet::new()
                     };
                     trial_diffs.retain(|d| updated_ids.contains(&d.trial_id));
+                    if !trial_diffs.is_empty()
+                        && let Some(scope) = asset_scope
+                    {
+                        let latest_trials = store.list_clinical_trials(asset.id())?;
+                        let trials_by_id: HashMap<_, _> =
+                            latest_trials.iter().map(|t| (t.id, t)).collect();
+                        let cands: Vec<NewResearchAlert> = trial_diffs
+                            .iter()
+                            .filter_map(|d| {
+                                let t = trials_by_id.get(&d.trial_id)?;
+                                evaluate_trial_shift_alert(
+                                    &asset,
+                                    scope,
+                                    t,
+                                    d,
+                                    &alert_policies,
+                                    now,
+                                )
+                            })
+                            .collect();
+                        alerts_created += store.insert_alerts_deduped(&cands)?.len();
+                    }
                     trials_synced = Some(updated_ids.len());
                     trials_changed = Some(trial_diffs.len());
                 }
@@ -287,15 +360,29 @@ pub(super) async fn handle_research<W: Write>(
             let mut pr_error: Option<String> = None;
             if sync_prs {
                 let ir_url = store.get_asset_feed(asset.id())?.and_then(|f| f.ir_rss_url);
-                let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
                 match services
                     .press_releases
-                    .fetch_press_releases(&asset, ir_url.as_deref(), &settings.pr_keywords)
+                    .fetch_press_releases(&asset, ir_url.as_deref(), &alert_settings.pr_keywords)
                     .await
                 {
                     Ok(fetched) => {
                         prs_fetched = Some(fetched.len());
-                        let (_, inserted) = store.save_press_releases(asset.id(), &fetched)?;
+                        let (was_first, inserted) =
+                            store.save_press_releases(asset.id(), &fetched)?;
+                        if !was_first
+                            && !inserted.is_empty()
+                            && let Some(scope) = asset_scope
+                        {
+                            let cands = evaluate_press_release_alerts(
+                                &asset,
+                                scope,
+                                &inserted,
+                                &alert_policies,
+                                &eval_cfg,
+                                now,
+                            );
+                            alerts_created += store.insert_alerts_deduped(&cands)?.len();
+                        }
                         prs_new = Some(inserted.len());
                     }
                     Err(e) if prs_only => return Err(CliError::Research(e)),
@@ -320,6 +407,7 @@ pub(super) async fn handle_research<W: Write>(
                     prs_fetched,
                     prs_new,
                     pr_error,
+                    alerts_created,
                 };
                 writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
                 return Ok(());
@@ -376,6 +464,9 @@ pub(super) async fn handle_research<W: Write>(
             }
             if let Some(err) = pr_error {
                 writeln!(out, "  ! PR sync error: {err}")?;
+            }
+            if alerts_created > 0 {
+                writeln!(out, "  Alerts      : {alerts_created} new")?;
             }
             Ok(())
         }
@@ -478,6 +569,14 @@ fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<
         };
         writeln!(out, "  Total Cash  : {} {ccy}{tag}", format_compact(cash))?;
     }
+    if let Some(debt) = summary.total_debt {
+        let tag = if summary.debt_is_override {
+            " (pro-forma)"
+        } else {
+            ""
+        };
+        writeln!(out, "  Total Debt  : {} {ccy}{tag}", format_compact(debt))?;
+    }
     match summary.status {
         RunwayStatus::CashFlowPositive => {
             writeln!(out, "  Runway      : Cash-Flow Positive")?;
@@ -573,14 +672,20 @@ pub(super) fn handle_catalysts<W: Write>(
         .map(|a| (a.id(), a))
         .collect();
 
-    let (from_date, to_date) = match days {
-        Some(d) => {
+    let (from_date, to_date) = match (days, include_all) {
+        (Some(d), _) => {
             let end = Duration::try_days(d)
                 .and_then(|delta| today.checked_add_signed(delta))
                 .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
             (Some(today), Some(end))
         }
-        None => (None, None),
+        (None, false) => {
+            let end = Duration::try_days(90)
+                .and_then(|delta| today.checked_add_signed(delta))
+                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
+            (None, Some(end))
+        }
+        (None, true) => (None, None),
     };
 
     let filter = CatalystFilter {

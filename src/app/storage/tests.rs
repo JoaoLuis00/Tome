@@ -579,6 +579,7 @@ fn migration_v7_external_ids_filings_and_biotech_financials_merge() {
         reporting_currency: "USD".into(),
         cash_and_equivalents: Some(dec!(200_000_000)),
         marketable_securities: Some(dec!(600_000_000)),
+        total_debt: Some(dec!(40_000_000)),
         quarterly_operating_burn: Some(dec!(45_000_000)),
         rd_expense_ttm: Some(dec!(140_000_000)),
         shares_outstanding: Some(dec!(112_000_000)),
@@ -1075,4 +1076,137 @@ fn tracked_funds_13f_and_cusip_mapping_round_trip() {
     // Deleting custom fund succeeds.
     assert!(store.delete_tracked_fund(custom.id).unwrap());
     assert!(store.get_tracked_fund(custom.id).unwrap().is_none());
+}
+
+#[test]
+fn deleting_program_or_catalyst_clears_note_links_and_bulk_cache_lookup_works() {
+    use crate::domain::research::{
+        Catalyst, CatalystImpact, CatalystOutcome, CatalystType, DatePrecision, DrugModality,
+        DrugProgram, NoteCategory, ProgramStage, ResearchNote,
+    };
+    use crate::ids::{CatalystId, DrugProgramId, ResearchNoteId};
+    use crate::market_data::{AssetFundamentals, QuoteSummary};
+
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let nvo = Asset::new(
+        Ticker::new("NVO"),
+        "Novo Nordisk",
+        "NYSE",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    store.upsert_asset(&nvo).unwrap();
+
+    let now = Utc::now();
+    let prog = DrugProgram {
+        id: DrugProgramId::new(),
+        asset_id: vktx.id(),
+        name: "VK2735".into(),
+        modality: DrugModality::Peptide,
+        mechanism_of_action: "GLP-1/GIP".into(),
+        indication: "Obesity".into(),
+        stage: ProgramStage::Phase2,
+        is_lead: true,
+        partner_name: None,
+        peak_sales_usd: Some(dec!(5_000_000_000)),
+        probability_of_success: Some(dec!(40)),
+        ownership_pct: Some(dec!(100)),
+        peak_sales_multiple: Some(dec!(3.0)),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        position: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_drug_program(&prog).unwrap();
+
+    let cat = Catalyst {
+        id: CatalystId::new(),
+        asset_id: vktx.id(),
+        program_id: Some(prog.id),
+        trial_id: None,
+        title: "Phase 2b readout".into(),
+        catalyst_type: CatalystType::Phase2Readout,
+        date_precision: DatePrecision::Quarter,
+        target_date: NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
+        date_label: "Q3 2026".into(),
+        impact: CatalystImpact::Binary,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_catalyst(&cat).unwrap();
+
+    let note = ResearchNote {
+        id: ResearchNoteId::new(),
+        asset_id: vktx.id(),
+        note_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+        category: NoteCategory::TrialData,
+        title: "Linked note".into(),
+        body_md: "Should survive program/catalyst deletion".into(),
+        filing_accession: None,
+        program_id: Some(prog.id.to_string()),
+        catalyst_id: Some(cat.id.to_string()),
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_research_note(&note).unwrap();
+
+    // Deleting program clears program_id without wiping note or catalyst_id
+    assert!(store.delete_drug_program(prog.id).unwrap());
+    let after_prog = store.list_research_notes(vktx.id(), None).unwrap();
+    assert_eq!(after_prog.len(), 1);
+    assert_eq!(after_prog[0].program_id, None);
+    assert_eq!(
+        after_prog[0].catalyst_id.as_deref(),
+        Some(cat.id.to_string().as_str())
+    );
+
+    // Deleting catalyst clears catalyst_id without wiping note
+    assert!(store.delete_catalyst(cat.id).unwrap());
+    let after_cat = store.list_research_notes(vktx.id(), None).unwrap();
+    assert_eq!(after_cat.len(), 1);
+    assert_eq!(after_cat[0].catalyst_id, None);
+
+    // Bulk quote & fundamentals lookup matches stored entries (case-insensitive)
+    store
+        .upsert_cached_quote("VKTX", &QuoteSummary::from_price("VKTX", dec!(52.50), now))
+        .unwrap();
+    store
+        .upsert_cached_quote("NVO", &QuoteSummary::from_price("NVO", dec!(120.00), now))
+        .unwrap();
+    store
+        .upsert_cached_fundamentals(
+            "VKTX",
+            &AssetFundamentals {
+                symbol: "VKTX".into(),
+                as_of: now,
+                market_cap: Some(5_500_000_000),
+                ..AssetFundamentals::empty("VKTX", now)
+            },
+        )
+        .unwrap();
+
+    let syms = vec!["vktx".to_string(), "NVO".to_string(), "MISSING".to_string()];
+    let quotes = store.list_cached_quotes_by_symbols(&syms).unwrap();
+    assert_eq!(quotes.len(), 2);
+    assert_eq!(quotes["VKTX"].price, dec!(52.50));
+    assert_eq!(quotes["NVO"].price, dec!(120.00));
+
+    let funds = store.list_cached_fundamentals_by_symbols(&syms).unwrap();
+    assert_eq!(funds.len(), 1);
+    assert_eq!(funds["VKTX"].market_cap, Some(5_500_000_000));
 }

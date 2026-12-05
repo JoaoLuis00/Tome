@@ -58,17 +58,22 @@ pub(super) fn compute_cached_asset_ev_usd(
     let fundamentals = store.get_cached_fundamentals(sym)?;
     let market_cap = fundamentals.and_then(|f| f.market_cap).map(Decimal::from);
     let financials = store.get_biotech_financials(asset.id())?;
-    let (total_cash, cash_ccy) = match financials {
+    let (total_cash, total_debt, cash_ccy) = match financials {
         Some(ref fin) => {
             let summary = compute_runway(fin, today);
-            (summary.total_cash, Some(fin.reporting_currency.as_str()))
+            (
+                summary.total_cash,
+                summary.total_debt,
+                Some(fin.reporting_currency.as_str()),
+            )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     Ok(compute_enterprise_value_usd(
         market_cap,
         asset.currency(),
         total_cash,
+        total_debt,
         cash_ccy,
         fx,
     ))

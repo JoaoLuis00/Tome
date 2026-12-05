@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use rust_decimal::Decimal;
 
 use crate::domain::asset::Asset;
@@ -112,7 +112,50 @@ impl Store {
             .transpose()
     }
 
-    // ---- Candle Cache ----
+    pub fn list_cached_quotes_by_symbols(
+        &self,
+        symbols: &[String],
+    ) -> Result<HashMap<String, QuoteSummary>, StorageError> {
+        let mut normalized: Vec<String> = symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(normalized.len());
+        for chunk in normalized.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT symbol, price, as_of, quote_json FROM price_cache WHERE symbol IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+                let sym: String = row.get(0)?;
+                let price_str: String = row.get(1)?;
+                let as_of_str: String = row.get(2)?;
+                let quote_json: Option<String> = row.get(3)?;
+                Ok((sym, price_str, as_of_str, quote_json))
+            })?;
+            for row in rows {
+                let (sym, price_str, as_of_str, quote_json) = row?;
+                let quote = if let Some(raw) = quote_json {
+                    serde_json::from_str::<QuoteSummary>(&raw).map_err(invalid)?
+                } else {
+                    let price = Decimal::from_str(&price_str).map_err(invalid)?;
+                    let as_of = DateTime::parse_from_rfc3339(&as_of_str)
+                        .map_err(invalid)?
+                        .with_timezone(&Utc);
+                    QuoteSummary::from_price(sym.clone(), price, as_of)
+                };
+                out.insert(sym, quote);
+            }
+        }
+        Ok(out)
+    }
 
     pub fn upsert_cached_candles(
         &self,
@@ -196,6 +239,41 @@ impl Store {
             )
             .optional()?
             .transpose()
+    }
+
+    pub fn list_cached_fundamentals_by_symbols(
+        &self,
+        symbols: &[String],
+    ) -> Result<HashMap<String, AssetFundamentals>, StorageError> {
+        let mut normalized: Vec<String> = symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(normalized.len());
+        for chunk in normalized.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT symbol, fundamentals_json FROM fundamentals_cache WHERE symbol IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(chunk.iter()), |row| {
+                let sym: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                Ok((sym, json))
+            })?;
+            for row in rows {
+                let (sym, json) = row?;
+                let parsed: AssetFundamentals = serde_json::from_str(&json).map_err(invalid)?;
+                out.insert(sym, parsed);
+            }
+        }
+        Ok(out)
     }
 
     // ---- Watchlist (default watchlist compatibility helpers) ----

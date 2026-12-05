@@ -1189,6 +1189,8 @@ mod tests {
             reporting_currency: "USD".into(),
             total_cash: Some(dec!(50_000_000)),
             cash_is_override: false,
+            total_debt: None,
+            debt_is_override: false,
             effective_quarterly_burn: Some(dec!(18_000_000)),
             burn_is_override: false,
             monthly_burn: Some(dec!(6_000_000)),

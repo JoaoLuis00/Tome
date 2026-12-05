@@ -325,6 +325,8 @@ pub(super) struct PutRunwayOverridesRequest {
     #[serde(default)]
     override_cash: Option<String>,
     #[serde(default)]
+    override_debt: Option<String>,
+    #[serde(default)]
     override_quarterly_burn: Option<String>,
     #[serde(default)]
     stated_runway_note: Option<String>,
@@ -360,6 +362,8 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
 ) -> Result<Json<AssetRunwayResponse>, ApiError> {
     let override_cash =
         parse_optional_non_negative_decimal(req.override_cash.as_deref(), "override_cash")?;
+    let override_debt =
+        parse_optional_non_negative_decimal(req.override_debt.as_deref(), "override_debt")?;
     let override_quarterly_burn = parse_optional_decimal_field(
         req.override_quarterly_burn.as_deref(),
         "override_quarterly_burn",
@@ -398,21 +402,23 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         if let Some(ccy) = requested_ccy {
             fin.reporting_currency = ccy;
         }
-        let numeric_override_changed = fin.override_cash != override_cash
+        let runway_override_changed = fin.override_cash != override_cash
             || fin.override_quarterly_burn != override_quarterly_burn;
 
         fin.override_cash = override_cash;
+        fin.override_debt = override_debt;
         fin.override_quarterly_burn = override_quarterly_burn;
         fin.stated_runway_note = stated_runway_note;
         fin.shelf_atm_notes = shelf_atm_notes;
 
         let has_any_override = fin.override_cash.is_some()
+            || fin.override_debt.is_some()
             || fin.override_quarterly_burn.is_some()
             || fin.stated_runway_note.is_some()
             || fin.shelf_atm_notes.is_some();
         fin.override_updated_at = if !has_any_override {
             None
-        } else if numeric_override_changed || fin.override_updated_at.is_none() {
+        } else if runway_override_changed || fin.override_updated_at.is_none() {
             Some(now)
         } else {
             fin.override_updated_at
@@ -613,15 +619,23 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         .collect();
     let fund_counts = super::funds::compute_matrix_fund_counts(&store, &asset_pairs)?;
 
+    let included_symbols: Vec<String> = assets
+        .iter()
+        .filter(|a| included_ids.contains(&a.id()))
+        .map(|a| a.market_symbol().trim().to_ascii_uppercase())
+        .collect();
+    let quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
+    let fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
+
     let mut rows = Vec::new();
     for asset in assets {
         let id = asset.id();
         if !included_ids.contains(&id) {
             continue;
         }
-        let sym = asset.market_symbol();
-        let quote = store.get_cached_quote(sym)?;
-        let fundamentals = store.get_cached_fundamentals(sym)?;
+        let sym_key = asset.market_symbol().trim().to_ascii_uppercase();
+        let quote = quote_map.get(&sym_key).cloned();
+        let fundamentals = fundamentals_map.get(&sym_key).cloned();
         let financials = fin_map.remove(&id);
         let runway = financials.as_ref().map(|f| compute_runway(f, today));
         let cik = cik_map.get(&id).map(|e| e.external_id.clone());
@@ -636,6 +650,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                 .map(Decimal::from),
             asset.currency(),
             runway.as_ref().and_then(|r| r.total_cash),
+            runway.as_ref().and_then(|r| r.total_debt),
             financials.as_ref().map(|f| f.reporting_currency.as_str()),
             &fx,
         );

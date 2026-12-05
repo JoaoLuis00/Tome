@@ -314,15 +314,23 @@ pub(super) async fn get_research_overview<P: MarketDataProvider>(
     }
 
     let assets = store.list_assets()?;
+    let covered_symbols: Vec<String> = assets
+        .iter()
+        .filter(|a| covered_ids.contains(&a.id()))
+        .map(|a| a.market_symbol().trim().to_ascii_uppercase())
+        .collect();
+    let quote_map = store.list_cached_quotes_by_symbols(&covered_symbols)?;
+    let fundamentals_map = store.list_cached_fundamentals_by_symbols(&covered_symbols)?;
+
     let mut rows = Vec::new();
     for asset in assets {
         if !covered_ids.contains(&asset.id()) {
             continue;
         }
         let id = asset.id();
-        let sym = asset.market_symbol();
-        let quote = store.get_cached_quote(sym)?;
-        let fundamentals = store.get_cached_fundamentals(sym)?;
+        let sym_key = asset.market_symbol().trim().to_ascii_uppercase();
+        let quote = quote_map.get(&sym_key).cloned();
+        let fundamentals = fundamentals_map.get(&sym_key).cloned();
         rows.push(ResearchOverviewRow {
             asset,
             thesis: thesis_map.remove(&id),
