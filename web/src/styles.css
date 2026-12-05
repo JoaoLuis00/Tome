@@ -699,10 +699,11 @@ textarea {
 
 .rail-remove {
   position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 19px;
-  height: 19px;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
   display: none;
   align-items: center;
   justify-content: center;
@@ -717,9 +718,20 @@ textarea {
 .rail-row:focus-within .rail-remove {
   display: inline-flex;
 }
+/* Slide the quote left so the remove button never covers the price. */
+.rail-row-right {
+  transition: transform 120ms var(--ease-out);
+}
+.rail-row:hover .rail-row-right,
+.rail-row:focus-within .rail-row-right {
+  transform: translateX(-28px);
+}
 @media (hover: none) {
   .rail-remove {
     display: inline-flex;
+  }
+  .rail-row .rail-row-right {
+    transform: translateX(-28px);
   }
 }
 .rail-remove:hover {
@@ -896,6 +908,7 @@ textarea {
   grid-template-columns: minmax(300px, 1.35fr) minmax(0, 2fr);
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .ledger-hero {
@@ -1914,7 +1927,6 @@ tbody tr:hover .row-actions {
   position: fixed;
   inset: 0;
   background: var(--backdrop);
-  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1930,6 +1942,7 @@ tbody tr:hover .row-actions {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+  contain: layout paint;
   animation: modal-enter 150ms var(--ease-out);
 }
 

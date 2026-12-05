@@ -289,22 +289,26 @@
           <span class="ledger-val hero mono">
             {parts.whole}<span class="cents">{parts.frac}</span>
           </span>
-          <span class="return-pill mono {signClass(snapshot.total_return)}">
-            {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
-            {#if totalReturnPct !== null}
-              <span>({fmtPct(totalReturnPct)})</span>
-            {/if}
-          </span>
-          <span class="ledger-sub">total return</span>
-          {#if dayTelemetry}
-            <span class="day-delta mono {signClass(dayTelemetry.amount)}">
-              {fmtMoney(dayTelemetry.amount, baseCcy, { signed: true })}
-              {#if dayTelemetry.pct !== null}
-                ({fmtPct(dayTelemetry.pct)})
-              {/if}
-              <span class="muted">today</span>
+          <div class="ledger-hero-deltas">
+            <span class="return-group">
+              <span class="return-pill mono {signClass(snapshot.total_return)}">
+                {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
+                {#if totalReturnPct !== null}
+                  <span>({fmtPct(totalReturnPct)})</span>
+                {/if}
+              </span>
+              <span class="ledger-sub">total return</span>
             </span>
-          {/if}
+            {#if dayTelemetry}
+              <span class="day-delta mono {signClass(dayTelemetry.amount)}">
+                {fmtMoney(dayTelemetry.amount, baseCcy, { signed: true })}
+                {#if dayTelemetry.pct !== null}
+                  ({fmtPct(dayTelemetry.pct)})
+                {/if}
+                <span class="muted">today</span>
+              </span>
+            {/if}
+          </div>
         </div>
       {:else}
         <span class="ledger-val hero mono muted">{loading ? 'Loading…' : '—'}</span>
@@ -531,7 +535,7 @@
                   Weight{sortGlyph('weight')}
                 </button>
               </th>
-              <th class="right">Actions</th>
+              <th class="right"><span class="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
@@ -555,12 +559,14 @@
                 }}
               >
                 <td>
-                  <div class="ticker-cell">
-                    <span class="ticker-sym mono">{sym}</span>
-                    {#if foreign}
-                      <span class="ccy-tag mono">{entry.asset.currency}</span>
-                    {/if}
-                    <span class="ticker-name">{entry.asset.name}</span>
+                  <div class="ticker-cell stacked">
+                    <span class="ticker-line">
+                      <span class="ticker-sym mono">{sym}</span>
+                      {#if foreign}
+                        <span class="ccy-tag mono">{entry.asset.currency}</span>
+                      {/if}
+                    </span>
+                    <span class="ticker-name" title={entry.asset.name}>{entry.asset.name}</span>
                   </div>
                 </td>
                 <td class="right mono">
@@ -582,10 +588,14 @@
                   </div>
                 </td>
                 <td class="right mono {signClass(entry.valuation.unrealized_pnl)}">
-                  {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })}
-                  {#if pct !== null}
-                    <span class="pct-inline">({fmtPct(pct)})</span>
-                  {/if}
+                  <div class="dual-val">
+                    <span>
+                      {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })}
+                    </span>
+                    {#if pct !== null}
+                      <span class="dual-sub pct-sub">{fmtPct(pct)}</span>
+                    {/if}
+                  </div>
                 </td>
                 <td class="right mono muted">
                   <div class="weight-cell">

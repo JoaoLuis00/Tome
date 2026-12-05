@@ -153,11 +153,12 @@ export interface HoldingsResponse {
   positions: HoldingEntry[];
 }
 
+// Mirrors the backend's internally tagged serde enum (`#[serde(tag = "kind")]`).
 export type TransactionTypePayload =
-  | { Buy: { quantity: string; price: string; fee: string } }
-  | { Sell: { quantity: string; price: string; fee: string } }
-  | { Dividend: { amount: string; tax: string } }
-  | { Split: { ratio: string } };
+  | { kind: 'buy'; quantity: string; price: string; fee: string }
+  | { kind: 'sell'; quantity: string; price: string; fee: string }
+  | { kind: 'dividend'; amount: string; tax: string }
+  | { kind: 'split'; ratio: string };
 
 export interface TransactionEntry {
   id: string;

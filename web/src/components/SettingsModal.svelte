@@ -610,19 +610,19 @@
             </div>
           {:else if tab === 'alerts'}
             <div class="settings-section-title">Alert Policy Matrix (Held vs Watchlist)</div>
-            <div style="overflow-x:auto">
+            <div class="policy-table-wrap">
               <table class="data-table policy-table">
                 <thead>
                   <tr>
                     <th>Alert Type</th>
-                    <th>Portfolio (Held)</th>
-                    <th>Watchlist</th>
+                    <th class="policy-col-mode">Portfolio (Held)</th>
+                    <th class="policy-col-mode">Watchlist</th>
                   </tr>
                 </thead>
                 <tbody>
                   {#each policies as policy, idx (policy.alert_kind)}
                     <tr>
-                      <td style="font-size:12.5px">
+                      <td class="policy-kind-cell">
                         {ALERT_KIND_LABELS[policy.alert_kind] ?? policy.alert_kind}
                       </td>
                       <td>

@@ -82,6 +82,19 @@ export function fmtCompact(value: number | null | undefined): string {
   return value.toLocaleString('en-US');
 }
 
+/** Axis-friendly money: `$120k`, `$1.25M`, `€950`. */
+export function fmtMoneyCompact(value: number, currency: Currency | string = 'USD'): string {
+  const sym = currencySymbol(currency);
+  const sign = value < 0 ? '-' : '';
+  const abs = Math.abs(value);
+  const trim = (n: number, d: number) =>
+    d > 0 ? n.toFixed(d).replace(/\.?0+$/, '') : Math.round(n).toString();
+  if (abs >= 1e9) return `${sign}${sym}${trim(abs / 1e9, 2)}B`;
+  if (abs >= 1e6) return `${sign}${sym}${trim(abs / 1e6, 2)}M`;
+  if (abs >= 1e3) return `${sign}${sym}${trim(abs / 1e3, abs >= 1e5 ? 0 : 1)}k`;
+  return `${sign}${sym}${trim(abs, 0)}`;
+}
+
 export function signClass(value: string | number | null | undefined): 'up' | 'down' | 'muted' {
   if (value === null || value === undefined || value === '') return 'muted';
   const n = num(value);

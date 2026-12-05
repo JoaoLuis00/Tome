@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { assetSymbol, fmtMoney, num } from '../lib/format';
+  import { assetSymbol, fmtMoney, fmtMoneyCompact, num } from '../lib/format';
   import type { Asset, Currency, SnapshotPositionEntry } from '../lib/types';
 
   interface Props {
@@ -51,7 +51,7 @@
         return {
           key: p.asset.id,
           label: assetSymbol(p.asset),
-          sublabel: p.asset.currency,
+          sublabel: p.asset.currency !== baseCurrency ? p.asset.currency : undefined,
           value: val,
           pct: (val / total) * 100,
           color: SEG_COLORS[idx % SEG_COLORS.length],
@@ -104,6 +104,8 @@
   const hoveredSlice = $derived(
     hoveredKey ? slices.find((s) => s.key === hoveredKey) ?? null : null,
   );
+
+  const totalValue = $derived(slices.reduce((acc, s) => acc + s.value, 0));
 
   const centerNoun = $derived.by(() => {
     const n = slices.length;
@@ -183,7 +185,7 @@
               {fmtMoney(hoveredSlice.value, baseCurrency)}
             </span>
           {:else}
-            <span class="donut-center-pct mono">100%</span>
+            <span class="donut-center-pct mono">{fmtMoneyCompact(totalValue, baseCurrency)}</span>
             <span class="donut-center-title dim">{centerNoun}</span>
           {/if}
         </div>

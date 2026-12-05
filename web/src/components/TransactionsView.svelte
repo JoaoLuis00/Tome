@@ -46,10 +46,7 @@
   });
 
   function getKind(tx: TransactionEntry): 'buy' | 'sell' | 'dividend' | 'split' {
-    if ('Buy' in tx.transaction_type) return 'buy';
-    if ('Sell' in tx.transaction_type) return 'sell';
-    if ('Dividend' in tx.transaction_type) return 'dividend';
-    return 'split';
+    return tx.transaction_type.kind;
   }
 
   const filtered = $derived.by(() => {
@@ -71,43 +68,43 @@
 
   function formatRow(tx: TransactionEntry) {
     const t = tx.transaction_type;
-    if ('Buy' in t) {
-      const total = num(t.Buy.quantity) * num(t.Buy.price) + num(t.Buy.fee);
+    if (t.kind === 'buy') {
+      const total = num(t.quantity) * num(t.price) + num(t.fee);
       return {
         label: 'Buy',
         cls: 'type-buy',
-        qty: fmtQty(t.Buy.quantity),
-        price: fmtMoney(t.Buy.price, tx.asset_currency),
-        fee: fmtMoney(t.Buy.fee, tx.asset_currency),
+        qty: fmtQty(t.quantity),
+        price: fmtMoney(t.price, tx.asset_currency),
+        fee: fmtMoney(t.fee, tx.asset_currency),
         total: fmtMoney(total, tx.asset_currency),
       };
     }
-    if ('Sell' in t) {
-      const total = num(t.Sell.quantity) * num(t.Sell.price) - num(t.Sell.fee);
+    if (t.kind === 'sell') {
+      const total = num(t.quantity) * num(t.price) - num(t.fee);
       return {
         label: 'Sell',
         cls: 'type-sell',
-        qty: fmtQty(t.Sell.quantity),
-        price: fmtMoney(t.Sell.price, tx.asset_currency),
-        fee: fmtMoney(t.Sell.fee, tx.asset_currency),
+        qty: fmtQty(t.quantity),
+        price: fmtMoney(t.price, tx.asset_currency),
+        fee: fmtMoney(t.fee, tx.asset_currency),
         total: fmtMoney(total, tx.asset_currency),
       };
     }
-    if ('Dividend' in t) {
-      const net = num(t.Dividend.amount) - num(t.Dividend.tax);
+    if (t.kind === 'dividend') {
+      const net = num(t.amount) - num(t.tax);
       return {
         label: 'Div',
         cls: 'type-dividend',
         qty: '—',
-        price: fmtMoney(t.Dividend.amount, tx.asset_currency),
-        fee: fmtMoney(t.Dividend.tax, tx.asset_currency),
+        price: fmtMoney(t.amount, tx.asset_currency),
+        fee: fmtMoney(t.tax, tx.asset_currency),
         total: fmtMoney(net, tx.asset_currency, { signed: true }),
       };
     }
     return {
       label: 'Split',
       cls: 'type-split',
-      qty: `${t.Split.ratio}:1`,
+      qty: `${t.ratio}:1`,
       price: '—',
       fee: '—',
       total: '—',

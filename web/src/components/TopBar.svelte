@@ -205,7 +205,7 @@
 
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn hide-sm"
         onclick={onOpenPortfolioModal}
         title="Manage portfolios"
         aria-label="Manage portfolios"
@@ -328,7 +328,7 @@
       {#if onRefreshQuotes}
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn hide-sm"
           onclick={onRefreshQuotes}
           disabled={refreshing}
           title="Refresh quotes & portfolio data"
@@ -340,7 +340,7 @@
 
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn hide-sm"
         onclick={onToggleTheme}
         title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
         aria-label="Toggle color theme"
@@ -372,9 +372,14 @@
       </button>
     </div>
 
-    <button type="button" class="btn btn-primary" onclick={() => onOpenTrade()}>
+    <button
+      type="button"
+      class="btn btn-primary topbar-trade"
+      onclick={() => onOpenTrade()}
+      aria-label="Log trade"
+    >
       <Icon name="plus" size={13} />
-      <span>Log trade</span>
+      <span class="btn-label">Log trade</span>
     </button>
   </div>
 </header>

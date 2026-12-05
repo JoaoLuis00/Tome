@@ -24,16 +24,25 @@
 
 <nav class="tabbar" aria-label="Workspace navigation">
   <div class="tabs-left" role="tablist">
-    <button
-      type="button"
-      class="tab"
-      class:active={activeTab === 'OVERVIEW'}
-      role="tab"
-      aria-selected={activeTab === 'OVERVIEW'}
-      onclick={() => onSelectTab('OVERVIEW')}
-    >
-      <span>Overview</span>
-    </button>
+    {#each [{ id: 'OVERVIEW', label: 'Overview' }, { id: 'TRANSACTIONS', label: 'Ledger' }, { id: 'RESEARCH', label: 'Research Hub' }] as dest (dest.id)}
+      <button
+        type="button"
+        class="tab tab-pinned"
+        class:active={activeTab === dest.id}
+        role="tab"
+        aria-selected={activeTab === dest.id}
+        onclick={() => onSelectTab(dest.id)}
+      >
+        <span>{dest.label}</span>
+        {#if dest.id === 'RESEARCH' && unreadAlerts > 0}
+          <span class="unread-badge mono" title="{unreadAlerts} unread alert(s)">{unreadAlerts}</span>
+        {/if}
+      </button>
+    {/each}
+
+    {#if openAssets.length > 0}
+      <span class="tab-divider" aria-hidden="true"></span>
+    {/if}
 
     {#each openAssets as asset (asset.id)}
       {@const q = quotesByAssetId[asset.id]}
@@ -77,27 +86,5 @@
         </button>
       </div>
     {/each}
-  </div>
-
-  <div class="tabs-right">
-    <button
-      type="button"
-      class="tab-link"
-      class:active={activeTab === 'RESEARCH'}
-      onclick={() => onSelectTab('RESEARCH')}
-    >
-      <span>Research Hub</span>
-      {#if unreadAlerts > 0}
-        <span class="unread-badge mono">{unreadAlerts}</span>
-      {/if}
-    </button>
-    <button
-      type="button"
-      class="tab-link"
-      class:active={activeTab === 'TRANSACTIONS'}
-      onclick={() => onSelectTab('TRANSACTIONS')}
-    >
-      <span>Ledger</span>
-    </button>
   </div>
 </nav>

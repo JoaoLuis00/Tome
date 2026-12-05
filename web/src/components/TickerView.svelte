@@ -659,6 +659,11 @@
       );
     }
 
+    // Reserve the bottom band for volume so bars never sit on top of candles.
+    chart.priceScale('right').applyOptions({
+      scaleMargins: { top: 0.08, bottom: volOn ? 0.24 : 0.08 },
+    });
+
     if (volOn && deduped.length > 0) {
       const volSeries = chart.addSeries(HistogramSeries, {
         priceFormat: { type: 'volume' },
@@ -701,8 +706,8 @@
 
       if (markersOn && txs.length > 0) {
         for (const tx of [...txs].reverse()) {
-          const isBuy = 'Buy' in tx.transaction_type;
-          const isSell = 'Sell' in tx.transaction_type;
+          const isBuy = tx.transaction_type.kind === 'buy';
+          const isSell = tx.transaction_type.kind === 'sell';
           if (!isBuy && !isSell) continue;
           const best = snapToCandle(tx.date);
           if (!best) continue;

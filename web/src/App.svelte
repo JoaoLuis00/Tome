@@ -61,6 +61,7 @@
   }>({ open: false });
   let portfolioModalOpen = $state(false);
   let settingsModalOpen = $state(false);
+  const anyModalOpen = $derived(tradeModal.open || portfolioModalOpen || settingsModalOpen);
   let unreadAlerts = $state(0);
   let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
   let researchHubNavTick = $state(0);
@@ -86,6 +87,16 @@
     toast = msg;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => (toast = null), 2800);
+  }
+
+  function handlePortfolioRenamed(updated: Portfolio) {
+    portfolios = portfolios
+      .map((p) => (p.id === updated.id ? updated : p))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (snapshot && snapshot.portfolio.id === updated.id) {
+      snapshot = { ...snapshot, portfolio: updated };
+    }
+    showToast(`Renamed portfolio to "${updated.name}"`);
   }
 
   function applyTheme(t: 'dark' | 'light') {
@@ -553,7 +564,7 @@
   });
 </script>
 
-<div class="shell">
+<div class="shell" class:modal-open={anyModalOpen}>
   <TopBar
     {portfolios}
     {activePortfolioId}
@@ -787,15 +798,7 @@
       await handleSelectPortfolio(created.id);
       showToast(`Created portfolio "${created.name}"`);
     }}
-    onRenamed={(updated) => {
-      portfolios = portfolios
-        .map((p) => (p.id === updated.id ? updated : p))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      if (snapshot && snapshot.portfolio.id === updated.id) {
-        snapshot = { ...snapshot, portfolio: updated };
-      }
-      showToast(`Renamed portfolio to "${updated.name}"`);
-    }}
+    onRenamed={handlePortfolioRenamed}
     onDeleted={async (id) => {
       portfolios = portfolios.filter((p) => p.id !== id);
       if (activePortfolioId === id && portfolios[0]) {
