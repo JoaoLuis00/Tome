@@ -672,7 +672,13 @@ pub(super) fn handle_catalysts<W: Write>(
         .map(|a| (a.id(), a))
         .collect();
 
-    let (from_date, to_date) = match days {
+    let effective_days = match (days, include_all) {
+        (Some(d), _) => Some(d),
+        (None, false) => Some(90),
+        (None, true) => None,
+    };
+
+    let (from_date, to_date) = match effective_days {
         Some(d) => {
             let end = Duration::try_days(d)
                 .and_then(|delta| today.checked_add_signed(delta))

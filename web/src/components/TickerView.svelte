@@ -34,6 +34,7 @@
     AssetCatalystRow,
     DrugProgram,
     PipelineValuationSummary,
+    ResearchSubTab,
     SecFiling,
   } from '../lib/researchTypes';
   import TickerResearchView from './research/TickerResearchView.svelte';
@@ -58,6 +59,9 @@
     offline: boolean;
     theme: 'dark' | 'light';
     refreshTick: number;
+    initialViewMode?: 'chart' | 'research';
+    initialResearchSubTab?: ResearchSubTab;
+    navTick?: number;
     onQuoteLoaded: (assetId: string, quote: QuoteSummary) => void;
     onToggleWatch: (asset: Asset) => void;
     onOpenTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend' | 'split', price?: string) => void;
@@ -75,6 +79,9 @@
     offline,
     theme,
     refreshTick,
+    initialViewMode,
+    initialResearchSubTab,
+    navTick = 0,
     onQuoteLoaded,
     onToggleWatch,
     onOpenTrade,
@@ -93,7 +100,17 @@
   ];
 
   let viewMode = $state<'chart' | 'research'>('chart');
-  let researchSubTab = $state<'thesis' | 'pipeline' | 'catalysts' | 'filings'>('thesis');
+  let researchSubTab = $state<ResearchSubTab>('thesis');
+
+  $effect(() => {
+    const _tick = navTick;
+    if (_tick > 0 && (initialViewMode || initialResearchSubTab)) {
+      viewMode = initialViewMode ?? (initialResearchSubTab ? 'research' : 'chart');
+      if (initialResearchSubTab) {
+        researchSubTab = initialResearchSubTab;
+      }
+    }
+  });
   let dockFilings = $state<SecFiling[]>([]);
   let dockFilingsLoading = $state(false);
   let dockPrograms = $state<DrugProgram[]>([]);
@@ -539,7 +556,7 @@
         price: meanTarget,
         color: pal.up,
         lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
+        lineStyle: LineStyle.Dashed,
         axisLabelVisible: true,
         title: 'MEAN PT',
       });

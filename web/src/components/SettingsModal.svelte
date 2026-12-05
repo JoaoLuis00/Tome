@@ -73,6 +73,22 @@
 
   const WEEKDAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 
+  function validateSecUserAgentClient(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/[\x00-\x1F\x7F]/.test(trimmed)) {
+      return 'SEC User-Agent must not contain control characters.';
+    }
+    if (!trimmed.includes('@') || !trimmed.includes('.')) {
+      return "SEC EDGAR requires a contact email in User-Agent (e.g. 'TomeResearch you@example.com').";
+    }
+    return null;
+  }
+
+  const secUaError = $derived(
+    settings?.sec_user_agent.env_override ? null : validateSecUserAgentClient(secUserAgent),
+  );
+
   function hydrateSettings(loaded: AppSettings) {
     settings = loaded;
     secUserAgent = loaded.sec_user_agent.value;
@@ -124,6 +140,11 @@
   async function handleSaveSettings(e: Event) {
     e.preventDefault();
     if (!settings) return;
+    if (secUaError) {
+      tab = 'sources';
+      error = secUaError;
+      return;
+    }
     saving = true;
     error = null;
     try {
@@ -451,8 +472,12 @@
                 type="text"
                 bind:value={secUserAgent}
                 disabled={settings?.sec_user_agent.env_override || saving}
+                aria-invalid={Boolean(secUaError)}
                 placeholder="TomeResearch you@example.com"
               />
+              {#if secUaError}
+                <span class="down" style="font-size:12px">{secUaError}</span>
+              {/if}
               <span class="field-hint">
                 Required by SEC EDGAR for filings, XBRL, and 13F sync. Env:
                 <code class="mono">TOME_SEC_USER_AGENT</code>.

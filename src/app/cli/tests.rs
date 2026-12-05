@@ -629,6 +629,29 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
         })
         .unwrap();
 
+    let far_target = now.date_naive() + Duration::days(180);
+    store
+        .create_catalyst(&Catalyst {
+            id: CatalystId::new(),
+            asset_id: vktx.id(),
+            program_id: None,
+            trial_id: None,
+            title: "Phase 3 Initiation".into(),
+            catalyst_type: CatalystType::Phase3Readout,
+            date_precision: DatePrecision::Exact,
+            target_date: far_target,
+            date_label: far_target.format("%Y-%m-%d").to_string(),
+            impact: CatalystImpact::High,
+            outcome: CatalystOutcome::Upcoming,
+            outcome_notes: String::new(),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
     store
         .create_clinical_trial(&ClinicalTrial {
             id: ClinicalTrialId::new(),
@@ -708,6 +731,36 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
     assert_eq!(parsed.as_array().unwrap().len(), 1);
     assert_eq!(parsed[0]["ticker"], "VKTX");
     assert_eq!(parsed[0]["days_until"], 30);
+
+    // 1b. Default `tome catalysts --json` applies 90-day lookahead; `--all` includes far-out catalysts
+    let default_cat_cli = Cli::try_parse_from(["tome", "catalysts", "--json"]).unwrap();
+    let mut buf_default = Vec::new();
+    execute_with_research(
+        default_cat_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf_default,
+    )
+    .await
+    .unwrap();
+    let default_parsed: serde_json::Value = serde_json::from_slice(&buf_default).unwrap();
+    assert_eq!(default_parsed.as_array().unwrap().len(), 1);
+    assert_eq!(default_parsed[0]["title"], "Phase 2 Oral Readout");
+
+    let all_cat_cli = Cli::try_parse_from(["tome", "catalysts", "--all", "--json"]).unwrap();
+    let mut buf_all = Vec::new();
+    execute_with_research(
+        all_cat_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf_all,
+    )
+    .await
+    .unwrap();
+    let all_parsed: serde_json::Value = serde_json::from_slice(&buf_all).unwrap();
+    assert_eq!(all_parsed.as_array().unwrap().len(), 2);
 
     // 2. `tome research sync VKTX --trials-only --json` (works without SEC User-Agent!)
     let sync_cli = Cli::try_parse_from([

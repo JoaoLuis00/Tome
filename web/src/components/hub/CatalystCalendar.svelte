@@ -6,17 +6,21 @@
     CatalystOutcome,
     CatalystType,
     CrossPortfolioCatalystRow,
+    DatePrecision,
+    TickerNavTarget,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
     refreshTick: number;
-    onOpenAsset: (asset: Asset) => void;
+    onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
+    onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAsset }: Props = $props();
+  let { refreshTick, onOpenAsset, onToast }: Props = $props();
 
   type ViewMode = 'timeline' | 'month';
+  type TimelineGrouping = 'quarter' | 'month';
   type ScopeFilter = 'all' | 'held' | 'watchlist';
   type OutcomeFilter = 'upcoming' | 'all' | CatalystOutcome;
 
@@ -52,6 +56,7 @@
   const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
   let viewMode = $state<ViewMode>('timeline');
+  let timelineGrouping = $state<TimelineGrouping>('quarter');
   let scopeFilter = $state<ScopeFilter>('all');
   let typeFilter = $state<CatalystType | 'all'>('all');
   let impactFilter = $state<CatalystImpact | 'all'>('all');
@@ -60,6 +65,19 @@
   let rows = $state<CrossPortfolioCatalystRow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
+  let reloadSeq = $state(0);
+
+  // Catalyst detail / quick-edit modal state
+  let selectedRow = $state<CrossPortfolioCatalystRow | null>(null);
+  let editingSelected = $state(false);
+  let editTitle = $state('');
+  let editImpact = $state<CatalystImpact>('high');
+  let editOutcome = $state<CatalystOutcome>('upcoming');
+  let editNotes = $state('');
+  let editOutcomeNotes = $state('');
+  let savingEdit = $state(false);
+  let deletingSelected = $state(false);
+  let modalError = $state<string | null>(null);
 
   const now = new Date();
   let gridYear = $state(now.getFullYear());
@@ -67,6 +85,7 @@
 
   $effect(() => {
     const _tick = refreshTick;
+    const _reload = reloadSeq;
     const scope = scopeFilter;
     const cType = typeFilter;
     const imp = impactFilter;
@@ -82,7 +101,15 @@
         outcome: out,
       })
       .then((data) => {
-        if (!cancelled) rows = data;
+        if (!cancelled) {
+          rows = data;
+          if (selectedRow) {
+            const refreshed = data.find((r) => r.catalyst.id === selectedRow?.catalyst.id);
+            if (refreshed) {
+              selectedRow = refreshed;
+            }
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -97,7 +124,7 @@
     };
   });
 
-  // Group timeline rows cleanly by Quarter / Month bucket (e.g. "Q3 2026 · Jul–Sep")
+  // Group timeline rows cleanly by Quarter or Month bucket
   const timelineGroups = $derived.by(() => {
     const groups: { key: string; label: string; items: CrossPortfolioCatalystRow[] }[] = [];
     const byKey = new Map<string, { key: string; label: string; items: CrossPortfolioCatalystRow[] }>();
@@ -105,12 +132,20 @@
       const [yStr, mStr] = row.catalyst.target_date.split('-');
       const y = Number(yStr);
       const m = Number(mStr);
-      const q = Math.ceil(m / 3);
-      const key = `${y}-Q${q}`;
+      let key: string;
+      let label: string;
+      if (timelineGrouping === 'month') {
+        key = `${y}-${String(m).padStart(2, '0')}`;
+        label = `${MONTH_NAMES[Math.max(0, Math.min(11, m - 1))]} ${y}`;
+      } else {
+        const q = Math.ceil(m / 3);
+        const span = q === 1 ? 'Jan–Mar' : q === 2 ? 'Apr–Jun' : q === 3 ? 'Jul–Sep' : 'Oct–Dec';
+        key = `${y}-Q${q}`;
+        label = `Q${q} ${y} · ${span}`;
+      }
       let group = byKey.get(key);
       if (!group) {
-        const span = q === 1 ? 'Jan–Mar' : q === 2 ? 'Apr–Jun' : q === 3 ? 'Jul–Sep' : 'Oct–Dec';
-        group = { key, label: `Q${q} ${y} · ${span}`, items: [] };
+        group = { key, label, items: [] };
         byKey.set(key, group);
         groups.push(group);
       }
@@ -195,7 +230,93 @@
     if (row.days_until > 0) return `in ${row.days_until}d`;
     return `${Math.abs(row.days_until)}d overdue`;
   }
+
+  function precisionLabel(p: DatePrecision): string {
+    switch (p) {
+      case 'exact':
+        return 'Exact date';
+      case 'month':
+        return 'Month window';
+      case 'quarter':
+        return 'Quarter window';
+      case 'half':
+        return 'Half-year window';
+      case 'year':
+        return 'Year window';
+    }
+  }
+
+  function openDetail(row: CrossPortfolioCatalystRow) {
+    selectedRow = row;
+    editingSelected = false;
+    modalError = null;
+    editTitle = row.catalyst.title;
+    editImpact = row.catalyst.impact;
+    editOutcome = row.catalyst.outcome;
+    editNotes = row.catalyst.notes;
+    editOutcomeNotes = row.catalyst.outcome_notes;
+  }
+
+  function closeDetail() {
+    selectedRow = null;
+    editingSelected = false;
+    modalError = null;
+  }
+
+  function jumpToAsset(asset: Asset, target?: TickerNavTarget) {
+    closeDetail();
+    onOpenAsset(asset, target);
+  }
+
+  async function saveSelectedEdit(e: SubmitEvent) {
+    e.preventDefault();
+    if (!selectedRow) return;
+    const trimmedTitle = editTitle.trim();
+    if (!trimmedTitle) {
+      modalError = 'Catalyst title is required.';
+      return;
+    }
+    savingEdit = true;
+    modalError = null;
+    try {
+      const updated = await researchApi.updateCatalyst(selectedRow.catalyst.id, {
+        title: trimmedTitle,
+        impact: editImpact,
+        outcome: editOutcome,
+        notes: editNotes.trim(),
+        outcome_notes: editOutcomeNotes.trim(),
+      });
+      selectedRow = { ...selectedRow, catalyst: updated };
+      editingSelected = false;
+      reloadSeq += 1;
+      onToast?.('Catalyst updated');
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : 'Failed to update catalyst';
+    } finally {
+      savingEdit = false;
+    }
+  }
+
+  async function deleteSelectedCatalyst() {
+    if (!selectedRow || deletingSelected) return;
+    if (!confirm(`Delete catalyst "${selectedRow.catalyst.title}"?`)) return;
+    deletingSelected = true;
+    modalError = null;
+    try {
+      const id = selectedRow.catalyst.id;
+      await researchApi.deleteCatalyst(id);
+      rows = rows.filter((r) => r.catalyst.id !== id);
+      closeDetail();
+      onToast?.('Catalyst deleted');
+    } catch (err) {
+      modalError = err instanceof Error ? err.message : 'Failed to delete catalyst';
+    } finally {
+      deletingSelected = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && selectedRow && closeDetail()} />
 
 <section class="res-card">
   <div class="res-card-head">
@@ -205,27 +326,49 @@
         <span class="dim" style="font-size:12px">Loading…</span>
       {/if}
     </div>
-    <div class="mode-seg" role="tablist" aria-label="Calendar Layout">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={viewMode === 'timeline'}
-        class="mode-seg-btn"
-        class:active={viewMode === 'timeline'}
-        onclick={() => (viewMode = 'timeline')}
-      >
-        Timeline
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={viewMode === 'month'}
-        class="mode-seg-btn"
-        class:active={viewMode === 'month'}
-        onclick={() => (viewMode = 'month')}
-      >
-        Month Grid
-      </button>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      {#if viewMode === 'timeline'}
+        <div class="mode-seg" role="group" aria-label="Timeline Grouping">
+          <button
+            type="button"
+            class="mode-seg-btn"
+            class:active={timelineGrouping === 'quarter'}
+            onclick={() => (timelineGrouping = 'quarter')}
+          >
+            By Quarter
+          </button>
+          <button
+            type="button"
+            class="mode-seg-btn"
+            class:active={timelineGrouping === 'month'}
+            onclick={() => (timelineGrouping = 'month')}
+          >
+            By Month
+          </button>
+        </div>
+      {/if}
+      <div class="mode-seg" role="tablist" aria-label="Calendar Layout">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'timeline'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'timeline'}
+          onclick={() => (viewMode = 'timeline')}
+        >
+          Timeline
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'month'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'month'}
+          onclick={() => (viewMode = 'month')}
+        >
+          Month Grid
+        </button>
+      </div>
     </div>
   </div>
 
@@ -309,7 +452,7 @@
                   type="button"
                   class="catalyst-row clickable"
                   class:resolved={c.outcome !== 'upcoming'}
-                  onclick={() => onOpenAsset(row.asset)}
+                  onclick={() => openDetail(row)}
                 >
                   <div class="catalyst-date-col">
                     <span class="mono catalyst-date-label">{c.date_label}</span>
@@ -379,7 +522,7 @@
             <button
               type="button"
               class="cal-event-chip {row.catalyst.impact}"
-              onclick={() => onOpenAsset(row.asset)}
+              onclick={() => openDetail(row)}
               title="{assetSymbol(row.asset)} — {row.catalyst.title} ({row.catalyst.date_label})"
             >
               <strong class="mono">{assetSymbol(row.asset)}</strong>
@@ -405,7 +548,7 @@
                   <button
                     type="button"
                     class="cal-event-chip {row.catalyst.impact}"
-                    onclick={() => onOpenAsset(row.asset)}
+                    onclick={() => openDetail(row)}
                     title="{assetSymbol(row.asset)}: {row.catalyst.title}"
                   >
                     <strong class="mono">{assetSymbol(row.asset)}</strong>
@@ -420,3 +563,272 @@
     </div>
   {/if}
 </section>
+
+{#if selectedRow}
+  {@const row = selectedRow}
+  {@const c = row.catalyst}
+  {@const sym = assetSymbol(row.asset)}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" onclick={closeDetail}>
+    <div
+      class="modal modal-wide"
+      style="max-width:620px"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      aria-label={`Catalyst details: ${c.title}`}
+      onclick={(e) => e.stopPropagation()}
+    >
+      <div class="modal-head">
+        <div style="min-width:0">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="impact-pill {c.impact}">{c.impact}</span>
+            <span class="journal-cat">{typeLabel(c.catalyst_type)}</span>
+            <span class="outcome-pill {c.outcome}">{c.outcome}</span>
+            <span
+              class="countdown-pill"
+              class:soon={c.outcome === 'upcoming' && row.days_until >= 0 && row.days_until <= 30}
+              class:overdue={c.outcome === 'upcoming' && row.days_until < 0}
+              class:resolved={c.outcome !== 'upcoming'}
+            >
+              {countdownLabel(row)}
+            </span>
+          </div>
+          <div style="font-size:15.5px;font-weight:600;margin-top:6px;line-height:1.35">
+            {c.title}
+          </div>
+        </div>
+        <button type="button" class="icon-btn sm" aria-label="Close" onclick={closeDetail}>×</button>
+      </div>
+
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
+        {#if modalError}
+          <div class="form-error">{modalError}</div>
+        {/if}
+
+        <!-- Clickable Associated Entities & Quick Jumps -->
+        <div class="cal-detail-grid">
+          <div class="cal-detail-cell">
+            <span class="micro-label" style="font-size:10.5px">Ticker</span>
+            <button
+              type="button"
+              class="cal-jump-btn"
+              onclick={() => jumpToAsset(row.asset)}
+              title="Open {sym} chart"
+            >
+              <strong class="mono">{sym}</strong>
+              <span class="muted" style="font-size:12px">{row.asset.name}</span>
+              {#if row.is_held}
+                <span class="scope-pill held">HELD</span>
+              {:else if row.is_watchlisted}
+                <span class="scope-pill watch">WATCH</span>
+              {/if}
+              <span class="insp-link" style="margin-left:auto">↗</span>
+            </button>
+          </div>
+
+          <div class="cal-detail-cell">
+            <span class="micro-label" style="font-size:10.5px">Target Window</span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0">
+              <strong class="mono">{c.date_label}</strong>
+              <span class="dim" style="font-size:12px">
+                {precisionLabel(c.date_precision)}
+                {#if c.date_precision !== 'exact'}
+                  · sorts {c.target_date}
+                {/if}
+              </span>
+            </div>
+          </div>
+
+          {#if row.program_name}
+            <div class="cal-detail-cell">
+              <span class="micro-label" style="font-size:10.5px">Linked Drug Program</span>
+              <button
+                type="button"
+                class="cal-jump-btn"
+                onclick={() =>
+                  jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' })}
+                title="Open {sym} Pipeline & Trials"
+              >
+                <span>{row.program_name}</span>
+                <span class="insp-link" style="margin-left:auto">Pipeline ↗</span>
+              </button>
+            </div>
+          {/if}
+
+          {#if row.trial_nct_id}
+            <div class="cal-detail-cell">
+              <span class="micro-label" style="font-size:10.5px">Linked Clinical Trial</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <button
+                  type="button"
+                  class="cal-jump-btn"
+                  style="flex:1"
+                  onclick={() =>
+                    jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' })}
+                  title="Open {sym} Pipeline & Trials"
+                >
+                  <strong class="mono">{row.trial_nct_id}</strong>
+                  <span class="insp-link" style="margin-left:auto">Trials ↗</span>
+                </button>
+                <a
+                  class="btn sm"
+                  href={`https://clinicaltrials.gov/study/${row.trial_nct_id}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  style="text-decoration:none"
+                >
+                  CT.gov ↗
+                </a>
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Quick-jump links to Ticker Research sections -->
+        <div class="cal-jump-strip">
+          <span class="micro-label" style="font-size:10.5px">Jump to {sym}:</span>
+          <button
+            type="button"
+            class="btn sm"
+            onclick={() =>
+              jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'catalysts' })}
+          >
+            Catalysts ↗
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            onclick={() =>
+              jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' })}
+          >
+            Pipeline &amp; Trials ↗
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            onclick={() =>
+              jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'thesis' })}
+          >
+            Thesis &amp; Journal ↗
+          </button>
+          <button
+            type="button"
+            class="btn sm"
+            onclick={() =>
+              jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' })}
+          >
+            Filings &amp; Runway ↗
+          </button>
+        </div>
+
+        {#if editingSelected}
+          <form class="override-drawer" onsubmit={saveSelectedEdit}>
+            <div class="res-field">
+              <label class="micro-label" for="cal-ed-title" style="font-size:11px">Title</label>
+              <input id="cal-ed-title" class="input" bind:value={editTitle} required />
+            </div>
+            <div class="override-grid-2">
+              <div class="res-field">
+                <label class="micro-label" for="cal-ed-impact" style="font-size:11px">Impact</label>
+                <select id="cal-ed-impact" class="input" bind:value={editImpact}>
+                  <option value="binary">Binary</option>
+                  <option value="high">High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                </select>
+              </div>
+              <div class="res-field">
+                <label class="micro-label" for="cal-ed-outcome" style="font-size:11px">Outcome</label>
+                <select id="cal-ed-outcome" class="input" bind:value={editOutcome}>
+                  <option value="upcoming">Upcoming</option>
+                  <option value="hit">Hit</option>
+                  <option value="mixed">Mixed</option>
+                  <option value="miss">Miss</option>
+                  <option value="delayed">Delayed</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
+            </div>
+            <div class="res-field">
+              <label class="micro-label" for="cal-ed-notes" style="font-size:11px">Notes</label>
+              <textarea id="cal-ed-notes" class="input" rows="2" bind:value={editNotes}></textarea>
+            </div>
+            {#if editOutcome !== 'upcoming'}
+              <div class="res-field">
+                <label class="micro-label" for="cal-ed-out-notes" style="font-size:11px">
+                  Outcome Notes
+                </label>
+                <textarea
+                  id="cal-ed-out-notes"
+                  class="input"
+                  rows="2"
+                  placeholder="Readout details, FDA feedback, next steps…"
+                  bind:value={editOutcomeNotes}
+                ></textarea>
+              </div>
+            {/if}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <button
+                type="button"
+                class="btn"
+                disabled={deletingSelected || savingEdit}
+                onclick={deleteSelectedCatalyst}
+              >
+                {deletingSelected ? 'Deleting…' : 'Delete Catalyst'}
+              </button>
+              <div style="display:flex;gap:8px">
+                <button
+                  type="button"
+                  class="btn"
+                  onclick={() => (editingSelected = false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={savingEdit}>
+                  {savingEdit ? 'Saving…' : 'Save Changes'}
+                </button>
+              </div>
+            </div>
+          </form>
+        {:else}
+          {#if c.notes}
+            <div class="cal-detail-note">
+              <span class="micro-label" style="font-size:10.5px">Notes</span>
+              <p style="margin:4px 0 0;font-size:13px;line-height:1.45">{c.notes}</p>
+            </div>
+          {/if}
+          {#if c.outcome !== 'upcoming' && c.outcome_notes}
+            <div class="cal-detail-note">
+              <span class="micro-label" style="font-size:10.5px">Outcome Notes</span>
+              <p style="margin:4px 0 0;font-size:13px;line-height:1.45">{c.outcome_notes}</p>
+            </div>
+          {/if}
+        {/if}
+      </div>
+
+      <div class="modal-foot" style="justify-content:space-between">
+        <span class="dim mono" style="font-size:11px">
+          Source: {c.source} · Updated {c.updated_at.slice(0, 10)}
+        </span>
+        <div style="display:flex;gap:8px">
+          {#if !editingSelected}
+            <button type="button" class="btn" onclick={() => (editingSelected = true)}>
+              Quick Edit
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-primary"
+            onclick={() =>
+              jumpToAsset(row.asset, { viewMode: 'research', researchSubTab: 'catalysts' })}
+          >
+            Open {sym} Catalysts ↗
+          </button>
+          <button type="button" class="btn" onclick={closeDetail}>Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}

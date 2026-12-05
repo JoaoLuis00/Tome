@@ -371,6 +371,13 @@ export interface CrossPortfolioCatalystRow {
   days_until: number;
 }
 
+export type ResearchSubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
+
+export interface TickerNavTarget {
+  viewMode?: 'chart' | 'research';
+  researchSubTab?: ResearchSubTab;
+}
+
 export interface CatalystDraft {
   title: string;
   catalyst_type: CatalystType;
