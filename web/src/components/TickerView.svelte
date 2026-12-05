@@ -17,6 +17,7 @@
     type UTCTimestamp,
   } from 'lightweight-charts';
   import { api } from '../lib/api';
+  import { CHART_FONT_FAMILY, getChartPalette } from '../lib/chartTheme';
   import {
     assetSymbol,
     currencySymbol,
@@ -37,6 +38,7 @@
     ResearchSubTab,
     SecFiling,
   } from '../lib/researchTypes';
+  import Icon from './Icon.svelte';
   import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
@@ -114,17 +116,43 @@
       onNavConsumed?.();
     }
   });
+  const VALID_CHART_RANGES: ChartRange[] = ['1d', '1w', '1m', '3m', '6m', '1y', 'all'];
+  const VALID_DOCK_TABS = ['notes', 'filings', 'catalysts', 'pipeline'] as const;
+
+  function readStoredRange(): ChartRange {
+    if (typeof localStorage === 'undefined') return '1y';
+    const raw = localStorage.getItem('tome:chartRange') as ChartRange | null;
+    return raw && VALID_CHART_RANGES.includes(raw) ? raw : '1y';
+  }
+
+  function readStoredDockTab(): 'notes' | 'filings' | 'catalysts' | 'pipeline' {
+    if (typeof localStorage === 'undefined') return 'notes';
+    const raw = localStorage.getItem('tome:dockTab') as (typeof VALID_DOCK_TABS)[number] | null;
+    return raw && VALID_DOCK_TABS.includes(raw) ? raw : 'notes';
+  }
+
   let dockFilings = $state<SecFiling[]>([]);
   let dockFilingsLoading = $state(false);
+  let dockFilingsError = $state<string | null>(null);
   let dockPrograms = $state<DrugProgram[]>([]);
   let dockPipelineVal = $state<PipelineValuationSummary | null>(null);
   let dockTrialsCount = $state(0);
   let dockPipelineLoading = $state(false);
+  let dockPipelineError = $state<string | null>(null);
   let assetCatalysts = $state<AssetCatalystRow[]>([]);
   let catalystsLoading = $state(false);
+  let catalystsError = $state<string | null>(null);
   let catalystsRev = $state(0);
-  let range = $state<ChartRange>('1y');
-  let chartMode = $state<'candles' | 'line'>('candles');
+  let filingsRetryTick = $state(0);
+  let pipelineRetryTick = $state(0);
+  let catalystsRetryTick = $state(0);
+  let chartRetryTick = $state(0);
+  let range = $state<ChartRange>(readStoredRange());
+  let chartMode = $state<'candles' | 'line'>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('tome:chartMode') === 'line'
+      ? 'line'
+      : 'candles',
+  );
   let showEma = $state(true);
   let showSma = $state(true);
   let showVol = $state(true);
@@ -132,7 +160,22 @@
   let showMeanTarget = $state(false);
   let showMarkers = $state(true);
   let showCatalysts = $state(true);
-  let dockTab = $state<'notes' | 'filings' | 'catalysts' | 'pipeline'>('notes');
+  let dockTab = $state<'notes' | 'filings' | 'catalysts' | 'pipeline'>(readStoredDockTab());
+
+  function selectRange(r: ChartRange) {
+    range = r;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:chartRange', r);
+  }
+
+  function toggleChartMode() {
+    chartMode = chartMode === 'candles' ? 'line' : 'candles';
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:chartMode', chartMode);
+  }
+
+  function selectDockTab(t: 'notes' | 'filings' | 'catalysts' | 'pipeline') {
+    dockTab = t;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:dockTab', t);
+  }
 
   let candles = $state<Candle[]>([]);
   let loadingChart = $state(false);
@@ -141,6 +184,7 @@
   let loadingFundamentals = $state(false);
   let assetTxs = $state<TransactionEntry[]>([]);
   let hoverBar = $state<{
+    ts: number;
     o: number;
     h: number;
     l: number;
@@ -149,6 +193,32 @@
     ema?: number;
     sma?: number;
   } | null>(null);
+
+  let candlesKey = '';
+  let savedRangeKey = '';
+  let savedLogicalRange: { from: number; to: number } | null = null;
+
+  function chartPricePrecision(sample: number): number {
+    if (asset.currency === 'JPY') return 0;
+    return Math.abs(sample) > 0 && Math.abs(sample) < 1 ? 4 : 2;
+  }
+
+  function fmtBarPrice(v: number): string {
+    if (!Number.isFinite(v)) return '—';
+    return v.toFixed(chartPricePrecision(v));
+  }
+
+  function fmtBarTime(ts: number, isIntraday: boolean): string {
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    if (!isIntraday) return `${y}-${m}-${day}`;
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${m}-${day} ${hh}:${mm}`;
+  }
 
   const DEFAULT_INSPECTOR_W = 259;
   const DEFAULT_DOCK_H = 235;
@@ -198,10 +268,11 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick;
+    const _tick = refreshTick + filingsRetryTick;
     if (tab !== 'filings' || mode !== 'chart') return;
     let cancelled = false;
     dockFilingsLoading = true;
+    dockFilingsError = null;
     researchApi
       .getFilings(aid, { limit: 12 })
       .then((res) => {
@@ -209,8 +280,10 @@
           dockFilings = res.filings;
         }
       })
-      .catch(() => {
-        if (!cancelled) dockFilings = [];
+      .catch((err) => {
+        if (!cancelled) {
+          dockFilingsError = err instanceof Error ? err.message : 'Failed to load SEC filings';
+        }
       })
       .finally(() => {
         if (!cancelled) dockFilingsLoading = false;
@@ -225,10 +298,11 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick;
+    const _tick = refreshTick + pipelineRetryTick;
     if (tab !== 'pipeline' || mode !== 'chart') return;
     let cancelled = false;
     dockPipelineLoading = true;
+    dockPipelineError = null;
     Promise.all([researchApi.listPrograms(aid), researchApi.listTrials(aid)])
       .then(([progRes, trials]) => {
         if (!cancelled) {
@@ -237,11 +311,9 @@
           dockTrialsCount = trials.length;
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          dockPrograms = [];
-          dockPipelineVal = null;
-          dockTrialsCount = 0;
+          dockPipelineError = err instanceof Error ? err.message : 'Failed to load pipeline data';
         }
       })
       .finally(() => {
@@ -255,17 +327,20 @@
   // Fetch cached catalysts for Next Catalyst strip, historical chart markers, and bottom dock
   $effect(() => {
     const aid = asset.id;
-    const _tick = refreshTick;
+    const _tick = refreshTick + catalystsRetryTick;
     const _rev = catalystsRev;
     let cancelled = false;
     catalystsLoading = true;
+    catalystsError = null;
     researchApi
       .listAssetCatalysts(aid)
       .then((rows) => {
         if (!cancelled) assetCatalysts = rows;
       })
-      .catch(() => {
-        if (!cancelled) assetCatalysts = [];
+      .catch((err) => {
+        if (!cancelled) {
+          catalystsError = err instanceof Error ? err.message : 'Failed to load catalysts';
+        }
       })
       .finally(() => {
         if (!cancelled) catalystsLoading = false;
@@ -362,14 +437,23 @@
     const aid = asset.id;
     const r = range;
     const isOffline = offline;
+    const _retry = chartRetryTick;
     let cancelled = false;
 
     async function loadHistory() {
+      const targetKey = `${aid}:${r}`;
       chartError = null;
+      loadingChart = false;
+      if (candlesKey !== targetKey) {
+        candles = [];
+        hoverBar = null;
+        candlesKey = targetKey;
+      }
       let hadCache = false;
       try {
         const cached = await api.getAssetHistory(aid, r, true);
         if (!cancelled && cached.candles.length > 0) {
+          candlesKey = targetKey;
           candles = cached.candles;
           hadCache = true;
         }
@@ -379,6 +463,7 @@
 
       if (isOffline) {
         if (!hadCache && !cancelled) {
+          candlesKey = targetKey;
           candles = [];
           chartError = 'No cached chart data for this timeframe (offline mode).';
         }
@@ -389,6 +474,7 @@
       try {
         const live = await api.getAssetHistory(aid, r, false);
         if (!cancelled) {
+          candlesKey = targetKey;
           candles = live.candles;
           if (live.candles.length === 0) {
             chartError = 'No historical data returned for this symbol.';
@@ -396,6 +482,7 @@
         }
       } catch (err) {
         if (!cancelled && !hadCache) {
+          candlesKey = targetKey;
           candles = [];
           chartError = err instanceof Error ? err.message : 'Failed to load chart history';
         }
@@ -409,39 +496,6 @@
       cancelled = true;
     };
   });
-
-  function themePalette(t: 'dark' | 'light') {
-    if (t === 'light') {
-      return {
-        bg: '#f3eee4',
-        text: '#766f65',
-        grid: '#e8e1d4',
-        border: '#d8cfc0',
-        up: '#1a7f6d',
-        down: '#c0403c',
-        line: '#22201d',
-        ema: '#3262a8',
-        sma: '#745fa8',
-        accent: '#4e4942',
-        volUp: 'rgba(26, 127, 109, 0.24)',
-        volDown: 'rgba(192, 64, 60, 0.24)',
-      };
-    }
-    return {
-      bg: '#16181c',
-      text: '#848c99',
-      grid: '#22262e',
-      border: '#2e333d',
-      up: '#2fb39a',
-      down: '#e86360',
-      line: '#e6e8ec',
-      ema: '#6e9ce6',
-      sma: '#9c8cd8',
-      accent: '#b4bac4',
-      volUp: 'rgba(47, 179, 154, 0.24)',
-      volDown: 'rgba(232, 99, 96, 0.24)',
-    };
-  }
 
   // Mount & reactively update TradingView lightweight-charts
   $effect(() => {
@@ -465,7 +519,7 @@
     const cats = assetCatalysts;
     const intraday = range === '1d' || range === '1w';
 
-    const pal = themePalette(t);
+    const pal = getChartPalette(t);
 
     const chart: IChartApi = createChart(container, {
       width: container.clientWidth || 640,
@@ -473,9 +527,8 @@
       layout: {
         background: { type: ColorType.Solid, color: pal.bg },
         textColor: pal.text,
-        fontFamily:
-          "'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
-        fontSize: 12.5,
+        fontFamily: CHART_FONT_FAMILY,
+        fontSize: 12,
         attributionLogo: false,
       },
       grid: {
@@ -513,6 +566,14 @@
     let avgPriceLine: IPriceLine | null = null;
     let targetPriceLine: IPriceLine | null = null;
 
+    const sampleClose = deduped.length > 0 ? Number(deduped[deduped.length - 1].close) : 10;
+    const pricePrecision = chartPricePrecision(Number.isFinite(sampleClose) ? sampleClose : 10);
+    const priceFormat = {
+      type: 'price' as const,
+      precision: pricePrecision,
+      minMove: Math.pow(10, -pricePrecision),
+    };
+
     if (mode === 'candles') {
       mainSeries = chart.addSeries(CandlestickSeries, {
         upColor: pal.up,
@@ -520,6 +581,7 @@
         borderVisible: false,
         wickUpColor: pal.up,
         wickDownColor: pal.down,
+        priceFormat,
       });
       mainSeries.setData(
         deduped.map((c) => ({
@@ -534,6 +596,7 @@
       mainSeries = chart.addSeries(LineSeries, {
         color: pal.line,
         lineWidth: 2,
+        priceFormat,
       });
       mainSeries.setData(
         deduped.map((c) => ({
@@ -671,7 +734,7 @@
               : cat.outcome === 'miss'
                 ? pal.down
                 : cat.impact === 'binary'
-                  ? '#f59e0b'
+                  ? pal.warn
                   : pal.ema;
           const tag =
             cat.catalyst_type === 'pdufa'
@@ -699,6 +762,7 @@
     const lastCandle = deduped[deduped.length - 1];
     if (lastCandle) {
       hoverBar = {
+        ts: lastCandle.timestamp,
         o: Number(lastCandle.open),
         h: Number(lastCandle.high),
         l: Number(lastCandle.low),
@@ -716,6 +780,7 @@
       const bar = ts !== null ? barByTs.get(ts) : lastCandle;
       if (bar) {
         hoverBar = {
+          ts: bar.timestamp,
           o: Number(bar.open),
           h: Number(bar.high),
           l: Number(bar.low),
@@ -727,7 +792,14 @@
       }
     });
 
-    chart.timeScale().fitContent();
+    const curKey = `${asset.id}:${range}:${deduped.length}:${deduped[0]?.timestamp ?? 0}:${deduped[deduped.length - 1]?.timestamp ?? 0}`;
+    if (savedRangeKey === curKey && savedLogicalRange && deduped.length > 0) {
+      chart.timeScale().setVisibleLogicalRange(savedLogicalRange);
+    } else {
+      savedRangeKey = curKey;
+      savedLogicalRange = null;
+      chart.timeScale().fitContent();
+    }
 
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
@@ -738,6 +810,11 @@
     ro.observe(container);
 
     return () => {
+      const lr = chart.timeScale().getVisibleLogicalRange();
+      if (lr && deduped.length > 0) {
+        savedRangeKey = curKey;
+        savedLogicalRange = { from: lr.from, to: lr.to };
+      }
       ro.disconnect();
       if (avgPriceLine) mainSeries.removePriceLine(avgPriceLine);
       if (targetPriceLine) mainSeries.removePriceLine(targetPriceLine);
@@ -835,72 +912,122 @@
 </script>
 
 <div class="view-scroll">
-  <!-- TICKER HEADER & TA CONTROLS -->
+  <!-- TICKER HEADER & TWO-TIER WORKBENCH CONTROLS -->
   <div class="ta-header">
-    <div class="ta-id">
-      <span class="ta-sym mono">{sym}</span>
-      <span class="muted">{asset.name}</span>
-      <span class="ccy-tag mono">{asset.exchange}</span>
-      <span class="ccy-tag mono">{asset.currency}</span>
-      <span class="ta-price mono">
-        {quote ? fmtMoney(quote.price, asset.currency) : position ? fmtMoney(position.valuation.market_price, asset.currency) : '—'}
-      </span>
-      {#if quote?.day_change != null && quote?.day_change_pct != null}
-        <span class="ta-chg mono {signClass(quote.day_change)}">
-          {fmtMoney(quote.day_change, asset.currency, { signed: true })}
-          ({fmtPct(quote.day_change_pct)})
+    <div class="ta-header-primary">
+      <div class="ta-id">
+        <span class="ta-sym mono">{sym}</span>
+        <span class="ta-name">{asset.name}</span>
+        <span class="ccy-tag mono">{asset.exchange}</span>
+        <span class="ccy-tag mono">{asset.currency}</span>
+        <span class="ta-price-cluster">
+          <span class="ta-price mono">
+            {quote
+              ? fmtMoney(quote.price, asset.currency)
+              : position
+                ? fmtMoney(position.valuation.market_price, asset.currency)
+                : '—'}
+          </span>
+          {#if quote?.day_change != null && quote?.day_change_pct != null}
+            <span class="ta-chg mono {signClass(quote.day_change)}">
+              {fmtMoney(quote.day_change, asset.currency, { signed: true })}
+              ({fmtPct(quote.day_change_pct)})
+            </span>
+          {/if}
         </span>
-      {/if}
-    </div>
-
-    <div class="ta-controls">
-      <div class="mode-seg" role="tablist" aria-label="Ticker Workspace Mode">
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={viewMode === 'chart'}
-          onclick={() => (viewMode = 'chart')}
-        >
-          Chart
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={viewMode === 'research'}
-          onclick={() => (viewMode = 'research')}
-        >
-          Research
-        </button>
       </div>
 
-      <div class="export-group" title="Export complete research dossier">
-        <a
-          class="btn sm"
-          href={researchApi.dossierExportUrl(asset.id, 'md')}
-          download
-          style="text-decoration:none"
-        >
-          ↓ .md
-        </a>
-        <a
-          class="btn sm"
-          href={researchApi.dossierExportUrl(asset.id, 'json')}
-          download
-          style="text-decoration:none"
-        >
-          ↓ .json
-        </a>
-      </div>
+      <div class="ta-actions">
+        <div class="mode-seg" role="tablist" aria-label="Ticker workspace mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'chart'}
+            class="mode-seg-btn"
+            class:active={viewMode === 'chart'}
+            onclick={() => (viewMode = 'chart')}
+          >
+            Chart
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'research'}
+            class="mode-seg-btn"
+            class:active={viewMode === 'research'}
+            onclick={() => (viewMode = 'research')}
+          >
+            Research
+          </button>
+        </div>
 
-      {#if viewMode === 'chart'}
+        <div class="export-group" title="Export complete research dossier">
+          <a
+            class="btn btn-xs"
+            href={researchApi.dossierExportUrl(asset.id, 'md')}
+            download
+            style="text-decoration:none"
+          >
+            <Icon name="download" size={12} />
+            <span>MD</span>
+          </a>
+          <a
+            class="btn btn-xs"
+            href={researchApi.dossierExportUrl(asset.id, 'json')}
+            download
+            style="text-decoration:none"
+          >
+            <Icon name="download" size={12} />
+            <span>JSON</span>
+          </a>
+        </div>
+
         <span class="v-sep"></span>
 
-        <div class="tf-group">
+        <button
+          type="button"
+          class="btn btn-sm btn-buy"
+          onclick={() => onOpenTrade(sym, 'buy', quote?.price ?? position?.valuation.market_price)}
+        >
+          Buy
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-sell"
+          onclick={() => onOpenTrade(sym, 'sell', quote?.price ?? position?.valuation.market_price)}
+        >
+          Sell
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => onOpenTrade(sym, 'dividend')}
+        >
+          Div
+        </button>
+        <button
+          type="button"
+          class="icon-btn sm"
+          class:active={watched}
+          onclick={() => onToggleWatch(asset)}
+          title={watched ? 'Remove from watchlist' : 'Pin to watchlist'}
+          aria-label={watched ? 'Remove from watchlist' : 'Pin to watchlist'}
+          aria-pressed={watched}
+        >
+          <Icon name={watched ? 'star-filled' : 'star'} size={14} />
+        </button>
+      </div>
+    </div>
+
+    {#if viewMode === 'chart'}
+      <div class="ta-toolbar">
+        <div class="tf-group" role="group" aria-label="Chart range">
           {#each RANGES as r (r.id)}
             <button
+              type="button"
               class="tf-btn mono"
               class:active={range === r.id}
-              onclick={() => (range = r.id)}
+              onclick={() => selectRange(r.id)}
             >
               {r.label}
             </button>
@@ -909,77 +1036,83 @@
 
         <span class="v-sep"></span>
 
-        <button
-          class="ind-chip on"
-          onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
-        >
-          {chartMode === 'candles' ? 'Candles' : 'Line'}
-        </button>
-        <button class="ind-chip ema" class:on={showEma} onclick={() => (showEma = !showEma)}>
-          EMA 20
-        </button>
-        <button class="ind-chip sma" class:on={showSma} onclick={() => (showSma = !showSma)}>
-          SMA 50
-        </button>
-        <button class="ind-chip" class:on={showVol} onclick={() => (showVol = !showVol)}>
-          Vol
-        </button>
-        {#if avgCostPrice !== null}
-          <button class="ind-chip" class:on={showAvgCost} onclick={() => (showAvgCost = !showAvgCost)}>
-            Avg Cost
-          </button>
-        {/if}
-        {#if consensusInfo?.mean != null}
+        <div class="ta-overlays">
           <button
-            class="ind-chip"
-            class:on={showMeanTarget}
-            onclick={() => (showMeanTarget = !showMeanTarget)}
-            title="Show Wall Street mean price target line"
+            type="button"
+            class="ind-chip on"
+            onclick={toggleChartMode}
           >
-            Mean PT
+            {chartMode === 'candles' ? 'Candles' : 'Line'}
           </button>
-        {/if}
-        {#if assetTxs.length > 0}
-          <button class="ind-chip" class:on={showMarkers} onclick={() => (showMarkers = !showMarkers)}>
-            Trades
-          </button>
-        {/if}
-        {#if assetCatalysts.length > 0}
           <button
-            class="ind-chip"
-            class:on={showCatalysts}
-            onclick={() => (showCatalysts = !showCatalysts)}
-            title="Show catalyst markers on chart"
+            type="button"
+            class="ind-chip ema"
+            class:on={showEma}
+            onclick={() => (showEma = !showEma)}
           >
-            Catalysts
+            EMA 20
           </button>
-        {/if}
-      {/if}
-
-      <span class="v-sep"></span>
-
-      <button
-        class="btn btn-buy"
-        onclick={() => onOpenTrade(sym, 'buy', quote?.price ?? position?.valuation.market_price)}
-      >
-        + Buy
-      </button>
-      <button
-        class="btn btn-sell"
-        onclick={() => onOpenTrade(sym, 'sell', quote?.price ?? position?.valuation.market_price)}
-      >
-        Sell
-      </button>
-      <button class="btn" onclick={() => onOpenTrade(sym, 'dividend')}>Div</button>
-      <button
-        class="icon-btn"
-        class:active={watched}
-        onclick={() => onToggleWatch(asset)}
-        title={watched ? 'Remove from Watchlist' : 'Pin to Watchlist'}
-      >
-        {watched ? '★' : '☆'}
-      </button>
-    </div>
+          <button
+            type="button"
+            class="ind-chip sma"
+            class:on={showSma}
+            onclick={() => (showSma = !showSma)}
+          >
+            SMA 50
+          </button>
+          <button
+            type="button"
+            class="ind-chip"
+            class:on={showVol}
+            onclick={() => (showVol = !showVol)}
+          >
+            Volume
+          </button>
+          {#if avgCostPrice !== null}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showAvgCost}
+              onclick={() => (showAvgCost = !showAvgCost)}
+            >
+              Avg cost
+            </button>
+          {/if}
+          {#if consensusInfo?.mean != null}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showMeanTarget}
+              onclick={() => (showMeanTarget = !showMeanTarget)}
+              title="Show Wall Street mean price target line"
+            >
+              Mean PT
+            </button>
+          {/if}
+          {#if assetTxs.length > 0}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showMarkers}
+              onclick={() => (showMarkers = !showMarkers)}
+            >
+              Trades
+            </button>
+          {/if}
+          {#if assetCatalysts.length > 0}
+            <button
+              type="button"
+              class="ind-chip"
+              class:on={showCatalysts}
+              onclick={() => (showCatalysts = !showCatalysts)}
+              title="Show catalyst markers on chart"
+            >
+              Catalysts
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </div>
 
   <!-- FULL-PANE RESEARCH MODE (kept separate; Chart body stays mounted below with `hidden`) -->
@@ -1033,18 +1166,20 @@
       <div class="chart-stage">
         {#if hoverBar}
           {@const barUp = hoverBar.c >= hoverBar.o}
+          {@const isIntraday = range === '1d' || range === '1w'}
           <div class="ohlc-bar mono">
-            <strong>{sym} · {range.toUpperCase()}</strong>
-            <span>O <span class={barUp ? 'up' : 'down'}>{hoverBar.o.toFixed(2)}</span></span>
-            <span>H <span class={barUp ? 'up' : 'down'}>{hoverBar.h.toFixed(2)}</span></span>
-            <span>L <span class={barUp ? 'up' : 'down'}>{hoverBar.l.toFixed(2)}</span></span>
-            <span>C <span class={barUp ? 'up' : 'down'}>{hoverBar.c.toFixed(2)}</span></span>
+            <strong>{sym}</strong>
+            <span class="dim">{fmtBarTime(hoverBar.ts, isIntraday)}</span>
+            <span>O <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.o)}</span></span>
+            <span>H <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.h)}</span></span>
+            <span>L <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.l)}</span></span>
+            <span>C <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.c)}</span></span>
             <span>Vol {fmtCompact(hoverBar.v)}</span>
             {#if showEma && hoverBar.ema !== undefined}
-              <span style="color:var(--ema)">EMA20 {hoverBar.ema.toFixed(2)}</span>
+              <span style="color:var(--ema)">EMA20 {fmtBarPrice(hoverBar.ema)}</span>
             {/if}
             {#if showSma && hoverBar.sma !== undefined}
-              <span style="color:var(--sma)">SMA50 {hoverBar.sma.toFixed(2)}</span>
+              <span style="color:var(--sma)">SMA50 {fmtBarPrice(hoverBar.sma)}</span>
             {/if}
           </div>
         {/if}
@@ -1054,7 +1189,12 @@
         {#if loadingChart && candles.length === 0}
           <div class="chart-status mono">Loading {sym} {range.toUpperCase()} candles…</div>
         {:else if chartError && candles.length === 0}
-          <div class="chart-status">{chartError}</div>
+          <div class="chart-status" style="pointer-events:auto;gap:10px">
+            <span style="color:var(--down)">{chartError}</span>
+            <button type="button" class="btn btn-xs" onclick={() => (chartRetryTick += 1)}>
+              Retry
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -1092,15 +1232,15 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'notes'}
-            onclick={() => (dockTab = 'notes')}
+            onclick={() => selectDockTab('notes')}
           >
-            Research &amp; Notes
+            Scratchpad (local)
           </button>
           <button
             type="button"
             class="dock-tab"
             class:active={dockTab === 'filings'}
-            onclick={() => (dockTab = 'filings')}
+            onclick={() => selectDockTab('filings')}
           >
             SEC Filings
           </button>
@@ -1108,7 +1248,7 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'catalysts'}
-            onclick={() => (dockTab = 'catalysts')}
+            onclick={() => selectDockTab('catalysts')}
           >
             Catalysts
           </button>
@@ -1116,7 +1256,7 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'pipeline'}
-            onclick={() => (dockTab = 'pipeline')}
+            onclick={() => selectDockTab('pipeline')}
           >
             Pipeline
           </button>
@@ -1125,8 +1265,10 @@
         <div class="dock-body">
           {#if dockTab === 'notes'}
             <div class="notes-wrap">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <span class="micro-label">Quick Scratchpad for {sym}</span>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span class="micro-label">
+                  Browser scratchpad for {sym} (not exported — use Research mode for database notes)
+                </span>
                 <button
                   type="button"
                   class="insp-link mono"
@@ -1142,13 +1284,13 @@
                 class="notes-textarea"
                 value={noteText}
                 oninput={(e) => saveNotes((e.currentTarget as HTMLTextAreaElement).value)}
-                placeholder="Quick local TA scratchpad (or switch to Research mode for full persisted Living Thesis & Journal)…"
+                placeholder="Quick local browser scratchpad — open Research → Thesis & Journal to save notes in SQLite & dossier exports…"
               ></textarea>
             </div>
           {:else if dockTab === 'filings'}
             <div class="notes-wrap">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                <span class="micro-label">Recent Cached SEC Filings · {sym}</span>
+                <span class="micro-label">Recent cached SEC filings ({sym})</span>
                 <button
                   type="button"
                   class="insp-link mono"
@@ -1160,7 +1302,12 @@
                   Open Filings &amp; Runway ↗
                 </button>
               </div>
-              {#if dockFilingsLoading}
+              {#if dockFilingsError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{dockFilingsError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (filingsRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if dockFilingsLoading}
                 <div class="dim" style="font-size:12px;padding:8px 0">Loading cached filings…</div>
               {:else if dockFilings.length === 0}
                 <div class="empty-state" style="padding:14px">
@@ -1228,7 +1375,12 @@
                   </button>
                 </div>
               </div>
-              {#if catalystsLoading}
+              {#if catalystsError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{catalystsError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (catalystsRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if catalystsLoading}
                 <div class="empty-state" style="padding:18px">Loading catalysts…</div>
               {:else if assetCatalysts.length === 0}
                 <div class="empty-state" style="padding:18px">
@@ -1309,7 +1461,12 @@
                   Open Pipeline &amp; Trials ↗
                 </button>
               </div>
-              {#if dockPipelineLoading}
+              {#if dockPipelineError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{dockPipelineError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (pipelineRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if dockPipelineLoading}
                 <div class="empty-state" style="padding:18px">Loading pipeline…</div>
               {:else if dockPrograms.length === 0}
                 <div class="empty-state" style="padding:18px">

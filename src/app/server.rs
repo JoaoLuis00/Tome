@@ -375,7 +375,9 @@ where
         )
         .route(
             "/api/portfolios/{id}",
-            get(portfolios::get_portfolio::<P>).delete(portfolios::delete_portfolio::<P>),
+            get(portfolios::get_portfolio::<P>)
+                .patch(portfolios::update_portfolio::<P>)
+                .delete(portfolios::delete_portfolio::<P>),
         )
         .route(
             "/api/portfolios/{id}/transactions",

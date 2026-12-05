@@ -1,8 +1,16 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { api } from '../lib/api';
   import { assetSymbol, fmtMoney, fmtPct, signClass } from '../lib/format';
   import type { WatchlistSummary } from '../lib/researchTypes';
-  import type { Asset, QuoteSummary, SearchResult, SnapshotPositionEntry, WatchlistItem } from '../lib/types';
+  import type {
+    Asset,
+    QuoteSummary,
+    SearchResult,
+    SnapshotPositionEntry,
+    WatchlistItem,
+  } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     watchlists: WatchlistSummary[];
@@ -42,17 +50,85 @@
 
   let adding = $state(false);
   let managingLists = $state(false);
+  let confirmDeleteList = $state(false);
   let listMode = $state<'create' | 'rename'>('create');
   let listNameInput = $state('');
   let listBusy = $state(false);
   let input = $state('');
   let matches = $state<SearchResult[]>([]);
+  let searchingMatches = $state(false);
+  let hasSearched = $state(false);
   let busy = $state(false);
+  let addInputEl = $state<HTMLInputElement | null>(null);
+  let listInputEl = $state<HTMLInputElement | null>(null);
+  let railEl = $state<HTMLElement | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+
+  function clearSearch() {
+    searchSeq += 1;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    matches = [];
+    hasSearched = false;
+    searchingMatches = false;
+  }
+
+  $effect(() => {
+    return () => {
+      searchSeq += 1;
+      if (timer) clearTimeout(timer);
+    };
+  });
 
   const activeWatchlist = $derived(
     watchlists.find((w) => w.id === activeWatchlistId) ?? watchlists[0] ?? null,
   );
+
+  async function toggleAdding() {
+    adding = !adding;
+    managingLists = false;
+    confirmDeleteList = false;
+    input = '';
+    clearSearch();
+    if (adding) {
+      await tick();
+      addInputEl?.focus();
+    }
+  }
+
+  async function toggleManaging() {
+    managingLists = !managingLists;
+    adding = false;
+    clearSearch();
+    confirmDeleteList = false;
+    listMode = 'create';
+    listNameInput = '';
+    if (managingLists) {
+      await tick();
+      listInputEl?.focus();
+    }
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && (adding || managingLists)) {
+      adding = false;
+      clearSearch();
+      managingLists = false;
+      confirmDeleteList = false;
+    }
+  }
+
+  function handleWindowPointerDown(e: PointerEvent) {
+    if ((adding || managingLists) && railEl && !railEl.contains(e.target as Node)) {
+      adding = false;
+      clearSearch();
+      managingLists = false;
+      confirmDeleteList = false;
+    }
+  }
 
   async function submitListForm(e: Event) {
     e.preventDefault();
@@ -77,28 +153,40 @@
 
   function onInput(value: string) {
     input = value;
+    searchSeq += 1;
+    const seq = searchSeq;
     if (timer) clearTimeout(timer);
     const trimmed = value.trim();
     if (!trimmed) {
       matches = [];
+      searchingMatches = false;
+      hasSearched = false;
       return;
     }
+    searchingMatches = true;
     timer = setTimeout(async () => {
       try {
-        matches = await api.searchAssets(trimmed, 5);
+        const res = await api.searchAssets(trimmed, 5);
+        if (seq !== searchSeq) return;
+        matches = res;
+        hasSearched = true;
       } catch {
+        if (seq !== searchSeq) return;
         matches = [];
+        hasSearched = true;
+      } finally {
+        if (seq === searchSeq) searchingMatches = false;
       }
     }, 220);
   }
 
   async function pickSymbol(symbol: string) {
     if (!symbol.trim()) return;
+    clearSearch();
     busy = true;
     try {
       await onAddWatchSymbol(symbol.trim().toUpperCase());
       input = '';
-      matches = [];
       adding = false;
     } finally {
       busy = false;
@@ -106,57 +194,60 @@
   }
 
   const watchedIds = $derived(new Set(watchlist.map((w) => w.asset.id)));
-  const nonWatchedPositions = $derived(
-    positions.filter((p) => !watchedIds.has(p.asset.id)),
-  );
+  const nonWatchedPositions = $derived(positions.filter((p) => !watchedIds.has(p.asset.id)));
 </script>
 
-<aside class="rail">
+<svelte:window onkeydown={handleWindowKeydown} onpointerdown={handleWindowPointerDown} />
+
+<aside class="rail" bind:this={railEl} aria-label="Watchlist and holdings">
   <div class="rail-wl-head">
     <select
       class="rail-wl-select"
       value={activeWatchlistId ?? ''}
-      onchange={(e) => onSelectWatchlist((e.currentTarget as HTMLSelectElement).value)}
+      onchange={(e) => {
+        const nextId = (e.currentTarget as HTMLSelectElement).value;
+        confirmDeleteList = false;
+        if (managingLists && listMode === 'rename') {
+          listNameInput = watchlists.find((w) => w.id === nextId)?.name ?? '';
+        }
+        onSelectWatchlist(nextId);
+      }}
       aria-label="Select watchlist"
     >
       {#each watchlists as wl (wl.id)}
         <option value={wl.id}>{wl.name}</option>
       {/each}
     </select>
-    <div style="display:flex;gap:3px;flex-shrink:0">
+    <div class="rail-head-actions">
       <button
+        type="button"
         class="icon-btn sm"
         class:active={managingLists}
-        onclick={() => {
-          managingLists = !managingLists;
-          adding = false;
-          listMode = 'create';
-          listNameInput = '';
-        }}
-        title="Manage watchlists (new / rename / delete)"
+        onclick={toggleManaging}
+        title="Manage watchlists"
+        aria-label="Manage watchlists"
       >
-        ⋯
+        <Icon name="more" size={13} />
       </button>
       <button
+        type="button"
         class="icon-btn sm"
         onclick={onRefreshQuotes}
         title="Refresh quotes"
+        aria-label="Refresh quotes"
         disabled={refreshing}
       >
-        {refreshing ? '·' : '↻'}
+        <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />
       </button>
       <button
+        type="button"
         class="icon-btn sm"
         class:active={adding}
-        onclick={() => {
-          adding = !adding;
-          managingLists = false;
-          input = '';
-          matches = [];
-        }}
+        onclick={toggleAdding}
         title="Add ticker to {activeWatchlist?.name ?? 'Watchlist'}"
+        aria-label="Add ticker to watchlist"
       >
-        +
+        <Icon name="plus" size={13} />
       </button>
     </div>
   </div>
@@ -166,58 +257,76 @@
       <div class="rail-wl-actions">
         <button
           type="button"
-          class="btn"
-          style="padding:2px 7px;font-size:11px"
+          class="btn btn-xs"
           class:btn-primary={listMode === 'create'}
           onclick={() => {
             listMode = 'create';
             listNameInput = '';
+            confirmDeleteList = false;
           }}
         >
-          + New
+          New
         </button>
         <button
           type="button"
-          class="btn"
-          style="padding:2px 7px;font-size:11px"
+          class="btn btn-xs"
           class:btn-primary={listMode === 'rename'}
           onclick={() => {
             listMode = 'rename';
             listNameInput = activeWatchlist?.name ?? '';
+            confirmDeleteList = false;
           }}
         >
           Rename
         </button>
         {#if watchlists.length > 1 && activeWatchlist}
-          <button
-            type="button"
-            class="btn"
-            style="padding:2px 7px;font-size:11px;color:var(--down)"
-            onclick={async () => {
-              if (!activeWatchlist) return;
-              if (!confirm(`Delete watchlist "${activeWatchlist.name}"?`)) return;
-              await onDeleteWatchlist(activeWatchlist.id);
-              managingLists = false;
-            }}
-          >
-            Delete
-          </button>
+          {#if confirmDeleteList}
+            <button
+              type="button"
+              class="btn btn-xs btn-danger"
+              disabled={listBusy}
+              onclick={async () => {
+                if (!activeWatchlist) return;
+                listBusy = true;
+                try {
+                  await onDeleteWatchlist(activeWatchlist.id);
+                  confirmDeleteList = false;
+                  managingLists = false;
+                } finally {
+                  listBusy = false;
+                }
+              }}
+            >
+              Confirm
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={listBusy}
+              onclick={() => (confirmDeleteList = false)}
+            >
+              Cancel
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn btn-xs btn-danger"
+              onclick={() => (confirmDeleteList = true)}
+            >
+              Delete
+            </button>
+          {/if}
         {/if}
       </div>
-      <form onsubmit={submitListForm} style="display:flex;gap:4px">
+      <form onsubmit={submitListForm} class="rail-wl-form">
         <input
-          class="input"
-          style="height:28px;font-size:12px;flex:1"
+          bind:this={listInputEl}
+          class="input input-sm"
           bind:value={listNameInput}
           placeholder={listMode === 'create' ? 'New list name…' : 'Rename list…'}
           disabled={listBusy}
         />
-        <button
-          type="submit"
-          class="btn btn-primary"
-          style="padding:2px 8px;font-size:11.5px"
-          disabled={listBusy}
-        >
+        <button type="submit" class="btn btn-xs btn-primary" disabled={listBusy}>
           {listMode === 'create' ? 'Add' : 'Save'}
         </button>
       </form>
@@ -233,20 +342,24 @@
         }}
       >
         <input
-          class="input"
-          style="height:32px;font-size:13px"
+          bind:this={addInputEl}
+          class="input input-sm"
           value={input}
           oninput={(e) => onInput((e.currentTarget as HTMLInputElement).value)}
-          placeholder="Add symbol (e.g. NVDA, VWCE.DE)"
+          placeholder="Add symbol (NVDA, VWCE.DE)…"
           disabled={busy}
         />
       </form>
-      {#if matches.length > 0}
-        <div style="margin-top:4px;border:1px solid var(--border);background:var(--bg-elev)">
+      {#if searchingMatches}
+        <div class="rail-add-matches">
+          <div class="rail-empty">Searching…</div>
+        </div>
+      {:else if matches.length > 0}
+        <div class="rail-add-matches">
           {#each matches as m (m.symbol)}
             <button
-              class="search-item"
-              style="width:100%;border:none;border-bottom:1px solid var(--border);background:transparent;text-align:left"
+              type="button"
+              class="search-item rail-match-item"
               onclick={() => pickSymbol(m.symbol)}
               disabled={busy}
             >
@@ -258,6 +371,12 @@
             </button>
           {/each}
         </div>
+      {:else if hasSearched && input.trim()}
+        <div class="rail-add-matches">
+          <div class="rail-empty">
+            No matches. Press Enter to pin <strong class="mono">{input.trim().toUpperCase()}</strong>.
+          </div>
+        </div>
       {/if}
     </div>
   {/if}
@@ -265,7 +384,7 @@
   <div class="rail-scroll">
     {#if watchlist.length === 0}
       <div class="rail-empty">
-        No pinned tickers yet. Click <strong>+</strong> to watch intraday moves.
+        No pinned tickers yet. Use <strong>+</strong> above to follow intraday quotes.
       </div>
     {:else}
       {#each watchlist as item (item.asset.id)}
@@ -276,7 +395,13 @@
           role="button"
           tabindex="0"
           onclick={() => onOpenAsset(item.asset)}
-          onkeydown={(e) => e.key === 'Enter' && onOpenAsset(item.asset)}
+          onkeydown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onOpenAsset(item.asset);
+            }
+          }}
         >
           <div class="rail-row-left">
             <div class="rail-sym-line">
@@ -298,14 +423,16 @@
           </div>
 
           <button
+            type="button"
             class="rail-remove"
-            title="Remove from watchlist"
+            title="Remove {assetSymbol(item.asset)} from watchlist"
+            aria-label="Remove {assetSymbol(item.asset)} from watchlist"
             onclick={(e) => {
               e.stopPropagation();
               onRemoveWatchAsset(item.asset.id);
             }}
           >
-            ×
+            <Icon name="close" size={11} />
           </button>
         </div>
       {/each}
@@ -314,7 +441,7 @@
     {#if nonWatchedPositions.length > 0}
       <div class="rail-section-label">
         <span class="micro-label">Holdings</span>
-        <span class="dim mono" style="font-size:11.5px">{nonWatchedPositions.length}</span>
+        <span class="dim mono rail-count">{nonWatchedPositions.length}</span>
       </div>
 
       {#each nonWatchedPositions as pos (pos.asset.id)}
@@ -325,7 +452,12 @@
           role="button"
           tabindex="0"
           onclick={() => onOpenAsset(pos.asset)}
-          onkeydown={(e) => e.key === 'Enter' && onOpenAsset(pos.asset)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onOpenAsset(pos.asset);
+            }
+          }}
         >
           <div class="rail-row-left">
             <div class="rail-sym-line">

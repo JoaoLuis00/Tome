@@ -59,6 +59,13 @@
   }
 
   $effect(() => {
+    const _u = unreadOnly;
+    const _s = scopeFilter;
+    const _k = kindFilter;
+    recentlyReadIds = new Set();
+  });
+
+  $effect(() => {
     const _tick = refreshTick;
     const _u = unreadOnly;
     const _s = scopeFilter;
@@ -87,21 +94,31 @@
     }
   }
 
+  let recentlyReadIds = $state<Set<string>>(new Set());
+
   async function handleMarkRead(alert: ResearchAlert) {
     if (alert.read_at) return;
     try {
       const res = await researchApi.markAlertRead(alert.id);
       unreadCount = res.unread_count;
       onUnreadChange?.(res.unread_count);
+      const nextRead = new Set(recentlyReadIds);
+      nextRead.add(alert.id);
+      recentlyReadIds = nextRead;
       alerts = alerts.map((a) =>
         a.id === alert.id ? { ...a, read_at: new Date().toISOString() } : a,
       );
-      if (unreadOnly) {
-        alerts = alerts.filter((a) => a.id !== alert.id);
-      }
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to mark alert read';
     }
+  }
+
+  function handleOpenAlert(alert: ResearchAlert) {
+    if (!alert.asset_id) return;
+    if (!alert.read_at) {
+      void handleMarkRead(alert);
+    }
+    onOpenAssetById(alert.asset_id);
   }
 
   async function handleMarkAllRead() {
@@ -110,6 +127,7 @@
       unreadCount = 0;
       onUnreadChange?.(0);
       const nowIso = new Date().toISOString();
+      recentlyReadIds = new Set();
       alerts = unreadOnly ? [] : alerts.map((a) => ({ ...a, read_at: a.read_at ?? nowIso }));
       onToast?.('All alerts marked as read');
     } catch (err) {
@@ -382,7 +400,23 @@
     {:else}
       <div class="alerts-list">
         {#each alerts as alert (alert.id)}
-          <div class="alert-item" class:unread={!alert.read_at}>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <div
+            class="alert-item"
+            class:unread={!alert.read_at}
+            class:clickable={Boolean(alert.asset_id)}
+            class:just-read={recentlyReadIds.has(alert.id)}
+            role={alert.asset_id ? 'button' : undefined}
+            tabindex={alert.asset_id ? 0 : undefined}
+            onclick={() => alert.asset_id && handleOpenAlert(alert)}
+            onkeydown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (alert.asset_id && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                handleOpenAlert(alert);
+              }
+            }}
+          >
             <div class="alert-item-top">
               <div class="alert-badges">
                 <span class="alert-scope-pill {alert.scope}">{alert.scope.toUpperCase()}</span>
@@ -392,7 +426,10 @@
                   <button
                     type="button"
                     class="ticker-link mono"
-                    onclick={() => alert.asset_id && onOpenAssetById(alert.asset_id)}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      handleOpenAlert(alert);
+                    }}
                   >
                     {alert.ticker}
                   </button>
@@ -406,10 +443,15 @@
                   <button
                     type="button"
                     class="btn sm"
-                    onclick={() => handleMarkRead(alert)}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void handleMarkRead(alert);
+                    }}
                   >
-                    Mark Read
+                    Mark read
                   </button>
+                {:else if recentlyReadIds.has(alert.id)}
+                  <span class="dim" style="font-size:11.5px">Read</span>
                 {/if}
               </div>
             </div>

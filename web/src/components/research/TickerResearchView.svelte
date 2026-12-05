@@ -151,6 +151,8 @@
     thesisLoading = true;
     thesisError = null;
     thesisSaveState = 'idle';
+    confirmDeleteNoteId = null;
+    confirmDeleteRatingId = null;
 
     Promise.all([
       researchApi.getThesis(aid),
@@ -197,8 +199,10 @@
             fair_value: fairValue.trim() ? fairValue.trim() : null,
             body_md: bodyMd,
           })
-          .catch(() => {
-            // Best-effort flush on unmount / asset switch
+          .catch((err) => {
+            onToast?.(
+              err instanceof Error ? `Thesis save failed: ${err.message}` : 'Failed to save thesis',
+            );
           });
       }
     };
@@ -312,13 +316,23 @@
     }
   }
 
+  let confirmDeleteNoteId = $state<string | null>(null);
+  let deletingNoteId = $state<string | null>(null);
+  let confirmDeleteRatingId = $state<string | null>(null);
+  let deletingRatingId = $state<string | null>(null);
+
   async function removeNote(id: string) {
-    if (!confirm('Delete this journal entry?')) return;
+    if (deletingNoteId) return;
+    deletingNoteId = id;
     try {
       await researchApi.deleteNote(id);
       notes = notes.filter((n) => n.id !== id);
+      if (confirmDeleteNoteId === id) confirmDeleteNoteId = null;
+      onToast?.('Journal entry deleted');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to delete entry');
+    } finally {
+      deletingNoteId = null;
     }
   }
 
@@ -357,11 +371,17 @@
   }
 
   async function removeRating(id: string) {
+    if (deletingRatingId) return;
+    deletingRatingId = id;
     try {
       await researchApi.deleteAnalystRating(id);
       ratings = ratings.filter((r) => r.id !== id);
+      if (confirmDeleteRatingId === id) confirmDeleteRatingId = null;
+      onToast?.('Rating removed');
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to remove rating');
+    } finally {
+      deletingRatingId = null;
     }
   }
 </script>
@@ -728,14 +748,35 @@
                     </td>
                     <td class="muted" style="max-width:260px">{r.notes ?? '—'}</td>
                     <td class="num">
-                      <button
-                        type="button"
-                        class="icon-btn sm"
-                        title="Delete rating"
-                        onclick={() => removeRating(r.id)}
-                      >
-                        ×
-                      </button>
+                      {#if confirmDeleteRatingId === r.id}
+                        <span class="inline-confirm">
+                          <button
+                            type="button"
+                            class="btn btn-xs btn-danger"
+                            disabled={deletingRatingId === r.id}
+                            onclick={() => removeRating(r.id)}
+                          >
+                            {deletingRatingId === r.id ? 'Deleting…' : 'Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            disabled={deletingRatingId === r.id}
+                            onclick={() => (confirmDeleteRatingId = null)}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="icon-btn sm"
+                          title="Delete rating"
+                          onclick={() => (confirmDeleteRatingId = r.id)}
+                        >
+                          ×
+                        </button>
+                      {/if}
                     </td>
                   </tr>
                 {/each}
@@ -840,14 +881,35 @@
                     >
                       Edit
                     </button>
-                    <button
-                      type="button"
-                      class="icon-btn sm"
-                      title="Delete entry"
-                      onclick={() => removeNote(n.id)}
-                    >
-                      ×
-                    </button>
+                    {#if confirmDeleteNoteId === n.id}
+                      <span class="inline-confirm">
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-danger"
+                          disabled={deletingNoteId === n.id}
+                          onclick={() => removeNote(n.id)}
+                        >
+                          {deletingNoteId === n.id ? 'Deleting…' : 'Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          disabled={deletingNoteId === n.id}
+                          onclick={() => (confirmDeleteNoteId = null)}
+                        >
+                          Cancel
+                        </button>
+                      </span>
+                    {:else}
+                      <button
+                        type="button"
+                        class="icon-btn sm"
+                        title="Delete entry"
+                        onclick={() => (confirmDeleteNoteId = n.id)}
+                      >
+                        ×
+                      </button>
+                    {/if}
                   </div>
                 </div>
                 {#if n.body_md.trim()}

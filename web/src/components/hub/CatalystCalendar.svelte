@@ -72,6 +72,8 @@
   let editingSelected = $state(false);
   let editTitle = $state('');
   let editImpact = $state<CatalystImpact>('high');
+  let searchQuery = $state('');
+  let confirmDeleteSelected = $state(false);
   let editOutcome = $state<CatalystOutcome>('upcoming');
   let editNotes = $state('');
   let editOutcomeNotes = $state('');
@@ -124,11 +126,26 @@
     };
   });
 
+  const visibleRows = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((row) => {
+      const sym = assetSymbol(row.asset).toLowerCase();
+      return (
+        sym.includes(q) ||
+        row.asset.name.toLowerCase().includes(q) ||
+        row.catalyst.title.toLowerCase().includes(q) ||
+        (row.catalyst.notes?.toLowerCase().includes(q) ?? false) ||
+        (row.program_name?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  });
+
   // Group timeline rows cleanly by Quarter or Month bucket
   const timelineGroups = $derived.by(() => {
     const groups: { key: string; label: string; items: CrossPortfolioCatalystRow[] }[] = [];
     const byKey = new Map<string, { key: string; label: string; items: CrossPortfolioCatalystRow[] }>();
-    for (const row of rows) {
+    for (const row of visibleRows) {
       const [yStr, mStr] = row.catalyst.target_date.split('-');
       const y = Number(yStr);
       const m = Number(mStr);
@@ -162,7 +179,7 @@
   // Exact-date catalysts in the selected month keyed by day-of-month (1..31)
   const exactByDay = $derived.by(() => {
     const map = new Map<number, CrossPortfolioCatalystRow[]>();
-    for (const row of rows) {
+    for (const row of visibleRows) {
       if (row.catalyst.date_precision !== 'exact') continue;
       if (!row.catalyst.target_date.startsWith(monthPrefix)) continue;
       const day = Number(row.catalyst.target_date.slice(8, 10));
@@ -176,7 +193,7 @@
   // Fuzzy-window catalysts whose window overlaps the selected month
   const fuzzyInMonth = $derived.by(() => {
     const mNum = gridMonth + 1;
-    return rows.filter((row) => {
+    return visibleRows.filter((row) => {
       const c = row.catalyst;
       if (c.date_precision === 'exact') return false;
       const y = Number(c.target_date.slice(0, 4));
@@ -249,6 +266,7 @@
   function openDetail(row: CrossPortfolioCatalystRow) {
     selectedRow = row;
     editingSelected = false;
+    confirmDeleteSelected = false;
     modalError = null;
     editTitle = row.catalyst.title;
     editImpact = row.catalyst.impact;
@@ -265,6 +283,7 @@
     editOutcome = c.outcome;
     editNotes = c.notes;
     editOutcomeNotes = c.outcome_notes;
+    confirmDeleteSelected = false;
     modalError = null;
     editingSelected = true;
   }
@@ -273,6 +292,7 @@
     if (!force && (savingEdit || deletingSelected)) return;
     selectedRow = null;
     editingSelected = false;
+    confirmDeleteSelected = false;
     modalError = null;
   }
 
@@ -304,6 +324,7 @@
       if (selectedRow?.catalyst.id === targetRow.catalyst.id) {
         selectedRow = { ...selectedRow, catalyst: updated };
         editingSelected = false;
+        confirmDeleteSelected = false;
       }
       reloadSeq += 1;
       onToast?.('Catalyst updated');
@@ -316,13 +337,13 @@
 
   async function deleteSelectedCatalyst() {
     if (!selectedRow || deletingSelected) return;
-    if (!confirm(`Delete catalyst "${selectedRow.catalyst.title}"?`)) return;
     deletingSelected = true;
     modalError = null;
     try {
       const id = selectedRow.catalyst.id;
       await researchApi.deleteCatalyst(id);
       rows = rows.filter((r) => r.catalyst.id !== id);
+      confirmDeleteSelected = false;
       closeDetail(true);
       onToast?.('Catalyst deleted');
     } catch (err) {
@@ -338,7 +359,11 @@
 <section class="res-card">
   <div class="res-card-head">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-      <span class="micro-label">Cross-Portfolio Catalyst Calendar ({rows.length})</span>
+      <span class="micro-label">
+        Cross-Portfolio Catalyst Calendar ({searchQuery.trim()
+          ? `${visibleRows.length} of ${rows.length}`
+          : rows.length})
+      </span>
       {#if loading}
         <span class="dim" style="font-size:12px">Loading…</span>
       {/if}
@@ -418,6 +443,14 @@
       </button>
     </div>
 
+    <input
+      class="input"
+      style="max-width:210px"
+      bind:value={searchQuery}
+      placeholder="Search ticker, drug, catalyst…"
+      aria-label="Search catalysts"
+    />
+
     <select class="input" style="max-width:165px" bind:value={typeFilter} aria-label="Catalyst type">
       {#each CATALYST_TYPES as ct}
         <option value={ct.value}>{ct.label}</option>
@@ -446,13 +479,22 @@
   {#if error}
     <div class="form-error">{error}</div>
   {:else if viewMode === 'timeline'}
-    {#if !loading && rows.length === 0}
+    {#if !loading && visibleRows.length === 0}
       <div class="empty-state" style="padding:28px">
-        <div style="color:var(--fg);font-weight:500">No matching catalysts</div>
-        <div style="font-size:13px">
-          Open any ticker's <strong>Research → Catalysts</strong> (or <strong>Pipeline &amp; Trials</strong>)
-          tab to track exact PDUFA dates or fuzzy quarterly readout windows.
-        </div>
+        {#if rows.length > 0 && searchQuery.trim()}
+          <div style="color:var(--fg);font-weight:500">
+            No catalysts match "{searchQuery.trim()}"
+          </div>
+          <div style="font-size:13px">
+            Clear the search filter to see all {rows.length} catalyst{rows.length === 1 ? '' : 's'}.
+          </div>
+        {:else}
+          <div style="color:var(--fg);font-weight:500">No matching catalysts</div>
+          <div style="font-size:13px">
+            Open any ticker's <strong>Research → Catalysts</strong> (or <strong>Pipeline &amp; Trials</strong>)
+            tab to track exact PDUFA dates or fuzzy quarterly readout windows.
+          </div>
+        {/if}
       </div>
     {:else}
       <div class="cal-timeline">
@@ -787,24 +829,48 @@
               </div>
             {/if}
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <button
-                type="button"
-                class="btn"
-                disabled={deletingSelected || savingEdit}
-                onclick={deleteSelectedCatalyst}
-              >
-                {deletingSelected ? 'Deleting…' : 'Delete Catalyst'}
-              </button>
+              {#if confirmDeleteSelected}
+                <span class="inline-confirm">
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-danger"
+                    disabled={deletingSelected || savingEdit}
+                    onclick={deleteSelectedCatalyst}
+                  >
+                    {deletingSelected ? 'Deleting…' : 'Confirm delete'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    disabled={deletingSelected || savingEdit}
+                    onclick={() => (confirmDeleteSelected = false)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              {:else}
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  disabled={deletingSelected || savingEdit}
+                  onclick={() => (confirmDeleteSelected = true)}
+                >
+                  Delete catalyst
+                </button>
+              {/if}
               <div style="display:flex;gap:8px">
                 <button
                   type="button"
                   class="btn"
-                  onclick={() => (editingSelected = false)}
+                  onclick={() => {
+                    editingSelected = false;
+                    confirmDeleteSelected = false;
+                  }}
                 >
                   Cancel
                 </button>
                 <button type="submit" class="btn btn-primary" disabled={savingEdit}>
-                  {savingEdit ? 'Saving…' : 'Save Changes'}
+                  {savingEdit ? 'Saving…' : 'Save changes'}
                 </button>
               </div>
             </div>

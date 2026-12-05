@@ -18,15 +18,43 @@
   interface Props {
     refreshTick: number;
     onOpenAsset: (asset: Asset) => void;
+    onOpenSettings?: () => void;
+    onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAsset }: Props = $props();
+  let { refreshTick, onOpenAsset, onOpenSettings, onToast }: Props = $props();
 
   type SubView = 'quarter' | 'consensus' | 'manage';
   type ActionFilter = 'all' | FundPositionAction;
   type LegFilter = 'equity' | 'all' | 'options';
   type QuarterSort = 'value' | 'weight' | 'shares' | 'delta' | 'ticker';
   type ConsensusFilter = 'all' | 'multi' | 'new' | 'added' | 'in_tome';
+  type ConsensusSort = 'holders' | 'value' | 'delta' | 'ticker';
+
+  let consensusSort = $state<ConsensusSort>('holders');
+  let consensusSortAsc = $state(false);
+
+  function toggleConsensusSort(key: ConsensusSort) {
+    if (consensusSort === key) {
+      consensusSortAsc = !consensusSortAsc;
+    } else {
+      consensusSort = key;
+      consensusSortAsc = key === 'ticker';
+    }
+  }
+
+  function consensusSortMark(key: ConsensusSort): string {
+    if (consensusSort !== key) return '';
+    return consensusSortAsc ? ' ↑' : ' ↓';
+  }
+
+  function jumpToFundQuarter(fundId: string) {
+    selectedFundId = fundId;
+    selectedPeriod = '';
+    actionFilter = 'all';
+    quarterQuery = '';
+    switchSubView('quarter');
+  }
 
   let subView = $state<SubView>('quarter');
   let funds = $state<TrackedFundSummary[]>([]);
@@ -233,18 +261,17 @@
       const fundLabel = funds.find((f) => f.id === fundId)?.short_name ?? res.cik;
       const warnSuffix = res.cusip_warning ? ` (${res.cusip_warning})` : '';
       bannerMsg = `Synced ${fundLabel}: ${res.filings_synced} filings (${res.quarters_synced} quarters), ${res.holdings_saved} rows, ${res.cusips_resolved} CUSIPs mapped${warnSuffix}`;
+      onToast?.(`Synced ${fundLabel} (${res.quarters_synced}Q, ${res.holdings_saved} holdings)`);
       await loadBaseData({ preserveError: true });
       if (subView === 'quarter' && selectedFundId === fundId) {
-        if (selectedPeriod !== '') {
-          selectedPeriod = '';
-        } else {
-          await loadQuarterHoldings(fundId, '', { preserveError: true });
-        }
+        await loadQuarterHoldings(fundId, selectedPeriod, { preserveError: true });
       } else if (subView === 'consensus') {
         await loadConsensus({ preserveError: true });
       }
     } catch (err) {
-      errorMsg = err instanceof Error ? err.message : 'Failed to sync 13F filings';
+      const msg = err instanceof Error ? err.message : 'Failed to sync 13F filings';
+      errorMsg = msg;
+      onToast?.(msg);
     } finally {
       syncingFundId = null;
     }
@@ -275,16 +302,14 @@
     if (subView === 'consensus') {
       await loadConsensus({ preserveError: true });
     } else if (subView === 'quarter' && selectedFundId) {
-      if (selectedPeriod !== '') {
-        selectedPeriod = '';
-      } else {
-        await loadQuarterHoldings(selectedFundId, '', { preserveError: true });
-      }
+      await loadQuarterHoldings(selectedFundId, selectedPeriod, { preserveError: true });
     }
     if (failures.length > 0) {
       errorMsg = `Synced ${okCount}/${targets.length} funds. Errors: ${failures.join(' · ')}`;
+      onToast?.(`Synced ${okCount}/${targets.length} funds (${failures.length} failed)`);
     } else {
       bannerMsg = `Synced all ${okCount} enabled specialist funds.`;
+      onToast?.(bannerMsg);
     }
   }
 
@@ -531,7 +556,7 @@
   const filteredConsensus = $derived.by(() => {
     const all = consensusData?.rows ?? [];
     const q = consensusQuery.trim().toLowerCase();
-    return all.filter((r: SmartMoneyConsensusRow) => {
+    const list = all.filter((r: SmartMoneyConsensusRow) => {
       if (consensusFilter === 'multi' && r.holders_count < 2) return false;
       if (consensusFilter === 'new' && r.new_count === 0) return false;
       if (consensusFilter === 'added' && r.new_count + r.added_count === 0) return false;
@@ -549,6 +574,20 @@
         r.cusip.toLowerCase().includes(q) ||
         r.funds.some((f) => f.short_name.toLowerCase().includes(q))
       );
+    });
+    const dir = consensusSortAsc ? 1 : -1;
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      if (consensusSort === 'ticker') {
+        cmp = (a.ticker ?? a.cusip).localeCompare(b.ticker ?? b.cusip);
+      } else if (consensusSort === 'value') {
+        cmp = num(a.total_value_usd) - num(b.total_value_usd);
+      } else if (consensusSort === 'delta') {
+        cmp = num(a.net_value_delta_usd) - num(b.net_value_delta_usd);
+      } else {
+        cmp = a.holders_count - b.holders_count || num(a.total_value_usd) - num(b.total_value_usd);
+      }
+      return cmp * dir;
     });
   });
 
@@ -745,6 +784,11 @@
           CUSIPs to tickers via OpenFIGI (requires SEC User-Agent in Settings; optional free
           OpenFIGI API key increases mapping speed).
         </div>
+        {#if onOpenSettings}
+          <button type="button" class="btn btn-sm" onclick={onOpenSettings}>
+            Open Settings
+          </button>
+        {/if}
       </div>
     {:else}
       {@const s = holdingsData.summary}
@@ -1032,11 +1076,27 @@
           <table class="data-table">
             <thead>
               <tr>
-                <th>Ticker / Issuer</th>
-                <th class="num">Funds</th>
+                <th>
+                  <button type="button" class="th-sort" onclick={() => toggleConsensusSort('ticker')}>
+                    Ticker / Issuer{consensusSortMark('ticker')}
+                  </button>
+                </th>
+                <th class="num">
+                  <button type="button" class="th-sort right" onclick={() => toggleConsensusSort('holders')}>
+                    Funds{consensusSortMark('holders')}
+                  </button>
+                </th>
                 <th>QoQ Activity</th>
-                <th class="num">Total Value</th>
-                <th class="num">QoQ Net Δ</th>
+                <th class="num">
+                  <button type="button" class="th-sort right" onclick={() => toggleConsensusSort('value')}>
+                    Total Value{consensusSortMark('value')}
+                  </button>
+                </th>
+                <th class="num">
+                  <button type="button" class="th-sort right" onclick={() => toggleConsensusSort('delta')}>
+                    QoQ Net Δ{consensusSortMark('delta')}
+                  </button>
+                </th>
                 <th>Tracked Holders</th>
                 <th class="num">Action</th>
               </tr>
@@ -1048,7 +1108,18 @@
                 <tr>
                   <td>
                     <div style="display:flex;align-items:center;gap:6px">
-                      <strong class="mono">{row.ticker ?? row.cusip}</strong>
+                      {#if row.ticker}
+                        <button
+                          type="button"
+                          class="ticker-link mono"
+                          disabled={!!openingTicker}
+                          onclick={() => row.ticker && openOrAddTicker(row.ticker, row.asset_id)}
+                        >
+                          {row.ticker}
+                        </button>
+                      {:else}
+                        <strong class="mono">{row.cusip}</strong>
+                      {/if}
                       {#if inTome}
                         <span class="scope-pill watch">IN TOME</span>
                       {/if}
@@ -1094,12 +1165,14 @@
                   <td>
                     <div style="display:flex;gap:4px;flex-wrap:wrap;max-width:340px">
                       {#each row.funds as fb (fb.fund_id)}
-                        <span
-                          class="fund-chip {fb.action}"
-                          title={`${fb.short_name}: ${fmtUsd(fb.value_usd)} (${num(fb.portfolio_weight_pct).toFixed(1)}% of fund)`}
+                        <button
+                          type="button"
+                          class="fund-chip fund-chip-btn {fb.action}"
+                          title={`Open ${fb.short_name} quarter view — ${fmtUsd(fb.value_usd)} (${num(fb.portfolio_weight_pct).toFixed(1)}% of fund)`}
+                          onclick={() => jumpToFundQuarter(fb.fund_id)}
                         >
                           {fb.short_name}
-                        </span>
+                        </button>
                       {/each}
                     </div>
                   </td>

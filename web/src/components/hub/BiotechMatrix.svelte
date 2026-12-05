@@ -15,17 +15,32 @@
     ProgramStage,
     RunwayTier,
     ThesisStance,
+    TickerNavTarget,
+    WatchlistSummary,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
     refreshTick: number;
-    onOpenAsset: (asset: Asset) => void;
+    activePortfolioName?: string;
+    activePortfolioAssetIds?: string[];
+    activePortfolioLoading?: boolean;
+    watchlists?: WatchlistSummary[];
+    activeWatchlistId?: string | null;
+    onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
   }
 
-  let { refreshTick, onOpenAsset }: Props = $props();
+  let {
+    refreshTick,
+    activePortfolioName = 'Portfolio',
+    activePortfolioAssetIds = [],
+    activePortfolioLoading = false,
+    watchlists = [],
+    activeWatchlistId = null,
+    onOpenAsset,
+  }: Props = $props();
 
-  type ScopeFilter = 'all' | 'held' | 'watchlist';
+  type ScopeFilter = 'portfolio' | 'watchlist' | 'all';
   type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
   type SortKey =
     | 'ticker'
@@ -44,13 +59,69 @@
 
   let rows = $state<BiotechMatrixRow[]>([]);
   let loading = $state(true);
+  let hasLoaded = $state(false);
   let error = $state<string | null>(null);
 
-  let scopeFilter = $state<ScopeFilter>('all');
+  let scopeFilter = $state<ScopeFilter>('portfolio');
+  let selectedWatchlistId = $state<string>('ALL');
+  let selectedWatchlistAssetIds = $state<Set<string> | null>(null);
+  let loadedWatchlistId = $state<string | null>(null);
+  let watchlistFilterLoading = $state(false);
+  let watchlistError = $state<string | null>(null);
   let tierFilter = $state<TierFilter>('all');
   let query = $state('');
   let sortKey = $state<SortKey>('runway');
   let sortDir = $state<'asc' | 'desc'>('asc');
+
+  const activePortfolioSet = $derived(new Set(activePortfolioAssetIds));
+
+  // Sync default watchlist picker if the selected watchlist is removed
+  $effect(() => {
+    if (
+      selectedWatchlistId !== 'ALL' &&
+      !watchlists.some((w) => w.id === selectedWatchlistId)
+    ) {
+      selectedWatchlistId =
+        activeWatchlistId && watchlists.some((w) => w.id === activeWatchlistId)
+          ? activeWatchlistId
+          : 'ALL';
+    }
+  });
+
+  $effect(() => {
+    const scope = scopeFilter;
+    const wid = selectedWatchlistId;
+    const _tick = refreshTick;
+    if (scope !== 'watchlist' || wid === 'ALL') {
+      selectedWatchlistAssetIds = null;
+      loadedWatchlistId = null;
+      watchlistFilterLoading = false;
+      watchlistError = null;
+      return;
+    }
+    let cancelled = false;
+    watchlistFilterLoading = true;
+    watchlistError = null;
+    researchApi
+      .listWatchlistItems(wid, { offline: true })
+      .then((items) => {
+        if (!cancelled) {
+          selectedWatchlistAssetIds = new Set(items.map((it) => it.asset.id));
+          loadedWatchlistId = wid;
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          watchlistError = err instanceof Error ? err.message : 'Failed to load watchlist items';
+        }
+      })
+      .finally(() => {
+        if (!cancelled) watchlistFilterLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   $effect(() => {
     const _tick = refreshTick;
@@ -60,7 +131,10 @@
     researchApi
       .getResearchMatrix()
       .then((data) => {
-        if (!cancelled) rows = data;
+        if (!cancelled) {
+          rows = data;
+          hasLoaded = true;
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -118,12 +192,23 @@
     return dir * (ra < rb ? -1 : 1);
   }
 
+  const scopedRows = $derived.by(() => {
+    return rows.filter((row) => {
+      if (scopeFilter === 'portfolio') {
+        return activePortfolioSet.has(row.asset.id);
+      }
+      if (scopeFilter === 'watchlist') {
+        if (selectedWatchlistId === 'ALL') return row.is_watchlisted;
+        if (!selectedWatchlistAssetIds) return false;
+        return selectedWatchlistAssetIds.has(row.asset.id);
+      }
+      return true;
+    });
+  });
+
   const filteredRows = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    const list = rows.filter((row) => {
-      if (scopeFilter === 'held' && !row.is_held) return false;
-      if (scopeFilter === 'watchlist' && !row.is_watchlisted) return false;
-
+    const list = scopedRows.filter((row) => {
       if (tierFilter === 'critical' && row.runway?.tier !== 'critical') return false;
       if (
         tierFilter === 'watch_or_less' &&
@@ -220,8 +305,8 @@
     });
   });
 
-  const criticalCount = $derived(rows.filter((r) => r.runway?.tier === 'critical').length);
-  const watchCount = $derived(rows.filter((r) => r.runway?.tier === 'watch').length);
+  const criticalCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'critical').length);
+  const watchCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'watch').length);
 
   function fmtCompactMoney(val: string | null | undefined, ccy: string): string {
     if (val === null || val === undefined || val === '') return '—';
@@ -343,7 +428,7 @@
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <span class="micro-label">Biotech Runway &amp; Dilution Matrix</span>
       <span class="dim mono" style="font-size:11.5px">
-        {filteredRows.length} of {rows.length} ticker{rows.length === 1 ? '' : 's'}
+        {filteredRows.length} of {scopedRows.length} ticker{scopedRows.length === 1 ? '' : 's'}
       </span>
       {#if criticalCount > 0}
         <span class="runway-pill critical mono">{criticalCount} &lt;12m</span>
@@ -358,32 +443,53 @@
   </div>
 
   <div class="matrix-toolbar">
-    <div class="mode-seg" role="group" aria-label="Scope Filter">
+    <div class="mode-seg" role="group" aria-label="Scope filter">
       <button
         type="button"
         class="mode-seg-btn"
-        class:active={scopeFilter === 'all'}
-        onclick={() => (scopeFilter = 'all')}
+        class:active={scopeFilter === 'portfolio'}
+        onclick={() => (scopeFilter = 'portfolio')}
+        title="Show only open positions in the active portfolio"
       >
-        All
-      </button>
-      <button
-        type="button"
-        class="mode-seg-btn"
-        class:active={scopeFilter === 'held'}
-        onclick={() => (scopeFilter = 'held')}
-      >
-        Held
+        {activePortfolioName}
       </button>
       <button
         type="button"
         class="mode-seg-btn"
         class:active={scopeFilter === 'watchlist'}
-        onclick={() => (scopeFilter = 'watchlist')}
+        onclick={() => {
+          scopeFilter = 'watchlist';
+          if (selectedWatchlistId === 'ALL' && activeWatchlistId) {
+            selectedWatchlistId = activeWatchlistId;
+          }
+        }}
       >
         Watchlist
       </button>
+      <button
+        type="button"
+        class="mode-seg-btn"
+        class:active={scopeFilter === 'all'}
+        onclick={() => (scopeFilter = 'all')}
+        title="Show all held, watchlisted, and researched tickers across every portfolio"
+      >
+        All
+      </button>
     </div>
+
+    {#if scopeFilter === 'watchlist' && watchlists.length > 0}
+      <select
+        class="input input-sm"
+        style="width:auto;min-width:130px"
+        bind:value={selectedWatchlistId}
+        aria-label="Filter by watchlist"
+      >
+        <option value="ALL">All watchlists</option>
+        {#each watchlists as wl (wl.id)}
+          <option value={wl.id}>{wl.name}</option>
+        {/each}
+      </select>
+    {/if}
 
     <div class="chip-bar" style="margin:0">
       <button
@@ -428,23 +534,55 @@
     />
   </div>
 
-  {#if error}
-    <div class="form-error">{error}</div>
-  {:else if !loading && rows.length === 0}
-    <div class="empty-state" style="padding:24px">
-      <div style="color:var(--fg);font-weight:500">No tracked assets in Matrix yet</div>
-      <div style="font-size:13px">
-        Hold a position, add tickers to a Watchlist, or open a ticker's
-        <strong>Research → Filings &amp; Runway</strong> tab to sync SEC EDGAR data.
-      </div>
+  {#if error || (scopeFilter === 'watchlist' && watchlistError)}
+    <div class="form-error">{error ?? watchlistError}</div>
+  {:else if (loading && !hasLoaded) || (scopeFilter === 'portfolio' && activePortfolioLoading) || (scopeFilter === 'watchlist' && selectedWatchlistId !== 'ALL' && watchlistFilterLoading && loadedWatchlistId !== selectedWatchlistId)}
+    <div class="empty-state" style="padding:24px">Loading matrix…</div>
+  {:else if scopedRows.length === 0}
+    <div class="empty-state" style="padding:28px">
+      {#if scopeFilter === 'portfolio'}
+        <h2 class="empty-title">No open positions in {activePortfolioName}</h2>
+        <p class="empty-desc">
+          Log a trade in <strong>{activePortfolioName}</strong> to track its cash runway, pipeline,
+          and catalysts here — or switch scope to a Watchlist or All.
+        </p>
+        <div style="display:flex;gap:8px;margin-top:4px">
+          {#if watchlists.length > 0}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => {
+                scopeFilter = 'watchlist';
+                if (activeWatchlistId) selectedWatchlistId = activeWatchlistId;
+              }}
+            >
+              View Watchlist
+            </button>
+          {/if}
+          <button type="button" class="btn btn-sm" onclick={() => (scopeFilter = 'all')}>
+            View all tickers
+          </button>
+        </div>
+      {:else if scopeFilter === 'watchlist'}
+        <h2 class="empty-title">No tickers in this watchlist</h2>
+        <p class="empty-desc">
+          Add tickers to this watchlist in the left rail or pick another watchlist above.
+        </p>
+      {:else}
+        <h2 class="empty-title">No tracked assets in matrix yet</h2>
+        <p class="empty-desc">
+          Hold a position, add tickers to a watchlist, or open a ticker's
+          <strong>Research → Filings &amp; Runway</strong> tab to sync SEC EDGAR data.
+        </p>
+      {/if}
     </div>
   {:else if filteredRows.length === 0}
     <div class="empty-state" style="padding:20px;font-size:13px">
       No tickers match the active filters.
     </div>
   {:else}
-    <div style="overflow-x:auto">
-      <table class="data-table">
+    <div class="matrix-scroll">
+      <table class="data-table matrix-table">
         <thead>
           <tr>
             <th class="sortable" onclick={() => toggleSort('ticker')}>
@@ -497,7 +635,15 @@
             {@const streetUp = calcUpside(row.fundamentals?.target_mean, price)}
             <tr
               style="cursor:pointer"
+              tabindex="0"
               onclick={() => onOpenAsset(row.asset)}
+              onkeydown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onOpenAsset(row.asset);
+                }
+              }}
               title="Open {assetSymbol(row.asset)}"
             >
               <td>
@@ -583,9 +729,19 @@
                   {#if runway.status === 'cash_flow_positive'}
                     <span class="runway-pill cash_flow_positive">CF+</span>
                   {:else if runway.runway_months}
-                    <span class="runway-pill {runway.tier}">
-                      {runway.runway_months}m · {tierShort(runway.tier)}
-                    </span>
+                    <button
+                      type="button"
+                      class="cell-jump"
+                      title="Open {assetSymbol(row.asset)} Filings & Runway"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' });
+                      }}
+                    >
+                      <span class="runway-pill {runway.tier}">
+                        {runway.runway_months}m · {tierShort(runway.tier)}
+                      </span>
+                    </button>
                   {:else}
                     <span class="dim">—</span>
                   {/if}
@@ -612,20 +768,30 @@
 
               <td class="num mono" style="white-space:nowrap">
                 {#if row.pipeline_to_ev_ratio}
-                  <span
-                    class={num(row.pipeline_to_ev_ratio) >= 1.2
-                      ? 'up'
-                      : num(row.pipeline_to_ev_ratio) < 0.7
-                        ? 'down'
-                        : ''}
+                  <button
+                    type="button"
+                    class="cell-jump num"
+                    title="Open {assetSymbol(row.asset)} Pipeline & Trials"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' });
+                    }}
                   >
-                    {row.pipeline_to_ev_ratio}×
-                  </span>
-                  {#if row.total_pipeline_value_usd}
-                    <div class="dim" style="font-size:10.5px">
-                      {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
-                    </div>
-                  {/if}
+                    <span
+                      class={num(row.pipeline_to_ev_ratio) >= 1.2
+                        ? 'up'
+                        : num(row.pipeline_to_ev_ratio) < 0.7
+                          ? 'down'
+                          : ''}
+                    >
+                      {row.pipeline_to_ev_ratio}×
+                    </span>
+                    {#if row.total_pipeline_value_usd}
+                      <div class="dim" style="font-size:10.5px">
+                        {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
+                      </div>
+                    {/if}
+                  </button>
                 {:else if row.total_pipeline_value_usd}
                   <span>{fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}</span>
                 {:else}
@@ -648,31 +814,41 @@
 
               <td style="max-width:190px">
                 {#if row.next_catalyst}
-                  <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                    <span class="mono" style="font-size:11.5px;font-weight:600">
-                      {row.next_catalyst.date_label}
-                    </span>
-                    {#if row.next_catalyst_days !== null && row.next_catalyst_days !== undefined}
-                      <span
-                        class="countdown-pill"
-                        class:soon={row.next_catalyst_days >= 0 && row.next_catalyst_days <= 30}
-                        class:overdue={row.next_catalyst_days < 0}
-                      >
-                        {row.next_catalyst_days === 0
-                          ? 'Today'
-                          : row.next_catalyst_days > 0
-                            ? `${row.next_catalyst_days}d`
-                            : `${Math.abs(row.next_catalyst_days)}d late`}
-                      </span>
-                    {/if}
-                  </div>
-                  <div
-                    class="muted"
-                    style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                    title={row.next_catalyst.title}
+                  <button
+                    type="button"
+                    class="cell-jump"
+                    title="Open {assetSymbol(row.asset)} Catalysts"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'catalysts' });
+                    }}
                   >
-                    {row.next_catalyst.title}
-                  </div>
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                      <span class="mono" style="font-size:11.5px;font-weight:600">
+                        {row.next_catalyst.date_label}
+                      </span>
+                      {#if row.next_catalyst_days !== null && row.next_catalyst_days !== undefined}
+                        <span
+                          class="countdown-pill"
+                          class:soon={row.next_catalyst_days >= 0 && row.next_catalyst_days <= 30}
+                          class:overdue={row.next_catalyst_days < 0}
+                        >
+                          {row.next_catalyst_days === 0
+                            ? 'Today'
+                            : row.next_catalyst_days > 0
+                              ? `${row.next_catalyst_days}d`
+                              : `${Math.abs(row.next_catalyst_days)}d late`}
+                        </span>
+                      {/if}
+                    </div>
+                    <div
+                      class="muted"
+                      style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:175px"
+                      title={row.next_catalyst.title}
+                    >
+                      {row.next_catalyst.title}
+                    </div>
+                  </button>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

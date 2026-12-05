@@ -1,18 +1,32 @@
 <script lang="ts">
   import { assetSymbol, fmtMoney, fmtPct, num, signClass } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
-  import type { ResearchOverviewRow, ThesisStance, TickerNavTarget } from '../../lib/researchTypes';
+  import type {
+    ResearchOverviewRow,
+    ThesisStance,
+    TickerNavTarget,
+    WatchlistSummary,
+  } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import AlertsInbox from './AlertsInbox.svelte';
   import BiotechMatrix from './BiotechMatrix.svelte';
   import CatalystCalendar from './CatalystCalendar.svelte';
   import HedgeFundsView from './HedgeFundsView.svelte';
 
+  type HubTab = 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+
   interface Props {
     refreshTick: number;
-    initialTab?: 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+    initialTab?: HubTab;
     navTick?: number;
     unreadAlerts?: number;
+    activePortfolioName?: string;
+    activePortfolioAssetIds?: string[];
+    activePortfolioLoading?: boolean;
+    watchlists?: WatchlistSummary[];
+    activeWatchlistId?: string | null;
+    onTabChange?: (tab: HubTab) => void;
+    onOpenSettings?: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenAssetById?: (assetId: string) => void;
     onUnreadChange?: (count: number) => void;
@@ -24,13 +38,25 @@
     initialTab = 'matrix',
     navTick = 0,
     unreadAlerts = 0,
+    activePortfolioName = 'Portfolio',
+    activePortfolioAssetIds = [],
+    activePortfolioLoading = false,
+    watchlists = [],
+    activeWatchlistId = null,
+    onTabChange,
+    onOpenSettings,
     onOpenAsset,
     onOpenAssetById,
     onUnreadChange,
     onToast,
   }: Props = $props();
 
-  let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+  let hubTab = $state<HubTab>('matrix');
+
+  function selectHubTab(t: HubTab) {
+    hubTab = t;
+    onTabChange?.(t);
+  }
 
   $effect(() => {
     const _n = navTick;
@@ -82,76 +108,80 @@
 </script>
 
 <div class="hub-wrap">
-  <div class="hub-header">
-    <div>
-      <span class="micro-label">Cross-Portfolio Workbench</span>
-      <h1 class="hub-title">Research Hub</h1>
+  <header class="hub-header">
+    <h1 class="hub-title">Research Hub</h1>
+    <div class="hub-tabs" role="tablist" aria-label="Research Hub sections">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'matrix'}
+        class="hub-tab"
+        class:active={hubTab === 'matrix'}
+        onclick={() => selectHubTab('matrix')}
+      >
+        Biotech Matrix
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'catalysts'}
+        class="hub-tab"
+        class:active={hubTab === 'catalysts'}
+        onclick={() => selectHubTab('catalysts')}
+      >
+        Catalyst Calendar
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'funds'}
+        class="hub-tab"
+        class:active={hubTab === 'funds'}
+        onclick={() => selectHubTab('funds')}
+      >
+        Hedge Funds (13F)
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'alerts'}
+        class="hub-tab"
+        class:active={hubTab === 'alerts'}
+        onclick={() => selectHubTab('alerts')}
+      >
+        <span>Alerts</span>
+        {#if unreadAlerts > 0}
+          <span class="unread-badge mono">{unreadAlerts}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hubTab === 'coverage'}
+        class="hub-tab"
+        class:active={hubTab === 'coverage'}
+        onclick={() => selectHubTab('coverage')}
+      >
+        <span>Theses &amp; Coverage</span>
+        <span class="hub-tab-count mono">{rows.length}</span>
+      </button>
     </div>
-    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-      <div class="mode-seg" role="tablist" aria-label="Research Hub Sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'matrix'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'matrix'}
-          onclick={() => (hubTab = 'matrix')}
-        >
-          Biotech Matrix
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'catalysts'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'catalysts'}
-          onclick={() => (hubTab = 'catalysts')}
-        >
-          Catalyst Calendar
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'funds'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'funds'}
-          onclick={() => (hubTab = 'funds')}
-        >
-          Hedge Funds (13F)
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'alerts'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'alerts'}
-          onclick={() => (hubTab = 'alerts')}
-        >
-          Alerts
-          {#if unreadAlerts > 0}
-            <span class="unread-badge mono">{unreadAlerts}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'coverage'}
-          class="mode-seg-btn"
-          class:active={hubTab === 'coverage'}
-          onclick={() => (hubTab = 'coverage')}
-        >
-          Theses &amp; Coverage ({rows.length})
-        </button>
-      </div>
-    </div>
-  </div>
+  </header>
 
   {#if hubTab === 'matrix'}
-    <BiotechMatrix {refreshTick} {onOpenAsset} />
+    <BiotechMatrix
+      {refreshTick}
+      {activePortfolioName}
+      {activePortfolioAssetIds}
+      {activePortfolioLoading}
+      {watchlists}
+      {activeWatchlistId}
+      {onOpenAsset}
+    />
   {:else if hubTab === 'catalysts'}
     <CatalystCalendar {refreshTick} {onOpenAsset} {onToast} />
   {:else if hubTab === 'funds'}
-    <HedgeFundsView {refreshTick} {onOpenAsset} />
+    <HedgeFundsView {refreshTick} {onOpenAsset} {onOpenSettings} {onToast} />
   {:else if hubTab === 'alerts'}
     <AlertsInbox
       {refreshTick}

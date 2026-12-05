@@ -21,6 +21,7 @@
   } from '../lib/types';
   import AllocationChart from './AllocationChart.svelte';
   import EquityCurveChart from './EquityCurveChart.svelte';
+  import Icon from './Icon.svelte';
 
   interface Props {
     portfolioId: string | null;
@@ -31,8 +32,10 @@
     offline: boolean;
     theme: 'dark' | 'light';
     refreshTick: number;
+    refreshing?: boolean;
+    onRefreshQuotes?: () => void;
     onOpenAsset: (asset: Asset) => void;
-    onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend') => void;
+    onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend', price?: string) => void;
     onNewTrade: () => void;
     onRetry: () => void;
   }
@@ -46,6 +49,8 @@
     offline,
     theme,
     refreshTick,
+    refreshing = false,
+    onRefreshQuotes,
     onOpenAsset,
     onQuickTrade,
     onNewTrade,
@@ -135,12 +140,98 @@
     };
   });
 
+  type HoldingSortKey =
+    | 'ticker'
+    | 'price'
+    | 'day'
+    | 'shares'
+    | 'avg'
+    | 'value'
+    | 'pnl'
+    | 'weight';
+
+  let sortKey = $state<HoldingSortKey>('weight');
+  let sortDir = $state<'asc' | 'desc'>('desc');
+
+  function toggleSort(key: HoldingSortKey) {
+    if (sortKey === key) {
+      sortDir = sortDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'ticker' ? 'asc' : 'desc';
+    }
+  }
+
+  function sortGlyph(key: HoldingSortKey): string {
+    if (sortKey !== key) return '';
+    return sortDir === 'desc' ? ' ↓' : ' ↑';
+  }
+
   const baseCcy = $derived<Currency>(snapshot?.base_currency ?? 'USD');
   const positions = $derived<SnapshotPositionEntry[]>(snapshot?.positions ?? []);
 
-  const sortedByWeight = $derived(
-    [...positions].sort((a, b) => num(b.allocation_pct) - num(a.allocation_pct)),
-  );
+  const dayTelemetry = $derived.by(() => {
+    if (!snapshot || positions.length === 0) return null;
+    let totalDayBase = 0;
+    let covered = 0;
+    for (const entry of positions) {
+      const q = quotesByAssetId[entry.asset.id] ?? entry.quote;
+      if (q?.day_change == null) continue;
+      const qty = num(entry.valuation.position.quantity);
+      const mv = num(entry.valuation.market_value);
+      const bmv = num(entry.valuation.base_market_value);
+      const fx = mv > 0 ? bmv / mv : 1;
+      totalDayBase += num(q.day_change) * qty * fx;
+      covered += 1;
+    }
+    if (covered === 0) return null;
+    const prevBase = num(snapshot.total_market_value) - totalDayBase;
+    const pct = prevBase > 0 ? (totalDayBase / prevBase) * 100 : null;
+    return { amount: totalDayBase, pct };
+  });
+
+  const sortedPositions = $derived.by(() => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...positions].sort((a, b) => {
+      const qa = quotesByAssetId[a.asset.id] ?? a.quote;
+      const qb = quotesByAssetId[b.asset.id] ?? b.quote;
+      let cmp = 0;
+      switch (sortKey) {
+        case 'ticker':
+          cmp = assetSymbol(a.asset).localeCompare(assetSymbol(b.asset));
+          break;
+        case 'price':
+          cmp = num(qa?.price ?? a.valuation.market_price) - num(qb?.price ?? b.valuation.market_price);
+          break;
+        case 'day': {
+          const da = qa?.day_change_pct;
+          const db = qb?.day_change_pct;
+          if (da == null && db == null) return 0;
+          if (da == null) return 1;
+          if (db == null) return -1;
+          cmp = num(da) - num(db);
+          break;
+        }
+        case 'shares':
+          cmp = num(a.valuation.position.quantity) - num(b.valuation.position.quantity);
+          break;
+        case 'avg':
+          cmp = avgCost(a) - avgCost(b);
+          break;
+        case 'value':
+          cmp = num(a.valuation.base_market_value) - num(b.valuation.base_market_value);
+          break;
+        case 'pnl':
+          cmp = num(a.valuation.base_unrealized_pnl) - num(b.valuation.base_unrealized_pnl);
+          break;
+        case 'weight':
+        default:
+          cmp = num(a.allocation_pct) - num(b.allocation_pct);
+          break;
+      }
+      return cmp * dir;
+    });
+  });
 
   const showMidCharts = $derived(
     positions.length > 0 || (performance !== null && performance.series.length > 0),
@@ -183,78 +274,99 @@
     </div>
   {/if}
 
-  <!-- TOP KPI LEDGER STRIP -->
-  <div class="ledger-strip">
-    <div class="ledger-cell">
-      <span class="micro-label">Net Worth ({baseCcy})</span>
+  <!-- TOP BALANCE SHEET LEDGER -->
+  <section class="ledger-strip" aria-label="Portfolio summary">
+    <div class="ledger-hero">
+      <div class="ledger-hero-head">
+        <h1 class="ledger-portfolio-name">
+          {snapshot?.portfolio.name ?? 'Portfolio'}
+        </h1>
+        <span class="ccy-tag mono">{baseCcy}</span>
+      </div>
       {#if snapshot}
         {@const parts = fmtMoneyParts(snapshot.total_market_value, baseCcy)}
-        <span class="ledger-val hero mono">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub mono {signClass(snapshot.total_return)}">
-          {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
-          {#if totalReturnPct !== null}
-            ({fmtPct(totalReturnPct)})
+        <div class="ledger-hero-row">
+          <span class="ledger-val hero mono">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="return-pill mono {signClass(snapshot.total_return)}">
+            {fmtMoney(snapshot.total_return, baseCcy, { signed: true })}
+            {#if totalReturnPct !== null}
+              <span>({fmtPct(totalReturnPct)})</span>
+            {/if}
+          </span>
+          <span class="ledger-sub">total return</span>
+          {#if dayTelemetry}
+            <span class="day-delta mono {signClass(dayTelemetry.amount)}">
+              {fmtMoney(dayTelemetry.amount, baseCcy, { signed: true })}
+              {#if dayTelemetry.pct !== null}
+                ({fmtPct(dayTelemetry.pct)})
+              {/if}
+              <span class="muted">today</span>
+            </span>
           {/if}
-          total return
-        </span>
+        </div>
       {:else}
         <span class="ledger-val hero mono muted">{loading ? 'Loading…' : '—'}</span>
-        <span class="ledger-sub">&nbsp;</span>
       {/if}
     </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Cost Basis</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_cost_basis, baseCcy)}
-        <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
-        <span class="ledger-sub">{positions.length} open position{positions.length === 1 ? '' : 's'}</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+    <div class="ledger-metrics">
+      <div class="ledger-cell">
+        <span class="micro-label">Cost basis</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_cost_basis, baseCcy)}
+          <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
+          <span class="ledger-sub">
+            {positions.length} open position{positions.length === 1 ? '' : 's'}
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Unrealized P&amp;L</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_unrealized_pnl, baseCcy, true)}
-        <span class="ledger-val mono {signClass(snapshot.total_unrealized_pnl)}">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub mono {signClass(totalUnrealPct)}">
-          {totalUnrealPct !== null ? fmtPct(totalUnrealPct) : '—'}
-        </span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+      <div class="ledger-cell">
+        <span class="micro-label">Unrealized P&amp;L</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_unrealized_pnl, baseCcy, true)}
+          <span class="ledger-val mono {signClass(snapshot.total_unrealized_pnl)}">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="ledger-sub mono {signClass(totalUnrealPct)}">
+            {totalUnrealPct !== null ? fmtPct(totalUnrealPct) : '—'}
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Realized P&amp;L</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_realized_pnl, baseCcy, true)}
-        <span class="ledger-val mono {signClass(snapshot.total_realized_pnl)}">
-          {parts.whole}<span class="cents">{parts.frac}</span>
-        </span>
-        <span class="ledger-sub">Closed lots</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
-    </div>
+      <div class="ledger-cell">
+        <span class="micro-label">Realized P&amp;L</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_realized_pnl, baseCcy, true)}
+          <span class="ledger-val mono {signClass(snapshot.total_realized_pnl)}">
+            {parts.whole}<span class="cents">{parts.frac}</span>
+          </span>
+          <span class="ledger-sub">Closed lots</span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
 
-    <div class="ledger-cell">
-      <span class="micro-label">Net Dividends</span>
-      {#if snapshot}
-        {@const parts = fmtMoneyParts(snapshot.total_net_dividends, baseCcy)}
-        <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
-        <span class="ledger-sub">After tax ({fmtMoney(snapshot.total_dividend_tax, baseCcy)})</span>
-      {:else}
-        <span class="ledger-val mono muted">—</span>
-      {/if}
+      <div class="ledger-cell">
+        <span class="micro-label">Net dividends</span>
+        {#if snapshot}
+          {@const parts = fmtMoneyParts(snapshot.total_net_dividends, baseCcy)}
+          <span class="ledger-val mono">{parts.whole}<span class="cents">{parts.frac}</span></span>
+          <span class="ledger-sub">
+            After {fmtMoney(snapshot.total_dividend_tax, baseCcy)} tax
+          </span>
+        {:else}
+          <span class="ledger-val mono muted">—</span>
+        {/if}
+      </div>
     </div>
-  </div>
+  </section>
 
   <!-- MIDDLE EQUITY CURVE + INTERACTIVE ALLOCATION -->
   {#if showMidCharts}
@@ -331,51 +443,117 @@
   <!-- FULL-WIDTH HOLDINGS TABLE -->
   <div class="holdings-pane">
     <div class="pane-header">
-      <div style="display:flex;align-items:center;gap:12px">
-        <span class="micro-label">Holdings ({positions.length})</span>
+      <div class="pane-head-left">
+        <span class="pane-title">Holdings</span>
+        <span class="count-pill mono">{positions.length}</span>
         {#if snapshot}
-          <span class="dim mono" style="font-size:12px">
+          <span class="dim mono pane-timestamp">
             Updated {new Date(snapshot.generated_at).toLocaleTimeString()}
           </span>
         {/if}
       </div>
-      <button class="btn" onclick={onNewTrade}>+ Add Stock / Trade</button>
+      <div style="display:flex;align-items:center;gap:6px">
+        {#if onRefreshQuotes}
+          <button
+            type="button"
+            class="icon-btn sm"
+            onclick={onRefreshQuotes}
+            disabled={refreshing}
+            title="Refresh holdings quotes"
+            aria-label="Refresh holdings quotes"
+          >
+            <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />
+          </button>
+        {/if}
+        <button type="button" class="btn btn-sm" onclick={onNewTrade}>
+          <Icon name="plus" size={13} />
+          <span>Log trade</span>
+        </button>
+      </div>
     </div>
 
     {#if positions.length === 0 && !loading}
       <div class="empty-state">
-        <div style="font-size:16px;color:var(--fg);font-weight:500">
+        <h2 class="empty-title">
           No open positions in {snapshot?.portfolio.name ?? 'this portfolio'}
-        </div>
-        <div style="max-width:420px;font-size:13.5px">
-          Log your first Buy trade to track multi-currency cost basis, P&amp;L, and allocation, or
-          search any ticker in the top bar to open a live candlestick chart.
-        </div>
-        <button class="btn btn-primary" onclick={onNewTrade}>+ Log First Trade</button>
+        </h2>
+        <p class="empty-desc">
+          Log your first purchase to track multi-currency cost basis, P&amp;L, and allocation, or
+          search any ticker above to open its chart and research workspace.
+        </p>
+        <button type="button" class="btn btn-primary" onclick={onNewTrade}>
+          <Icon name="plus" size={13} />
+          <span>Log first trade</span>
+        </button>
       </div>
     {:else}
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th>Ticker</th>
-              <th class="right">Price</th>
-              <th class="right">Day %</th>
-              <th class="right">Shares</th>
-              <th class="right">Avg Cost</th>
-              <th class="right">Market Value</th>
-              <th class="right">Unrealized P&amp;L</th>
-              <th class="right">Weight</th>
+              <th>
+                <button type="button" class="th-sort" onclick={() => toggleSort('ticker')}>
+                  Ticker{sortGlyph('ticker')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('price')}>
+                  Price{sortGlyph('price')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('day')}>
+                  Day %{sortGlyph('day')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('shares')}>
+                  Shares{sortGlyph('shares')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('avg')}>
+                  Avg cost{sortGlyph('avg')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('value')}>
+                  Market value{sortGlyph('value')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('pnl')}>
+                  Unrealized P&amp;L{sortGlyph('pnl')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('weight')}>
+                  Weight{sortGlyph('weight')}
+                </button>
+              </th>
               <th class="right">Actions</th>
             </tr>
           </thead>
           <tbody>
-            {#each sortedByWeight as entry (entry.asset.id)}
+            {#each sortedPositions as entry (entry.asset.id)}
               {@const q = quotesByAssetId[entry.asset.id] ?? entry.quote}
               {@const sym = assetSymbol(entry.asset)}
+              {@const livePrice = q?.price ?? entry.valuation.market_price}
               {@const foreign = entry.asset.currency !== baseCcy}
               {@const pct = posUnrealPct(entry)}
-              <tr class="clickable" onclick={() => onOpenAsset(entry.asset)}>
+              {@const wt = num(entry.allocation_pct)}
+              <tr
+                class="clickable"
+                tabindex="0"
+                onclick={() => onOpenAsset(entry.asset)}
+                onkeydown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenAsset(entry.asset);
+                  }
+                }}
+              >
                 <td>
                   <div class="ticker-cell">
                     <span class="ticker-sym mono">{sym}</span>
@@ -386,7 +564,7 @@
                   </div>
                 </td>
                 <td class="right mono">
-                  {fmtMoney(q?.price ?? entry.valuation.market_price, entry.asset.currency)}
+                  {fmtMoney(livePrice, entry.asset.currency)}
                 </td>
                 <td class="right mono {signClass(q?.day_change_pct)}">
                   {q?.day_change_pct != null ? fmtPct(q.day_change_pct) : '—'}
@@ -406,34 +584,47 @@
                 <td class="right mono {signClass(entry.valuation.unrealized_pnl)}">
                   {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })}
                   {#if pct !== null}
-                    <span style="opacity:0.78;font-size:12px"> ({fmtPct(pct)})</span>
+                    <span class="pct-inline">({fmtPct(pct)})</span>
                   {/if}
                 </td>
-                <td class="right mono muted">{num(entry.allocation_pct).toFixed(1)}%</td>
+                <td class="right mono muted">
+                  <div class="weight-cell">
+                    <span class="weight-track" aria-hidden="true">
+                      <span class="weight-fill" style="width:{Math.min(100, Math.max(2, wt))}%"></span>
+                    </span>
+                    <span class="weight-num">{wt.toFixed(1)}%</span>
+                  </div>
+                </td>
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <td class="right" onclick={(e) => e.stopPropagation()}>
                   <span class="row-actions">
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Open in TA tab"
+                      title="Open {sym} workbench"
+                      aria-label="Open {sym} workbench"
                       onclick={() => onOpenAsset(entry.asset)}
                     >
-                      ↗
+                      <Icon name="arrow-up-right" size={13} />
                     </button>
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Buy more"
-                      onclick={() => onQuickTrade(sym, 'buy')}
+                      title="Buy more {sym}"
+                      aria-label="Buy more {sym}"
+                      onclick={() => onQuickTrade(sym, 'buy', livePrice)}
                     >
-                      +
+                      <Icon name="plus" size={13} />
                     </button>
                     <button
+                      type="button"
                       class="icon-btn sm"
-                      title="Sell"
-                      onclick={() => onQuickTrade(sym, 'sell')}
+                      title="Sell {sym}"
+                      aria-label="Sell {sym}"
+                      onclick={() => onQuickTrade(sym, 'sell', livePrice)}
                     >
-                      −
+                      <Icon name="minus" size={13} />
                     </button>
                   </span>
                 </td>

@@ -32,6 +32,7 @@
 
   let transactions = $state<TransactionEntry[]>([]);
   let txLoading = $state(false);
+  let txError = $state<string | null>(null);
 
   let watchlists = $state<WatchlistSummary[]>([]);
   let activeWatchlistId = $state<string | null>(null);
@@ -41,8 +42,9 @@
   let openTabIds = $state<string[]>([]);
   let activeTab = $state<string>('OVERVIEW');
   let txFilterPrefill = $state('');
+  let txFilterTick = $state(0);
 
-  const DEFAULT_RAIL_W = 197;
+  const DEFAULT_RAIL_W = 216;
   let railOpen = $state(true);
   let railWidth = $state(readStoredSize('tome:railWidth', DEFAULT_RAIL_W, 160, 460));
   let draggingRail = $state(false);
@@ -90,6 +92,10 @@
     theme = t;
     document.documentElement.setAttribute('data-theme', t);
     localStorage.setItem('tome:theme', t);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', t === 'dark' ? '#11151b' : '#f4f5f3');
+    }
   }
 
   function persistTabs(ids: string[]) {
@@ -169,25 +175,39 @@
           quotesByAssetId = qNext;
         }
       } catch (err) {
-        if (!paintedFromCache) {
+        if (activePortfolioId === pid && !paintedFromCache) {
           snapshotError = err instanceof Error ? err.message : 'Failed to load snapshot';
         }
       } finally {
-        snapshotLoading = false;
+        if (activePortfolioId === pid) {
+          snapshotLoading = false;
+        }
       }
-    } else {
+    } else if (activePortfolioId === pid) {
       snapshotLoading = false;
     }
   }
 
+  let txReqSeq = 0;
+
   async function loadTransactions(pid: string) {
+    txReqSeq += 1;
+    const seq = txReqSeq;
     txLoading = true;
+    txError = null;
     try {
-      transactions = await api.listTransactions(pid);
-    } catch {
-      transactions = [];
+      const list = await api.listTransactions(pid);
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        transactions = list;
+      }
+    } catch (err) {
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        txError = err instanceof Error ? err.message : 'Failed to load transactions';
+      }
     } finally {
-      txLoading = false;
+      if (seq === txReqSeq && activePortfolioId === pid) {
+        txLoading = false;
+      }
     }
   }
 
@@ -413,6 +433,7 @@
       if (activeWatchlistId === wid && !watchlist.some((w) => w.asset.id === item.asset.id)) {
         watchlist = [...watchlist, item];
       }
+      refreshTick += 1;
       const listName = watchlists.find((w) => w.id === wid)?.name ?? 'Watchlist';
       showToast(`Pinned ${assetSymbol(item.asset)} to ${listName}`);
     } catch (err) {
@@ -428,6 +449,7 @@
       if (activeWatchlistId === wid) {
         watchlist = watchlist.filter((w) => w.asset.id !== assetId);
       }
+      refreshTick += 1;
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to remove from watchlist');
     }
@@ -444,6 +466,9 @@
 
   async function handleSelectPortfolio(id: string) {
     activePortfolioId = id;
+    snapshot = null;
+    transactions = [];
+    txError = null;
     localStorage.setItem('tome:portfolioId', id);
     await Promise.all([loadPortfolioData(id), loadTransactions(id)]);
     refreshTick += 1;
@@ -451,7 +476,6 @@
 
   async function handleDeleteTx(txId: string) {
     if (!activePortfolioId) return;
-    if (!confirm('Delete this transaction?')) return;
     try {
       await api.deleteTransaction(activePortfolioId, txId);
       await refreshAll(true);
@@ -552,6 +576,8 @@
     onWatchSymbol={addWatchSymbol}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
+    {refreshing}
+    onRefreshQuotes={() => refreshAll(true)}
     {unreadAlerts}
     onOpenAlerts={() => {
       researchHubInitialTab = 'alerts';
@@ -562,6 +588,15 @@
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
     {#if railOpen}
+      <button
+        type="button"
+        class="rail-backdrop"
+        aria-label="Close watchlist drawer"
+        onclick={() => {
+          railOpen = false;
+          localStorage.setItem('tome:railOpen', 'false');
+        }}
+      ></button>
       <WatchlistRail
         {watchlists}
         {activeWatchlistId}
@@ -614,9 +649,9 @@
         {quotesByAssetId}
         {unreadAlerts}
         onSelectTab={(id) => {
-          if (id === 'TRANSACTIONS') txFilterPrefill = '';
-          if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
-            researchHubInitialTab = 'matrix';
+          if (id === 'TRANSACTIONS') {
+            txFilterPrefill = '';
+            txFilterTick += 1;
           }
           tickerNavTarget = null;
           activeTab = id;
@@ -634,8 +669,11 @@
           {offline}
           {theme}
           {refreshTick}
+          {refreshing}
+          onRefreshQuotes={() => refreshAll(true)}
           onOpenAsset={openAssetTab}
-          onQuickTrade={(symbol, kind) => (tradeModal = { open: true, symbol, kind })}
+          onQuickTrade={(symbol, kind, price) =>
+            (tradeModal = { open: true, symbol, kind, price })}
           onNewTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
@@ -645,6 +683,16 @@
           initialTab={researchHubInitialTab}
           navTick={researchHubNavTick}
           {unreadAlerts}
+          activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
+          activePortfolioAssetIds={snapshot && snapshot.portfolio.id === activePortfolioId
+            ? snapshot.positions.map((p) => p.asset.id)
+            : []}
+          activePortfolioLoading={snapshotLoading ||
+            (activePortfolioId !== null && snapshot?.portfolio.id !== activePortfolioId)}
+          {watchlists}
+          {activeWatchlistId}
+          onTabChange={(t) => (researchHubInitialTab = t)}
+          onOpenSettings={() => (settingsModalOpen = true)}
           onOpenAsset={openAssetTab}
           onOpenAssetById={(assetId) => {
             void openAssetById(assetId);
@@ -656,12 +704,14 @@
         <TransactionsView
           {transactions}
           loading={txLoading}
+          error={txError}
           initialFilter={txFilterPrefill}
+          filterTick={txFilterTick}
+          onRetry={() => activePortfolioId && loadTransactions(activePortfolioId)}
           onDelete={handleDeleteTx}
           onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onOpenTickerById={(assetId) => {
-            const a = assetsById[assetId];
-            if (a) openAssetTab(a);
+            void openAssetById(assetId);
           }}
         />
       {:else if activeTickerAsset}
@@ -700,6 +750,7 @@
               (tradeModal = { open: true, symbol, kind, price })}
             onViewTransactions={(ticker) => {
               txFilterPrefill = ticker;
+              txFilterTick += 1;
               activeTab = 'TRANSACTIONS';
             }}
             onToast={showToast}
@@ -714,6 +765,7 @@
   <TradeModal
     portfolioId={activePortfolio.id}
     portfolioName={activePortfolio.name}
+    positions={snapshot?.positions ?? []}
     initialSymbol={tradeModal.symbol ?? ''}
     initialKind={tradeModal.kind ?? 'buy'}
     initialPrice={tradeModal.price ?? ''}
@@ -734,6 +786,15 @@
       portfolios = [...portfolios, created].sort((a, b) => a.name.localeCompare(b.name));
       await handleSelectPortfolio(created.id);
       showToast(`Created portfolio "${created.name}"`);
+    }}
+    onRenamed={(updated) => {
+      portfolios = portfolios
+        .map((p) => (p.id === updated.id ? updated : p))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (snapshot && snapshot.portfolio.id === updated.id) {
+        snapshot = { ...snapshot, portfolio: updated };
+      }
+      showToast(`Renamed portfolio to "${updated.name}"`);
     }}
     onDeleted={async (id) => {
       portfolios = portfolios.filter((p) => p.id !== id);
