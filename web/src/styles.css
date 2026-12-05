@@ -1927,7 +1927,6 @@ tbody tr:hover .row-actions {
   position: fixed;
   inset: 0;
   background: var(--backdrop);
-  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1943,6 +1942,7 @@ tbody tr:hover .row-actions {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+  contain: layout paint;
   animation: modal-enter 150ms var(--ease-out);
 }
 

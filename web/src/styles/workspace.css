@@ -40,40 +40,6 @@
 }
 
 /* ── HERO METRIC DELTAS ────────────────────────────────── */
-.hero-rename-btn {
-  width: 22px;
-  height: 22px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--fg-dim);
-}
-.hero-rename-btn:hover,
-.hero-rename-btn:focus-visible {
-  color: var(--fg);
-  background: var(--bg-hover);
-  border-color: var(--border);
-}
-
-.hero-rename-form {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.input.hero-rename-input {
-  width: 170px;
-  max-width: 100%;
-  height: 26px;
-  padding: 0 8px;
-  font-size: 13.5px;
-}
-
-.hero-rename-err {
-  font-size: 11.5px;
-  color: var(--down);
-}
-
 .ledger-hero-row {
   flex-direction: column;
   align-items: flex-start;
@@ -227,6 +193,66 @@
 
 .row-actions {
   opacity: 0.88;
+}
+
+/* ── SETTINGS ALERT POLICY MATRIX ──────────────────────── */
+/* Blur the static app shell once instead of per-frame backdrop-filter repaints. */
+.shell.modal-open {
+  filter: blur(2px);
+}
+
+.policy-table-wrap {
+  flex-shrink: 0;
+  max-height: 280px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+
+.policy-table {
+  table-layout: fixed;
+}
+
+.policy-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-subtle);
+  padding: 8px 12px;
+}
+
+.policy-table .policy-col-mode {
+  width: 184px;
+}
+
+.policy-table tbody tr {
+  transition: none;
+}
+
+.policy-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+.policy-table tbody td {
+  padding: 6px 12px;
+}
+
+.policy-kind-cell {
+  font-size: 12.5px;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.policy-table select.input.sm {
+  width: 100%;
+  max-width: 164px;
+  min-width: 132px;
+  transition: none;
 }
 
 /* ── RESPONSIVE TABLET & MOBILE ERGONOMICS ─────────────── */

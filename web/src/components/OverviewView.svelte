@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tick } from 'svelte';
   import { api } from '../lib/api';
   import {
     assetSymbol,
@@ -16,7 +15,6 @@
     Currency,
     PerformanceRange,
     PerformanceResponse,
-    Portfolio,
     QuoteSummary,
     SnapshotPositionEntry,
     SnapshotResponse,
@@ -36,7 +34,6 @@
     refreshTick: number;
     refreshing?: boolean;
     onRefreshQuotes?: () => void;
-    onPortfolioRenamed?: (portfolio: Portfolio) => void;
     onOpenAsset: (asset: Asset) => void;
     onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend', price?: string) => void;
     onNewTrade: () => void;
@@ -54,7 +51,6 @@
     refreshTick,
     refreshing = false,
     onRefreshQuotes,
-    onPortfolioRenamed,
     onOpenAsset,
     onQuickTrade,
     onNewTrade,
@@ -266,57 +262,6 @@
     if (basis <= 0) return null;
     return (num(entry.valuation.unrealized_pnl) / basis) * 100;
   }
-  let renaming = $state(false);
-  let renameDraft = $state('');
-  let renameBusy = $state(false);
-  let renameError = $state<string | null>(null);
-  let renameInputEl = $state<HTMLInputElement | null>(null);
-
-  $effect(() => {
-    const _id = portfolioId;
-    renaming = false;
-    renameError = null;
-  });
-
-  async function startInlineRename() {
-    if (!snapshot) return;
-    renameError = null;
-    renameDraft = snapshot.portfolio.name;
-    renaming = true;
-    await tick();
-    renameInputEl?.focus();
-    renameInputEl?.select();
-  }
-
-  function cancelInlineRename() {
-    renaming = false;
-    renameError = null;
-  }
-
-  async function submitInlineRename(e: SubmitEvent) {
-    e.preventDefault();
-    if (!snapshot || renameBusy) return;
-    const trimmed = renameDraft.trim();
-    if (!trimmed) {
-      renameError = 'Portfolio name cannot be empty.';
-      return;
-    }
-    if (trimmed === snapshot.portfolio.name) {
-      cancelInlineRename();
-      return;
-    }
-    renameBusy = true;
-    renameError = null;
-    try {
-      const updated = await api.renamePortfolio(snapshot.portfolio.id, trimmed);
-      onPortfolioRenamed?.(updated);
-      renaming = false;
-    } catch (err) {
-      renameError = err instanceof Error ? err.message : 'Failed to rename portfolio';
-    } finally {
-      renameBusy = false;
-    }
-  }
 </script>
 
 <div class="view-scroll">
@@ -333,54 +278,11 @@
   <section class="ledger-strip" aria-label="Portfolio summary">
     <div class="ledger-hero">
       <div class="ledger-hero-head">
-        {#if renaming && snapshot}
-          <form class="hero-rename-form" onsubmit={submitInlineRename}>
-            <input
-              bind:this={renameInputEl}
-              class="input input-sm hero-rename-input"
-              bind:value={renameDraft}
-              aria-label="Portfolio name"
-              disabled={renameBusy}
-              onkeydown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  cancelInlineRename();
-                }
-              }}
-            />
-            <button type="submit" class="btn btn-xs btn-primary" disabled={renameBusy}>
-              {renameBusy ? 'Saving…' : 'Save'}
-            </button>
-            <button
-              type="button"
-              class="btn btn-xs"
-              disabled={renameBusy}
-              onclick={cancelInlineRename}
-            >
-              Cancel
-            </button>
-          </form>
-        {:else}
-          <h1 class="ledger-portfolio-name">
-            {snapshot?.portfolio.name ?? 'Portfolio'}
-          </h1>
-          <span class="ccy-tag mono">{baseCcy}</span>
-          {#if snapshot && onPortfolioRenamed}
-            <button
-              type="button"
-              class="icon-btn sm hero-rename-btn"
-              onclick={startInlineRename}
-              title="Rename portfolio"
-              aria-label="Rename portfolio"
-            >
-              <Icon name="pencil" size={12} />
-            </button>
-          {/if}
-        {/if}
+        <h1 class="ledger-portfolio-name">
+          {snapshot?.portfolio.name ?? 'Portfolio'}
+        </h1>
+        <span class="ccy-tag mono">{baseCcy}</span>
       </div>
-      {#if renameError}
-        <div class="hero-rename-err" role="alert">{renameError}</div>
-      {/if}
       {#if snapshot}
         {@const parts = fmtMoneyParts(snapshot.total_market_value, baseCcy)}
         <div class="ledger-hero-row">

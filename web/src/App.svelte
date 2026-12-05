@@ -61,6 +61,7 @@
   }>({ open: false });
   let portfolioModalOpen = $state(false);
   let settingsModalOpen = $state(false);
+  const anyModalOpen = $derived(tradeModal.open || portfolioModalOpen || settingsModalOpen);
   let unreadAlerts = $state(0);
   let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
   let researchHubNavTick = $state(0);
@@ -563,7 +564,7 @@
   });
 </script>
 
-<div class="shell">
+<div class="shell" class:modal-open={anyModalOpen}>
   <TopBar
     {portfolios}
     {activePortfolioId}
@@ -681,7 +682,6 @@
           {refreshTick}
           {refreshing}
           onRefreshQuotes={() => refreshAll(true)}
-          onPortfolioRenamed={handlePortfolioRenamed}
           onOpenAsset={openAssetTab}
           onQuickTrade={(symbol, kind, price) =>
             (tradeModal = { open: true, symbol, kind, price })}
