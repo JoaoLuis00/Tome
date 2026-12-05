@@ -765,6 +765,15 @@
       await handleSelectPortfolio(created.id);
       showToast(`Created portfolio "${created.name}"`);
     }}
+    onRenamed={(updated) => {
+      portfolios = portfolios
+        .map((p) => (p.id === updated.id ? updated : p))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      if (snapshot && snapshot.portfolio.id === updated.id) {
+        snapshot = { ...snapshot, portfolio: updated };
+      }
+      showToast(`Renamed portfolio to "${updated.name}"`);
+    }}
     onDeleted={async (id) => {
       portfolios = portfolios.filter((p) => p.id !== id);
       if (activePortfolioId === id && portfolios[0]) {

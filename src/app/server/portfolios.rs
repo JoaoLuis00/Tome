@@ -17,6 +17,11 @@ pub(super) struct CreatePortfolioRequest {
     base_currency: Currency,
 }
 
+#[derive(Deserialize)]
+pub(super) struct RenamePortfolioRequest {
+    name: String,
+}
+
 fn default_usd() -> Currency {
     Currency::Usd
 }
@@ -59,6 +64,34 @@ pub(super) async fn get_portfolio<P: MarketDataProvider>(
         .get_portfolio(id)?
         .ok_or_else(|| ApiError::NotFound(format!("portfolio {id} not found")))?;
     Ok(Json(portfolio))
+}
+
+pub(super) async fn update_portfolio<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<PortfolioId>,
+    Json(req): Json<RenamePortfolioRequest>,
+) -> Result<Json<Portfolio>, ApiError> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest(
+            "portfolio name cannot be empty".into(),
+        ));
+    }
+
+    let store = state.lock_store()?;
+    let existing = store
+        .get_portfolio(id)?
+        .ok_or_else(|| ApiError::NotFound(format!("portfolio {id} not found")))?;
+    if let Some(conflict) = store.find_portfolio_by_name(&name)?
+        && conflict.id() != id
+    {
+        return Err(ApiError::Conflict(format!(
+            "portfolio '{name}' already exists"
+        )));
+    }
+    let updated = Portfolio::from_stored(existing.id(), name, existing.base_currency());
+    store.upsert_portfolio(&updated)?;
+    Ok(Json(updated))
 }
 
 pub(super) async fn delete_portfolio<P: MarketDataProvider>(

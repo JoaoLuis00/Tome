@@ -62,6 +62,12 @@ export const api = {
       body: JSON.stringify({ name, base_currency }),
     }),
 
+  renamePortfolio: (id: string, name: string) =>
+    request<Portfolio>(`/api/portfolios/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+
   deletePortfolio: (id: string) =>
     request<void>(`/api/portfolios/${id}`, { method: 'DELETE' }),
 

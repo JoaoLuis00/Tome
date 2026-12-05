@@ -126,11 +126,69 @@ async fn health_and_portfolio_crud_endpoints_work() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
 
-    // Delete -> 204, then GET -> 404
+    // Rename portfolio -> 200, empty -> 400, duplicate -> 409, unknown -> 404
+    let (status, renamed) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/portfolios/{id}"),
+        Some(json!({ "name": "Core Equity" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["name"], "Core Equity");
+    assert_eq!(renamed["base_currency"], "USD");
+
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/portfolios/{id}"),
+        Some(json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, second) = send_json(
+        &app,
+        Method::POST,
+        "/api/portfolios",
+        Some(json!({ "name": "BIO" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let second_id = second["id"].as_str().unwrap().to_string();
+
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/portfolios/{second_id}"),
+        Some(json!({ "name": "Core Equity" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/portfolios/{second_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Delete -> 204, then GET & PATCH -> 404
     let (status, _) = send_json(&app, Method::DELETE, &format!("/api/portfolios/{id}"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     let (status, _) = send_json(&app, Method::GET, &format!("/api/portfolios/{id}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/portfolios/{id}"),
+        Some(json!({ "name": "Ghost" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
