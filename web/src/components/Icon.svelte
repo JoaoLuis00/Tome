@@ -15,7 +15,8 @@
     | 'star-filled'
     | 'arrow-up-right'
     | 'download'
-    | 'trash';
+    | 'trash'
+    | 'pencil';
 
   interface Props {
     name: IconName;
@@ -95,5 +96,7 @@
     <polyline points="3 4.5 13 4.5" />
     <path d="M5.5 4.5V3.2c0-.4.3-.7.7-.7h3.6c.4 0 .7.3.7.7v1.3" />
     <path d="M4.3 4.5l.6 8.3c0 .4.4.7.8.7h4.6c.4 0 .8-.3.8-.7l.6-8.3" />
+  {:else if name === 'pencil'}
+    <path d="M11.3 2.5a1.5 1.5 0 0 1 2.2 2.2L5.6 12.6l-3 .8.8-3 7.9-7.9Z" />
   {/if}
 </svg>

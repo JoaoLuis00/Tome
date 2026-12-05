@@ -12,7 +12,7 @@
     type Time,
   } from 'lightweight-charts';
   import { CHART_FONT_FAMILY, getChartPalette } from '../lib/chartTheme';
-  import { fmtMoney, fmtPct, num, signClass } from '../lib/format';
+  import { fmtMoney, fmtMoneyCompact, fmtPct, num, signClass } from '../lib/format';
   import type {
     Currency,
     PerformancePoint,
@@ -67,7 +67,11 @@
   let chartContainer = $state<HTMLDivElement | null>(null);
   let hoverPoint = $state<PerformancePoint | null>(null);
 
-  const series = $derived(performance?.series ?? []);
+  const rawSeries = $derived(performance?.series ?? []);
+  // A range where nothing was held plots a meaningless flat zero line; treat it as empty.
+  const series = $derived(
+    rawSeries.some((p) => num(p.market_value) !== 0 || num(p.cost_basis) !== 0) ? rawSeries : [],
+  );
 
   $effect(() => {
     const container = chartContainer;
@@ -126,6 +130,18 @@
       rightPriceScale: {
         borderColor: pal.border,
       },
+      localization: {
+        priceFormatter: (v: number) =>
+          activeMode === 'twr'
+            ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`
+            : fmtMoney(v, baseCurrency, { decimals: 0 }),
+        tickmarksPriceFormatter: (vals: number[]) =>
+          vals.map((v) =>
+            activeMode === 'twr'
+              ? `${v >= 0 ? '+' : ''}${v.toFixed(0)}%`
+              : fmtMoneyCompact(v, baseCurrency),
+          ),
+      },
       timeScale: {
         borderColor: pal.border,
         timeVisible: false,
@@ -142,7 +158,6 @@
         topColor,
         bottomColor,
         lineWidth: 2,
-        title: 'Value',
         priceFormat: {
           type: 'price',
           precision: baseCurrency === 'JPY' ? 0 : 2,
@@ -163,7 +178,6 @@
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
-        title: 'Cost Basis',
       });
       basisSeries.setData(
         points.map((p) => ({
@@ -177,7 +191,6 @@
         topColor,
         bottomColor,
         lineWidth: 2,
-        title: 'TWR',
         priceFormat: {
           type: 'custom',
           formatter: (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`,
@@ -194,8 +207,8 @@
         color: pal.zero,
         lineWidth: 1,
         lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: '0%',
+        axisLabelVisible: false,
+        title: '',
       });
     }
 
@@ -305,23 +318,27 @@
 
   <div class="eq-stage">
     {#if hoverPoint && series.length > 0}
-      <div class="ohlc-bar mono">
-        <span>{hoverPoint.date}</span>
-        <span>Val <strong>{fmtMoney(hoverPoint.market_value, baseCurrency)}</strong></span>
-        <span>
-          Basis
-          <strong style="color:var(--ema)">{fmtMoney(hoverPoint.cost_basis, baseCurrency)}</strong>
+      <div class="chart-legend">
+        <span class="legend-date">{hoverPoint.date}</span>
+        {#if mode === 'twr'}
+          <span class="legend-item">
+            <i class="legend-key" style="background:var(--up)"></i>TWR
+            <strong class="mono {signClass(hoverPoint.twr_pct)}">{fmtPct(hoverPoint.twr_pct)}</strong>
+          </span>
+        {:else}
+        <span class="legend-item">
+          <i class="legend-key" style="background:var(--up)"></i>Value
+          <strong class="mono">{fmtMoney(hoverPoint.market_value, baseCurrency)}</strong>
         </span>
-        <span>
-          Ret
-          <strong class={signClass(hoverPoint.total_return)}>
+        <span class="legend-item">
+          <i class="legend-key dashed" style="border-color:var(--ema)"></i>Cost basis
+          <strong class="mono">{fmtMoney(hoverPoint.cost_basis, baseCurrency)}</strong>
+        </span>
+        {/if}
+        <span class="legend-item">
+          Return
+          <strong class="mono {signClass(hoverPoint.total_return)}">
             {fmtMoney(hoverPoint.total_return, baseCurrency, { signed: true })}
-          </strong>
-        </span>
-        <span>
-          TWR
-          <strong class={signClass(hoverPoint.twr_pct)}>
-            {fmtPct(hoverPoint.twr_pct)}
           </strong>
         </span>
       </div>

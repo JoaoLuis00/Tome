@@ -88,6 +88,16 @@
     toastTimer = setTimeout(() => (toast = null), 2800);
   }
 
+  function handlePortfolioRenamed(updated: Portfolio) {
+    portfolios = portfolios
+      .map((p) => (p.id === updated.id ? updated : p))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (snapshot && snapshot.portfolio.id === updated.id) {
+      snapshot = { ...snapshot, portfolio: updated };
+    }
+    showToast(`Renamed portfolio to "${updated.name}"`);
+  }
+
   function applyTheme(t: 'dark' | 'light') {
     theme = t;
     document.documentElement.setAttribute('data-theme', t);
@@ -671,6 +681,7 @@
           {refreshTick}
           {refreshing}
           onRefreshQuotes={() => refreshAll(true)}
+          onPortfolioRenamed={handlePortfolioRenamed}
           onOpenAsset={openAssetTab}
           onQuickTrade={(symbol, kind, price) =>
             (tradeModal = { open: true, symbol, kind, price })}
@@ -787,15 +798,7 @@
       await handleSelectPortfolio(created.id);
       showToast(`Created portfolio "${created.name}"`);
     }}
-    onRenamed={(updated) => {
-      portfolios = portfolios
-        .map((p) => (p.id === updated.id ? updated : p))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      if (snapshot && snapshot.portfolio.id === updated.id) {
-        snapshot = { ...snapshot, portfolio: updated };
-      }
-      showToast(`Renamed portfolio to "${updated.name}"`);
-    }}
+    onRenamed={handlePortfolioRenamed}
     onDeleted={async (id) => {
       portfolios = portfolios.filter((p) => p.id !== id);
       if (activePortfolioId === id && portfolios[0]) {

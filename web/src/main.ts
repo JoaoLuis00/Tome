@@ -2,6 +2,7 @@ import { mount } from 'svelte';
 import './styles/tokens.css';
 import './styles.css';
 import './styles/research.css';
+import './styles/workspace.css';
 import App from './App.svelte';
 
 const target = document.getElementById('app');
