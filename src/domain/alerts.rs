@@ -185,17 +185,13 @@ fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
 
 fn is_non_public_domain(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.is_empty()
+    lower.is_empty()
         || !lower.contains('.')
         || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
         || lower.ends_with(".home.arpa")
-    {
-        return true;
-    }
-    false
 }
 
 fn is_valid_http_header_name(name: &str) -> bool {
