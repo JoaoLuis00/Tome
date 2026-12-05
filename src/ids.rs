@@ -135,6 +135,8 @@ define_uuid_id!(AnalystRatingId);
 define_uuid_id!(DrugProgramId);
 define_uuid_id!(ClinicalTrialId);
 define_uuid_id!(CatalystId);
+define_uuid_id!(TrackedFundId);
+define_uuid_id!(FundFilingId);
 
 #[cfg(test)]
 mod tests {

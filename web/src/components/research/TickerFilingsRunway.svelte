@@ -8,6 +8,7 @@
     RunwayTier,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
+  import TickerFundOwnership from './TickerFundOwnership.svelte';
 
   interface Props {
     asset: Asset;
@@ -698,7 +699,10 @@
   {/if}
 </section>
 
-<!-- 2. FILTERABLE SEC EDGAR FILINGS FEED -->
+<!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) -->
+<TickerFundOwnership {asset} />
+
+<!-- 3. FILTERABLE SEC EDGAR FILINGS FEED -->
 <section class="res-card">
   <div class="res-card-head">
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">

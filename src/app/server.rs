@@ -7,6 +7,7 @@
 
 mod assets;
 mod filings;
+mod funds;
 mod market;
 mod performance;
 mod pipeline;
@@ -37,16 +38,17 @@ use tower_http::cors::{Any, CorsLayer};
 #[folder = "web/dist"]
 struct WebAssets;
 
-use crate::app::research_providers::{ClinicalTrialsGovProvider, SecEdgarProvider};
+use crate::app::research_providers::{ClinicalTrialsGovProvider, Sec13fProvider, SecEdgarProvider};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
 use crate::errors::{AssetError, EngineError, Error, MarketDataError, TransactionError};
-use crate::ids::{AssetId, PortfolioId};
+use crate::ids::{AssetId, PortfolioId, TrackedFundId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::{
-    AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, NoopAnalystRatingsProvider,
-    NoopClinicalTrialsProvider, NoopFilingsProvider, NoopXbrlFinancialsProvider, ResearchDataError,
+    AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider,
+    NoopAnalystRatingsProvider, NoopClinicalTrialsProvider, NoopFilingsProvider,
+    NoopInstitutionalHoldingsProvider, NoopXbrlFinancialsProvider, ResearchDataError,
     XbrlFinancialsProvider,
 };
 
@@ -58,6 +60,7 @@ pub struct ResearchServices {
     pub filings: Arc<dyn FilingsProvider>,
     pub xbrl: Arc<dyn XbrlFinancialsProvider>,
     pub clinical_trials: Arc<dyn ClinicalTrialsProvider>,
+    pub institutional_holdings: Arc<dyn InstitutionalHoldingsProvider>,
 }
 
 impl Default for ResearchServices {
@@ -67,21 +70,24 @@ impl Default for ResearchServices {
             filings: Arc::new(NoopFilingsProvider),
             xbrl: Arc::new(NoopXbrlFinancialsProvider),
             clinical_trials: Arc::new(NoopClinicalTrialsProvider),
+            institutional_holdings: Arc::new(NoopInstitutionalHoldingsProvider),
         }
     }
 }
 
 impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
-    /// rate limiter and CIK ticker cache across filings & XBRL calls, plus
+    /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
     /// `ClinicalTrialsGovProvider` for API v2 study discovery & NCT syncing).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
+        let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
         Self {
             analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
             filings: Arc::clone(&sec) as Arc<dyn FilingsProvider>,
             xbrl: sec as Arc<dyn XbrlFinancialsProvider>,
             clinical_trials: Arc::new(ClinicalTrialsGovProvider::new()),
+            institutional_holdings: sec_13f as Arc<dyn InstitutionalHoldingsProvider>,
         }
     }
 }
@@ -100,6 +106,20 @@ impl Drop for SyncGuard {
     }
 }
 
+/// RAII guard that releases an in-flight 13F fund sync key when dropped.
+pub(super) struct FundSyncGuard {
+    in_flight: Arc<Mutex<HashSet<TrackedFundId>>>,
+    fund_id: TrackedFundId,
+}
+
+impl Drop for FundSyncGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.fund_id);
+        }
+    }
+}
+
 /// Shared server state. `Store` sits behind a standard `Mutex` and is only
 /// ever locked for brief synchronous SQLite operations (never across `.await`).
 pub struct AppState<P: MarketDataProvider> {
@@ -107,6 +127,7 @@ pub struct AppState<P: MarketDataProvider> {
     provider: Arc<P>,
     research: ResearchServices,
     in_flight_syncs: Arc<Mutex<HashSet<(AssetId, &'static str)>>>,
+    in_flight_fund_syncs: Arc<Mutex<HashSet<TrackedFundId>>>,
     default_cache_ttl: Duration,
 }
 
@@ -117,6 +138,7 @@ impl<P: MarketDataProvider> Clone for AppState<P> {
             provider: Arc::clone(&self.provider),
             research: self.research.clone(),
             in_flight_syncs: Arc::clone(&self.in_flight_syncs),
+            in_flight_fund_syncs: Arc::clone(&self.in_flight_fund_syncs),
             default_cache_ttl: self.default_cache_ttl,
         }
     }
@@ -129,6 +151,7 @@ impl<P: MarketDataProvider> AppState<P> {
             provider: Arc::new(provider),
             research: ResearchServices::default(),
             in_flight_syncs: Arc::new(Mutex::new(HashSet::new())),
+            in_flight_fund_syncs: Arc::new(Mutex::new(HashSet::new())),
             default_cache_ttl,
         }
     }
@@ -167,6 +190,33 @@ impl<P: MarketDataProvider> AppState<P> {
             in_flight: Arc::clone(&self.in_flight_syncs),
             key,
         })
+    }
+
+    pub(super) fn try_begin_fund_sync(
+        &self,
+        fund_id: TrackedFundId,
+    ) -> Result<FundSyncGuard, ApiError> {
+        let mut set = self
+            .in_flight_fund_syncs
+            .lock()
+            .map_err(|_| ApiError::Internal("fund sync tracker lock poisoned".into()))?;
+        if !set.insert(fund_id) {
+            return Err(ApiError::Conflict(
+                "13F sync is already in progress for this fund".into(),
+            ));
+        }
+        Ok(FundSyncGuard {
+            in_flight: Arc::clone(&self.in_flight_fund_syncs),
+            fund_id,
+        })
+    }
+
+    pub(super) fn is_fund_sync_in_flight(&self, fund_id: TrackedFundId) -> Result<bool, ApiError> {
+        let set = self
+            .in_flight_fund_syncs
+            .lock()
+            .map_err(|_| ApiError::Internal("fund sync tracker lock poisoned".into()))?;
+        Ok(set.contains(&fund_id))
     }
 }
 
@@ -448,6 +498,29 @@ where
         .route(
             "/api/research/matrix",
             get(filings::get_research_matrix::<P>),
+        )
+        .route(
+            "/api/funds",
+            get(funds::list_funds::<P>).post(funds::create_fund::<P>),
+        )
+        .route("/api/funds/search", get(funds::search_funds::<P>))
+        .route("/api/funds/consensus", get(funds::get_funds_consensus::<P>))
+        .route(
+            "/api/funds/cusip-map/{cusip}",
+            put(funds::put_cusip_mapping::<P>),
+        )
+        .route(
+            "/api/funds/{id}",
+            patch(funds::update_fund::<P>).delete(funds::delete_fund::<P>),
+        )
+        .route("/api/funds/{id}/sync", post(funds::sync_fund::<P>))
+        .route(
+            "/api/funds/{id}/holdings",
+            get(funds::get_fund_holdings::<P>),
+        )
+        .route(
+            "/api/assets/{id}/fund-ownership",
+            get(funds::get_asset_fund_ownership::<P>),
         )
         .route(
             "/api/settings",

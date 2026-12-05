@@ -3,6 +3,7 @@
 
 mod args;
 mod format;
+mod funds;
 mod manage;
 mod reports;
 mod research;
@@ -29,7 +30,9 @@ use crate::ids::{AssetId, PortfolioId, TransactionId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::ResearchDataError;
 
-pub use args::{AssetCommand, Cli, Command, PortfolioCommand, ResearchCommand, TxCommand};
+pub use args::{
+    AssetCommand, Cli, Command, FundsCommand, PortfolioCommand, ResearchCommand, TxCommand,
+};
 
 use format::{format_money, format_qty, short_id};
 
@@ -318,6 +321,9 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
             all,
             json,
         } => research::handle_catalysts(store, held, days, all, json, out),
+        Command::Funds { action } => {
+            funds::handle_funds(action, store, research_services, out).await
+        }
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;
             Ok(())

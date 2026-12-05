@@ -1232,3 +1232,205 @@ th.sortable:hover {
     min-height: 64px;
   }
 }
+
+/* ---- Phase 6D: Specialist Hedge Funds (13F-HR) ---- */
+
+.fund-own-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.fund-own-summary strong {
+  color: var(--fg);
+}
+
+.fund-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--fg);
+}
+
+.fund-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.fund-toolbar select.input {
+  width: auto;
+  height: auto;
+}
+
+.fund-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.fund-kpi {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.02));
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.fund-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.fund-action-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.fund-action-pill.new {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.fund-action-pill.added {
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+  color: var(--up);
+}
+
+.fund-action-pill.trimmed {
+  background: color-mix(in srgb, var(--down) 14%, transparent);
+  color: var(--down);
+}
+
+.fund-action-pill.exited {
+  background: color-mix(in srgb, var(--down) 22%, transparent);
+  color: var(--down);
+}
+
+.fund-action-pill.unchanged {
+  background: color-mix(in srgb, var(--fg-muted) 12%, transparent);
+  color: var(--fg-muted);
+}
+
+.leg-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  color: var(--fg-muted);
+}
+
+.leg-pill.call {
+  border-color: color-mix(in srgb, var(--up) 45%, transparent);
+  color: var(--up);
+}
+
+.leg-pill.put {
+  border-color: color-mix(in srgb, var(--down) 45%, transparent);
+  color: var(--down);
+}
+
+.fund-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.02));
+  color: var(--fg);
+}
+
+.fund-chip.new {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.fund-chip.added {
+  border-color: color-mix(in srgb, var(--up) 45%, transparent);
+}
+
+.fund-chip.trimmed,
+.fund-chip.exited {
+  border-color: color-mix(in srgb, var(--down) 40%, transparent);
+  opacity: 0.85;
+}
+
+.fund-manage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.fund-subpanel {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.02));
+}
+
+.fund-search-results {
+  margin-top: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fund-search-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.fund-add-form {
+  margin-top: 8px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.fund-add-form .input {
+  padding: 6px 8px;
+  font-size: 12.5px;
+}
+
+.fund-add-form button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+@media (max-width: 640px) {
+  .fund-add-form {
+    grid-template-columns: 1fr;
+  }
+}

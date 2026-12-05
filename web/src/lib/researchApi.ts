@@ -18,17 +18,26 @@ import type {
   ClinicalTrialSearchHit,
   Conviction,
   CrossPortfolioCatalystRow,
+  CusipTickerMapping,
   DatePrecision,
   DrugModality,
   DrugProgram,
   FilingCategory,
   FilingsSyncResponse,
+  FundCategory,
+  FundHoldingsResponse,
+  FundSearchHit,
+  FundSyncResponse,
   NoteCategory,
   ProgramStage,
   ResearchNote,
   ResearchOverviewRow,
+  SmartMoneyConsensusResponse,
   ThesisResponse,
   ThesisStance,
+  TickerFundOwnershipSummary,
+  TrackedFund,
+  TrackedFundSummary,
   TrialsSyncResponse,
   WatchlistSummary,
 } from './researchTypes';
@@ -387,6 +396,66 @@ export const researchApi = {
 
   deleteCatalyst: (catalystId: string) =>
     request<void>(`/api/catalysts/${catalystId}`, { method: 'DELETE' }),
+
+  // ---- Specialist Hedge Funds (13F) ----
+  listFunds: () => request<TrackedFundSummary[]>('/api/funds'),
+
+  createFund: (payload: {
+    cik: string;
+    name: string;
+    short_name?: string;
+    category?: FundCategory;
+    enabled?: boolean;
+  }) =>
+    request<TrackedFund>('/api/funds', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateFund: (
+    fundId: string,
+    payload: {
+      name?: string;
+      short_name?: string;
+      category?: FundCategory;
+      enabled?: boolean;
+    },
+  ) =>
+    request<TrackedFund>(`/api/funds/${fundId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFund: (fundId: string) =>
+    request<void>(`/api/funds/${fundId}`, { method: 'DELETE' }),
+
+  searchFunds: (q: string) =>
+    request<FundSearchHit[]>(`/api/funds/search?q=${encodeURIComponent(q)}`),
+
+  syncFund: (fundId: string, quarters = 4) =>
+    request<FundSyncResponse>(`/api/funds/${fundId}/sync?quarters=${quarters}`, {
+      method: 'POST',
+    }),
+
+  getFundHoldings: (fundId: string, period?: string | null) => {
+    const qs = period ? `?period=${encodeURIComponent(period)}` : '';
+    return request<FundHoldingsResponse>(`/api/funds/${fundId}/holdings${qs}`);
+  },
+
+  getFundsConsensus: (equityOnly = true) =>
+    request<SmartMoneyConsensusResponse>(`/api/funds/consensus?equity_only=${equityOnly}`),
+
+  putCusipMapping: (
+    cusip: string,
+    payload: { ticker?: string | null; exchange?: string | null; name?: string | null },
+  ) =>
+    request<CusipTickerMapping>(`/api/funds/cusip-map/${encodeURIComponent(cusip)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getAssetFundOwnership: (assetId: string) =>
+    request<TickerFundOwnershipSummary>(`/api/assets/${assetId}/fund-ownership`),
 
   // ---- App Settings ----
   getSettings: () => request<AppSettings>('/api/settings'),

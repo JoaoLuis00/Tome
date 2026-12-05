@@ -204,6 +204,12 @@ pub enum Command {
         json: bool,
     },
 
+    /// Track specialist hedge funds and sync quarterly SEC Form 13F-HR holdings.
+    Funds {
+        #[command(subcommand)]
+        action: FundsCommand,
+    },
+
     /// Start the self-hosted HTTP API server.
     Serve {
         /// Bind address (use 0.0.0.0 to listen on the local network).
@@ -325,6 +331,55 @@ pub enum ResearchCommand {
         /// Exchange disambiguator if multiple assets share the ticker.
         #[arg(long)]
         exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FundsCommand {
+    /// List tracked specialist hedge funds and their latest cached 13F period.
+    List {
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a new fund to track by SEC CIK.
+    Add {
+        /// SEC CIK (digits; zero-padded to 10 digits automatically).
+        #[arg(long)]
+        cik: String,
+        /// Full institutional manager name.
+        #[arg(long)]
+        name: String,
+        /// Optional short display name (defaults to full name).
+        #[arg(long)]
+        short_name: Option<String>,
+        /// Category (biotech_specialist, healthcare_generalist, generalist, activist, other).
+        #[arg(long, default_value = "biotech_specialist")]
+        category: String,
+    },
+    /// Sync latest quarterly SEC Form 13F-HR filings for one or all enabled tracked funds.
+    Sync {
+        /// Optional fund short name, full name, or CIK (syncs all enabled funds if omitted).
+        #[arg(long)]
+        fund: Option<String>,
+        /// Number of recent quarters to fetch per fund (default 4, max 8).
+        #[arg(long, default_value_t = 4)]
+        quarters: usize,
+        /// Output sync summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print Smart Money Consensus ranking across tracked funds' latest synced quarters (offline).
+    Consensus {
+        /// Maximum number of securities to print.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Include Put/Call option positions in addition to common equity.
+        #[arg(long)]
+        all_legs: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,

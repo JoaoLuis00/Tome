@@ -466,6 +466,8 @@ pub(super) struct BiotechMatrixRow {
     pipeline_to_ev_ratio: Option<Decimal>,
     next_catalyst: Option<Catalyst>,
     next_catalyst_days: Option<i64>,
+    tracked_funds_count: usize,
+    tracked_funds_added_count: usize,
 }
 
 /// Cached-first bulk rollup across all held, watchlisted, and researched assets.
@@ -529,6 +531,13 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     }
 
     let assets = store.list_assets()?;
+    let asset_pairs: Vec<(AssetId, String)> = assets
+        .iter()
+        .filter(|a| included_ids.contains(&a.id()))
+        .map(|a| (a.id(), a.ticker().as_str().to_string()))
+        .collect();
+    let fund_counts = super::funds::compute_matrix_fund_counts(&store, &asset_pairs)?;
+
     let mut rows = Vec::new();
     for asset in assets {
         let id = asset.id();
@@ -583,6 +592,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             pipeline_to_ev_ratio: pipe_val.pipeline_to_ev_ratio,
             next_catalyst,
             next_catalyst_days,
+            tracked_funds_count: fund_counts.get(&id).map_or(0, |(c, _)| *c),
+            tracked_funds_added_count: fund_counts.get(&id).map_or(0, |(_, a)| *a),
         });
     }
 
