@@ -26,3 +26,9 @@ yahoo_finance_api = { version = "4.2.0", default-features = false, features = ["
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
