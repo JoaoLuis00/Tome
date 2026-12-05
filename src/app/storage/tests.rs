@@ -1012,6 +1012,66 @@ fn tracked_funds_13f_and_cusip_mapping_round_trip() {
     let base_filing = filings.iter().find(|f| !f.is_amendment).unwrap();
     assert_eq!(grouped[&base_filing.id][0].asset_id, Some(vktx.id()));
 
+    // Clearing a CUSIP mapping unlinks stale fund_13f_holdings.asset_id via relink_fund_holding_assets.
+    store
+        .upsert_cusip_mappings(
+            &[CusipTickerMapping {
+                cusip: "92686J106".into(),
+                ticker: None,
+                exchange: None,
+                figi: None,
+                name: None,
+                source: "manual".into(),
+                updated_at: Utc::now(),
+            }],
+            false,
+        )
+        .unwrap();
+    store.relink_fund_holding_assets().unwrap();
+    let regrouped = store
+        .list_fund_13f_holdings_for_filings(&filing_ids)
+        .unwrap();
+    assert_eq!(regrouped[&base_filing.id][0].asset_id, None);
+
+    // save_fund_13f_filings normalizes CUSIPs, aggregates duplicates, and scopes accessions per fund.
+    let dup_filing = vec![Fetched13fFiling {
+        accession_number: "0001263508-26-000001".into(),
+        period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+        filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+        is_amendment: false,
+        amendment_type: None,
+        holdings: vec![
+            Fetched13fHolding {
+                cusip: "92686j-106".into(),
+                put_call: PutCall::Equity,
+                issuer_name: "VIKING".into(),
+                title_of_class: "COM".into(),
+                shares: dec!(100),
+                value_usd: dec!(1_000),
+            },
+            Fetched13fHolding {
+                cusip: "92686J106".into(),
+                put_call: PutCall::Equity,
+                issuer_name: "VIKING".into(),
+                title_of_class: "COM".into(),
+                shares: dec!(250),
+                value_usd: dec!(2_500),
+            },
+        ],
+    }];
+    store
+        .save_fund_13f_filings(custom.id, &dup_filing, &HashMap::new(), &HashMap::new())
+        .unwrap();
+    // Baker Bros's original filing with the same accession number was NOT hijacked.
+    assert_eq!(store.list_fund_13f_filings(baker.id).unwrap().len(), 2);
+    let custom_filings = store.list_fund_13f_filings(custom.id).unwrap();
+    assert_eq!(custom_filings.len(), 1);
+    assert_eq!(custom_filings[0].total_value_usd, dec!(3_500));
+    let custom_rows = store.list_fund_13f_holdings(custom_filings[0].id).unwrap();
+    assert_eq!(custom_rows.len(), 1);
+    assert_eq!(custom_rows[0].cusip, "92686J106");
+    assert_eq!(custom_rows[0].shares, dec!(350));
+
     // Deleting custom fund succeeds.
     assert!(store.delete_tracked_fund(custom.id).unwrap());
     assert!(store.get_tracked_fund(custom.id).unwrap().is_none());

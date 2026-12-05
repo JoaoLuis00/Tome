@@ -1,7 +1,7 @@
 //! SQLite persistence for tracked specialist hedge funds, Form 13F-HR filings,
 //! holdings, and cached CUSIP-to-ticker mappings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -56,28 +56,41 @@ impl Store {
             .map_err(StorageError::from)
     }
 
-    /// Find a tracked fund by normalized CIK, short name, or full name (case-insensitive).
-    pub fn find_tracked_fund(&self, query: &str) -> Result<Option<TrackedFund>, StorageError> {
+    /// Find all tracked funds matching a normalized CIK, exact name/short_name, or substring.
+    /// Exact matches (by CIK, short_name, or full name) return a single-element vector;
+    /// substring matches return all matching funds so callers can report ambiguity.
+    pub fn find_tracked_funds_matching(
+        &self,
+        query: &str,
+    ) -> Result<Vec<TrackedFund>, StorageError> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if let Ok(norm) = normalize_sec_cik(trimmed)
             && let Some(fund) = self.get_tracked_fund_by_cik(&norm)?
         {
-            return Ok(Some(fund));
+            return Ok(vec![fund]);
         }
         let funds = self.list_tracked_funds()?;
         let q_lower = trimmed.to_ascii_lowercase();
         if let Some(exact) = funds.iter().find(|f| {
             f.short_name.to_ascii_lowercase() == q_lower || f.name.to_ascii_lowercase() == q_lower
         }) {
-            return Ok(Some(exact.clone()));
+            return Ok(vec![exact.clone()]);
         }
-        Ok(funds.into_iter().find(|f| {
-            f.short_name.to_ascii_lowercase().contains(&q_lower)
-                || f.name.to_ascii_lowercase().contains(&q_lower)
-        }))
+        Ok(funds
+            .into_iter()
+            .filter(|f| {
+                f.short_name.to_ascii_lowercase().contains(&q_lower)
+                    || f.name.to_ascii_lowercase().contains(&q_lower)
+            })
+            .collect())
+    }
+
+    /// Find a tracked fund by normalized CIK, short name, or full name (case-insensitive).
+    pub fn find_tracked_fund(&self, query: &str) -> Result<Option<TrackedFund>, StorageError> {
+        Ok(self.find_tracked_funds_matching(query)?.into_iter().next())
     }
 
     pub fn create_tracked_fund(&self, fund: &TrackedFund) -> Result<(), StorageError> {
@@ -159,11 +172,38 @@ impl Store {
         let mut saved = 0_usize;
 
         for filing in fetched {
-            let total_value: Decimal = filing.holdings.iter().map(|h| h.value_usd).sum();
+            // Normalize CUSIPs and pre-aggregate duplicate `(cusip, put_call)` rows so
+            // stored holdings and `total_value_usd` always agree.
+            let mut aggregated: BTreeMap<(String, PutCall), (String, String, Decimal, Decimal)> =
+                BTreeMap::new();
+            for h in &filing.holdings {
+                let cusip = normalize_cusip(&h.cusip).map_err(StorageError::InvalidData)?;
+                aggregated
+                    .entry((cusip, h.put_call))
+                    .and_modify(|(issuer, title, shares, val)| {
+                        *shares += h.shares;
+                        *val += h.value_usd;
+                        if issuer.is_empty() && !h.issuer_name.trim().is_empty() {
+                            *issuer = h.issuer_name.trim().to_string();
+                        }
+                        if title.is_empty() && !h.title_of_class.trim().is_empty() {
+                            *title = h.title_of_class.trim().to_string();
+                        }
+                    })
+                    .or_insert_with(|| {
+                        (
+                            h.issuer_name.trim().to_string(),
+                            h.title_of_class.trim().to_string(),
+                            h.shares,
+                            h.value_usd,
+                        )
+                    });
+            }
+            let total_value: Decimal = aggregated.values().map(|(_, _, _, v)| *v).sum();
             let existing_id: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM fund_13f_filings WHERE accession_number = ?1",
-                    params![filing.accession_number],
+                    "SELECT id FROM fund_13f_filings WHERE fund_id = ?1 AND accession_number = ?2",
+                    params![&fund_id_str, &filing.accession_number],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -172,13 +212,12 @@ impl Store {
                 Some(id) => {
                     tx.execute(
                         "UPDATE fund_13f_filings
-                         SET fund_id = ?2, period_of_report = ?3, filing_date = ?4,
-                             is_amendment = ?5, amendment_type = ?6, total_value_usd = ?7,
-                             synced_at = ?8
+                         SET period_of_report = ?2, filing_date = ?3,
+                             is_amendment = ?4, amendment_type = ?5, total_value_usd = ?6,
+                             synced_at = ?7
                          WHERE id = ?1",
                         params![
                             &id,
-                            &fund_id_str,
                             filing.period_of_report.format("%Y-%m-%d").to_string(),
                             filing.filing_date.format("%Y-%m-%d").to_string(),
                             if filing.is_amendment { 1_i64 } else { 0_i64 },
@@ -220,28 +259,24 @@ impl Store {
                 let mut stmt = tx.prepare(
                     "INSERT INTO fund_13f_holdings
                         (filing_id, cusip, put_call, issuer_name, title_of_class, shares, value_usd, asset_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(filing_id, cusip, put_call) DO UPDATE SET
-                        issuer_name = excluded.issuer_name,
-                        title_of_class = excluded.title_of_class,
-                        shares = excluded.shares,
-                        value_usd = excluded.value_usd,
-                        asset_id = excluded.asset_id",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
-                for h in &filing.holdings {
+                for ((cusip, put_call), (issuer_name, title_of_class, shares, value_usd)) in
+                    aggregated
+                {
                     let asset_id = cusip_map
-                        .get(&h.cusip)
+                        .get(&cusip)
                         .and_then(|m| m.ticker.as_ref())
                         .and_then(|t| ticker_to_asset.get(&t.to_ascii_uppercase()))
                         .map(ToString::to_string);
                     stmt.execute(params![
                         &filing_id_str,
-                        &h.cusip,
-                        h.put_call.as_str(),
-                        &h.issuer_name,
-                        &h.title_of_class,
-                        h.shares.to_string(),
-                        h.value_usd.to_string(),
+                        &cusip,
+                        put_call.as_str(),
+                        &issuer_name,
+                        &title_of_class,
+                        shares.to_string(),
+                        value_usd.to_string(),
                         asset_id,
                     ])?;
                 }
@@ -419,7 +454,8 @@ impl Store {
     }
 
     /// Re-link `fund_13f_holdings.asset_id` whenever `cusip_ticker_map.ticker` matches
-    /// an asset's ticker in `assets` (case-insensitive).
+    /// an asset's ticker in `assets` (case-insensitive), clearing stale links when a
+    /// CUSIP mapping is removed or cleared to `NULL`.
     pub fn relink_fund_holding_assets(&self) -> Result<usize, StorageError> {
         let updated = self.conn.execute(
             "UPDATE fund_13f_holdings
@@ -429,9 +465,17 @@ impl Store {
                  JOIN assets a ON UPPER(a.ticker) = UPPER(m.ticker)
                  WHERE m.cusip = fund_13f_holdings.cusip
                    AND m.ticker IS NOT NULL
+                 ORDER BY
+                     CASE
+                         WHEN m.exchange IS NOT NULL AND UPPER(a.exchange) = UPPER(m.exchange) THEN 0
+                         WHEN UPPER(a.exchange) IN ('NASDAQ', 'NYSE', 'AMEX', 'NYSE ARCA', 'BATS', 'US') THEN 1
+                         ELSE 2
+                     END,
+                     a.id ASC
                  LIMIT 1
              )
-             WHERE cusip IN (SELECT cusip FROM cusip_ticker_map WHERE ticker IS NOT NULL)",
+             WHERE asset_id IS NOT NULL
+                OR cusip IN (SELECT cusip FROM cusip_ticker_map WHERE ticker IS NOT NULL)",
             [],
         )?;
         Ok(updated)

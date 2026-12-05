@@ -919,4 +919,74 @@ async fn cli_funds_list_add_sync_and_consensus() {
     let out = String::from_utf8(buf).unwrap();
     assert!(out.contains("VKTX"));
     assert!(out.contains("Baker Bros"));
+
+    // 5. `tome funds list --json` includes filing_count & latest_period
+    let list_json_cli = Cli::try_parse_from(["tome", "funds", "list", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        list_json_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    let baker_entry = list_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["short_name"] == "Baker Bros")
+        .unwrap();
+    assert_eq!(baker_entry["filing_count"], 1);
+    assert_eq!(baker_entry["latest_period"], "2025-12-31");
+
+    // 6. Ambiguous `--fund` substring fails instead of picking first alphabetical match
+    let ambig_cli = Cli::try_parse_from(["tome", "funds", "sync", "--fund", "Advisors"]).unwrap();
+    let mut buf = Vec::new();
+    let err = execute_with_research(ambig_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ambiguous"));
+
+    // 7. Multi-fund `tome funds sync --json` continues past missing-CIK failures and outputs valid JSON
+    let sync_all_cli = Cli::try_parse_from(["tome", "funds", "sync", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        sync_all_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let sync_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    let arr = sync_json.as_array().unwrap();
+    assert!(
+        arr.iter()
+            .any(|item| item["short_name"] == "Baker Bros" && item["error"].is_null())
+    );
+    assert!(arr.iter().any(|item| item["error"].is_string()));
+
+    // 8. When no enabled funds exist, `tome funds sync --json` outputs valid `[]`
+    for f in store.list_tracked_funds().unwrap() {
+        store
+            .update_tracked_fund(f.id, None, None, None, Some(false))
+            .unwrap();
+    }
+    let empty_sync_cli = Cli::try_parse_from(["tome", "funds", "sync", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        empty_sync_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let empty_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(empty_json, serde_json::json!([]));
 }

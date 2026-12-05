@@ -95,7 +95,7 @@ impl FromStr for PutCall {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "equity" | "sh" | "prn" => Ok(Self::Equity),
+            "" | "equity" | "sh" => Ok(Self::Equity),
             "call" => Ok(Self::Call),
             "put" => Ok(Self::Put),
             other => Err(format!("unknown put/call value '{other}'")),
@@ -375,6 +375,44 @@ pub fn normalize_cusip(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(cleaned)
+}
+
+/// Validate and normalize a manual ticker override (uppercase ASCII, max 20 chars, no whitespace).
+pub fn normalize_ticker_override(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 20 {
+        return Err(format!(
+            "invalid ticker '{raw}': expected 1 to 20 characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '/'))
+    {
+        return Err(format!(
+            "invalid ticker '{raw}': only ASCII letters, digits, '.', '-', and '/' are allowed"
+        ));
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+/// Validate and normalize an optional exchange override (uppercase ASCII, max 24 chars).
+pub fn normalize_exchange_override(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return Err(format!(
+            "invalid exchange '{raw}': expected 1 to 24 characters"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+    {
+        return Err(format!(
+            "invalid exchange '{raw}': contains unsupported characters"
+        ));
+    }
+    Ok(trimmed.to_ascii_uppercase())
 }
 
 #[cfg(test)]

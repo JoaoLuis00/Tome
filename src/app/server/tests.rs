@@ -1970,4 +1970,160 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
         .unwrap();
     assert_eq!(row["tracked_funds_count"], 2);
     assert_eq!(row["tracked_funds_added_count"], 1);
+
+    // 10. Repeat sync skips already-cached accessions (`filings_synced == 0`).
+    let (status, resync) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/funds/{}/sync", baker.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resync["filings_synced"], 0);
+
+    // 11. PATCH enabled=false excludes RA Capital from consensus & ownership.
+    let (status, patched) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/funds/{}", ra.id),
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(patched["enabled"], false);
+
+    let (status, own_after_disable) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{}/fund-ownership", vktx.id()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own_after_disable["holders_count"], 1);
+
+    // 12. Clearing CUSIP mapping unlinks VKTX across ownership & matrix.
+    let (status, cleared) = send_json(
+        &app,
+        Method::PUT,
+        "/api/funds/cusip-map/92686J106",
+        Some(json!({ "ticker": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cleared["ticker"].is_null());
+
+    let (status, own_cleared) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/assets/{}/fund-ownership", vktx.id()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(own_cleared["holders_count"], 0);
+
+    // 13. Validation & error status codes (400 invalid ticker, 400 invalid CIK search, 404 missing period on unsynced fund).
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/funds/cusip-map/92686J106",
+        Some(json!({ "ticker": "BAD TICKER!" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send_json(&app, Method::GET, "/api/funds/search?q=0000000000", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let orbimed = funds
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["short_name"] == "OrbiMed")
+        .unwrap();
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/funds/{}/holdings?period=2025-12-31",
+            orbimed["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn fund_sync_persists_filings_with_warning_when_openfigi_fails() {
+    use chrono::NaiveDate;
+
+    use crate::app::server::ResearchServices;
+    use crate::domain::funds::PutCall;
+    use crate::research_data::{
+        ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
+        InstitutionalHoldingsProvider, MockResearchProvider, NoopAnalystRatingsProvider,
+        XbrlFinancialsProvider,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeTest test@example.com")
+        .unwrap();
+    let baker = store.find_tracked_fund("Baker Bros").unwrap().unwrap();
+
+    let mock = Arc::new(
+        MockResearchProvider::new()
+            .require_user_agent(true)
+            .with_13f_filings(
+                "0001263508",
+                vec![Fetched13fFiling {
+                    accession_number: "0001263508-26-000099".into(),
+                    period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                    filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+                    is_amendment: false,
+                    amendment_type: None,
+                    holdings: vec![Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "VIKING THERAPEUTICS INC".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(1_000_000),
+                        value_usd: dec!(50_000_000),
+                    }],
+                }],
+            )
+            .with_cusip_error("OpenFIGI rate limit exceeded (HTTP 429)"),
+    );
+
+    let services = ResearchServices {
+        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
+        filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
+    };
+    let app = router(
+        AppState::new(store, sample_provider(), Duration::minutes(15))
+            .with_research_services(services),
+    );
+
+    let (status, sync_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/funds/{}/sync", baker.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sync_res["filings_synced"], 1);
+    assert_eq!(sync_res["cusips_resolved"], 0);
+    assert_eq!(sync_res["unmapped_cusips"], 1);
+    assert!(
+        sync_res["cusip_warning"]
+            .as_str()
+            .is_some_and(|w| w.contains("429"))
+    );
 }

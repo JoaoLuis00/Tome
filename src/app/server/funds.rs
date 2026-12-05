@@ -16,7 +16,7 @@ use crate::app::storage::Store;
 use crate::domain::funds::{
     CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundCategory, FundQuarterSummary,
     FundSearchHit, SmartMoneyConsensusRow, TickerFundOwnershipSummary, TrackedFund,
-    normalize_cusip,
+    normalize_cusip, normalize_exchange_override, normalize_ticker_override,
 };
 use crate::domain::research::normalize_sec_cik;
 use crate::engine::funds::{
@@ -189,8 +189,21 @@ pub(super) fn compute_matrix_fund_counts(
     Ok(compute_asset_fund_counts(assets, &refs))
 }
 
+fn is_us_asset_exchange(exchange: &str) -> bool {
+    matches!(
+        exchange.trim().to_ascii_uppercase().as_str(),
+        "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
+    )
+}
+
 fn build_ticker_to_asset_map(store: &Store) -> Result<HashMap<String, AssetId>, ApiError> {
-    let assets = store.list_assets()?;
+    let mut assets = store.list_assets()?;
+    // Deterministic ordering preferring US exchanges so multi-exchange tickers link predictably.
+    assets.sort_by(|a, b| {
+        let a_us = !is_us_asset_exchange(a.exchange());
+        let b_us = !is_us_asset_exchange(b.exchange());
+        a_us.cmp(&b_us).then_with(|| a.id().cmp(&b.id()))
+    });
     let mut map = HashMap::with_capacity(assets.len());
     for a in assets {
         map.entry(a.ticker().as_str().to_ascii_uppercase())
@@ -441,6 +454,11 @@ pub(super) async fn delete_fund<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(id): Path<TrackedFundId>,
 ) -> Result<StatusCode, ApiError> {
+    if state.is_fund_sync_in_flight(id)? {
+        return Err(ApiError::Conflict(
+            "cannot delete fund while 13F sync is in progress".into(),
+        ));
+    }
     let store = state.lock_store()?;
     if !store.delete_tracked_fund(id)? {
         return Err(ApiError::NotFound(format!("tracked fund {id} not found")));
@@ -456,6 +474,16 @@ pub(super) async fn search_funds<P: MarketDataProvider>(
     if q.is_empty() {
         return Ok(Json(Vec::new()));
     }
+    // Validate direct numeric/CIK queries up front so invalid CIKs return 400 instead of 502.
+    let digits_candidate = if q.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("cik")) {
+        q[3..].trim()
+    } else {
+        q.as_str()
+    };
+    if !digits_candidate.is_empty() && digits_candidate.chars().all(|c| c.is_ascii_digit()) {
+        normalize_sec_cik(digits_candidate).map_err(ApiError::BadRequest)?;
+    }
+
     let ua = {
         let store = state.lock_store()?;
         resolve_sec_user_agent(&store)?
@@ -476,7 +504,7 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
     let _guard = state.try_begin_fund_sync(id)?;
     let max_quarters = query.quarters.unwrap_or(4).clamp(1, 8);
 
-    let (fund, ua, openfigi_key, existing_cusip_map) = {
+    let (fund, ua, openfigi_key, existing_cusip_map, known_accessions, cached_cusips) = {
         let store = state.lock_store()?;
         let fund = store
             .get_tracked_fund(id)?
@@ -484,27 +512,63 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         let ua = resolve_sec_user_agent(&store)?;
         let openfigi_key = resolve_openfigi_api_key(&store)?;
         let cusip_map = store.list_all_cusip_mappings()?;
-        (fund, ua, openfigi_key, cusip_map)
+        let existing_filings = store.list_fund_13f_filings(id)?;
+        let known_accessions: HashSet<String> = existing_filings
+            .iter()
+            .map(|f| f.accession_number.clone())
+            .collect();
+        let existing_ids: Vec<_> = existing_filings.iter().map(|f| f.id).collect();
+        let existing_holdings = store.list_fund_13f_holdings_for_filings(&existing_ids)?;
+        let mut cached_cusips: HashMap<String, Decimal> = HashMap::new();
+        for rows in existing_holdings.values() {
+            for h in rows {
+                cached_cusips
+                    .entry(h.cusip.clone())
+                    .and_modify(|v| {
+                        if h.value_usd > *v {
+                            *v = h.value_usd;
+                        }
+                    })
+                    .or_insert(h.value_usd);
+            }
+        }
+        (
+            fund,
+            ua,
+            openfigi_key,
+            cusip_map,
+            known_accessions,
+            cached_cusips,
+        )
     };
 
-    // Fetch 13F-HR filings over HTTP without holding SQLite lock.
+    // Fetch only uncached 13F-HR filings over HTTP without holding SQLite lock.
     let fetched = state
         .research
         .institutional_holdings
-        .fetch_13f_filings(&fund.cik, max_quarters, &ua)
+        .fetch_13f_filings(&fund.cik, max_quarters, &known_accessions, &ua)
         .await?;
 
-    // Prioritize uncached CUSIPs by descending USD value so largest holdings map first.
+    // Prioritize uncached CUSIPs (from newly fetched + previously cached filings) by descending USD value.
     let mut cusip_max_value: HashMap<String, Decimal> = HashMap::new();
+    let mut all_fund_cusips: HashSet<String> = cached_cusips.keys().cloned().collect();
+    for (cusip, val) in &cached_cusips {
+        if !existing_cusip_map.contains_key(cusip) {
+            cusip_max_value.insert(cusip.clone(), *val);
+        }
+    }
+
     let mut holdings_saved = 0_usize;
     let mut distinct_quarters = HashSet::new();
     for f in &fetched {
         distinct_quarters.insert(f.period_of_report);
         holdings_saved += f.holdings.len();
         for h in &f.holdings {
-            if !existing_cusip_map.contains_key(&h.cusip) {
+            let norm = normalize_cusip(&h.cusip).unwrap_or_else(|_| h.cusip.clone());
+            all_fund_cusips.insert(norm.clone());
+            if !existing_cusip_map.contains_key(&norm) {
                 cusip_max_value
-                    .entry(h.cusip.clone())
+                    .entry(norm)
                     .and_modify(|v| {
                         if h.value_usd > *v {
                             *v = h.value_usd;
@@ -527,7 +591,18 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
             .resolve_cusips(&cusips_to_resolve, openfigi_key.as_deref())
             .await
         {
-            Ok(m) => (m, None),
+            Ok(m) => {
+                let warn = if m.len() < cusips_to_resolve.len() {
+                    Some(format!(
+                        "OpenFIGI processed {} of {} uncached CUSIPs (batch/rate limit reached; sync again or add a free OpenFIGI API key for remaining CUSIPs)",
+                        m.len(),
+                        cusips_to_resolve.len()
+                    ))
+                } else {
+                    None
+                };
+                (m, warn)
+            }
             Err(err) => (
                 Vec::new(),
                 Some(format!(
@@ -544,24 +619,31 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
 
     let (filings_synced, unmapped_cusips) = {
         let store = state.lock_store()?;
+        if store.get_tracked_fund(fund.id)?.is_none() {
+            return Err(ApiError::NotFound(format!(
+                "tracked fund {} not found",
+                fund.id
+            )));
+        }
         if !resolved_mappings.is_empty() {
             store.upsert_cusip_mappings(&resolved_mappings, true)?;
         }
         let updated_cusip_map = store.list_all_cusip_mappings()?;
         let ticker_to_asset = build_ticker_to_asset_map(&store)?;
-        let saved =
-            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusip_map, &ticker_to_asset)?;
-        store.relink_fund_holding_assets()?;
+        let saved = if fetched.is_empty() {
+            0
+        } else {
+            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusip_map, &ticker_to_asset)?
+        };
+        if !fetched.is_empty() || !resolved_mappings.is_empty() {
+            store.relink_fund_holding_assets()?;
+        }
 
-        let all_cusips: HashSet<&str> = fetched
-            .iter()
-            .flat_map(|f| f.holdings.iter().map(|h| h.cusip.as_str()))
-            .collect();
-        let unmapped = all_cusips
+        let unmapped = all_fund_cusips
             .iter()
             .filter(|c| {
                 updated_cusip_map
-                    .get(**c)
+                    .get(c.as_str())
                     .and_then(|m| m.ticker.as_ref())
                     .is_none()
             })
@@ -610,6 +692,11 @@ pub(super) async fn get_fund_holdings<P: MarketDataProvider>(
     }
     let available_periods: Vec<NaiveDate> = by_period.keys().rev().copied().collect();
     if available_periods.is_empty() {
+        if let Some(p) = requested_period {
+            return Err(ApiError::NotFound(format!(
+                "no 13F filing cached for period {p}"
+            )));
+        }
         return Ok(Json(FundHoldingsResponse {
             fund,
             available_periods,
@@ -723,21 +810,28 @@ pub(super) async fn put_cusip_mapping<P: MarketDataProvider>(
     Json(req): Json<PutCusipMappingRequest>,
 ) -> Result<Json<CusipTickerMapping>, ApiError> {
     let cusip = normalize_cusip(&raw_cusip).map_err(ApiError::BadRequest)?;
-    let ticker = req
+    let ticker = match req
         .ticker
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_uppercase);
+    {
+        Some(raw) => Some(normalize_ticker_override(raw).map_err(ApiError::BadRequest)?),
+        None => None,
+    };
+    let exchange = match req
+        .exchange
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_exchange_override(raw).map_err(ApiError::BadRequest)?),
+        None => None,
+    };
     let mapping = CusipTickerMapping {
         cusip,
         ticker,
-        exchange: req
-            .exchange
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        exchange,
         figi: None,
         name: req
             .name

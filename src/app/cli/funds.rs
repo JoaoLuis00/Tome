@@ -11,7 +11,9 @@ use super::CliError;
 use super::args::FundsCommand;
 use crate::app::server::ResearchServices;
 use crate::app::storage::Store;
-use crate::domain::funds::{Fund13fFiling, Fund13fHolding, FundCategory, TrackedFund};
+use crate::domain::funds::{
+    Fund13fFiling, Fund13fHolding, FundCategory, TrackedFund, normalize_cusip,
+};
 use crate::domain::research::normalize_sec_cik;
 use crate::engine::funds::{
     FundLatestQuarter, compute_fund_quarter_diff, compute_smart_money_consensus,
@@ -26,6 +28,14 @@ const KEY_OPENFIGI_API_KEY: &str = "openfigi_api_key";
 const ENV_OPENFIGI_API_KEY: &str = "TOME_OPENFIGI_API_KEY";
 
 #[derive(Serialize)]
+struct TrackedFundListJsonItem {
+    #[serde(flatten)]
+    fund: TrackedFund,
+    filing_count: usize,
+    latest_period: Option<NaiveDate>,
+}
+
+#[derive(Serialize)]
 struct FundSyncJsonItem {
     fund_id: TrackedFundId,
     short_name: String,
@@ -34,7 +44,10 @@ struct FundSyncJsonItem {
     quarters_synced: usize,
     holdings_saved: usize,
     cusips_resolved: usize,
+    unmapped_cusips: usize,
     cusip_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 pub(super) async fn handle_funds<W: Write>(
@@ -83,7 +96,19 @@ fn handle_list<W: Write>(store: &Store, as_json: bool, out: &mut W) -> Result<()
     }
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&funds)?)?;
+        let items: Vec<TrackedFundListJsonItem> = funds
+            .into_iter()
+            .map(|fund| {
+                let count = filing_count.get(&fund.id).copied().unwrap_or(0);
+                let period = latest_period.get(&fund.id).copied();
+                TrackedFundListJsonItem {
+                    fund,
+                    filing_count: count,
+                    latest_period: period,
+                }
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&items)?)?;
         return Ok(());
     }
 
@@ -172,12 +197,28 @@ async fn handle_sync<W: Write>(
     let ua = resolve_sec_user_agent(store)?;
     let openfigi_key = resolve_openfigi_key(store)?;
 
+    let single_target = fund_query.is_some();
     let targets: Vec<TrackedFund> = match fund_query {
         Some(q) => {
-            let found = store.find_tracked_fund(q)?.ok_or_else(|| {
-                CliError::InvalidInput(format!("tracked fund matching '{q}' not found"))
-            })?;
-            vec![found]
+            let matches = store.find_tracked_funds_matching(q)?;
+            match matches.len() {
+                0 => {
+                    return Err(CliError::InvalidInput(format!(
+                        "tracked fund matching '{q}' not found"
+                    )));
+                }
+                1 => matches,
+                _ => {
+                    let labels: Vec<String> = matches
+                        .iter()
+                        .map(|f| format!("{} ({})", f.short_name, f.cik))
+                        .collect();
+                    return Err(CliError::InvalidInput(format!(
+                        "ambiguous fund query '{q}': matches {}. Specify an exact short name or CIK.",
+                        labels.join(", ")
+                    )));
+                }
+            }
         }
         None => store
             .list_tracked_funds()?
@@ -187,11 +228,26 @@ async fn handle_sync<W: Write>(
     };
 
     if targets.is_empty() {
-        writeln!(out, "No enabled tracked funds to sync.")?;
+        if as_json {
+            writeln!(out, "[]")?;
+        } else {
+            writeln!(out, "No enabled tracked funds to sync.")?;
+        }
         return Ok(());
     }
 
-    let assets = store.list_assets()?;
+    let mut assets = store.list_assets()?;
+    assets.sort_by(|a, b| {
+        let a_us = !matches!(
+            a.exchange().trim().to_ascii_uppercase().as_str(),
+            "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
+        );
+        let b_us = !matches!(
+            b.exchange().trim().to_ascii_uppercase().as_str(),
+            "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
+        );
+        a_us.cmp(&b_us).then_with(|| a.id().cmp(&b.id()))
+    });
     let mut ticker_to_asset: HashMap<String, AssetId> = HashMap::with_capacity(assets.len());
     for a in assets {
         ticker_to_asset
@@ -199,25 +255,80 @@ async fn handle_sync<W: Write>(
             .or_insert_with(|| a.id());
     }
 
-    let mut summaries = Vec::with_capacity(targets.len());
+    let target_count = targets.len();
+    let mut summaries = Vec::with_capacity(target_count);
+    let mut succeeded = 0_usize;
+    let mut first_error: Option<ResearchDataError> = None;
 
     for fund in targets {
         let existing_cusips = store.list_all_cusip_mappings()?;
-        let fetched = services
+        let existing_filings = store.list_fund_13f_filings(fund.id)?;
+        let known_accessions: HashSet<String> = existing_filings
+            .iter()
+            .map(|f| f.accession_number.clone())
+            .collect();
+        let existing_ids: Vec<_> = existing_filings.iter().map(|f| f.id).collect();
+        let existing_holdings = store.list_fund_13f_holdings_for_filings(&existing_ids)?;
+        let mut cached_cusips: HashMap<String, Decimal> = HashMap::new();
+        for rows in existing_holdings.values() {
+            for h in rows {
+                cached_cusips
+                    .entry(h.cusip.clone())
+                    .and_modify(|v| {
+                        if h.value_usd > *v {
+                            *v = h.value_usd;
+                        }
+                    })
+                    .or_insert(h.value_usd);
+            }
+        }
+
+        let fetched = match services
             .institutional_holdings
-            .fetch_13f_filings(&fund.cik, max_quarters, &ua)
-            .await?;
+            .fetch_13f_filings(&fund.cik, max_quarters, &known_accessions, &ua)
+            .await
+        {
+            Ok(f) => f,
+            Err(err) if single_target => return Err(CliError::Research(err)),
+            Err(err) => {
+                let err_msg = err.to_string();
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                summaries.push(FundSyncJsonItem {
+                    fund_id: fund.id,
+                    short_name: fund.short_name,
+                    cik: fund.cik,
+                    filings_synced: 0,
+                    quarters_synced: 0,
+                    holdings_saved: 0,
+                    cusips_resolved: 0,
+                    unmapped_cusips: 0,
+                    cusip_warning: None,
+                    error: Some(err_msg),
+                });
+                continue;
+            }
+        };
 
         let mut cusip_max_val: HashMap<String, Decimal> = HashMap::new();
+        let mut all_fund_cusips: HashSet<String> = cached_cusips.keys().cloned().collect();
+        for (cusip, val) in &cached_cusips {
+            if !existing_cusips.contains_key(cusip) {
+                cusip_max_val.insert(cusip.clone(), *val);
+            }
+        }
         let mut holdings_saved = 0_usize;
         let mut periods = HashSet::new();
         for f in &fetched {
             periods.insert(f.period_of_report);
             holdings_saved += f.holdings.len();
             for h in &f.holdings {
-                if !existing_cusips.contains_key(&h.cusip) {
+                let norm = normalize_cusip(&h.cusip).unwrap_or_else(|_| h.cusip.clone());
+                all_fund_cusips.insert(norm.clone());
+                if !existing_cusips.contains_key(&norm) {
                     cusip_max_val
-                        .entry(h.cusip.clone())
+                        .entry(norm)
                         .and_modify(|v| {
                             if h.value_usd > *v {
                                 *v = h.value_usd;
@@ -239,7 +350,18 @@ async fn handle_sync<W: Write>(
                 .resolve_cusips(&to_resolve, openfigi_key.as_deref())
                 .await
             {
-                Ok(m) => (m, None),
+                Ok(m) => {
+                    let warn = if m.len() < to_resolve.len() {
+                        Some(format!(
+                            "OpenFIGI processed {} of {} uncached CUSIPs (batch/rate cap reached)",
+                            m.len(),
+                            to_resolve.len()
+                        ))
+                    } else {
+                        None
+                    };
+                    (m, warn)
+                }
                 Err(e) => (Vec::new(), Some(format!("OpenFIGI skipped: {e}"))),
             }
         };
@@ -249,10 +371,26 @@ async fn handle_sync<W: Write>(
             store.upsert_cusip_mappings(&resolved, true)?;
         }
         let updated_cusips = store.list_all_cusip_mappings()?;
-        let filings_synced =
-            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusips, &ticker_to_asset)?;
-        store.relink_fund_holding_assets()?;
+        let filings_synced = if fetched.is_empty() {
+            0
+        } else {
+            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusips, &ticker_to_asset)?
+        };
+        if !fetched.is_empty() || !resolved.is_empty() {
+            store.relink_fund_holding_assets()?;
+        }
 
+        let unmapped_cusips = all_fund_cusips
+            .iter()
+            .filter(|c| {
+                updated_cusips
+                    .get(c.as_str())
+                    .and_then(|m| m.ticker.as_ref())
+                    .is_none()
+            })
+            .count();
+
+        succeeded += 1;
         summaries.push(FundSyncJsonItem {
             fund_id: fund.id,
             short_name: fund.short_name,
@@ -261,29 +399,44 @@ async fn handle_sync<W: Write>(
             quarters_synced: periods.len(),
             holdings_saved,
             cusips_resolved,
+            unmapped_cusips,
             cusip_warning,
+            error: None,
         });
     }
 
     if as_json {
         writeln!(out, "{}", serde_json::to_string_pretty(&summaries)?)?;
-        return Ok(());
+    } else {
+        for item in &summaries {
+            if let Some(ref err) = item.error {
+                writeln!(
+                    out,
+                    "{:<14} (CIK {}) — ERROR: {err}",
+                    item.short_name, item.cik
+                )?;
+                continue;
+            }
+            writeln!(
+                out,
+                "{:<14} (CIK {}) — {} filings ({} quarters), {} holdings, {} CUSIPs mapped",
+                item.short_name,
+                item.cik,
+                item.filings_synced,
+                item.quarters_synced,
+                item.holdings_saved,
+                item.cusips_resolved
+            )?;
+            if let Some(ref warn) = item.cusip_warning {
+                writeln!(out, "  warning: {warn}")?;
+            }
+        }
     }
 
-    for item in summaries {
-        writeln!(
-            out,
-            "{:<14} (CIK {}) — {} filings ({} quarters), {} holdings, {} CUSIPs mapped",
-            item.short_name,
-            item.cik,
-            item.filings_synced,
-            item.quarters_synced,
-            item.holdings_saved,
-            item.cusips_resolved
-        )?;
-        if let Some(warn) = item.cusip_warning {
-            writeln!(out, "  warning: {warn}")?;
-        }
+    if succeeded == 0
+        && let Some(err) = first_error
+    {
+        return Err(CliError::Research(err));
     }
     Ok(())
 }
@@ -477,7 +630,7 @@ fn format_compact_usd(v: Decimal) -> String {
     } else if abs >= dec!(1_000) {
         format!("{sign}${:.1}K", (abs / dec!(1_000)).round_dp(1))
     } else {
-        format!("{sign}${v}")
+        format!("{sign}${abs}")
     }
 }
 

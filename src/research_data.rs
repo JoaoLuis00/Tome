@@ -4,7 +4,7 @@
 //! (e.g. FMP, Finnhub, Benzinga, BioPharmCatalyst) can plug in behind the same
 //! traits without touching domain types, storage schemas, or UI components.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -275,6 +275,7 @@ pub trait InstitutionalHoldingsProvider: Send + Sync {
         &'a self,
         cik: &'a str,
         max_quarters: usize,
+        known_accessions: &'a HashSet<String>,
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>>;
 
@@ -304,6 +305,7 @@ impl InstitutionalHoldingsProvider for NoopInstitutionalHoldingsProvider {
         &'a self,
         _cik: &'a str,
         _max_quarters: usize,
+        _known_accessions: &'a HashSet<String>,
         _user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>> {
         Box::pin(async {
@@ -344,6 +346,7 @@ pub struct MockResearchProvider {
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
     fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
     cusip_mappings: HashMap<String, CusipTickerMapping>,
+    cusip_error: Option<String>,
     manager_hits: Vec<FundSearchHit>,
     require_user_agent: bool,
 }
@@ -397,6 +400,11 @@ impl MockResearchProvider {
     pub fn with_cusip_mapping(mut self, mapping: CusipTickerMapping) -> Self {
         self.cusip_mappings
             .insert(mapping.cusip.to_ascii_uppercase(), mapping);
+        self
+    }
+
+    pub fn with_cusip_error(mut self, reason: impl Into<String>) -> Self {
+        self.cusip_error = Some(reason.into());
         self
     }
 
@@ -558,11 +566,13 @@ impl InstitutionalHoldingsProvider for MockResearchProvider {
         &'a self,
         cik: &'a str,
         max_quarters: usize,
+        known_accessions: &'a HashSet<String>,
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>> {
         let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
         let norm = crate::domain::research::normalize_sec_cik(cik).unwrap_or_else(|_| cik.into());
         let filings = self.fund_13f.get(&norm).cloned();
+        let known = known_accessions.clone();
         Box::pin(async move {
             if missing_ua {
                 return Err(ResearchDataError::NotConfigured(
@@ -584,6 +594,7 @@ impl InstitutionalHoldingsProvider for MockResearchProvider {
                 distinct_periods.truncate(max_quarters);
                 list.retain(|f| distinct_periods.contains(&f.period_of_report));
             }
+            list.retain(|f| !known.contains(&f.accession_number));
             Ok(list)
         })
     }
@@ -593,6 +604,14 @@ impl InstitutionalHoldingsProvider for MockResearchProvider {
         cusips: &'a [String],
         _openfigi_api_key: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Vec<CusipTickerMapping>, ResearchDataError>> {
+        if let Some(reason) = self.cusip_error.clone() {
+            return Box::pin(async move {
+                Err(ResearchDataError::FetchFailed {
+                    provider: "mock_openfigi".into(),
+                    reason,
+                })
+            });
+        }
         let resolved: Vec<CusipTickerMapping> = cusips
             .iter()
             .filter_map(|c| self.cusip_mappings.get(&c.to_ascii_uppercase()).cloned())

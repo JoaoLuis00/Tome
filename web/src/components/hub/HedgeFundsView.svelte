@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { api } from '../../lib/api';
-  import { fmtCompact, fmtPct, num } from '../../lib/format';
+  import { api, ApiClientError } from '../../lib/api';
+  import { assetSymbol, fmtCompact, fmtPct, num } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
   import type {
     FundCategory,
@@ -50,7 +50,7 @@
   let quarterSortDir = $state<'asc' | 'desc'>('desc');
 
   // Inline CUSIP -> Ticker override editor
-  let mappingCusip = $state<string | null>(null);
+  let mappingRowKey = $state<string | null>(null);
   let mappingTickerDraft = $state('');
   let savingMapping = $state(false);
   let openingTicker = $state<string | null>(null);
@@ -61,6 +61,7 @@
   let consensusEquityOnly = $state(true);
   let consensusFilter = $state<ConsensusFilter>('all');
   let consensusQuery = $state('');
+  let consensusVisibleLimit = $state(150);
 
   // Manage Funds state
   let secSearchQuery = $state('');
@@ -71,70 +72,123 @@
   let newShortName = $state('');
   let newCategory = $state<FundCategory>('biotech_specialist');
   let addingFund = $state(false);
+  let togglingFundId = $state<string | null>(null);
+  let deletingFundId = $state<string | null>(null);
+  let confirmDeleteFundId = $state<string | null>(null);
+
+  // Monotonic sequence counters to ignore stale out-of-order responses.
+  let baseReqSeq = 0;
+  let holdingsReqSeq = 0;
+  let consensusReqSeq = 0;
 
   const selectedFund = $derived(funds.find((f) => f.id === selectedFundId) ?? null);
   const trackedCiks = $derived(new Set(funds.map((f) => f.cik)));
 
-  async function loadBaseData() {
+  function indexAssets(assetList: Asset[]) {
+    const byId = new Map<string, Asset>();
+    const byTicker = new Map<string, Asset>();
+    for (const a of assetList) {
+      byId.set(a.id, a);
+      byTicker.set(a.ticker.toUpperCase(), a);
+      const sym = assetSymbol(a).toUpperCase();
+      if (sym && !byTicker.has(sym)) {
+        byTicker.set(sym, a);
+      }
+    }
+    assetsById = byId;
+    assetsByTicker = byTicker;
+  }
+
+  async function loadBaseData(opts: { preserveError?: boolean } = {}) {
+    const seq = ++baseReqSeq;
     loadingFunds = true;
-    errorMsg = null;
+    if (!opts.preserveError) {
+      errorMsg = null;
+    }
     try {
       const [fundList, assetList] = await Promise.all([
         researchApi.listFunds(),
         api.listAssets(),
       ]);
+      if (seq !== baseReqSeq) return;
       funds = fundList;
-      const byId = new Map<string, Asset>();
-      const byTicker = new Map<string, Asset>();
-      for (const a of assetList) {
-        byId.set(a.id, a);
-        byTicker.set(a.ticker.toUpperCase(), a);
-      }
-      assetsById = byId;
-      assetsByTicker = byTicker;
+      indexAssets(assetList);
 
       if (!selectedFundId || !fundList.some((f) => f.id === selectedFundId)) {
         const syncedFirst = fundList.find((f) => f.filing_count > 0) ?? fundList[0];
         selectedFundId = syncedFirst?.id ?? '';
         selectedPeriod = '';
+        if (!selectedFundId) {
+          holdingsData = null;
+        }
       }
     } catch (err) {
+      if (seq !== baseReqSeq) return;
       errorMsg = err instanceof Error ? err.message : 'Failed to load tracked funds';
     } finally {
-      loadingFunds = false;
+      if (seq === baseReqSeq) {
+        loadingFunds = false;
+      }
     }
   }
 
-  async function loadQuarterHoldings(fundId: string, period?: string) {
+  async function loadQuarterHoldings(
+    fundId: string,
+    period?: string,
+    opts: { preserveError?: boolean } = {},
+  ) {
+    const seq = ++holdingsReqSeq;
     if (!fundId) {
       holdingsData = null;
+      loadingHoldings = false;
       return;
     }
     loadingHoldings = true;
-    errorMsg = null;
+    if (!opts.preserveError) {
+      errorMsg = null;
+    }
     try {
       const res = await researchApi.getFundHoldings(fundId, period || undefined);
+      if (seq !== holdingsReqSeq) return;
       holdingsData = res;
-      if (!period && res.available_periods.length > 0) {
-        selectedPeriod = res.available_periods[0];
-      }
     } catch (err) {
+      if (seq !== holdingsReqSeq) return;
+      holdingsData = null;
       errorMsg = err instanceof Error ? err.message : 'Failed to load 13F holdings';
     } finally {
-      loadingHoldings = false;
+      if (seq === holdingsReqSeq) {
+        loadingHoldings = false;
+      }
     }
   }
 
-  async function loadConsensus() {
+  async function loadConsensus(opts: { preserveError?: boolean } = {}) {
+    const seq = ++consensusReqSeq;
     loadingConsensus = true;
-    errorMsg = null;
+    if (!opts.preserveError) {
+      errorMsg = null;
+    }
     try {
-      consensusData = await researchApi.getFundsConsensus(consensusEquityOnly);
+      const res = await researchApi.getFundsConsensus(consensusEquityOnly);
+      if (seq !== consensusReqSeq) return;
+      consensusData = res;
     } catch (err) {
+      if (seq !== consensusReqSeq) return;
+      consensusData = null;
       errorMsg = err instanceof Error ? err.message : 'Failed to load Smart Money Consensus';
     } finally {
-      loadingConsensus = false;
+      if (seq === consensusReqSeq) {
+        loadingConsensus = false;
+      }
     }
+  }
+
+  function switchSubView(next: SubView) {
+    if (subView === next) return;
+    subView = next;
+    bannerMsg = null;
+    mappingRowKey = null;
+    confirmDeleteFundId = null;
   }
 
   $effect(() => {
@@ -145,8 +199,12 @@
   $effect(() => {
     const id = selectedFundId;
     const p = selectedPeriod;
-    if (subView === 'quarter' && id) {
-      void loadQuarterHoldings(id, p);
+    if (subView === 'quarter') {
+      if (id) {
+        void loadQuarterHoldings(id, p);
+      } else {
+        holdingsData = null;
+      }
     }
   });
 
@@ -157,22 +215,33 @@
     }
   });
 
+  $effect(() => {
+    const _f = consensusFilter;
+    const _q = consensusQuery;
+    const _eq = consensusEquityOnly;
+    consensusVisibleLimit = 150;
+  });
+
   async function handleSyncFund(fundId: string) {
-    if (syncingFundId) return;
+    if (syncingFundId || syncAllProgress) return;
     syncingFundId = fundId;
     errorMsg = null;
     bannerMsg = null;
+    confirmDeleteFundId = null;
     try {
       const res = await researchApi.syncFund(fundId, 4);
       const fundLabel = funds.find((f) => f.id === fundId)?.short_name ?? res.cik;
       const warnSuffix = res.cusip_warning ? ` (${res.cusip_warning})` : '';
       bannerMsg = `Synced ${fundLabel}: ${res.filings_synced} filings (${res.quarters_synced} quarters), ${res.holdings_saved} rows, ${res.cusips_resolved} CUSIPs mapped${warnSuffix}`;
-      await loadBaseData();
+      await loadBaseData({ preserveError: true });
       if (subView === 'quarter' && selectedFundId === fundId) {
-        selectedPeriod = '';
-        await loadQuarterHoldings(fundId);
+        if (selectedPeriod !== '') {
+          selectedPeriod = '';
+        } else {
+          await loadQuarterHoldings(fundId, '', { preserveError: true });
+        }
       } else if (subView === 'consensus') {
-        await loadConsensus();
+        await loadConsensus({ preserveError: true });
       }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to sync 13F filings';
@@ -187,6 +256,7 @@
     if (targets.length === 0) return;
     errorMsg = null;
     bannerMsg = null;
+    confirmDeleteFundId = null;
     let okCount = 0;
     const failures: string[] = [];
     for (let i = 0; i < targets.length; i++) {
@@ -201,12 +271,15 @@
       }
     }
     syncAllProgress = null;
-    await loadBaseData();
+    await loadBaseData({ preserveError: true });
     if (subView === 'consensus') {
-      await loadConsensus();
+      await loadConsensus({ preserveError: true });
     } else if (subView === 'quarter' && selectedFundId) {
-      selectedPeriod = '';
-      await loadQuarterHoldings(selectedFundId);
+      if (selectedPeriod !== '') {
+        selectedPeriod = '';
+      } else {
+        await loadQuarterHoldings(selectedFundId, '', { preserveError: true });
+      }
     }
     if (failures.length > 0) {
       errorMsg = `Synced ${okCount}/${targets.length} funds. Errors: ${failures.join(' · ')}`;
@@ -217,7 +290,7 @@
 
   async function openOrAddTicker(ticker: string, assetId?: string | null) {
     const clean = ticker.trim().toUpperCase();
-    if (!clean) return;
+    if (!clean || openingTicker) return;
     const existing =
       (assetId ? assetsById.get(assetId) : undefined) ?? assetsByTicker.get(clean);
     if (existing) {
@@ -228,18 +301,44 @@
     errorMsg = null;
     try {
       const created = await api.createAsset(clean);
-      assetsById = new Map(assetsById).set(created.id, created);
-      assetsByTicker = new Map(assetsByTicker).set(created.ticker.toUpperCase(), created);
+      const nextById = new Map(assetsById).set(created.id, created);
+      const nextByTicker = new Map(assetsByTicker).set(created.ticker.toUpperCase(), created);
+      const sym = assetSymbol(created).toUpperCase();
+      if (sym && !nextByTicker.has(sym)) {
+        nextByTicker.set(sym, created);
+      }
+      assetsById = nextById;
+      assetsByTicker = nextByTicker;
       onOpenAsset(created);
     } catch (err) {
+      if (err instanceof ApiClientError && err.status === 409) {
+        try {
+          const all = await api.listAssets();
+          indexAssets(all);
+          const found =
+            all.find(
+              (a) => assetSymbol(a).toUpperCase() === clean || a.ticker.toUpperCase() === clean,
+            ) ?? assetsByTicker.get(clean);
+          if (found) {
+            onOpenAsset(found);
+            return;
+          }
+        } catch {
+          // Fall through to display error below.
+        }
+      }
       errorMsg = err instanceof Error ? err.message : `Could not open ${clean}`;
     } finally {
       openingTicker = null;
     }
   }
 
+  function holdingRowKey(h: FundHoldingDiff): string {
+    return `${h.cusip}-${h.put_call}`;
+  }
+
   function startMapping(h: FundHoldingDiff) {
-    mappingCusip = h.cusip;
+    mappingRowKey = holdingRowKey(h);
     mappingTickerDraft = h.ticker ?? '';
   }
 
@@ -250,7 +349,7 @@
       await researchApi.putCusipMapping(cusip, {
         ticker: mappingTickerDraft.trim() || null,
       });
-      mappingCusip = null;
+      mappingRowKey = null;
       mappingTickerDraft = '';
       if (selectedFundId) {
         await loadQuarterHoldings(selectedFundId, selectedPeriod || undefined);
@@ -271,6 +370,7 @@
     if (!q) return;
     searchingSec = true;
     errorMsg = null;
+    bannerMsg = null;
     try {
       secSearchHits = await researchApi.searchFunds(q);
       if (secSearchHits.length === 0) {
@@ -317,17 +417,29 @@
     await handleAddFund(newCik.trim(), newName.trim(), newShortName.trim(), newCategory);
   }
 
-  async function handleToggleEnabled(fund: TrackedFundSummary) {
+  async function handleToggleEnabled(fund: TrackedFundSummary, e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    if (togglingFundId) {
+      input.checked = fund.enabled;
+      return;
+    }
+    togglingFundId = fund.id;
     errorMsg = null;
     try {
       await researchApi.updateFund(fund.id, { enabled: !fund.enabled });
       await loadBaseData();
     } catch (err) {
+      input.checked = fund.enabled;
       errorMsg = err instanceof Error ? err.message : 'Failed to update fund';
+    } finally {
+      togglingFundId = null;
     }
   }
 
   async function handleDeleteFund(fund: TrackedFundSummary) {
+    if (deletingFundId || syncingFundId || syncAllProgress) return;
+    deletingFundId = fund.id;
+    confirmDeleteFundId = null;
     errorMsg = null;
     try {
       await researchApi.deleteFund(fund.id);
@@ -339,6 +451,8 @@
       await loadBaseData();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Failed to delete fund';
+    } finally {
+      deletingFundId = null;
     }
   }
 
@@ -356,13 +470,39 @@
     return quarterSortDir === 'asc' ? ' ▲' : ' ▼';
   }
 
-  const filteredHoldings = $derived.by(() => {
+  const legFilteredHoldings = $derived.by(() => {
     const all = holdingsData?.summary?.holdings ?? [];
-    const q = quarterQuery.trim().toLowerCase();
-    const list = all.filter((h) => {
-      if (actionFilter !== 'all' && h.action !== actionFilter) return false;
+    return all.filter((h) => {
       if (legFilter === 'equity' && h.put_call !== 'equity') return false;
       if (legFilter === 'options' && h.put_call === 'equity') return false;
+      return true;
+    });
+  });
+
+  const actionChipCounts = $derived.by(() => {
+    let newCount = 0;
+    let addedCount = 0;
+    let trimmedCount = 0;
+    let exitedCount = 0;
+    for (const h of legFilteredHoldings) {
+      if (h.action === 'new') newCount += 1;
+      else if (h.action === 'added') addedCount += 1;
+      else if (h.action === 'trimmed') trimmedCount += 1;
+      else if (h.action === 'exited') exitedCount += 1;
+    }
+    return {
+      all: legFilteredHoldings.length,
+      new: newCount,
+      added: addedCount,
+      trimmed: trimmedCount,
+      exited: exitedCount,
+    };
+  });
+
+  const filteredHoldings = $derived.by(() => {
+    const q = quarterQuery.trim().toLowerCase();
+    const list = legFilteredHoldings.filter((h) => {
+      if (actionFilter !== 'all' && h.action !== actionFilter) return false;
       if (!q) return true;
       return (
         (h.ticker?.toLowerCase().includes(q) ?? false) ||
@@ -470,7 +610,7 @@
           aria-selected={subView === 'quarter'}
           class="mode-seg-btn"
           class:active={subView === 'quarter'}
-          onclick={() => (subView = 'quarter')}
+          onclick={() => switchSubView('quarter')}
         >
           Fund Quarter View
         </button>
@@ -480,7 +620,7 @@
           aria-selected={subView === 'consensus'}
           class="mode-seg-btn"
           class:active={subView === 'consensus'}
-          onclick={() => (subView = 'consensus')}
+          onclick={() => switchSubView('consensus')}
         >
           Smart Money Consensus
         </button>
@@ -490,7 +630,7 @@
           aria-selected={subView === 'manage'}
           class="mode-seg-btn"
           class:active={subView === 'manage'}
-          onclick={() => (subView = 'manage')}
+          onclick={() => switchSubView('manage')}
         >
           Tracked Funds ({funds.length})
         </button>
@@ -517,7 +657,18 @@
     <div class="form-error" style="margin-bottom:10px">{errorMsg}</div>
   {/if}
   {#if bannerMsg}
-    <div class="fund-banner" style="margin-bottom:10px">{bannerMsg}</div>
+    <div class="fund-banner" style="margin-bottom:10px">
+      <span>{bannerMsg}</span>
+      <button
+        type="button"
+        class="btn btn-ghost"
+        style="padding:1px 6px;font-size:12px"
+        aria-label="Dismiss notification"
+        onclick={() => (bannerMsg = null)}
+      >
+        ×
+      </button>
+    </div>
   {/if}
 
   {#if subView === 'quarter'}
@@ -532,6 +683,7 @@
           onchange={() => {
             selectedPeriod = '';
             actionFilter = 'all';
+            mappingRowKey = null;
           }}
         >
           {#each funds as f (f.id)}
@@ -546,7 +698,11 @@
             class="input mono"
             style="min-width:135px;padding:5px 8px;font-size:12.5px"
             aria-label="Select 13F quarter"
-            bind:value={selectedPeriod}
+            value={selectedPeriod || holdingsData.summary?.period_of_report || holdingsData.available_periods[0]}
+            onchange={(e) => {
+              selectedPeriod = e.currentTarget.value;
+              mappingRowKey = null;
+            }}
           >
             {#each holdingsData.available_periods as p (p)}
               <option value={p}>{p}</option>
@@ -626,11 +782,11 @@
       <div class="fund-filter-bar">
         <div style="display:flex;gap:5px;flex-wrap:wrap">
           {#each [
-            { key: 'all', label: `All (${s.holdings.length})` },
-            { key: 'new', label: `New (${s.new_count})` },
-            { key: 'added', label: `Added (${s.added_count})` },
-            { key: 'trimmed', label: `Trimmed (${s.trimmed_count})` },
-            { key: 'exited', label: `Exited (${s.exited_count})` },
+            { key: 'all', label: `All (${actionChipCounts.all})` },
+            { key: 'new', label: `New (${actionChipCounts.new})` },
+            { key: 'added', label: `Added (${actionChipCounts.added})` },
+            { key: 'trimmed', label: `Trimmed (${actionChipCounts.trimmed})` },
+            { key: 'exited', label: `Exited (${actionChipCounts.exited})` },
           ] as chip (chip.key)}
             <button
               type="button"
@@ -697,7 +853,7 @@
                 <tr>
                   <td>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      {#if mappingCusip === h.cusip}
+                      {#if mappingRowKey === holdingRowKey(h)}
                         <form
                           style="display:flex;align-items:center;gap:4px"
                           onsubmit={(e) => {
@@ -707,7 +863,7 @@
                         >
                           <input
                             class="input mono"
-                            style="width:76px;padding:2px 6px;font-size:12px"
+                            style="width:76px;height:24px;padding:2px 6px;font-size:12px"
                             placeholder="TICKER"
                             bind:value={mappingTickerDraft}
                           />
@@ -723,7 +879,7 @@
                             type="button"
                             class="btn btn-ghost"
                             style="padding:2px 6px;font-size:11px"
-                            onclick={() => (mappingCusip = null)}
+                            onclick={() => (mappingRowKey = null)}
                           >
                             ×
                           </button>
@@ -755,7 +911,7 @@
                   </td>
                   <td class="num mono">
                     {h.action === 'exited' ? '0' : fmtCompact(num(h.shares))}
-                    {#if h.share_delta !== '0' && holdingsData.summary.prior_period_of_report}
+                    {#if num(h.share_delta) !== 0 && holdingsData.summary.prior_period_of_report}
                       <div
                         class="mono {num(h.share_delta) > 0 ? 'up' : 'down'}"
                         style="font-size:10.5px"
@@ -789,14 +945,15 @@
                   <td class="num" style="white-space:nowrap">
                     <div style="display:inline-flex;gap:5px;align-items:center">
                       {#if h.ticker}
+                        {@const cleanTicker = h.ticker.trim().toUpperCase()}
                         <button
                           type="button"
                           class="btn btn-ghost"
                           style="padding:3px 7px;font-size:11.5px"
-                          disabled={openingTicker === h.ticker}
+                          disabled={!!openingTicker}
                           onclick={() => h.ticker && openOrAddTicker(h.ticker, h.asset_id)}
                         >
-                          {openingTicker === h.ticker ? '…' : inTome ? 'Open' : '+ Open'}
+                          {openingTicker === cleanTicker ? '…' : inTome ? 'Open' : '+ Open'}
                         </button>
                       {/if}
                       <button
@@ -863,7 +1020,7 @@
       </div>
     {:else}
       <div class="dim mono" style="font-size:11.5px;margin-bottom:8px">
-        Aggregating latest 13F quarters across {consensusData.synced_funds_count} of {consensusData.total_enabled_funds} enabled funds ({filteredConsensus.length} securities shown)
+        Aggregating latest 13F quarters across {consensusData.synced_funds_count} of {consensusData.total_enabled_funds} enabled funds (showing {Math.min(filteredConsensus.length, consensusVisibleLimit)} of {filteredConsensus.length} securities)
       </div>
 
       {#if filteredConsensus.length === 0}
@@ -885,7 +1042,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each filteredConsensus.slice(0, 150) as row (`${row.ticker ?? row.cusip}`)}
+              {#each filteredConsensus.slice(0, consensusVisibleLimit) as row (`${row.ticker ?? row.cusip}`)}
                 {@const inTome =
                   !!row.asset_id || (!!row.ticker && assetsByTicker.has(row.ticker.toUpperCase()))}
                 <tr>
@@ -948,14 +1105,15 @@
                   </td>
                   <td class="num" style="white-space:nowrap">
                     {#if row.ticker}
+                      {@const cleanTicker = row.ticker.trim().toUpperCase()}
                       <button
                         type="button"
                         class="btn btn-ghost"
                         style="padding:3px 7px;font-size:11.5px"
-                        disabled={openingTicker === row.ticker}
+                        disabled={!!openingTicker}
                         onclick={() => row.ticker && openOrAddTicker(row.ticker, row.asset_id)}
                       >
-                        {openingTicker === row.ticker ? '…' : inTome ? 'Open' : '+ Open'}
+                        {openingTicker === cleanTicker ? '…' : inTome ? 'Open' : '+ Open'}
                       </button>
                     {:else}
                       <span class="dim mono" style="font-size:11px">Unmapped</span>
@@ -966,6 +1124,18 @@
             </tbody>
           </table>
         </div>
+        {#if filteredConsensus.length > consensusVisibleLimit}
+          <div style="margin-top:10px;display:flex;justify-content:center">
+            <button
+              type="button"
+              class="btn btn-ghost"
+              style="padding:5px 14px;font-size:12px"
+              onclick={() => (consensusVisibleLimit += 150)}
+            >
+              Show more ({filteredConsensus.length - consensusVisibleLimit} remaining)
+            </button>
+          </div>
+        {/if}
       {/if}
     {/if}
   {:else}
@@ -1086,8 +1256,9 @@
                 <input
                   type="checkbox"
                   checked={f.enabled}
+                  disabled={togglingFundId === f.id || deletingFundId === f.id}
                   aria-label="Enable {f.short_name}"
-                  onchange={() => handleToggleEnabled(f)}
+                  onchange={(e) => handleToggleEnabled(f, e)}
                 />
               </td>
               <td class="num" style="white-space:nowrap">
@@ -1096,7 +1267,7 @@
                     type="button"
                     class="btn btn-ghost"
                     style="padding:3px 8px;font-size:11.5px"
-                    disabled={!!syncingFundId || !!syncAllProgress}
+                    disabled={!!syncingFundId || !!syncAllProgress || deletingFundId === f.id}
                     onclick={() => handleSyncFund(f.id)}
                   >
                     {syncingFundId === f.id ? 'Syncing…' : 'Sync'}
@@ -1108,19 +1279,40 @@
                     onclick={() => {
                       selectedFundId = f.id;
                       selectedPeriod = '';
-                      subView = 'quarter';
+                      switchSubView('quarter');
                     }}
                   >
                     View
                   </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost"
-                    style="padding:3px 7px;font-size:11.5px;color:var(--down)"
-                    onclick={() => handleDeleteFund(f)}
-                  >
-                    Delete
-                  </button>
+                  {#if confirmDeleteFundId === f.id}
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      style="padding:3px 7px;font-size:11.5px;color:var(--down);font-weight:600"
+                      disabled={!!syncingFundId || !!syncAllProgress || deletingFundId === f.id}
+                      onclick={() => handleDeleteFund(f)}
+                    >
+                      {deletingFundId === f.id ? 'Deleting…' : 'Confirm'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      style="padding:3px 6px;font-size:11.5px"
+                      onclick={() => (confirmDeleteFundId = null)}
+                    >
+                      Cancel
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn btn-ghost"
+                      style="padding:3px 7px;font-size:11.5px;color:var(--down)"
+                      disabled={!!syncingFundId || !!syncAllProgress || deletingFundId === f.id}
+                      onclick={() => (confirmDeleteFundId = f.id)}
+                    >
+                      Delete
+                    </button>
+                  {/if}
                 </div>
               </td>
             </tr>

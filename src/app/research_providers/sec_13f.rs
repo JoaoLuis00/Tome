@@ -27,11 +27,13 @@ use crate::research_data::{
     ResearchDataError,
 };
 
+const SUBMISSIONS_BASE_URL: &str = "https://data.sec.gov/submissions";
 const SUBMISSIONS_URL_PREFIX: &str = "https://data.sec.gov/submissions/CIK";
 const ARCHIVES_DATA_URL_PREFIX: &str = "https://www.sec.gov/Archives/edgar/data";
 const EFTS_SEARCH_URL: &str = "https://efts.sec.gov/LATEST/search-index";
 const OPENFIGI_MAPPING_URL: &str = "https://api.openfigi.com/v3/mapping";
 
+const MAX_SUBMISSION_HISTORY_FILES: usize = 6;
 const OPENFIGI_BATCH_NO_KEY: usize = 10;
 const OPENFIGI_BATCH_WITH_KEY: usize = 100;
 const OPENFIGI_MAX_PER_CALL_NO_KEY: usize = 50;
@@ -78,15 +80,59 @@ impl Sec13fProvider {
         &self,
         cik: &str,
         max_quarters: usize,
+        known_accessions: &HashSet<String>,
         user_agent: &str,
     ) -> Result<Vec<Fetched13fFiling>, ResearchDataError> {
         let cik10 = normalize_sec_cik(cik).map_err(|reason| ResearchDataError::FetchFailed {
             provider: "sec_13f".into(),
             reason,
         })?;
+        let target_quarters = max_quarters.max(1);
         let submissions_url = format!("{SUBMISSIONS_URL_PREFIX}{cik10}.json");
         let submissions = self.sec.fetch_json(&submissions_url, user_agent).await?;
-        let candidates = extract_13f_candidates(&submissions, max_quarters.max(1));
+        let mut all_candidates = submissions
+            .pointer("/filings/recent")
+            .map(extract_13f_rows)
+            .unwrap_or_default();
+
+        // Paginate older `/filings/files` pages when prolific Form 4/13D filers have fewer
+        // than `target_quarters` distinct 13F periods inside `/filings/recent`.
+        let distinct_recent: BTreeSet<NaiveDate> =
+            all_candidates.iter().map(|c| c.period_of_report).collect();
+        if distinct_recent.len() < target_quarters
+            && let Some(files) = submissions
+                .pointer("/filings/files")
+                .and_then(Value::as_array)
+        {
+            let mut periods_found = distinct_recent;
+            for file_entry in files.iter().take(MAX_SUBMISSION_HISTORY_FILES) {
+                if periods_found.len() >= target_quarters {
+                    break;
+                }
+                let Some(name) = file_entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+                else {
+                    continue;
+                };
+                let page_url = format!("{SUBMISSIONS_BASE_URL}/{name}");
+                match self.sec.fetch_json(&page_url, user_agent).await {
+                    Ok(page_json) => {
+                        let page_rows = extract_13f_rows(&page_json);
+                        for r in &page_rows {
+                            periods_found.insert(r.period_of_report);
+                        }
+                        all_candidates.extend(page_rows);
+                    }
+                    Err(ResearchDataError::NotFound { .. }) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let candidates = select_latest_quarter_candidates(all_candidates, target_quarters);
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -95,12 +141,16 @@ impl Sec13fProvider {
         let mut results = Vec::with_capacity(candidates.len());
 
         for cand in candidates {
+            if known_accessions.contains(&cand.accession_number) {
+                continue;
+            }
             let acc_nodash = cand.accession_number.replace('-', "");
             let base_dir = format!("{ARCHIVES_DATA_URL_PREFIX}/{cik_unpadded}/{acc_nodash}");
             let index_url = format!("{base_dir}/index.json");
             let index_json = match self.sec.fetch_json(&index_url, user_agent).await {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(ResearchDataError::NotFound { .. }) => continue,
+                Err(err) => return Err(err),
             };
 
             let (primary_xml_name, infotable_xml_name) =
@@ -113,11 +163,19 @@ impl Sec13fProvider {
 
             let primary_meta = if let Some(primary_name) = primary_xml_name {
                 let url = format!("{base_dir}/{primary_name}");
-                self.sec
+                match self
+                    .sec
                     .fetch_text(&url, user_agent, "application/xml, text/xml, */*")
                     .await
-                    .ok()
-                    .and_then(|xml| parse_primary_doc_xml(&xml).ok())
+                {
+                    Ok(xml) => match parse_primary_doc_xml(&xml) {
+                        Ok(meta) => Some(meta),
+                        Err(err) if cand.is_amendment => return Err(err),
+                        Err(_) => None,
+                    },
+                    Err(ResearchDataError::NotFound { .. }) if !cand.is_amendment => None,
+                    Err(err) => return Err(err),
+                }
             } else {
                 None
             };
@@ -179,7 +237,13 @@ impl Sec13fProvider {
         }
 
         let api_key = openfigi_api_key.map(str::trim).filter(|k| !k.is_empty());
-        let has_key = api_key.is_some();
+        let api_key_header = match api_key {
+            Some(key) => Some(HeaderValue::from_str(key).map_err(|e| {
+                ResearchDataError::NotConfigured(format!("invalid OpenFIGI API key header: {e}"))
+            })?),
+            None => None,
+        };
+        let has_key = api_key_header.is_some();
         let batch_size = if has_key {
             OPENFIGI_BATCH_WITH_KEY
         } else {
@@ -198,55 +262,99 @@ impl Sec13fProvider {
         let now = Utc::now();
 
         for chunk in deduped.chunks(batch_size) {
-            self.wait_openfigi_rate_limit(has_key).await;
-
             let payload: Vec<Value> = chunk
                 .iter()
-                .map(|cusip| json!({ "idType": "ID_CUSIP", "idValue": cusip }))
+                .map(|cusip| {
+                    json!({
+                        "idType": "ID_CUSIP",
+                        "idValue": cusip,
+                        "marketSecDes": "Equity"
+                    })
+                })
                 .collect();
 
             let mut headers = HeaderMap::new();
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-            if let Some(key) = api_key
-                && let Ok(hv) = HeaderValue::from_str(key)
-            {
-                headers.insert("X-OPENFIGI-APIKEY", hv);
+            if let Some(ref hv) = api_key_header {
+                headers.insert("X-OPENFIGI-APIKEY", hv.clone());
             }
 
-            let resp = self
-                .sec
-                .http_client()
-                .post(OPENFIGI_MAPPING_URL)
-                .headers(headers)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| ResearchDataError::FetchFailed {
-                    provider: "openfigi".into(),
-                    reason: format!("OpenFIGI HTTP request failed: {e}"),
-                })?;
+            let mut attempt = 0_u8;
+            let body: Value = loop {
+                self.wait_openfigi_rate_limit(has_key).await;
+                let resp = match self
+                    .sec
+                    .http_client()
+                    .post(OPENFIGI_MAPPING_URL)
+                    .headers(headers.clone())
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if !resolved.is_empty() {
+                            return Ok(resolved);
+                        }
+                        return Err(ResearchDataError::FetchFailed {
+                            provider: "openfigi".into(),
+                            reason: format!("OpenFIGI HTTP request failed: {e}"),
+                        });
+                    }
+                };
 
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                // Stop batching gracefully and keep what we already mapped.
-                break;
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    if attempt == 0 {
+                        attempt += 1;
+                        let retry_secs = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .unwrap_or(3)
+                            .clamp(1, 10);
+                        tokio::time::sleep(Duration::from_secs(retry_secs)).await;
+                        continue;
+                    }
+                    if !resolved.is_empty() {
+                        return Ok(resolved);
+                    }
+                    return Err(ResearchDataError::FetchFailed {
+                        provider: "openfigi".into(),
+                        reason: "OpenFIGI rate limit exceeded (HTTP 429)".into(),
+                    });
+                }
+
+                if !resp.status().is_success() {
+                    if !resolved.is_empty() {
+                        return Ok(resolved);
+                    }
+                    return Err(ResearchDataError::FetchFailed {
+                        provider: "openfigi".into(),
+                        reason: format!("OpenFIGI returned HTTP {}", resp.status().as_u16()),
+                    });
+                }
+
+                break match resp.json::<Value>().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !resolved.is_empty() {
+                            return Ok(resolved);
+                        }
+                        return Err(ResearchDataError::FetchFailed {
+                            provider: "openfigi".into(),
+                            reason: format!("failed to decode OpenFIGI response: {e}"),
+                        });
+                    }
+                };
+            };
+
+            match parse_openfigi_response(chunk, &body, now) {
+                Ok(batch) => resolved.extend(batch),
+                Err(_) if !resolved.is_empty() => return Ok(resolved),
+                Err(err) => return Err(err),
             }
-            if !resp.status().is_success() {
-                return Err(ResearchDataError::FetchFailed {
-                    provider: "openfigi".into(),
-                    reason: format!("OpenFIGI returned HTTP {}", resp.status().as_u16()),
-                });
-            }
-
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| ResearchDataError::FetchFailed {
-                    provider: "openfigi".into(),
-                    reason: format!("failed to decode OpenFIGI response: {e}"),
-                })?;
-
-            resolved.extend(parse_openfigi_response(chunk, &body, now));
         }
 
         Ok(resolved)
@@ -262,12 +370,15 @@ impl Sec13fProvider {
             return Ok(Vec::new());
         }
 
-        // Direct CIK lookup if query is all digits (optionally prefixed with "CIK").
-        let digits_candidate = trimmed
-            .strip_prefix("CIK")
-            .or_else(|| trimmed.strip_prefix("cik"))
-            .unwrap_or(trimmed)
-            .trim();
+        // Direct CIK lookup if query is all digits (optionally prefixed with "CIK", case-insensitive).
+        let digits_candidate = if trimmed
+            .get(..3)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cik"))
+        {
+            trimmed[3..].trim()
+        } else {
+            trimmed
+        };
         if !digits_candidate.is_empty() && digits_candidate.chars().all(|c| c.is_ascii_digit()) {
             let cik10 = normalize_sec_cik(digits_candidate).map_err(|reason| {
                 ResearchDataError::FetchFailed {
@@ -276,12 +387,17 @@ impl Sec13fProvider {
                 }
             })?;
             let url = format!("{SUBMISSIONS_URL_PREFIX}{cik10}.json");
-            let json = self.sec.fetch_json(&url, user_agent).await?;
+            let json = match self.sec.fetch_json(&url, user_agent).await {
+                Ok(v) => v,
+                Err(ResearchDataError::NotFound { .. }) => return Ok(Vec::new()),
+                Err(err) => return Err(err),
+            };
             let name = json
                 .get("name")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or("Unknown Manager")
-                .trim()
                 .to_string();
             return Ok(vec![FundSearchHit { cik: cik10, name }]);
         }
@@ -302,10 +418,11 @@ impl InstitutionalHoldingsProvider for Sec13fProvider {
         &'a self,
         cik: &'a str,
         max_quarters: usize,
+        known_accessions: &'a HashSet<String>,
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<Fetched13fFiling>, ResearchDataError>> {
         Box::pin(async move {
-            self.fetch_13f_filings_inner(cik, max_quarters, user_agent)
+            self.fetch_13f_filings_inner(cik, max_quarters, known_accessions, user_agent)
                 .await
         })
     }
@@ -340,20 +457,26 @@ pub(crate) struct Filing13fCandidate {
 
 /// Extract recent `13F-HR` and `13F-HR/A` filing candidates from SEC's `CIK*.json`,
 /// preserving all filings (including amendments) for the latest `max_quarters` periods.
+#[cfg(test)]
 pub(crate) fn extract_13f_candidates(
     submissions: &Value,
     max_quarters: usize,
 ) -> Vec<Filing13fCandidate> {
-    let Some(recent) = submissions.pointer("/filings/recent") else {
+    let all = submissions
+        .pointer("/filings/recent")
+        .map(extract_13f_rows)
+        .unwrap_or_default();
+    select_latest_quarter_candidates(all, max_quarters)
+}
+
+fn extract_13f_rows(node: &Value) -> Vec<Filing13fCandidate> {
+    let Some(forms) = node.get("form").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let Some(forms) = recent.get("form").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let accessions = recent.get("accessionNumber").and_then(Value::as_array);
-    let filing_dates = recent.get("filingDate").and_then(Value::as_array);
-    let report_dates = recent.get("reportDate").and_then(Value::as_array);
-    let primary_docs = recent.get("primaryDocument").and_then(Value::as_array);
+    let accessions = node.get("accessionNumber").and_then(Value::as_array);
+    let filing_dates = node.get("filingDate").and_then(Value::as_array);
+    let report_dates = node.get("reportDate").and_then(Value::as_array);
+    let primary_docs = node.get("primaryDocument").and_then(Value::as_array);
 
     let mut all = Vec::new();
     for (idx, form_val) in forms.iter().enumerate() {
@@ -400,7 +523,13 @@ pub(crate) fn extract_13f_candidates(
             primary_document,
         });
     }
+    all
+}
 
+fn select_latest_quarter_candidates(
+    all: Vec<Filing13fCandidate>,
+    max_quarters: usize,
+) -> Vec<Filing13fCandidate> {
     let mut periods: BTreeSet<NaiveDate> = all.iter().map(|c| c.period_of_report).collect();
     while periods.len() > max_quarters {
         if let Some(oldest) = periods.iter().next().copied() {
@@ -410,8 +539,11 @@ pub(crate) fn extract_13f_candidates(
         }
     }
 
+    let mut seen_acc = HashSet::new();
     all.into_iter()
-        .filter(|c| periods.contains(&c.period_of_report))
+        .filter(|c| {
+            periods.contains(&c.period_of_report) && seen_acc.insert(c.accession_number.clone())
+        })
         .collect()
 }
 
@@ -470,16 +602,15 @@ pub(crate) fn find_13f_xml_files(
                 return false;
             }
             let lower = name.to_ascii_lowercase();
-            if lower == "filingsummary.xml"
+            !(lower == "filingsummary.xml"
                 || lower.starts_with("index")
                 || (lower.starts_with('r')
-                    && lower.trim_end_matches(".xml").get(1..).is_some_and(|rest| {
-                        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-                    }))
-            {
-                return false;
-            }
-            true
+                    && lower
+                        .strip_suffix(".xml")
+                        .and_then(|s| s.get(1..))
+                        .is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })))
         })
         .collect();
 
@@ -515,44 +646,63 @@ pub(crate) fn parse_primary_doc_xml(xml: &str) -> Result<PrimaryDocMeta, Researc
 
     let mut meta = PrimaryDocMeta::default();
     let mut current_tag = String::new();
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 current_tag = local_tag_name(e.name().as_ref());
+                text_buf.clear();
             }
             Ok(Event::End(_)) => {
+                let val = text_buf.trim();
+                if !val.is_empty() {
+                    match current_tag.as_str() {
+                        "periodofreport" => {
+                            if let Some(d) = parse_sec_date(val) {
+                                meta.period_of_report = Some(d);
+                            }
+                        }
+                        "reportcalendarorquarter" => {
+                            if meta.period_of_report.is_none()
+                                && let Some(d) = parse_sec_date(val)
+                            {
+                                meta.period_of_report = Some(d);
+                            }
+                        }
+                        "isamendment" => {
+                            meta.is_amendment = match val.to_ascii_lowercase().as_str() {
+                                "true" | "1" | "y" | "yes" => Some(true),
+                                "false" | "0" | "n" | "no" => Some(false),
+                                _ => meta.is_amendment,
+                            };
+                        }
+                        "amendmenttype" => {
+                            if let Ok(parsed) = val.parse::<AmendmentType>() {
+                                meta.amendment_type = Some(parsed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 current_tag.clear();
+                text_buf.clear();
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if !current_tag.is_empty() => {
                 let text = e.unescape().map_err(|err| ResearchDataError::FetchFailed {
                     provider: "sec_13f".into(),
                     reason: format!("malformed XML text in primary_doc.xml: {err}"),
                 })?;
-                let val = text.trim();
-                if val.is_empty() {
-                    continue;
-                }
-                match current_tag.as_str() {
-                    "periodofreport" => {
-                        if let Some(d) = parse_sec_date(val) {
-                            meta.period_of_report = Some(d);
-                        }
+                text_buf.push_str(&text);
+            }
+            Ok(Event::CData(e)) if !current_tag.is_empty() => {
+                let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                    ResearchDataError::FetchFailed {
+                        provider: "sec_13f".into(),
+                        reason: format!("invalid UTF-8 CDATA in primary_doc.xml: {err}"),
                     }
-                    "isamendment" => {
-                        meta.is_amendment = match val.to_ascii_lowercase().as_str() {
-                            "true" | "1" | "y" | "yes" => Some(true),
-                            "false" | "0" | "n" | "no" => Some(false),
-                            _ => meta.is_amendment,
-                        };
-                    }
-                    "amendmenttype" => {
-                        if let Ok(parsed) = val.parse::<AmendmentType>() {
-                            meta.amendment_type = Some(parsed);
-                        }
-                    }
-                    _ => {}
-                }
+                })?;
+                text_buf.push_str(text);
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -568,8 +718,8 @@ pub(crate) fn parse_primary_doc_xml(xml: &str) -> Result<PrimaryDocMeta, Researc
     Ok(meta)
 }
 
-/// Parse a SEC Form 13F `infotable.xml`, normalizing pre-2023 thousands vs post-2023 exact USD
-/// and aggregating duplicate `(cusip, put_call)` lines across sub-advisors.
+/// Parse a SEC Form 13F `infotable.xml`, normalizing pre-2023 thousands vs post-2023 exact USD,
+/// skipping `PRN` convertible-debt principal rows, and aggregating duplicate `(cusip, put_call)` lines.
 pub(crate) fn parse_infotable_xml(
     xml: &str,
     filing_date: NaiveDate,
@@ -590,6 +740,7 @@ pub(crate) fn parse_infotable_xml(
         cusip: String,
         value: String,
         shares: String,
+        shrs_or_prn_type: String,
         put_call: String,
     }
 
@@ -615,13 +766,19 @@ pub(crate) fn parse_infotable_xml(
                 if tag == "infotable" && in_row {
                     in_row = false;
                     current_tag.clear();
+                    let put_call = row.put_call.parse::<PutCall>().unwrap_or(PutCall::Equity);
+                    // Skip convertible-note/debt principal rows (`PRN`) so bond face dollars are
+                    // never summed into equity share counts or `% of shares outstanding`.
+                    if put_call == PutCall::Equity
+                        && row.shrs_or_prn_type.trim().eq_ignore_ascii_case("prn")
+                    {
+                        continue;
+                    }
                     if let Ok(cusip) = normalize_cusip(&row.cusip) {
                         let shares = parse_decimal_field(&row.shares).unwrap_or(Decimal::ZERO);
                         let raw_val = parse_decimal_field(&row.value).unwrap_or(Decimal::ZERO);
                         let value_usd = raw_val * value_multiplier;
                         if shares > Decimal::ZERO || value_usd > Decimal::ZERO {
-                            let put_call =
-                                row.put_call.parse::<PutCall>().unwrap_or(PutCall::Equity);
                             let issuer_name = row.issuer_name.trim().to_string();
                             let title_of_class = row.title_of_class.trim().to_string();
 
@@ -664,7 +821,26 @@ pub(crate) fn parse_infotable_xml(
                     "cusip" => row.cusip.push_str(&text),
                     "value" => row.value.push_str(&text),
                     "sshprnamt" => row.shares.push_str(&text),
+                    "sshprnamttype" => row.shrs_or_prn_type.push_str(&text),
                     "putcall" => row.put_call.push_str(&text),
+                    _ => {}
+                }
+            }
+            Ok(Event::CData(e)) if in_row => {
+                let text = std::str::from_utf8(e.as_ref()).map_err(|err| {
+                    ResearchDataError::FetchFailed {
+                        provider: "sec_13f".into(),
+                        reason: format!("invalid UTF-8 CDATA in infotable.xml: {err}"),
+                    }
+                })?;
+                match current_tag.as_str() {
+                    "nameofissuer" => row.issuer_name.push_str(text),
+                    "titleofclass" => row.title_of_class.push_str(text),
+                    "cusip" => row.cusip.push_str(text),
+                    "value" => row.value.push_str(text),
+                    "sshprnamt" => row.shares.push_str(text),
+                    "sshprnamttype" => row.shrs_or_prn_type.push_str(text),
+                    "putcall" => row.put_call.push_str(text),
                     _ => {}
                 }
             }
@@ -687,10 +863,23 @@ pub(crate) fn parse_openfigi_response(
     cusips: &[String],
     body: &Value,
     now: chrono::DateTime<Utc>,
-) -> Vec<CusipTickerMapping> {
+) -> Result<Vec<CusipTickerMapping>, ResearchDataError> {
     let Some(items) = body.as_array() else {
-        return Vec::new();
+        return Err(ResearchDataError::FetchFailed {
+            provider: "openfigi".into(),
+            reason: "unexpected non-array OpenFIGI mapping response".into(),
+        });
     };
+    if items.len() != cusips.len() {
+        return Err(ResearchDataError::FetchFailed {
+            provider: "openfigi".into(),
+            reason: format!(
+                "OpenFIGI response length mismatch: expected {}, got {}",
+                cusips.len(),
+                items.len()
+            ),
+        });
+    }
 
     let mut out = Vec::with_capacity(cusips.len());
     for (cusip, entry) in cusips.iter().zip(items.iter()) {
@@ -734,8 +923,10 @@ pub(crate) fn parse_openfigi_response(
                 source: "openfigi".into(),
                 updated_at: now,
             });
-        } else if entry.get("error").is_none() {
-            // Valid OpenFIGI "no match" (warning / empty data): cache miss to avoid repeated lookups.
+        } else if entry.get("error").is_none()
+            && (entry.get("warning").is_some() || entry.get("data").is_some())
+        {
+            // Explicit OpenFIGI "no match" (warning / empty data): cache miss to avoid repeated lookups.
             out.push(CusipTickerMapping {
                 cusip: cusip.clone(),
                 ticker: None,
@@ -747,37 +938,67 @@ pub(crate) fn parse_openfigi_response(
             });
         }
     }
-    out
+    Ok(out)
+}
+
+fn is_us_openfigi_exchange(exch: &str) -> bool {
+    matches!(
+        exch,
+        "US" | "UW" | "UN" | "UA" | "UR" | "UQ" | "UP" | "UF" | "UV" | "UD"
+    )
+}
+
+fn is_excluded_security_type(sec_type: &str) -> bool {
+    let lower = sec_type.to_ascii_lowercase();
+    lower.contains("option")
+        || lower.contains("warrant")
+        || lower.contains("wrt")
+        || lower.contains("right")
+        || lower.contains("pref")
+        || lower.contains("pfd")
+        || lower.contains("bond")
+        || lower.contains("note")
 }
 
 fn pick_best_openfigi_entry(entries: &[Value]) -> Option<&Value> {
     entries
         .iter()
         .filter(|e| {
+            // OpenFIGI responses return `marketSector` (accept `marketSecDes` only as fallback).
+            let sector = e
+                .get("marketSector")
+                .or_else(|| e.get("marketSecDes"))
+                .and_then(Value::as_str);
+            if sector != Some("Equity") {
+                return false;
+            }
+            let Some(exch) = e.get("exchCode").and_then(Value::as_str).map(str::trim) else {
+                return false;
+            };
+            if !is_us_openfigi_exchange(exch) {
+                return false;
+            }
+            if let Some(st) = e.get("securityType").and_then(Value::as_str)
+                && is_excluded_security_type(st)
+            {
+                return false;
+            }
             e.get("ticker")
                 .and_then(Value::as_str)
-                .is_some_and(|t| !t.trim().is_empty())
+                .map(str::trim)
+                .is_some_and(|t| !t.is_empty() && !t.contains(' ') && !t.contains('/'))
         })
         .max_by_key(|e| {
             let mut score: i32 = 0;
-            if e.get("marketSecDes").and_then(Value::as_str) == Some("Equity") {
-                score += 100;
-            }
             match e.get("exchCode").and_then(Value::as_str) {
                 Some("US") => score += 50,
                 Some("UW" | "UN" | "UA" | "UR" | "UQ" | "UP") => score += 40,
-                _ => {}
+                _ => score += 10,
             }
             match e.get("securityType").and_then(Value::as_str) {
                 Some("Common Stock") => score += 25,
                 Some("ADR" | "NY Reg Shrs" | "REIT" | "ETP") => score += 20,
                 _ => {}
-            }
-            if let Some(ticker) = e.get("ticker").and_then(Value::as_str)
-                && !ticker.contains(' ')
-                && !ticker.contains('/')
-            {
-                score += 10;
             }
             score
         })
@@ -807,9 +1028,6 @@ pub(crate) fn parse_efts_manager_hits(json: &Value, limit: usize) -> Vec<FundSea
             let Ok(cik10) = normalize_sec_cik(raw_cik) else {
                 continue;
             };
-            if !seen.insert(cik10.clone()) {
-                continue;
-            }
             let raw_name = name_v.as_str().unwrap_or("").trim();
             // EFTS display names look like "BAKER BROS. ADVISORS LP (CIK 0001263508)".
             let cleaned_name = raw_name
@@ -819,6 +1037,9 @@ pub(crate) fn parse_efts_manager_hits(json: &Value, limit: usize) -> Vec<FundSea
                 .trim()
                 .to_string();
             if cleaned_name.is_empty() {
+                continue;
+            }
+            if !seen.insert(cik10.clone()) {
                 continue;
             }
             results.push(FundSearchHit {
@@ -1016,23 +1237,34 @@ mod tests {
 
     #[test]
     fn picks_best_us_equity_from_openfigi_response() {
-        let cusips = vec!["92686J106".to_string(), "000000000".to_string()];
+        let cusips = vec![
+            "92686J106".to_string(),
+            "000000000".to_string(),
+            "123456AA1".to_string(),
+        ];
         let body = json!([
             {
                 "data": [
-                    {"ticker": "VKT", "exchCode": "GR", "marketSecDes": "Equity", "securityType": "Common Stock", "figi": "BBG0001", "name": "VIKING"},
-                    {"ticker": "VKTX", "exchCode": "US", "marketSecDes": "Equity", "securityType": "Common Stock", "figi": "BBG0002", "name": "VIKING THERAPEUTICS INC"}
+                    {"ticker": "VKT", "exchCode": "GR", "marketSector": "Equity", "securityType": "Common Stock", "figi": "BBG0001", "name": "VIKING"},
+                    {"ticker": "VKTX", "exchCode": "US", "marketSector": "Equity", "securityType": "Common Stock", "figi": "BBG0002", "name": "VIKING THERAPEUTICS INC"}
                 ]
             },
             {
                 "warning": "No identifier found."
+            },
+            {
+                "data": [
+                    {"ticker": "VKTX 3.5 2029", "exchCode": "US", "marketSector": "Corp", "securityType": "Convertible", "figi": "BBG0003", "name": "VIKING CONV NOTE"}
+                ]
             }
         ]);
-        let mappings = parse_openfigi_response(&cusips, &body, Utc::now());
-        assert_eq!(mappings.len(), 2);
+        let mappings = parse_openfigi_response(&cusips, &body, Utc::now()).unwrap();
+        assert_eq!(mappings.len(), 3);
         assert_eq!(mappings[0].ticker.as_deref(), Some("VKTX"));
         assert_eq!(mappings[0].exchange.as_deref(), Some("US"));
         assert_eq!(mappings[1].ticker, None);
+        // Corporate bond must not map as an equity ticker.
+        assert_eq!(mappings[2].ticker, None);
     }
 
     #[test]
@@ -1051,5 +1283,85 @@ mod tests {
         assert_eq!(hits[0].cik, "0001263508");
         assert_eq!(hits[0].name, "BAKER BROS. ADVISORS LP");
         assert_eq!(hits[1].cik, "0001346824");
+    }
+
+    #[test]
+    fn skips_prn_debt_rows_and_parses_cdata_in_xml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<informationTable>
+  <infoTable>
+    <nameOfIssuer><![CDATA[AT&T & BIOTECH INC]]></nameOfIssuer>
+    <titleOfClass>COM</titleOfClass>
+    <cusip>92686J106</cusip>
+    <value>50000000</value>
+    <shrsOrPrnAmt>
+      <sshPrnamt>1000000</sshPrnamt>
+      <sshPrnamtType>SH</sshPrnamtType>
+    </shrsOrPrnAmt>
+  </infoTable>
+  <infoTable>
+    <nameOfIssuer>VIKING CONV NOTE 3.5%</nameOfIssuer>
+    <titleOfClass>NOTE 3.500%</titleOfClass>
+    <cusip>92686JAA4</cusip>
+    <value>25000000</value>
+    <shrsOrPrnAmt>
+      <sshPrnamt>25000000</sshPrnamt>
+      <sshPrnamtType>PRN</sshPrnamtType>
+    </shrsOrPrnAmt>
+  </infoTable>
+</informationTable>"#;
+        let rows = parse_infotable_xml(xml, NaiveDate::from_ymd_opt(2026, 2, 14).unwrap()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cusip, "92686J106");
+        assert_eq!(rows[0].issuer_name, "AT&T & BIOTECH INC");
+
+        let primary_xml = r#"<edgarSubmission>
+            <formData>
+                <coverPage>
+                    <reportCalendarOrQuarter><![CDATA[12-31-2025]]></reportCalendarOrQuarter>
+                </coverPage>
+            </formData>
+        </edgarSubmission>"#;
+        let meta = parse_primary_doc_xml(primary_xml).unwrap();
+        assert_eq!(
+            meta.period_of_report,
+            Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap())
+        );
+    }
+
+    #[test]
+    fn openfigi_validates_length_and_skips_malformed_empty_objects() {
+        let cusips = vec!["92686J106".to_string(), "111111111".to_string()];
+        // Length mismatch errors instead of zipping silently.
+        assert!(parse_openfigi_response(&cusips, &json!([{}]), Utc::now()).is_err());
+
+        // Foreign-only listing returns a cached miss (data present), whereas empty `{}` is not cached.
+        let body = json!([
+            {
+                "data": [
+                    {"ticker": "VKT", "exchCode": "GR", "marketSector": "Equity", "securityType": "Common Stock"}
+                ]
+            },
+            {}
+        ]);
+        let mappings = parse_openfigi_response(&cusips, &body, Utc::now()).unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].cusip, "92686J106");
+        assert_eq!(mappings[0].ticker, None);
+    }
+
+    #[test]
+    fn efts_empty_display_name_does_not_suppress_later_valid_hit() {
+        let json = json!({
+            "hits": {
+                "hits": [
+                    {"_source": {"ciks": ["0001263508"], "display_names": [""]}},
+                    {"_source": {"ciks": ["0001263508"], "display_names": ["BAKER BROS. ADVISORS LP (CIK 0001263508)"]}}
+                ]
+            }
+        });
+        let hits = parse_efts_manager_hits(&json, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "BAKER BROS. ADVISORS LP");
     }
 }

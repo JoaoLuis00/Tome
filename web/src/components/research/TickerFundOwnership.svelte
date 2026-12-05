@@ -23,6 +23,7 @@
   $effect(() => {
     const id = asset.id;
     let cancelled = false;
+    summary = null;
     loading = true;
     error = null;
     researchApi
@@ -77,7 +78,7 @@
   <div class="res-card-head">
     <div>
       <span class="micro-label">Tracked Specialist Hedge Funds (13F-HR)</span>
-      {#if summary && summary.holders_count > 0}
+      {#if !error && summary && summary.holders_count > 0}
         <div class="fund-own-summary mono">
           <strong>{summary.holders_count}</strong>
           {summary.holders_count === 1 ? 'fund holds' : 'funds hold'} {sym}

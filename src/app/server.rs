@@ -210,6 +210,14 @@ impl<P: MarketDataProvider> AppState<P> {
             fund_id,
         })
     }
+
+    pub(super) fn is_fund_sync_in_flight(&self, fund_id: TrackedFundId) -> Result<bool, ApiError> {
+        let set = self
+            .in_flight_fund_syncs
+            .lock()
+            .map_err(|_| ApiError::Internal("fund sync tracker lock poisoned".into()))?;
+        Ok(set.contains(&fund_id))
+    }
 }
 
 #[derive(Debug, Error)]

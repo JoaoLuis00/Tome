@@ -1250,6 +1250,10 @@ th.sortable:hover {
 }
 
 .fund-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 11px;
   border-radius: 6px;
   font-size: 12.5px;
@@ -1265,6 +1269,11 @@ th.sortable:hover {
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+.fund-toolbar select.input {
+  width: auto;
+  height: auto;
 }
 
 .fund-kpi-strip {
@@ -1418,4 +1427,10 @@ th.sortable:hover {
 .fund-add-form button {
   grid-column: 1 / -1;
   justify-self: start;
+}
+
+@media (max-width: 640px) {
+  .fund-add-form {
+    grid-template-columns: 1fr;
+  }
 }

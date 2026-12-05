@@ -398,13 +398,14 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             CREATE TABLE fund_13f_filings (
                 id TEXT PRIMARY KEY,
                 fund_id TEXT NOT NULL REFERENCES tracked_funds(id) ON DELETE CASCADE,
-                accession_number TEXT NOT NULL UNIQUE,
+                accession_number TEXT NOT NULL,
                 period_of_report TEXT NOT NULL,
                 filing_date TEXT NOT NULL,
                 is_amendment INTEGER NOT NULL DEFAULT 0,
                 amendment_type TEXT,
                 total_value_usd TEXT NOT NULL DEFAULT '0',
-                synced_at TEXT NOT NULL
+                synced_at TEXT NOT NULL,
+                UNIQUE(fund_id, accession_number)
             );
 
             CREATE INDEX idx_fund_13f_filings_fund_period
