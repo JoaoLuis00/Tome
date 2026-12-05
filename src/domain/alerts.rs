@@ -73,19 +73,158 @@ pub struct PressRelease {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Validate a custom Company IR RSS URL (must be http:// or https://).
+/// Validate an HTTP/HTTPS URL (valid scheme, host, optional port; no whitespace, control chars, or userinfo).
 pub fn validate_http_url(raw: &str) -> Result<String, String> {
+    let (trimmed, _parsed) = parse_and_validate_http_url(raw)?;
+    Ok(trimmed)
+}
+
+/// Validate a public HTTP/HTTPS URL suitable for external feeds (e.g. Company IR RSS),
+/// rejecting loopback, private, link-local, metadata, and single-label internal hosts.
+pub fn validate_public_http_url(raw: &str) -> Result<String, String> {
+    let (trimmed, parsed) = parse_and_validate_http_url(raw)?;
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) if is_non_public_ipv4(v4) => {
+            return Err("URL host must be a public internet domain or address".to_string());
+        }
+        Some(url::Host::Ipv6(v6)) if is_non_public_ipv6(v6) => {
+            return Err("URL host must be a public internet domain or address".to_string());
+        }
+        Some(url::Host::Domain(domain)) if is_non_public_domain(domain) => {
+            return Err("URL host must be a public internet domain or address".to_string());
+        }
+        None => return Err("URL is missing a host".to_string()),
+        _ => {}
+    }
+    Ok(trimmed)
+}
+
+fn validate_https_url(raw: &str) -> Result<String, String> {
+    let (trimmed, parsed) = parse_and_validate_http_url(raw)?;
+    if parsed.scheme() != "https" {
+        return Err("URL must start with https://".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn parse_and_validate_http_url(raw: &str) -> Result<(String, url::Url), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("URL must not be empty".to_string());
     }
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL must not contain whitespace or control characters".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err("URL must start with http:// or https://".to_string());
     }
-    if trimmed.len() <= "https://".len() || trimmed.contains(char::is_whitespace) {
-        return Err("URL is malformed".to_string());
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err("URL is missing a host".to_string());
     }
-    Ok(trimmed.to_string())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain userinfo".to_string());
+    }
+    if parsed.host().is_none() {
+        return Err("URL is missing a host".to_string());
+    }
+    if parsed.port() == Some(0) {
+        return Err("URL port must be >= 1".to_string());
+    }
+    Ok((trimmed.to_string(), parsed))
+}
+
+fn is_non_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || oct[0] == 0
+}
+
+fn is_non_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    let seg0 = segs[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+    let is_documentation = seg0 == 0x2001 && segs[1] == 0x0db8;
+    let is_nat64_non_public = seg0 == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+        && is_non_public_ipv4(std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_site_local
+        || is_documentation
+        || is_nat64_non_public
+        || v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+        || v6.to_ipv4().is_some_and(is_non_public_ipv4)
+}
+
+fn is_non_public_domain(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || !lower.contains('.')
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_http_header_value(val: &str) -> bool {
+    !val.is_empty() && val.bytes().all(|b| (0x20..=0x7E).contains(&b))
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +237,7 @@ pub fn validate_http_url(raw: &str) -> Result<String, String> {
 pub enum AlertKind {
     CatalystUpcoming,
     PressRelease,
+    #[serde(rename = "sec_material_8k")]
     SecMaterial8K,
     SecDilution,
     TrialShift,
@@ -105,6 +245,7 @@ pub enum AlertKind {
     LowRunway,
     SecFinancial,
     SecOwnership,
+    #[serde(rename = "fund_13f_update")]
     Fund13fUpdate,
 }
 
@@ -467,7 +608,7 @@ pub fn mask_secret_value(raw: &str) -> String {
 
 /// Returns true if a string looks like our masked secret placeholder (`****...`).
 pub fn is_masked_secret(raw: &str) -> bool {
-    raw.starts_with("****")
+    raw.trim().starts_with("****")
 }
 
 /// Validate a channel's JSON config according to its kind and return canonical JSON.
@@ -480,8 +621,16 @@ pub fn validate_channel_config(
             let mut cfg: NtfyConfig = serde_json::from_str(config_json)
                 .map_err(|e| format!("invalid ntfy config: {e}"))?;
             cfg.topic = cfg.topic.trim().to_string();
-            if cfg.topic.is_empty() {
-                return Err("ntfy topic must not be empty".to_string());
+            if cfg.topic.is_empty()
+                || cfg.topic.len() > 64
+                || !cfg
+                    .topic
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(
+                    "ntfy topic must be 1-64 characters of letters, digits, '-' or '_'".to_string(),
+                );
             }
             if let Some(ref url) = cfg.server_url {
                 let trimmed = url.trim();
@@ -495,12 +644,25 @@ pub fn validate_channel_config(
                 .token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
+            if let Some(ref token) = cfg.token {
+                if is_masked_secret(token) {
+                    return Err(
+                        "ntfy token must be a real token, not a masked placeholder".to_string()
+                    );
+                }
+                if !is_valid_http_header_value(token) {
+                    return Err("ntfy token contains invalid header characters".to_string());
+                }
+            }
             serde_json::to_string(&cfg).map_err(|e| e.to_string())
         }
         NotificationChannelKind::Discord => {
             let mut cfg: DiscordConfig = serde_json::from_str(config_json)
                 .map_err(|e| format!("invalid discord config: {e}"))?;
-            cfg.webhook_url = validate_http_url(&cfg.webhook_url)?;
+            if is_masked_secret(&cfg.webhook_url) {
+                return Err("discord webhook_url must not be a masked placeholder".to_string());
+            }
+            cfg.webhook_url = validate_https_url(&cfg.webhook_url)?;
             serde_json::to_string(&cfg).map_err(|e| e.to_string())
         }
         NotificationChannelKind::Telegram => {
@@ -510,6 +672,19 @@ pub fn validate_channel_config(
             cfg.chat_id = cfg.chat_id.trim().to_string();
             if cfg.bot_token.is_empty() || cfg.chat_id.is_empty() {
                 return Err("telegram bot_token and chat_id must not be empty".to_string());
+            }
+            if is_masked_secret(&cfg.bot_token) {
+                return Err("telegram bot_token must not be a masked placeholder".to_string());
+            }
+            if !cfg
+                .bot_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+            {
+                return Err("telegram bot_token contains invalid characters".to_string());
+            }
+            if cfg.chat_id.chars().any(|c| c.is_control()) {
+                return Err("telegram chat_id contains control characters".to_string());
             }
             serde_json::to_string(&cfg).map_err(|e| e.to_string())
         }
@@ -525,6 +700,26 @@ pub fn validate_channel_config(
                 .secret_header_value
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            if let Some(ref name) = cfg.secret_header_name
+                && !is_valid_http_header_name(name)
+            {
+                return Err(
+                    "webhook secret_header_name is not a valid HTTP header name".to_string()
+                );
+            }
+            if let Some(ref val) = cfg.secret_header_value {
+                if is_masked_secret(val) {
+                    return Err(
+                        "webhook secret_header_value must not be a masked placeholder".to_string(),
+                    );
+                }
+                if !is_valid_http_header_value(val) {
+                    return Err(
+                        "webhook secret_header_value contains invalid header characters"
+                            .to_string(),
+                    );
+                }
+            }
             serde_json::to_string(&cfg).map_err(|e| e.to_string())
         }
     }
@@ -734,6 +929,10 @@ pub struct WeeklyDigest {
     pub held: DigestSection,
     pub watchlist: DigestSection,
     pub fund_updates: Vec<DigestAlertItem>,
+    /// Pending digest alert IDs already represented in live `catalysts` / `low_runway`
+    /// sections, tracked so `included_alert_ids()` marks them notified on delivery.
+    #[serde(default, skip_serializing)]
+    pub covered_alert_ids: Vec<ResearchAlertId>,
 }
 
 impl WeeklyDigest {
@@ -752,6 +951,7 @@ impl WeeklyDigest {
         for a in &self.fund_updates {
             ids.push(a.alert_id);
         }
+        ids.extend(self.covered_alert_ids.iter().copied());
         ids
     }
 }
@@ -763,24 +963,27 @@ impl WeeklyDigest {
 /// Decoupled market & consensus snapshot embedded inside an [`AssetDossier`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DossierMarketSnapshot {
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub price: Option<Decimal>,
+    #[serde(default)]
     pub currency: Option<Currency>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub day_change_pct: Option<Decimal>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub market_cap: Option<Decimal>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub target_low: Option<Decimal>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub target_mean: Option<Decimal>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub target_median: Option<Decimal>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub target_high: Option<Decimal>,
+    #[serde(default)]
     pub recommendation_key: Option<String>,
-    #[serde(with = "rust_decimal::serde::str_option")]
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub recommendation_mean: Option<Decimal>,
+    #[serde(default)]
     pub analyst_count: Option<u32>,
 }
 
@@ -815,6 +1018,13 @@ mod tests {
         for kind in AlertKind::ALL {
             let parsed = AlertKind::from_str(kind.as_str()).expect("valid kind");
             assert_eq!(parsed, kind);
+            let json_val = serde_json::to_value(kind).expect("serialize");
+            assert_eq!(
+                json_val,
+                serde_json::Value::String(kind.as_str().to_string())
+            );
+            let deser: AlertKind = serde_json::from_value(json_val).expect("deserialize");
+            assert_eq!(deser, kind);
         }
     }
 
@@ -836,19 +1046,90 @@ mod tests {
         assert!(!masked.contains("tk_secret_9876"));
 
         let updated =
-            r#"{"server_url":"https://ntfy.example.com","topic":"tome-2","token":"****9876"}"#;
+            r#"{"server_url":"https://ntfy.example.com","topic":"tome-2","token":"  ****9876  "}"#;
         let merged = merge_channel_config_secrets(NotificationChannelKind::Ntfy, orig, updated)
-            .expect("merge succeeds");
+            .expect("merge succeeds even with whitespace-padded placeholder");
         let parsed: NtfyConfig = serde_json::from_str(&merged).unwrap();
         assert_eq!(parsed.token.as_deref(), Some("tk_secret_9876"));
         assert_eq!(parsed.topic, "tome-2");
+
+        // Creating a new channel with a literal masked placeholder is rejected.
+        assert!(
+            validate_channel_config(NotificationChannelKind::Ntfy, updated).is_err(),
+            "masked placeholder must be rejected on create"
+        );
     }
 
     #[test]
-    fn validate_http_url_rejects_bad_schemes() {
+    fn validate_urls_and_channel_configs() {
         assert!(validate_http_url("https://ir.example.com/rss").is_ok());
+        assert!(validate_http_url("HTTPS://ir.example.com/rss").is_ok());
         assert!(validate_http_url("http://localhost:8080/rss").is_ok());
         assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https:///path").is_err());
+        assert!(validate_http_url("https://user:pass@example.com").is_err());
+        assert!(validate_http_url("https://example.com:0/rss").is_err());
         assert!(validate_http_url("   ").is_err());
+
+        assert!(validate_public_http_url("https://ir.vikingtherapeutics.com/rss").is_ok());
+        assert!(validate_public_http_url("HTTPS://ir.vikingtherapeutics.com/rss").is_ok());
+        // Legitimate domains whose labels only use hex letters (a-f) must not be falsely blocked
+        assert!(validate_public_http_url("https://cafe.de/rss").is_ok());
+        assert!(validate_public_http_url("https://bbc.co/feed").is_ok());
+        assert!(validate_public_http_url("https://dead.be/ir.xml").is_ok());
+        assert!(validate_public_http_url("https://feed.ac/news").is_ok());
+        assert!(validate_public_http_url("http://127.0.0.1:8080/rss").is_err());
+        assert!(validate_public_http_url("http://2130706433/rss").is_err());
+        assert!(validate_public_http_url("http://0x7f000001/rss").is_err());
+        assert!(validate_public_http_url("http://0177.0.0.1/rss").is_err());
+        assert!(validate_public_http_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_public_http_url("http://[::1]/rss").is_err());
+        assert!(validate_public_http_url("http://[::ffff:127.0.0.1]/rss").is_err());
+        assert!(validate_public_http_url("http://[::127.0.0.1]/rss").is_err());
+        assert!(validate_public_http_url("http://[2001:db8::1]/rss").is_err());
+        assert!(validate_public_http_url("http://[fec0::1]/rss").is_err());
+        assert!(validate_public_http_url("http://[64:ff9b::127.0.0.1]/rss").is_err());
+        assert!(validate_public_http_url("http://localhost/rss").is_err());
+        assert!(validate_public_http_url("http://localhost./rss").is_err());
+        assert!(validate_public_http_url("http://10.0.0.1/rss").is_err());
+        assert!(validate_public_http_url("http://192.168.1.1/rss").is_err());
+        assert!(validate_public_http_url("http://metadata/rss").is_err());
+
+        // Channel injection checks
+        assert!(
+            validate_channel_config(
+                NotificationChannelKind::Ntfy,
+                r#"{"topic":"bad/topic?email=x"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_channel_config(
+                NotificationChannelKind::Telegram,
+                r#"{"bot_token":"123:abc/evil","chat_id":"42"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_channel_config(
+                NotificationChannelKind::Discord,
+                r#"{"webhook_url":"http://discord.com/api/webhooks/1/2"}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_channel_config(
+                NotificationChannelKind::Webhook,
+                r#"{"url":"https://hook.example.com","secret_header_name":"Bad Header","secret_header_value":"ok"}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dossier_market_snapshot_deserializes_with_omitted_fields() {
+        let parsed: DossierMarketSnapshot = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(parsed, DossierMarketSnapshot::default());
     }
 }

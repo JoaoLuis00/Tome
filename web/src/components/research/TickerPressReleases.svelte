@@ -19,25 +19,46 @@
   let editingFeed = $state(false);
   let feedDraft = $state('');
   let savingFeed = $state(false);
+  let loadSeq = 0;
+
+  function safeHttpUrl(raw?: string | null): string | null {
+    if (!raw) return null;
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
 
   async function load(id: string) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
       const res = await researchApi.listPressReleases(id, 50);
+      if (seq !== loadSeq || asset.id !== id) return;
       data = res;
       feedDraft = res.ir_rss_url ?? '';
     } catch (err) {
+      if (seq !== loadSeq || asset.id !== id) return;
       error = err instanceof Error ? err.message : 'Failed to load press releases';
     } finally {
-      loading = false;
+      if (seq === loadSeq && asset.id === id) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const id = asset.id;
     editingFeed = false;
+    data = null;
+    feedDraft = '';
     void load(id);
+    return () => {
+      loadSeq += 1;
+    };
   });
 
   const visiblePrs = $derived.by(() => {
@@ -46,37 +67,51 @@
   });
 
   async function handleSync() {
+    const aid = asset.id;
     syncing = true;
     error = null;
     try {
-      const report = await researchApi.syncPressReleases(asset.id);
-      await load(asset.id);
+      const report = await researchApi.syncPressReleases(aid);
+      if (asset.id !== aid) return;
+      await load(aid);
+      if (report.alerts_created > 0) {
+        window.dispatchEvent(new CustomEvent('tome:alerts-updated'));
+      }
       const baseNote = report.was_first_sync ? ' (silent baseline)' : '';
       onToast?.(
         `PR sync: ${report.fetched_count} fetched, ${report.inserted_count} new${baseNote}`,
       );
     } catch (err) {
+      if (asset.id !== aid) return;
       error = err instanceof Error ? err.message : 'Press release sync failed';
     } finally {
-      syncing = false;
+      if (asset.id === aid) {
+        syncing = false;
+      }
     }
   }
 
   async function handleSaveFeed() {
+    const aid = asset.id;
     savingFeed = true;
     error = null;
     try {
       const cleaned = feedDraft.trim();
-      const updated = await researchApi.putAssetFeed(asset.id, cleaned ? cleaned : null);
+      const updated = await researchApi.putAssetFeed(aid, cleaned ? cleaned : null);
+      if (asset.id !== aid) return;
       if (data) {
         data = { ...data, ir_rss_url: updated.ir_rss_url };
       }
+      feedDraft = updated.ir_rss_url ?? '';
       editingFeed = false;
       onToast?.(updated.ir_rss_url ? 'Company IR RSS URL saved' : 'Company IR RSS URL cleared');
     } catch (err) {
+      if (asset.id !== aid) return;
       error = err instanceof Error ? err.message : 'Invalid RSS URL';
     } finally {
-      savingFeed = false;
+      if (asset.id === aid) {
+        savingFeed = false;
+      }
     }
   }
 </script>
@@ -96,7 +131,14 @@
         <input type="checkbox" bind:checked={materialOnly} />
         <span>Material only</span>
       </label>
-      <button type="button" class="btn sm" onclick={() => (editingFeed = !editingFeed)}>
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => {
+          feedDraft = data?.ir_rss_url ?? '';
+          editingFeed = !editingFeed;
+        }}
+      >
         {data?.ir_rss_url ? 'Edit IR RSS' : '+ Company IR RSS'}
       </button>
       <button type="button" class="btn btn-primary sm" disabled={syncing} onclick={handleSync}>
@@ -121,7 +163,16 @@
       <button type="button" class="btn btn-primary sm" disabled={savingFeed} onclick={handleSaveFeed}>
         {savingFeed ? 'Saving…' : 'Save'}
       </button>
-      <button type="button" class="btn sm" onclick={() => (editingFeed = false)}>Cancel</button>
+      <button
+        type="button"
+        class="btn sm"
+        onclick={() => {
+          feedDraft = data?.ir_rss_url ?? '';
+          editingFeed = false;
+        }}
+      >
+        Cancel
+      </button>
     </div>
   {:else if data?.ir_rss_url}
     <div class="dim mono" style="font-size:11.5px;margin-bottom:8px;word-break:break-all">
@@ -150,6 +201,7 @@
         </thead>
         <tbody>
           {#each visiblePrs as pr (pr.guid)}
+            {@const safeHref = safeHttpUrl(pr.url)}
             <tr>
               <td class="mono muted" style="white-space:nowrap">
                 {pr.published_at.slice(0, 10)}
@@ -162,10 +214,10 @@
               </td>
               <td style="color:var(--fg)">{pr.title}</td>
               <td class="num" style="white-space:nowrap">
-                {#if pr.url}
+                {#if safeHref}
                   <a
                     class="insp-link mono"
-                    href={pr.url}
+                    href={safeHref}
                     target="_blank"
                     rel="noopener noreferrer"
                   >

@@ -11,6 +11,7 @@
   interface Props {
     refreshTick: number;
     initialTab?: 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+    navTick?: number;
     unreadAlerts?: number;
     onOpenAsset: (asset: Asset) => void;
     onOpenAssetById?: (assetId: string) => void;
@@ -21,6 +22,7 @@
   let {
     refreshTick,
     initialTab = 'matrix',
+    navTick = 0,
     unreadAlerts = 0,
     onOpenAsset,
     onOpenAssetById,
@@ -31,6 +33,7 @@
   let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
 
   $effect(() => {
+    const _n = navTick;
     if (initialTab) {
       hubTab = initialTab;
     }

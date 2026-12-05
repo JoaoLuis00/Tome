@@ -825,5 +825,3 @@
     </div>
   {/if}
 </section>
-
-<TickerPressReleases {asset} {onToast} />

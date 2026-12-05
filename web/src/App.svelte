@@ -61,6 +61,7 @@
   let settingsModalOpen = $state(false);
   let unreadAlerts = $state(0);
   let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+  let researchHubNavTick = $state(0);
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -299,7 +300,7 @@
   async function refreshAll(silent = false) {
     refreshing = true;
     try {
-      const tasks: Promise<unknown>[] = [loadWatchlist({ silent })];
+      const tasks: Promise<unknown>[] = [loadWatchlist({ silent }), refreshUnreadAlerts()];
       if (activePortfolioId) {
         tasks.push(loadPortfolioData(activePortfolioId, { silent }));
         tasks.push(loadTransactions(activePortfolioId));
@@ -308,6 +309,26 @@
       refreshTick += 1;
     } finally {
       refreshing = false;
+    }
+  }
+
+  async function openAssetById(assetId: string) {
+    const cached = assetsById[assetId];
+    if (cached) {
+      openAssetTab(cached);
+      return;
+    }
+    try {
+      const allAssets = await api.listAssets();
+      registerAssets(allAssets);
+      const found = assetsById[assetId];
+      if (found) {
+        openAssetTab(found);
+      } else {
+        showToast('Asset not found');
+      }
+    } catch {
+      showToast('Failed to load asset details');
     }
   }
 
@@ -466,15 +487,26 @@
       }
     })();
 
-    // Auto-refresh live intraday quotes & unread alert count every 45s while visible & online
+    const onAlertsUpdated = () => {
+      void refreshUnreadAlerts();
+    };
+    window.addEventListener('tome:alerts-updated', onAlertsUpdated);
+
+    // Auto-refresh live intraday quotes (online) & unread alert count (local SQLite) every 45s while visible
     const interval = setInterval(() => {
-      if (!offline && document.visibilityState === 'visible') {
-        refreshAll(true);
-        void refreshUnreadAlerts();
+      if (document.visibilityState === 'visible') {
+        if (!offline) {
+          refreshAll(true);
+        } else {
+          void refreshUnreadAlerts();
+        }
       }
     }, 45_000);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('tome:alerts-updated', onAlertsUpdated);
+    };
   });
 </script>
 
@@ -504,6 +536,7 @@
     {unreadAlerts}
     onOpenAlerts={() => {
       researchHubInitialTab = 'alerts';
+      researchHubNavTick += 1;
       activeTab = 'RESEARCH';
     }}
   />
@@ -563,6 +596,9 @@
         {unreadAlerts}
         onSelectTab={(id) => {
           if (id === 'TRANSACTIONS') txFilterPrefill = '';
+          if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
+            researchHubInitialTab = 'matrix';
+          }
           activeTab = id;
         }}
         onCloseTab={closeTab}
@@ -587,11 +623,11 @@
         <ResearchHubView
           {refreshTick}
           initialTab={researchHubInitialTab}
+          navTick={researchHubNavTick}
           {unreadAlerts}
           onOpenAsset={openAssetTab}
           onOpenAssetById={(assetId) => {
-            const a = assetsById[assetId];
-            if (a) openAssetTab(a);
+            void openAssetById(assetId);
           }}
           onUnreadChange={(cnt) => (unreadAlerts = cnt)}
           onToast={showToast}

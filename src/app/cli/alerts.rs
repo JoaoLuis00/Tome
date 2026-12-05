@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 
 use crate::app::notifier::Notifier;
@@ -12,7 +12,7 @@ use crate::app::server::ResearchServices;
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::{AlertDeliveryMode, AlertScope, NewResearchAlert, PressRelease};
 use crate::domain::asset::Asset;
-use crate::domain::research::RunwaySummary;
+use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
 use crate::engine::alerts::{
     DigestAssetInput, build_weekly_digest, evaluate_catalyst_alerts, evaluate_low_runway_alert,
     evaluate_press_release_alerts, evaluate_price_spike_alert, evaluate_sec_filing_alerts,
@@ -45,7 +45,8 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
 
             let mut prs_synced = 0usize;
             let mut fresh_prs_by_asset: HashMap<AssetId, Vec<PressRelease>> = HashMap::new();
-            let mut quotes_by_asset: HashMap<AssetId, (Decimal, Decimal)> = HashMap::new();
+            let mut quotes_by_asset: HashMap<AssetId, (Decimal, Decimal, DateTime<Utc>)> =
+                HashMap::new();
 
             if sync {
                 for (asset, _) in &scoped_assets {
@@ -54,9 +55,8 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                         .press_releases
                         .fetch_press_releases(asset, ir_url.as_deref(), &settings.pr_keywords)
                         .await
-                        && let Ok((was_first, newly)) =
-                            store.save_press_releases(asset.id(), &fetched)
                     {
+                        let (was_first, newly) = store.save_press_releases(asset.id(), &fetched)?;
                         prs_synced += 1;
                         if !was_first && !newly.is_empty() {
                             fresh_prs_by_asset.insert(asset.id(), newly);
@@ -65,7 +65,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
 
                     if let Ok(qs) = provider.quote_summary(asset).await {
                         if let Some(pct) = qs.day_change_pct {
-                            quotes_by_asset.insert(asset.id(), (qs.price, pct));
+                            quotes_by_asset.insert(asset.id(), (qs.price, pct, qs.as_of));
                         }
                         let _ = store.upsert_cached_quote(asset.market_symbol(), &qs);
                     }
@@ -83,23 +83,31 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                     asset, *scope, &catalysts, &policies, &eval_cfg, now,
                 ));
 
-                let prs_to_check = if let Some(newly) = fresh_prs_by_asset.get(&asset.id()) {
-                    newly.clone()
-                } else if !sync {
-                    store.list_press_releases(asset.id(), 25)?
-                } else {
-                    Vec::new()
-                };
-                candidates.extend(evaluate_press_release_alerts(
-                    asset,
-                    *scope,
-                    &prs_to_check,
-                    &policies,
-                    &eval_cfg,
-                    now,
-                ));
+                if let Some(newly) = fresh_prs_by_asset.get(&asset.id()) {
+                    candidates.extend(evaluate_press_release_alerts(
+                        asset, *scope, newly, &policies, &eval_cfg, now,
+                    ));
+                }
 
-                let filings = store.list_sec_filings(asset.id(), None, Some(20))?;
+                let baseline_accessions: std::collections::HashSet<String> = store
+                    .get_asset_external_id(asset.id(), PROVIDER_SEC_CIK)?
+                    .and_then(|ext| ext.metadata_json)
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("baseline_accessions")
+                            .and_then(|a| a.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_default();
+                let filings: Vec<_> = store
+                    .list_sec_filings(asset.id(), None, Some(20))?
+                    .into_iter()
+                    .filter(|f| !baseline_accessions.contains(&f.accession_number))
+                    .collect();
                 candidates.extend(evaluate_sec_filing_alerts(
                     asset, *scope, &filings, &policies, &eval_cfg, now,
                 ));
@@ -113,16 +121,23 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                     }
                 }
 
-                let quote_pair = quotes_by_asset.get(&asset.id()).copied().or_else(|| {
+                let quote_triple = quotes_by_asset.get(&asset.id()).copied().or_else(|| {
                     store
                         .get_cached_quote(asset.market_symbol())
                         .ok()
                         .flatten()
-                        .and_then(|q| q.day_change_pct.map(|pct| (q.price, pct)))
+                        .and_then(|q| q.day_change_pct.map(|pct| (q.price, pct, q.as_of)))
                 });
-                if let Some((price, day_pct)) = quote_pair
+                if let Some((price, day_pct, quote_as_of)) = quote_triple
                     && let Some(alert) = evaluate_price_spike_alert(
-                        asset, *scope, price, day_pct, &policies, &eval_cfg, now,
+                        asset,
+                        *scope,
+                        price,
+                        day_pct,
+                        quote_as_of,
+                        &policies,
+                        &eval_cfg,
+                        now,
                     )
                 {
                     candidates.push(alert);
@@ -179,19 +194,24 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
 
             if as_json {
                 writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
-                return Ok(());
+            } else {
+                writeln!(
+                    out,
+                    "Checked {} asset(s) ({} PR feeds synced): {} new alert(s), {} push(es) sent.",
+                    report.checked_assets,
+                    report.prs_synced,
+                    report.new_alerts,
+                    report.pushed_count
+                )?;
+                for a in &report.alerts {
+                    writeln!(out, "  [{}] {} — {}", a.delivery_mode, a.severity, a.title)?;
+                }
+                for err in &report.push_errors {
+                    writeln!(out, "  ! push error: {err}")?;
+                }
             }
-
-            writeln!(
-                out,
-                "Checked {} asset(s) ({} PR feeds synced): {} new alert(s), {} push(es) sent.",
-                report.checked_assets, report.prs_synced, report.new_alerts, report.pushed_count
-            )?;
-            for a in &report.alerts {
-                writeln!(out, "  [{}] {} — {}", a.delivery_mode, a.severity, a.title)?;
-            }
-            for err in &report.push_errors {
-                writeln!(out, "  ! push error: {err}")?;
+            if notify && !report.push_errors.is_empty() {
+                return Err(CliError::NotificationFailed(report.push_errors.join("; ")));
             }
             Ok(())
         }
@@ -200,6 +220,13 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             notify,
             json: as_json,
         } => {
+            if let Some(d) = days
+                && !(1..=90).contains(&d)
+            {
+                return Err(CliError::InvalidInput(
+                    "--days must be between 1 and 90".into(),
+                ));
+            }
             let now = Utc::now();
             let today = now.date_naive();
             let db_settings = store.list_settings()?;
@@ -235,10 +262,12 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 .collect();
 
             let pending_alerts = store.list_pending_digest_alerts()?;
+            let policies = policy_map(&store.list_alert_policies()?);
             let digest = build_weekly_digest(
                 &inputs,
                 &pending_alerts,
                 &ticker_map,
+                &policies,
                 settings.runway_warning_months,
                 horizon_days,
                 now,
@@ -265,7 +294,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                         }
                     }
                 }
-                if dispatched_channels > 0 || channels.is_empty() {
+                if dispatched_channels > 0 {
                     let included = digest.included_alert_ids();
                     store.mark_alerts_notified(&included)?;
                 }
@@ -292,6 +321,9 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                         writeln!(out, "  ! push error: {err}")?;
                     }
                 }
+            }
+            if notify && !report.push_errors.is_empty() {
+                return Err(CliError::NotificationFailed(report.push_errors.join("; ")));
             }
             Ok(())
         }

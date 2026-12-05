@@ -607,7 +607,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<TrialsSyncResponse>, ApiError> {
-    let _guard = state.try_begin_sync(asset_id, "trials")?;
+    let _guard = state.try_begin_sync(asset_id, crate::app::poller::SYNC_KIND_TRIALS)?;
 
     let existing_trials = {
         let store = state.lock_store()?;

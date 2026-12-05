@@ -862,9 +862,38 @@ th.sortable:hover {
   flex-direction: column;
 }
 
+.modal-wide > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
 .modal-wide .modal-body {
   overflow-y: auto;
+  flex: 1;
   min-height: 0;
+}
+
+.btn.sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+select.input.sm {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  width: auto;
+}
+
+textarea.input {
+  height: auto;
+  min-height: 76px;
+  padding: 8px 11px;
+  resize: vertical;
+  line-height: 1.45;
 }
 
 .impact-pill,
@@ -1451,7 +1480,7 @@ th.sortable:hover {
   height: 16px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--neg);
+  background: var(--down);
   color: #fff;
   font-size: 10px;
   font-weight: 700;
@@ -1468,7 +1497,7 @@ th.sortable:hover {
   padding: 0 5px;
   margin-left: 5px;
   border-radius: 999px;
-  background: var(--neg);
+  background: var(--down);
   color: #fff;
   font-size: 10.5px;
   font-weight: 700;
@@ -1521,7 +1550,7 @@ th.sortable:hover {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--bg-panel);
+  background: var(--bg-elev);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -1529,7 +1558,7 @@ th.sortable:hover {
 
 .alert-item.unread {
   border-left: 3px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg-panel));
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-elev));
 }
 
 .alert-item-top {
@@ -1571,13 +1600,13 @@ th.sortable:hover {
 }
 
 .alert-scope-pill.fund {
-  background: color-mix(in srgb, var(--pos) 16%, transparent);
-  color: var(--pos);
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+  color: var(--up);
 }
 
 .alert-sev-pill.critical {
-  background: color-mix(in srgb, var(--neg) 18%, transparent);
-  color: var(--neg);
+  background: color-mix(in srgb, var(--down) 18%, transparent);
+  color: var(--down);
 }
 
 .alert-sev-pill.warning {
@@ -1662,19 +1691,13 @@ th.sortable:hover {
   flex-wrap: wrap;
 }
 
-.modal-wide {
-  width: min(780px, 95vw);
-  max-height: 88vh;
-  display: flex;
-  flex-direction: column;
-}
-
 .settings-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
   overflow-y: auto;
-  max-height: 66vh;
+  flex: 1;
+  min-height: 0;
 }
 
 .setting-label-row {
@@ -1707,7 +1730,7 @@ th.sortable:hover {
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 12px;
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   display: flex;
   flex-direction: column;
   gap: 10px;

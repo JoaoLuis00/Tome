@@ -75,6 +75,9 @@ pub enum CliError {
     #[error("{0}")]
     InvalidInput(String),
 
+    #[error("notification delivery failed: {0}")]
+    NotificationFailed(String),
+
     #[error(transparent)]
     Research(#[from] ResearchDataError),
 

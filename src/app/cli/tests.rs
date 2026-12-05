@@ -1134,3 +1134,178 @@ async fn cli_alerts_check_digest_and_research_export_work_offline() {
     assert_eq!(dossier_json["asset"]["ticker"], "VKTX");
     assert_eq!(dossier_json["press_releases"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn cli_pr6_regressions_validate_digest_days_pr_error_and_filings_baseline() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::alerts::PressRelease;
+    use crate::domain::research::{FilingCategory, SecFiling};
+    use crate::domain::transaction::{Transaction, TransactionType};
+    use crate::research_data::{
+        FilingsProvider, FilingsSyncResult, MockResearchProvider, PressReleaseProvider,
+        ResearchDataError, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
+    };
+
+    struct FailingPrProvider;
+    impl PressReleaseProvider for FailingPrProvider {
+        fn provider_key(&self) -> &'static str {
+            "failing_pr"
+        }
+
+        fn fetch_press_releases<'a>(
+            &'a self,
+            _asset: &'a Asset,
+            _ir_rss_url: Option<&'a str>,
+            _keywords: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<PressRelease>, ResearchDataError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(ResearchDataError::FetchFailed {
+                    provider: "rss".into(),
+                    reason: "rss feed unreachable".into(),
+                })
+            })
+        }
+    }
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeTest test@example.com")
+        .unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    let buy = Transaction::new(
+        portfolio.id(),
+        vktx.id(),
+        Utc::now().date_naive(),
+        TransactionType::buy(dec!(20), dec!(40)).unwrap(),
+        None,
+    )
+    .unwrap();
+    store.upsert_transaction(&buy).unwrap();
+
+    // 1. `tome alerts digest --days 0` and `--days 91` fail with InvalidInput
+    for bad_days in ["0", "91"] {
+        let cli = Cli::try_parse_from(["tome", "alerts", "digest", "--days", bad_days]).unwrap();
+        let mut buf = Vec::new();
+        let err = execute_with_research(
+            cli,
+            &store,
+            &MockProvider::new(),
+            &ResearchServices::default(),
+            &mut buf,
+        )
+        .await
+        .expect_err("out-of-range days must be rejected");
+        assert!(matches!(err, CliError::InvalidInput(_)));
+    }
+
+    // 2. `tome research sync --prs-only --json` surfaces `pr_error` instead of hiding failures
+    let now = Utc::now();
+    let filing = SecFiling {
+        asset_id: vktx.id(),
+        accession_number: "0001607678-26-000099".into(),
+        form_type: "8-K".into(),
+        category: FilingCategory::Material,
+        filing_date: now.date_naive(),
+        report_date: Some(now.date_naive()),
+        primary_document: Some("vktx-8k.htm".into()),
+        description: Some("Item 8.01".into()),
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000099/vktx-8k.htm"
+            .into(),
+        source: "sec_edgar".into(),
+    };
+    let mock_research = Arc::new(
+        MockResearchProvider::new()
+            .with_filings(
+                vktx.id(),
+                FilingsSyncResult {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    filings: vec![filing],
+                },
+            )
+            .with_xbrl(
+                vktx.id(),
+                XbrlFinancialsSnapshot {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    reporting_currency: "USD".into(),
+                    period_end_date: Some(now.date_naive()),
+                    cash_and_equivalents: Some(dec!(500_000_000)),
+                    marketable_securities: None,
+                    quarterly_operating_burn: Some(dec!(50_000_000)),
+                    rd_expense_ttm: None,
+                    shares_outstanding: Some(dec!(100_000_000)),
+                    shares_1y_ago: None,
+                    shares_3y_ago: None,
+                },
+            ),
+    );
+    let services = ResearchServices {
+        filings: Arc::clone(&mock_research) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock_research) as Arc<dyn XbrlFinancialsProvider>,
+        press_releases: Arc::new(FailingPrProvider) as Arc<dyn PressReleaseProvider>,
+        ..ResearchServices::default()
+    };
+
+    // 2a. `--prs-only` surfaces PR provider failure as an error
+    let pr_only_cli =
+        Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--prs-only"]).unwrap();
+    let mut buf = Vec::new();
+    let pr_err = execute_with_research(
+        pr_only_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .expect_err("--prs-only must return an error when PR fetch fails");
+    assert!(matches!(pr_err, CliError::Research(_)));
+
+    // 2b. Full `tome research sync --json` surfaces `pr_error` AND records baseline_accessions
+    let full_sync_cli =
+        Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        full_sync_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let sync_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert!(
+        sync_json["pr_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("rss feed unreachable")),
+        "expected pr_error in JSON output, got: {sync_json}"
+    );
+
+    // 3. Subsequent `tome alerts check` does not re-emit baseline SEC filings from the first CLI sync
+    let check_cli = Cli::try_parse_from(["tome", "alerts", "check", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(check_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let check_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(
+        check_json["new_alerts"], 0,
+        "CLI first filings sync baseline must not emit SEC alerts on subsequent alert check"
+    );
+}

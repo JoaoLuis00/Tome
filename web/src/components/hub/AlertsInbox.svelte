@@ -31,8 +31,10 @@
   let sendingDigest = $state(false);
   let digestReport = $state<WeeklyDigestReport | null>(null);
   let showDigest = $state(false);
+  let loadSeq = 0;
 
   async function loadAlerts() {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
@@ -42,13 +44,17 @@
         kind: kindFilter,
         limit: 100,
       });
+      if (seq !== loadSeq) return;
       alerts = res.alerts;
       unreadCount = res.unread_count;
       onUnreadChange?.(res.unread_count);
     } catch (err) {
+      if (seq !== loadSeq) return;
       error = err instanceof Error ? err.message : 'Failed to load alerts';
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -58,6 +64,9 @@
     const _s = scopeFilter;
     const _k = kindFilter;
     void loadAlerts();
+    return () => {
+      loadSeq += 1;
+    };
   });
 
   async function handleCheckNow() {
@@ -189,7 +198,7 @@
         </button>
       </div>
 
-      <select class="select sm" bind:value={kindFilter} aria-label="Alert Kind Filter">
+      <select class="input sm" bind:value={kindFilter} aria-label="Alert Kind Filter">
         <option value="">All Alert Types</option>
         {#each Object.entries(ALERT_KIND_LABELS) as [k, label] (k)}
           <option value={k}>{label}</option>
@@ -254,7 +263,7 @@
               <div class="digest-col-title">Portfolio Holdings (Priority 1)</div>
               {#if d.held.catalysts.length > 0}
                 <div class="digest-sub">Upcoming Catalysts</div>
-                {#each d.held.catalysts as c (c.asset_id + c.title + c.date_label)}
+                {#each d.held.catalysts as c, i (`${c.asset_id}:${c.target_date}:${c.title}:${i}`)}
                   <div class="digest-row">
                     <button
                       type="button"
@@ -279,7 +288,7 @@
                     >
                       {r.ticker}
                     </button>
-                    <span class="neg">{Number(r.runway_months).toFixed(1)} mo remaining</span>
+                    <span class="down">{Number(r.runway_months).toFixed(1)} mo remaining</span>
                   </div>
                 {/each}
               {/if}
@@ -300,7 +309,7 @@
               <div class="digest-col-title">Watchlist (Priority 2)</div>
               {#if d.watchlist.catalysts.length > 0}
                 <div class="digest-sub">Upcoming Catalysts</div>
-                {#each d.watchlist.catalysts as c (c.asset_id + c.title + c.date_label)}
+                {#each d.watchlist.catalysts as c, i (`${c.asset_id}:${c.target_date}:${c.title}:${i}`)}
                   <div class="digest-row">
                     <button
                       type="button"
@@ -325,7 +334,7 @@
                     >
                       {r.ticker}
                     </button>
-                    <span class="neg">{Number(r.runway_months).toFixed(1)} mo remaining</span>
+                    <span class="down">{Number(r.runway_months).toFixed(1)} mo remaining</span>
                   </div>
                 {/each}
               {/if}

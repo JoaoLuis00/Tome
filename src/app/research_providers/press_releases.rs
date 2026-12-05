@@ -4,11 +4,11 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesText, Event};
 
-use crate::domain::alerts::PressRelease;
+use crate::domain::alerts::{PressRelease, validate_http_url, validate_public_http_url};
 use crate::domain::asset::Asset;
 use crate::ids::AssetId;
 use crate::research_data::{BoxFuture, PressReleaseProvider, ResearchDataError};
@@ -43,8 +43,18 @@ impl Default for RssPressReleaseProvider {
 
 impl RssPressReleaseProvider {
     pub fn new() -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if validate_public_http_url(attempt.url().as_str()).is_err() {
+                return attempt.error("redirect to non-public URL blocked");
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
+            .redirect(redirect_policy)
             .user_agent(USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -103,22 +113,43 @@ impl PressReleaseProvider for RssPressReleaseProvider {
             let now = Utc::now();
             let mut results: Vec<PressRelease> = Vec::new();
             let mut seen_guids: HashSet<String> = HashSet::new();
+            let mut seen_titles: HashSet<String> = HashSet::new();
             let mut last_err: Option<ResearchDataError> = None;
             let mut succeeded_any = false;
 
             // 1. Direct Company IR RSS/Atom feed (if configured) — always official wire.
             if let Some(ref url) = ir_url {
-                match self.fetch_feed_xml(url).await {
-                    Ok(xml) => {
-                        succeeded_any = true;
-                        let parsed = parse_feed_items(&xml, asset_id, true, "Company IR", &kw, now);
-                        for pr in parsed {
-                            if seen_guids.insert(pr.guid.clone()) {
-                                results.push(pr);
-                            }
-                        }
+                match validate_public_http_url(url) {
+                    Err(reason) => {
+                        last_err = Some(ResearchDataError::FetchFailed {
+                            provider: PROVIDER_KEY.into(),
+                            reason: format!("invalid IR RSS URL: {reason}"),
+                        });
                     }
-                    Err(e) => last_err = Some(e),
+                    Ok(safe_url) => match self.fetch_feed_xml(&safe_url).await {
+                        Ok(xml) => match parse_feed_items_checked(
+                            &xml,
+                            asset_id,
+                            true,
+                            "Company IR",
+                            &kw,
+                            now,
+                        ) {
+                            Ok(parsed) => {
+                                succeeded_any = true;
+                                for pr in parsed {
+                                    let title_key = pr.title.to_ascii_lowercase();
+                                    if seen_guids.insert(pr.guid.clone())
+                                        && seen_titles.insert(title_key)
+                                    {
+                                        results.push(pr);
+                                    }
+                                }
+                            }
+                            Err(e) => last_err = Some(e),
+                        },
+                        Err(e) => last_err = Some(e),
+                    },
                 }
             }
 
@@ -129,11 +160,22 @@ impl PressReleaseProvider for RssPressReleaseProvider {
             );
             match self.fetch_feed_xml(&yahoo_url).await {
                 Ok(xml) => {
-                    succeeded_any = true;
-                    let parsed = parse_feed_items(&xml, asset_id, false, "Yahoo RSS", &kw, now);
-                    for pr in parsed {
-                        if seen_guids.insert(pr.guid.clone()) {
-                            results.push(pr);
+                    match parse_feed_items_checked(&xml, asset_id, false, "Yahoo RSS", &kw, now) {
+                        Ok(parsed) => {
+                            succeeded_any = true;
+                            for pr in parsed {
+                                let title_key = pr.title.to_ascii_lowercase();
+                                if seen_guids.insert(pr.guid.clone())
+                                    && seen_titles.insert(title_key)
+                                {
+                                    results.push(pr);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -148,7 +190,7 @@ impl PressReleaseProvider for RssPressReleaseProvider {
                 return Err(err);
             }
 
-            results.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+            results.sort_by_key(|a| std::cmp::Reverse(a.published_at));
             Ok(results)
         })
     }
@@ -158,10 +200,20 @@ impl PressReleaseProvider for RssPressReleaseProvider {
 struct RawFeedItem {
     guid: String,
     title: String,
-    link: Option<String>,
+    alternate_link: Option<String>,
+    fallback_link: Option<String>,
     description: String,
     source: String,
     published_raw: String,
+    updated_raw: String,
+}
+
+impl RawFeedItem {
+    fn resolved_link(&self) -> Option<&str> {
+        self.alternate_link
+            .as_deref()
+            .or(self.fallback_link.as_deref())
+    }
 }
 
 /// Parse RSS 2.0 `<item>` or Atom `<entry>` XML into wire-filtered [`PressRelease`]s.
@@ -173,7 +225,28 @@ pub fn parse_feed_items(
     keywords: &[String],
     fetched_at: DateTime<Utc>,
 ) -> Vec<PressRelease> {
-    let raw_items = extract_raw_items(xml);
+    parse_feed_items_checked(
+        xml,
+        asset_id,
+        is_direct_ir,
+        default_source,
+        keywords,
+        fetched_at,
+    )
+    .unwrap_or_default()
+}
+
+/// Like [`parse_feed_items`], but returns an error when the response is not a valid RSS/Atom feed
+/// (e.g. an HTTP 200 HTML error or Cloudflare challenge page).
+pub fn parse_feed_items_checked(
+    xml: &str,
+    asset_id: AssetId,
+    is_direct_ir: bool,
+    default_source: &str,
+    keywords: &[String],
+    fetched_at: DateTime<Utc>,
+) -> Result<Vec<PressRelease>, ResearchDataError> {
+    let raw_items = extract_raw_items(xml)?;
     let mut out = Vec::new();
 
     for item in raw_items {
@@ -182,11 +255,15 @@ pub fn parse_feed_items(
             continue;
         }
 
+        let safe_link = item
+            .resolved_link()
+            .and_then(|raw| validate_http_url(raw).ok());
+
         let detected_wire = detect_wire(
             &item.source,
             &title,
             &item.description,
-            item.link.as_deref(),
+            safe_link.as_deref(),
         );
         if !is_direct_ir && detected_wire.is_none() {
             // Skip non-wire commentary / blog articles from Yahoo RSS.
@@ -194,8 +271,9 @@ pub fn parse_feed_items(
         }
 
         let source = if is_direct_ir {
-            if !item.source.trim().is_empty() {
-                item.source.trim().to_string()
+            let trimmed_source = collapse_whitespace(&item.source);
+            if !trimmed_source.is_empty() {
+                trimmed_source
             } else {
                 default_source.to_string()
             }
@@ -205,13 +283,17 @@ pub fn parse_feed_items(
 
         let guid = if !item.guid.trim().is_empty() {
             item.guid.trim().to_string()
-        } else if let Some(ref link) = item.link {
-            link.trim().to_string()
+        } else if let Some(ref link) = safe_link {
+            link.clone()
         } else {
             format!("title:{}", title.to_ascii_lowercase())
         };
 
-        let published_at = parse_feed_timestamp(&item.published_raw).unwrap_or(fetched_at);
+        // Prefer explicit publication timestamp over `<updated>`, and avoid stamping
+        // unparseable timestamps as `fetched_at` (which would falsely fire breaking alerts).
+        let published_at = parse_feed_timestamp(&item.published_raw)
+            .or_else(|| parse_feed_timestamp(&item.updated_raw))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
         let is_material_pr = matches_material_keywords(&title, &item.description, keywords);
 
         out.push(PressRelease {
@@ -219,128 +301,254 @@ pub fn parse_feed_items(
             guid,
             source,
             title,
-            url: item
-                .link
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            url: safe_link,
             published_at,
             is_material_pr,
             fetched_at,
         });
     }
 
-    out
+    Ok(out)
 }
 
-fn extract_raw_items(xml: &str) -> Vec<RawFeedItem> {
+fn extract_raw_items(xml: &str) -> Result<Vec<RawFeedItem>, ResearchDataError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut items = Vec::new();
     let mut current: Option<RawFeedItem> = None;
-    let mut current_tag = String::new();
+    let mut tag_stack: Vec<(Option<String>, String)> = Vec::new();
+    let mut saw_feed_root = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let name = local_tag_name(e.name().as_ref());
-                if name == "item" || name == "entry" {
-                    current = Some(RawFeedItem::default());
-                    current_tag.clear();
-                } else if let Some(ref mut item) = current {
-                    if name == "link"
-                        && let Some(href) = extract_attr(e, b"href")
-                        && item.link.is_none()
-                    {
-                        item.link = Some(href);
+                let (prefix, local) = split_tag_name(e.name().as_ref());
+                if current.is_none() {
+                    if matches!(local.as_str(), "rss" | "feed" | "rdf" | "channel") {
+                        saw_feed_root = true;
                     }
-                    current_tag = name;
+                    if local == "item" || local == "entry" {
+                        saw_feed_root = true;
+                        current = Some(RawFeedItem::default());
+                        tag_stack.clear();
+                    }
+                } else if let Some(ref mut item) = current {
+                    if tag_stack.is_empty() && local == "link" {
+                        record_link_attr(item, e, prefix.as_deref());
+                    }
+                    tag_stack.push((prefix, local));
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if let Some(ref mut item) = current {
-                    let name = local_tag_name(e.name().as_ref());
-                    if name == "link"
-                        && let Some(href) = extract_attr(e, b"href")
-                        && item.link.is_none()
-                    {
-                        item.link = Some(href);
-                    }
+                let (prefix, local) = split_tag_name(e.name().as_ref());
+                if current.is_none() && matches!(local.as_str(), "rss" | "feed" | "rdf") {
+                    saw_feed_root = true;
+                } else if let Some(ref mut item) = current
+                    && tag_stack.is_empty()
+                    && local == "link"
+                {
+                    record_link_attr(item, e, prefix.as_deref());
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if let Some(ref mut item) = current
-                    && let Ok(text) = e.unescape()
-                {
-                    append_tag_text(item, &current_tag, text.as_ref());
+                if let Some(ref mut item) = current {
+                    let text = decode_xml_text(e);
+                    if !text.is_empty() {
+                        append_tag_text(item, &tag_stack, &text);
+                    }
                 }
             }
             Ok(Event::CData(ref e)) => {
                 if let Some(ref mut item) = current
                     && let Ok(text) = std::str::from_utf8(e.as_ref())
                 {
-                    append_tag_text(item, &current_tag, text);
+                    append_tag_text(item, &tag_stack, text);
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = local_tag_name(e.name().as_ref());
-                if name == "item" || name == "entry" {
+                let (_, local) = split_tag_name(e.name().as_ref());
+                if current.is_some()
+                    && tag_stack.is_empty()
+                    && (local == "item" || local == "entry")
+                {
                     if let Some(item) = current.take() {
                         items.push(item);
                     }
-                    current_tag.clear();
-                } else if current_tag == name {
-                    current_tag.clear();
+                } else if current.is_some()
+                    && let Some(pos) = tag_stack.iter().rposition(|(_, n)| n == &local)
+                {
+                    tag_stack.truncate(pos);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                if items.is_empty() {
+                    return Err(ResearchDataError::FetchFailed {
+                        provider: PROVIDER_KEY.into(),
+                        reason: format!("invalid feed XML: {e}"),
+                    });
+                }
+                break;
+            }
             _ => {}
         }
         buf.clear();
     }
 
-    items
+    if !saw_feed_root {
+        return Err(ResearchDataError::FetchFailed {
+            provider: PROVIDER_KEY.into(),
+            reason: "response is not a valid RSS or Atom feed".into(),
+        });
+    }
+
+    Ok(items)
 }
 
-fn append_tag_text(item: &mut RawFeedItem, tag: &str, text: &str) {
-    match tag {
-        "guid" | "id" => item.guid.push_str(text),
-        "title" => {
-            if !item.title.is_empty() {
-                item.title.push(' ');
-            }
-            item.title.push_str(text);
+fn record_link_attr(
+    item: &mut RawFeedItem,
+    e: &quick_xml::events::BytesStart<'_>,
+    prefix: Option<&str>,
+) {
+    let Some(href) = extract_attr(e, b"href") else {
+        return;
+    };
+    let trimmed = href.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let rel = extract_attr(e, b"rel").map(|r| r.trim().to_ascii_lowercase());
+    // Ignore `<atom:link rel="self">` or enclosure/replies when preferring the article URL.
+    let is_alternate = match rel.as_deref() {
+        Some("alternate") => true,
+        None => prefix.is_none(),
+        _ => false,
+    };
+    if is_alternate {
+        if item.alternate_link.is_none() {
+            item.alternate_link = Some(trimmed.to_string());
         }
-        "link" => {
-            if item.link.is_none() && !text.trim().is_empty() {
-                item.link = Some(text.trim().to_string());
+    } else if !matches!(
+        rel.as_deref(),
+        Some("self" | "enclosure" | "replies" | "hub")
+    ) && item.fallback_link.is_none()
+    {
+        item.fallback_link = Some(trimmed.to_string());
+    }
+}
+
+fn append_tag_text(item: &mut RawFeedItem, stack: &[(Option<String>, String)], text: &str) {
+    match stack {
+        // Direct children of `<item>` / `<entry>` (excluding `media:*` namespace tags)
+        [(prefix, tag)] if prefix.as_deref() != Some("media") => match tag.as_str() {
+            "guid" | "id" => item.guid.push_str(text),
+            "title" => {
+                if !item.title.is_empty() {
+                    item.title.push(' ');
+                }
+                item.title.push_str(text);
             }
-        }
-        "description" | "summary" | "content" => {
-            if !item.description.is_empty() {
-                item.description.push(' ');
+            "link" if item.alternate_link.is_none() && !text.trim().is_empty() => {
+                item.alternate_link = Some(text.trim().to_string());
             }
-            item.description.push_str(text);
-        }
-        "source" | "creator" | "author" => {
+            "description" | "summary" | "content" => {
+                if !item.description.is_empty() {
+                    item.description.push(' ');
+                }
+                item.description.push_str(text);
+            }
+            "source" | "creator" | "author" => {
+                if !item.source.is_empty() {
+                    item.source.push(' ');
+                }
+                item.source.push_str(text);
+            }
+            "pubdate" | "published" | "date" if item.published_raw.is_empty() => {
+                item.published_raw.push_str(text);
+            }
+            "updated" if item.updated_raw.is_empty() => {
+                item.updated_raw.push_str(text);
+            }
+            _ => {}
+        },
+        // Atom `<author><name>...</name></author>`
+        [(_, parent), (_, child)] if parent == "author" && child == "name" => {
             if !item.source.is_empty() {
                 item.source.push(' ');
             }
             item.source.push_str(text);
         }
-        "pubdate" | "published" | "updated" | "date" => {
-            if item.published_raw.is_empty() {
-                item.published_raw.push_str(text);
-            }
-        }
         _ => {}
     }
 }
 
-fn local_tag_name(raw: &[u8]) -> String {
+fn decode_xml_text(e: &BytesText<'_>) -> String {
+    if let Ok(unescaped) = e.unescape() {
+        return unescaped.into_owned();
+    }
+    let raw = String::from_utf8_lossy(e.as_ref());
+    decode_html_entities(&raw)
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&i| i > 0 && i <= 10) {
+            let entity = &after[..semi];
+            if let Some(decoded) = resolve_html_entity(entity) {
+                out.push_str(&decoded);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_html_entity(entity: &str) -> Option<String> {
+    if let Some(num) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(num, 16).ok()?;
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    if let Some(num) = entity.strip_prefix('#') {
+        let code = num.parse::<u32>().ok()?;
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    let s = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" | "rsquo" | "lsquo" => "'",
+        "rdquo" | "ldquo" => "\"",
+        "nbsp" => " ",
+        "mdash" => "—",
+        "ndash" => "–",
+        "reg" => "®",
+        "trade" => "™",
+        "copy" => "©",
+        "hellip" => "...",
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+fn split_tag_name(raw: &[u8]) -> (Option<String>, String) {
     let s = std::str::from_utf8(raw).unwrap_or("");
-    let local = s.rsplit(':').next().unwrap_or(s);
-    local.to_ascii_lowercase()
+    match s.split_once(':') {
+        Some((p, l)) => (Some(p.to_ascii_lowercase()), l.to_ascii_lowercase()),
+        None => (None, s.to_ascii_lowercase()),
+    }
 }
 
 fn extract_attr(e: &quick_xml::events::BytesStart<'_>, attr_name: &[u8]) -> Option<String> {
@@ -353,15 +561,34 @@ fn extract_attr(e: &quick_xml::events::BytesStart<'_>, attr_name: &[u8]) -> Opti
 }
 
 fn detect_wire(source: &str, title: &str, description: &str, link: Option<&str>) -> Option<String> {
-    let haystacks = [source, title, description, link.unwrap_or("")];
+    let source_l = source.to_ascii_lowercase();
     for wire in PRESS_RELEASE_WIRES {
-        for h in haystacks {
-            if h.to_ascii_lowercase().contains(wire) {
-                return Some(canonical_wire_name(wire).to_string());
-            }
+        if wire_matches(&source_l, wire) {
+            return Some(canonical_wire_name(wire).to_string());
+        }
+    }
+    let title_l = title.to_ascii_lowercase();
+    let desc_l = description.to_ascii_lowercase();
+    let link_l = link.unwrap_or("").to_ascii_lowercase();
+    for wire in PRESS_RELEASE_WIRES {
+        // Short acronym "rns" must only match with word boundaries in source/title/description
+        // (never as a substring of "returns", "concerns", "warns", "earns", etc.).
+        if wire_matches(&title_l, wire)
+            || wire_matches(&desc_l, wire)
+            || (*wire != "rns" && wire_matches(&link_l, wire))
+        {
+            return Some(canonical_wire_name(wire).to_string());
         }
     }
     None
+}
+
+fn wire_matches(haystack_lower: &str, wire: &str) -> bool {
+    if wire.len() <= 4 && wire.chars().all(|c| c.is_ascii_alphanumeric()) {
+        contains_word_bounded(haystack_lower, wire, false)
+    } else {
+        haystack_lower.contains(wire)
+    }
 }
 
 fn canonical_wire_name(wire: &str) -> &'static str {
@@ -397,29 +624,52 @@ pub fn matches_material_keywords(title: &str, description: &str, keywords: &[Str
 }
 
 fn contains_keyword(haystack_lower: &str, kw_lower: &str) -> bool {
-    // Short acronyms (<= 4 chars, e.g. "fda", "crl", "ind", "nda", "bla", "hold")
-    // require word boundaries to avoid matching words like "shoulder" or "standard".
-    if kw_lower.len() <= 4 && kw_lower.chars().all(|c| c.is_ascii_alphanumeric()) {
-        for (idx, _) in haystack_lower.match_indices(kw_lower) {
-            let before_ok = idx == 0
-                || !haystack_lower[..idx]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
-            let after_idx = idx + kw_lower.len();
-            let after_ok = after_idx >= haystack_lower.len()
-                || !haystack_lower[after_idx..]
+    if kw_lower.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if kw_lower.len() <= 4 {
+            // Short acronyms ("fda", "crl", "ind", "nda", "bla", "hold") require strict word boundaries.
+            return contains_word_bounded(haystack_lower, kw_lower, false);
+        }
+        if kw_lower.len() <= 6 {
+            // Short words like "trial"/"phase"/"pdufa" require word boundaries (allowing plural 's')
+            // so "trial" matches "trials" without matching "industrial".
+            return contains_word_bounded(haystack_lower, kw_lower, true);
+        }
+    }
+    haystack_lower.contains(kw_lower)
+}
+
+fn contains_word_bounded(haystack_lower: &str, needle: &str, allow_plural_s: bool) -> bool {
+    for (idx, _) in haystack_lower.match_indices(needle) {
+        let before_ok = idx == 0
+            || !haystack_lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if !before_ok {
+            continue;
+        }
+        let after_idx = idx + needle.len();
+        let after_rest = &haystack_lower[after_idx..];
+        let after_ok = after_rest.is_empty()
+            || !after_rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if after_ok {
+            return true;
+        }
+        if allow_plural_s && let Some(after_s) = after_rest.strip_prefix('s') {
+            let after_s_ok = after_s.is_empty()
+                || !after_s
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric());
-            if before_ok && after_ok {
+            if after_s_ok {
                 return true;
             }
         }
-        false
-    } else {
-        haystack_lower.contains(kw_lower)
     }
+    false
 }
 
 fn parse_feed_timestamp(raw: &str) -> Option<DateTime<Utc>> {
@@ -432,6 +682,38 @@ fn parse_feed_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
+    }
+    // Common IR feed formats: naive ISO datetime, space-separated datetime, or date-only.
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+    if let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+    {
+        return Some(ndt.and_utc());
+    }
+    // Tolerate RFC 2822 with full weekday names ("Monday, 04 Dec 2026 12:00:00 GMT")
+    if let Some((_, rest)) = trimmed.split_once(',') {
+        let rest = rest.trim();
+        for fmt in [
+            "%d %b %Y %H:%M:%S %z",
+            "%d %b %Y %H:%M:%S GMT",
+            "%d %b %Y %H:%M:%S UTC",
+        ] {
+            if fmt.ends_with("%z") {
+                if let Ok(dt) = DateTime::parse_from_str(rest, fmt) {
+                    return Some(dt.with_timezone(&Utc));
+                }
+            } else if let Ok(ndt) = NaiveDateTime::parse_from_str(rest, fmt) {
+                return Some(ndt.and_utc());
+            }
+        }
     }
     None
 }
@@ -531,5 +813,95 @@ mod tests {
         assert_eq!(items[0].url.as_deref(), Some("https://ir.example.com/pr/1"));
         // "FDA" and "Hold" match with word boundaries
         assert!(items[1].is_material_pr);
+    }
+
+    #[test]
+    fn parser_hardening_rns_entities_atom_links_media_xss_and_dates() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+            <item>
+                <guid>blog-returns</guid>
+                <title>Why This Biotech Stock Returns Concerns Investors</title>
+                <link>https://example.com/blog</link>
+                <source>Motley Fool</source>
+                <pubDate>Thu, 03 Dec 2026 11:00:00 +0000</pubDate>
+            </item>
+            <item>
+                <guid>pr-entities</guid>
+                <title>Acme Reports R&amp;D Update &mdash; Phase 2 Trial</title>
+                <link>javascript:alert(1)</link>
+                <source>RNS</source>
+                <media:content><media:title>Photo Caption</media:title></media:content>
+                <pubDate>not-a-valid-date</pubDate>
+            </item>
+        </channel></rss>"#;
+
+        let asset_id = AssetId::new();
+        let keywords = vec!["trial".into()];
+        let now = Utc::now();
+        let items = parse_feed_items_checked(xml, asset_id, false, "Yahoo RSS", &keywords, now)
+            .expect("valid RSS");
+
+        // Blog with "returns"/"concerns" must NOT match "rns"; RNS item passes.
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].guid, "pr-entities");
+        assert_eq!(items[0].source, "RNS");
+        assert_eq!(items[0].title, "Acme Reports R&D Update — Phase 2 Trial");
+        // javascript: link stripped
+        assert_eq!(items[0].url, None);
+        // Unparseable timestamp falls back to UNIX_EPOCH, NOT Utc::now()
+        assert_eq!(items[0].published_at, DateTime::<Utc>::UNIX_EPOCH);
+        assert!(items[0].is_material_pr);
+
+        // "industrial" must NOT match "trial"
+        assert!(!matches_material_keywords(
+            "Industrial Supply Agreement",
+            "",
+            &keywords
+        ));
+        assert!(matches_material_keywords(
+            "Two Pivotal Trials Initiated",
+            "",
+            &keywords
+        ));
+
+        // Atom `<author><name>`, `<link rel="alternate">`, and `<published>` over `<updated>`
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+            <entry>
+                <id>atom-1</id>
+                <title>Direct IR Announcement</title>
+                <author><name>GlobeNewswire</name></author>
+                <link rel="self" href="https://ir.example.com/self" />
+                <link rel="alternate" href="https://ir.example.com/article" />
+                <updated>2026-12-04T10:00:00Z</updated>
+                <published>2026-01-15T08:00:00Z</published>
+            </entry>
+        </feed>"#;
+        let atom_items =
+            parse_feed_items_checked(atom, asset_id, false, "Yahoo RSS", &[], now).expect("atom");
+        assert_eq!(atom_items.len(), 1);
+        assert_eq!(atom_items[0].source, "GlobeNewswire");
+        assert_eq!(
+            atom_items[0].url.as_deref(),
+            Some("https://ir.example.com/article")
+        );
+        assert_eq!(
+            atom_items[0].published_at.format("%Y-%m-%d").to_string(),
+            "2026-01-15"
+        );
+
+        // Non-XML HTML page returns Err
+        assert!(
+            parse_feed_items_checked(
+                "<html><body>Access Denied</body></html>",
+                asset_id,
+                true,
+                "Company IR",
+                &[],
+                now
+            )
+            .is_err()
+        );
     }
 }

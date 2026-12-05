@@ -1063,10 +1063,9 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
         ..ResearchServices::default()
     };
 
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     // 1. Syncing without SEC User-Agent returns 422 with clear guidance
     let (status, _) = send_json(
@@ -1316,10 +1315,9 @@ async fn pipeline_trials_sync_catalysts_and_matrix_enrichment_flow() {
         ..ResearchServices::default()
     };
 
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     // 1. Set $200M pro-forma cash so EV = $3.8B
     let (status, _) = send_json(
@@ -1528,10 +1526,9 @@ async fn pipeline_patch_clears_nullable_fields_and_validates_inputs() {
         >,
         ..ResearchServices::default()
     };
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     // Create program with optional fields populated, then PATCH them explicitly to null
     let (status, prog) = send_json(
@@ -1832,10 +1829,9 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
         institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
         ..ResearchServices::default()
     };
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     // 1. Pre-seeded funds list
     let (status, funds) = send_json(&app, Method::GET, "/api/funds", None).await;
@@ -2114,10 +2110,9 @@ async fn fund_sync_persists_filings_with_warning_when_openfigi_fails() {
         institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
         ..ResearchServices::default()
     };
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     let (status, sync_res) = send_json(
         &app,
@@ -2212,10 +2207,9 @@ async fn phase_6e_prs_alerts_policies_channels_digest_settings_and_dossier_expor
         ..ResearchServices::default()
     };
 
-    let app = router(
-        AppState::new(store, sample_provider(), Duration::minutes(15))
-            .with_research_services(services),
-    );
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
 
     // 1. Save custom Company IR RSS URL & reject bad URL scheme
     let (status, _) = send_json(
@@ -2322,7 +2316,7 @@ async fn phase_6e_prs_alerts_policies_channels_digest_settings_and_dossier_expor
         &format!("/api/notification-channels/{ch_id}"),
         Some(json!({
             "name": "Phone ntfy renamed",
-            "config_json": "{\"server_url\":\"https://ntfy.sh\",\"topic\":\"tome-test-2\",\"token\":\"****9999\"}",
+            "config_json": "{\"server_url\":\"https://ntfy.sh\",\"topic\":\"tome-test-2\",\"token\":\"  ****9999  \"}",
             "enabled": false
         })),
     )
@@ -2331,6 +2325,21 @@ async fn phase_6e_prs_alerts_policies_channels_digest_settings_and_dossier_expor
     assert_eq!(ch_upd["name"], "Phone ntfy renamed");
     assert_eq!(ch_upd["enabled"], false);
     assert!(ch_upd["config_json"].as_str().unwrap().contains("****9999"));
+    // Verify the persisted secret in SQLite was preserved verbatim (not overwritten with "****9999")
+    let ch_uuid = ch_id.parse().expect("valid channel id");
+    let raw_ch = state
+        .store_arc()
+        .lock()
+        .unwrap()
+        .get_notification_channel(ch_uuid)
+        .unwrap()
+        .expect("channel exists in DB");
+    assert!(
+        raw_ch.config_json.contains("tk_supersecret_9999"),
+        "PATCH must preserve raw DB secret, got: {}",
+        raw_ch.config_json
+    );
+    assert!(!raw_ch.config_json.contains("****9999"));
 
     // 5. Run alert check (emits 1d catalyst alert with InstantPush for Held)
     let (status, check_body) = send_json(
@@ -2462,4 +2471,207 @@ async fn phase_6e_prs_alerts_policies_channels_digest_settings_and_dossier_expor
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn phase_6e_pr6_review_regressions() {
+    use crate::app::server::ResearchServices;
+    use crate::domain::research::{AssetExternalId, FilingCategory, PROVIDER_SEC_CIK, SecFiling};
+    use crate::research_data::{FilingsProvider, FilingsSyncResult, MockResearchProvider};
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "TomeTest test@example.com")
+        .unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    let aid = vktx.id();
+    let buy = Transaction::new(
+        portfolio.id(),
+        aid,
+        Utc::now().date_naive(),
+        TransactionType::buy(dec!(10), dec!(40)).unwrap(),
+        None,
+    )
+    .unwrap();
+    store.upsert_transaction(&buy).unwrap();
+
+    // Pre-seed CIK row WITHOUT `filings_synced_at` (simulates PUT /cik or sync_runway before first filings sync)
+    let now = Utc::now();
+    store
+        .upsert_asset_external_id(&AssetExternalId {
+            asset_id: aid,
+            provider: PROVIDER_SEC_CIK.to_string(),
+            external_id: "0001607678".to_string(),
+            metadata_json: Some(json!({ "entity_name": "Viking Therapeutics" }).to_string()),
+            synced_at: now,
+        })
+        .unwrap();
+
+    let filing = SecFiling {
+        asset_id: aid,
+        accession_number: "0001607678-26-000010".into(),
+        form_type: "8-K".into(),
+        category: FilingCategory::Material,
+        filing_date: now.date_naive(),
+        report_date: Some(now.date_naive()),
+        primary_document: Some("vktx-8k.htm".into()),
+        description: Some("Item 8.01 Other Events".into()),
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000010/vktx-8k.htm"
+            .into(),
+        source: "sec_edgar".into(),
+    };
+    let mock = Arc::new(MockResearchProvider::new().with_filings(
+        aid,
+        FilingsSyncResult {
+            cik: "0001607678".into(),
+            entity_name: Some("Viking Therapeutics".into()),
+            filings: vec![filing],
+        },
+    ));
+    let services = ResearchServices {
+        filings: Arc::clone(&mock) as Arc<dyn FilingsProvider>,
+        ..ResearchServices::default()
+    };
+    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
+        .with_research_services(services);
+    let app = router(state.clone());
+
+    // 1. AlertPolicy serde wire names accept sec_material_8k and fund_13f_update
+    let (status, pol_upd) = send_json(
+        &app,
+        Method::PUT,
+        "/api/alert-policies",
+        Some(json!({
+            "policies": [
+                { "alert_kind": "sec_material_8k", "held_mode": "instant_push", "watchlist_mode": "in_app" },
+                { "alert_kind": "fund_13f_update", "held_mode": "weekly_digest", "watchlist_mode": "off" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let policies = pol_upd["policies"].as_array().unwrap();
+    assert!(
+        policies
+            .iter()
+            .any(|p| p["alert_kind"] == "sec_material_8k" && p["watchlist_mode"] == "in_app")
+    );
+    assert!(
+        policies
+            .iter()
+            .any(|p| p["alert_kind"] == "fund_13f_update" && p["watchlist_mode"] == "off")
+    );
+
+    // 2. POST /api/notification-channels rejects masked secret placeholders
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/notification-channels",
+        Some(json!({
+            "name": "Bad masked",
+            "kind": "ntfy",
+            "config_json": "{\"server_url\":\"https://ntfy.sh\",\"topic\":\"tome\",\"token\":\"****9999\"}",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. PUT /api/settings validates atomically (invalid later field does not persist earlier field),
+    //    rejects comma-only pr_keywords, and canonicalizes day/time
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({
+            "price_spike_held_pct": "25",
+            "weekly_digest_timezone": "Invalid/Zone"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, after_fail) = send_json(&app, Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(
+        after_fail["price_spike_held_pct"]["value"], "25",
+        "failed PUT /api/settings must not partially persist earlier valid fields"
+    );
+
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({ "pr_keywords": " , , , " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, canon) = send_json(
+        &app,
+        Method::PUT,
+        "/api/settings",
+        Some(json!({
+            "weekly_digest_day": "MONDAY",
+            "weekly_digest_time": "8:5"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(canon["weekly_digest_day"]["value"], "monday");
+    assert_eq!(canon["weekly_digest_time"]["value"], "08:05");
+
+    // 4. Digest days query rejects out-of-range values instead of silently clamping
+    let (status, _) = send_json(&app, Method::GET, "/api/alerts/digest?days=0", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send_json(&app, Method::GET, "/api/alerts/digest?days=91", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 5. Feed URL validation blocks private/loopback hosts and allows hex-letter public domains
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/feed"),
+        Some(json!({ "ir_rss_url": "http://127.0.0.1:8080/rss" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/assets/{aid}/feed"),
+        Some(json!({ "ir_rss_url": "https://cafe.de/rss" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 6. First filings sync is silent even when CIK row pre-existed, and alert check does not re-emit baseline
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{aid}/filings/sync"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, check_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/alerts/check",
+        Some(json!({ "notify": false, "sync_feeds": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        check_body["new_alerts"], 0,
+        "first SEC filings sync baseline must not emit alerts on subsequent alert check"
+    );
 }

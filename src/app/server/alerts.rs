@@ -12,14 +12,15 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::app::poller::{
-    AlertCheckReport, PressReleaseSyncReport, WeeklyDigestReport, build_asset_dossier,
-    run_alert_check, run_weekly_digest, sync_asset_press_releases,
+    AlertCheckReport, PressReleaseSyncError, PressReleaseSyncReport, SYNC_KIND_PRESS_RELEASES,
+    WeeklyDigestReport, build_asset_dossier, run_alert_check, run_weekly_digest,
+    sync_asset_press_releases,
 };
 use crate::app::storage::AlertFilter;
 use crate::domain::alerts::{
     AlertKind, AlertPolicy, AlertScope, AssetFeed, NotificationChannel, NotificationChannelKind,
     PressRelease, ResearchAlert, mask_channel_config, merge_channel_config_secrets,
-    validate_channel_config, validate_http_url,
+    validate_channel_config, validate_public_http_url,
 };
 use crate::engine::dossier::render_dossier_markdown;
 use crate::ids::{AssetId, NotificationChannelId, ResearchAlertId};
@@ -67,7 +68,7 @@ pub(super) async fn sync_press_releases<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<PressReleaseSyncReport>, ApiError> {
-    let _guard = state.try_begin_sync(asset_id, "press_releases")?;
+    let _guard = state.try_begin_sync(asset_id, SYNC_KIND_PRESS_RELEASES)?;
     let asset = {
         let store = state.lock_store()?;
         store
@@ -83,7 +84,10 @@ pub(super) async fn sync_press_releases<P: MarketDataProvider>(
         true,
     )
     .await
-    .map_err(ApiError::BadGateway)?;
+    .map_err(|e| match e {
+        PressReleaseSyncError::Provider(msg) => ApiError::BadGateway(msg),
+        PressReleaseSyncError::Storage(msg) => ApiError::Internal(msg),
+    })?;
 
     Ok(Json(report))
 }
@@ -116,7 +120,9 @@ pub(super) async fn put_asset_feed<P: MarketDataProvider>(
     Json(req): Json<UpdateFeedRequest>,
 ) -> Result<Json<AssetFeed>, ApiError> {
     let validated = match req.ir_rss_url.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => Some(validate_http_url(raw).map_err(ApiError::BadRequest)?),
+        Some(raw) if !raw.is_empty() => {
+            Some(validate_public_http_url(raw).map_err(ApiError::BadRequest)?)
+        }
         _ => None,
     };
 
@@ -254,7 +260,7 @@ pub(super) async fn mark_all_alerts_read<P: MarketDataProvider>(
     }))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 pub(super) struct CheckAlertsRequest {
     #[serde(default)]
     notify: bool,
@@ -275,16 +281,9 @@ pub(super) async fn check_alerts<P: MarketDataProvider>(
         sync_feeds: true,
     });
 
-    let report = run_alert_check(
-        state.store_arc(),
-        state.provider_ref(),
-        state.research_services(),
-        state.notifier(),
-        req.notify,
-        req.sync_feeds,
-    )
-    .await
-    .map_err(ApiError::Internal)?;
+    let report = run_alert_check(&state, req.notify, req.sync_feeds)
+        .await
+        .map_err(ApiError::Internal)?;
 
     Ok(Json(report))
 }
@@ -294,11 +293,21 @@ pub(super) struct DigestQuery {
     days: Option<i64>,
 }
 
+fn validate_digest_days(days: Option<i64>) -> Result<Option<i64>, ApiError> {
+    if let Some(d) = days
+        && !(1..=90).contains(&d)
+    {
+        return Err(ApiError::BadRequest("days must be between 1 and 90".into()));
+    }
+    Ok(days)
+}
+
 pub(super) async fn preview_weekly_digest<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<DigestQuery>,
 ) -> Result<Json<WeeklyDigestReport>, ApiError> {
-    let report = run_weekly_digest(state.store_arc(), state.notifier(), q.days, false, None)
+    let days = validate_digest_days(q.days)?;
+    let report = run_weekly_digest(state.store_arc(), state.notifier(), days, false, None)
         .await
         .map_err(ApiError::Internal)?;
     Ok(Json(report))
@@ -308,7 +317,8 @@ pub(super) async fn send_weekly_digest<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<DigestQuery>,
 ) -> Result<Json<WeeklyDigestReport>, ApiError> {
-    let report = run_weekly_digest(state.store_arc(), state.notifier(), q.days, true, None)
+    let days = validate_digest_days(q.days)?;
+    let report = run_weekly_digest(state.store_arc(), state.notifier(), days, true, None)
         .await
         .map_err(ApiError::Internal)?;
     Ok(Json(report))

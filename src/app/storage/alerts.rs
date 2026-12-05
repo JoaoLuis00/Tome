@@ -146,10 +146,8 @@ impl Store {
              ORDER BY published_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(
-            params![asset_id.to_string(), limit as i64],
-            row_to_press_release,
-        )?;
+        let limit = limit.min(500) as i64;
+        let rows = stmt.query_map(params![asset_id.to_string(), limit], row_to_press_release)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)
     }
@@ -433,7 +431,9 @@ impl Store {
             sql.push_str(&format!(" AND asset_id = ?{}", bind_values.len()));
         }
         let limit = filter.limit.unwrap_or(100).min(500);
-        sql.push_str(&format!(" ORDER BY triggered_at DESC LIMIT {limit}"));
+        sql.push_str(&format!(
+            " ORDER BY triggered_at DESC, id DESC LIMIT {limit}"
+        ));
 
         let mut stmt = self.conn.prepare(&sql)?;
         let params_refs: Vec<&dyn rusqlite::ToSql> = bind_values
@@ -496,7 +496,7 @@ impl Store {
                     title, body, link_target, triggered_at, read_at, notified_at
              FROM research_alerts
              WHERE delivery_mode = 'weekly_digest' AND notified_at IS NULL
-             ORDER BY triggered_at DESC
+             ORDER BY triggered_at DESC, id DESC
              LIMIT 200",
         )?;
         let rows = stmt.query_map([], row_to_research_alert)?;

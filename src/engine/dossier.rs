@@ -60,7 +60,12 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             );
         }
         if let Some(mcap) = m.market_cap {
-            let _ = writeln!(out, "- **Market Cap:** {}", fmt_compact_money(mcap));
+            let mcap_ccy = m.currency.unwrap_or(asset.currency());
+            let _ = writeln!(
+                out,
+                "- **Market Cap:** {}",
+                fmt_compact_amount(mcap, &mcap_ccy.to_string())
+            );
         }
         if m.recommendation_key.is_some() || m.target_mean.is_some() {
             let rec = m.recommendation_key.as_deref().unwrap_or("—");
@@ -129,7 +134,12 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} |",
-                r.rating_date, r.firm, r.rating, r.action, pt, prior
+                r.rating_date,
+                md_cell(&r.firm),
+                md_cell(&r.rating),
+                r.action,
+                pt,
+                prior
             );
         }
         let _ = writeln!(out);
@@ -140,15 +150,15 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out, "## Cash Runway & Dilution");
         let cash = runway
             .total_cash
-            .map(|c| format!("{} {}", fmt_compact_money(c), runway.reporting_currency))
+            .map(|c| fmt_compact_amount(c, &runway.reporting_currency))
             .unwrap_or_else(|| "—".into());
         let burn = runway
             .monthly_burn
             .map(|m| {
                 format!(
                     "{}/mo ({}/Q)",
-                    fmt_compact_money(m),
-                    fmt_compact_money(m * dec!(3))
+                    fmt_compact_amount(m, &runway.reporting_currency),
+                    fmt_compact_amount(m * dec!(3), &runway.reporting_currency)
                 )
             })
             .unwrap_or_else(|| "—".into());
@@ -204,16 +214,12 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             let _ = writeln!(
                 out,
                 "| {}{} | {} | {} | {} | {} | {} | {} |",
-                p.name,
+                md_cell(&p.name),
                 lead,
                 p.stage,
                 p.modality,
-                if p.indication.is_empty() {
-                    "—"
-                } else {
-                    &p.indication
-                },
-                p.partner_name.as_deref().unwrap_or("—"),
+                md_cell(&p.indication),
+                md_cell(p.partner_name.as_deref().unwrap_or("")),
                 ps,
                 pos
             );
@@ -257,11 +263,11 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} |",
-                t.nct_id,
-                if t.phase.is_empty() { "—" } else { &t.phase },
-                t.overall_status,
+                md_cell(&t.nct_id),
+                md_cell(&t.phase),
+                md_cell(&t.overall_status),
                 pc,
-                t.brief_title
+                md_cell(&t.brief_title)
             );
         }
         let _ = writeln!(out);
@@ -276,7 +282,11 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} |",
-                c.date_label, c.title, c.catalyst_type, c.impact, c.outcome
+                md_cell(&c.date_label),
+                md_cell(&c.title),
+                c.catalyst_type,
+                c.impact,
+                c.outcome
             );
         }
         let _ = writeln!(out);
@@ -295,19 +305,25 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "| Fund | Period | Shares | Value ($) | % of Fund | Action |"
+            "| Fund | Type | Period | Shares | Value ($) | % of Fund | Action |"
         );
-        let _ = writeln!(out, "| :--- | :--- | ---: | ---: | ---: | :--- |");
+        let _ = writeln!(out, "| :--- | :--- | :--- | ---: | ---: | ---: | :--- |");
         for h in &fo.rows {
             let fund_label = if h.fund_short_name.trim().is_empty() {
                 h.fund_name.as_str()
             } else {
                 h.fund_short_name.as_str()
             };
+            let leg = match h.put_call {
+                crate::domain::funds::PutCall::Equity => "Equity",
+                crate::domain::funds::PutCall::Call => "CALL",
+                crate::domain::funds::PutCall::Put => "PUT",
+            };
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {:.2}% | {} |",
-                fund_label,
+                "| {} | {} | {} | {} | {} | {:.2}% | {} |",
+                md_cell(fund_label),
+                leg,
                 h.period_of_report,
                 h.shares,
                 fmt_compact_money(h.value_usd),
@@ -371,6 +387,34 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
     }
 
     out
+}
+
+fn md_cell(raw: &str) -> String {
+    let cleaned = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "—".to_string()
+    } else {
+        trimmed.replace('|', "\\|")
+    }
+}
+
+fn fmt_compact_amount(v: Decimal, currency: &str) -> String {
+    if currency.eq_ignore_ascii_case("USD") {
+        fmt_compact_money(v)
+    } else {
+        let abs = v.abs();
+        let sign = if v.is_sign_negative() { "-" } else { "" };
+        if abs >= dec!(1_000_000_000) {
+            format!("{sign}{:.2}B {currency}", abs / dec!(1_000_000_000))
+        } else if abs >= dec!(1_000_000) {
+            format!("{sign}{:.1}M {currency}", abs / dec!(1_000_000))
+        } else if abs >= dec!(1_000) {
+            format!("{sign}{:.1}K {currency}", abs / dec!(1_000))
+        } else {
+            format!("{sign}{:.2} {currency}", abs)
+        }
+    }
 }
 
 fn fmt_compact_money(v: Decimal) -> String {
@@ -450,5 +494,156 @@ mod tests {
         assert!(md.contains("0001607678"));
         assert!(md.contains("$4.70B"));
         assert!(md.contains("Oral + SC GLP-1/GIP dual agonist."));
+    }
+
+    #[test]
+    fn markdown_dossier_handles_non_usd_currency_table_escaping_and_13f_options() {
+        use chrono::NaiveDate;
+
+        use crate::domain::alerts::PressRelease;
+        use crate::domain::funds::{
+            FundCategory, FundPositionAction, PutCall, TickerFundOwnershipRow,
+            TickerFundOwnershipSummary,
+        };
+        use crate::domain::research::{
+            Catalyst, CatalystImpact, CatalystOutcome, CatalystType, DatePrecision, RunwaySummary,
+            RunwayTier,
+        };
+        use crate::ids::{CatalystId, TrackedFundId};
+
+        let asset = Asset::new(
+            Ticker::new("ARGX"),
+            "argenx SE",
+            "EBR",
+            Currency::Eur,
+            AssetType::Stock,
+        );
+        let now = Utc::now();
+        let d = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let dossier = AssetDossier {
+            generated_at: now,
+            asset: asset.clone(),
+            sec_cik: None,
+            ir_rss_url: None,
+            market: Some(DossierMarketSnapshot {
+                price: Some(dec!(510.25)),
+                currency: Some(Currency::Eur),
+                day_change_pct: None,
+                market_cap: Some(dec!(30_500_000_000)),
+                ..DossierMarketSnapshot::default()
+            }),
+            thesis: None,
+            notes: Vec::new(),
+            analyst_ratings: Vec::new(),
+            biotech_financials: None,
+            runway: Some(RunwaySummary {
+                reporting_currency: "EUR".into(),
+                total_cash: Some(dec!(3_200_000_000)),
+                cash_is_override: false,
+                effective_quarterly_burn: Some(dec!(180_000_000)),
+                burn_is_override: false,
+                monthly_burn: Some(dec!(60_000_000)),
+                runway_months: Some(dec!(53.3)),
+                cash_out_date: None,
+                status: RunwayStatus::Burning,
+                tier: RunwayTier::Healthy,
+                dilution_1y_pct: None,
+                dilution_3y_pct: None,
+                period_end_date: Some(d),
+                rd_expense_ttm: None,
+                shares_outstanding: None,
+            }),
+            programs: Vec::new(),
+            pipeline_valuation: None,
+            trials: Vec::new(),
+            catalysts: vec![Catalyst {
+                id: CatalystId::new(),
+                asset_id: asset.id(),
+                program_id: None,
+                trial_id: None,
+                title: "Phase 3 | CIDP\nReadout".into(),
+                catalyst_type: CatalystType::Phase3Readout,
+                date_precision: DatePrecision::Exact,
+                target_date: d,
+                date_label: "2026-09-30".into(),
+                impact: CatalystImpact::High,
+                outcome: CatalystOutcome::Upcoming,
+                outcome_notes: String::new(),
+                source: "manual".into(),
+                external_id: None,
+                notes: String::new(),
+                created_at: now,
+                updated_at: now,
+            }],
+            fund_ownership: Some(TickerFundOwnershipSummary {
+                holders_count: 2,
+                added_or_new_count: 1,
+                trimmed_or_exited_count: 0,
+                total_tracked_shares: dec!(150000),
+                total_tracked_value_usd: dec!(75_000_000),
+                total_pct_of_shares_outstanding: None,
+                rows: vec![
+                    TickerFundOwnershipRow {
+                        fund_id: TrackedFundId::new(),
+                        fund_name: "Baker Bros Advisors".into(),
+                        fund_short_name: "Baker | Bros".into(),
+                        fund_category: FundCategory::BiotechSpecialist,
+                        period_of_report: d,
+                        filing_date: d,
+                        cusip: "04016X101".into(),
+                        put_call: PutCall::Call,
+                        shares: dec!(50000),
+                        value_usd: dec!(25_000_000),
+                        portfolio_weight_pct: dec!(2.5),
+                        pct_of_shares_outstanding: None,
+                        share_delta: dec!(50000),
+                        share_delta_pct: None,
+                        action: FundPositionAction::New,
+                    },
+                    TickerFundOwnershipRow {
+                        fund_id: TrackedFundId::new(),
+                        fund_name: "RA Capital".into(),
+                        fund_short_name: "RA Cap".into(),
+                        fund_category: FundCategory::BiotechSpecialist,
+                        period_of_report: d,
+                        filing_date: d,
+                        cusip: "04016X101".into(),
+                        put_call: PutCall::Put,
+                        shares: dec!(10000),
+                        value_usd: dec!(5_000_000),
+                        portfolio_weight_pct: dec!(0.5),
+                        pct_of_shares_outstanding: None,
+                        share_delta: dec!(0),
+                        share_delta_pct: None,
+                        action: FundPositionAction::Unchanged,
+                    },
+                ],
+            }),
+            filings: Vec::new(),
+            press_releases: vec![PressRelease {
+                asset_id: asset.id(),
+                guid: "pr-pipe".into(),
+                source: "Wire | EU".into(),
+                title: "Q3 Results |\nUpdate".into(),
+                url: Some("https://example.com/pr".into()),
+                published_at: now,
+                is_material_pr: true,
+                fetched_at: now,
+            }],
+        };
+
+        let md = render_dossier_markdown(&dossier);
+        // Non-USD amounts use currency code instead of "$"
+        assert!(md.contains("30.50B EUR"));
+        assert!(!md.contains("$30.50B"));
+        assert!(md.contains("3.20B EUR"));
+        assert!(md.contains("60.0M EUR/mo (180.0M EUR/Q)"));
+        // Pipe and newline characters inside Markdown table cells are escaped
+        assert!(md.contains("Phase 3 \\| CIDP Readout"));
+        assert!(md.contains("Baker \\| Bros"));
+        // 13F options Type column renders CALL and PUT
+        assert!(md.contains("| Fund | Type | Period |"));
+        assert!(md.contains("| Baker \\| Bros | CALL |"));
+        assert!(md.contains("| RA Cap | PUT |"));
     }
 }

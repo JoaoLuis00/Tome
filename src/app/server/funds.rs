@@ -506,7 +506,15 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
     let _guard = state.try_begin_fund_sync(id)?;
     let max_quarters = query.quarters.unwrap_or(4).clamp(1, 8);
 
-    let (fund, ua, openfigi_key, existing_cusip_map, known_accessions, cached_cusips) = {
+    let (
+        fund,
+        ua,
+        openfigi_key,
+        existing_cusip_map,
+        known_accessions,
+        prev_max_period,
+        cached_cusips,
+    ) = {
         let store = state.lock_store()?;
         let fund = store
             .get_tracked_fund(id)?
@@ -515,6 +523,7 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         let openfigi_key = resolve_openfigi_api_key(&store)?;
         let cusip_map = store.list_all_cusip_mappings()?;
         let existing_filings = store.list_fund_13f_filings(id)?;
+        let prev_max_period = existing_filings.iter().map(|f| f.period_of_report).max();
         let known_accessions: HashSet<String> = existing_filings
             .iter()
             .map(|f| f.accession_number.clone())
@@ -540,6 +549,7 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
             openfigi_key,
             cusip_map,
             known_accessions,
+            prev_max_period,
             cached_cusips,
         )
     };
@@ -622,12 +632,12 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
     let was_first_sync = known_accessions.is_empty();
     let (filings_synced, unmapped_cusips, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
-        if store.get_tracked_fund(fund.id)?.is_none() {
+        let Some(refreshed_fund) = store.get_tracked_fund(fund.id)? else {
             return Err(ApiError::NotFound(format!(
                 "tracked fund {} not found",
                 fund.id
             )));
-        }
+        };
         if !resolved_mappings.is_empty() {
             store.upsert_cusip_mappings(&resolved_mappings, true)?;
         }
@@ -636,23 +646,31 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         let saved = if fetched.is_empty() {
             0
         } else {
-            store.save_fund_13f_filings(fund.id, &fetched, &updated_cusip_map, &ticker_to_asset)?
+            store.save_fund_13f_filings(
+                refreshed_fund.id,
+                &fetched,
+                &updated_cusip_map,
+                &ticker_to_asset,
+            )?
         };
         if !fetched.is_empty() || !resolved_mappings.is_empty() {
             store.relink_fund_holding_assets()?;
         }
 
-        // Silent first-sync baseline: only emit 13F alerts on subsequent quarter updates.
+        // Silent first-sync baseline: only emit 13F alerts on subsequent quarter updates
+        // (never for historical backfill quarters older than the previously synced max period
+        // or when the fund was disabled mid-sync).
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
-        if !was_first_sync && saved > 0 {
+        if !was_first_sync && saved > 0 && refreshed_fund.enabled {
             let policies = policy_map(&store.list_alert_policies()?);
             let now = Utc::now();
-            let all_fund_filings = store.list_fund_13f_filings(fund.id)?;
+            let all_fund_filings = store.list_fund_13f_filings(refreshed_fund.id)?;
             let cands: Vec<_> = all_fund_filings
                 .iter()
                 .filter(|f| !known_accessions.contains(&f.accession_number))
-                .filter_map(|f| evaluate_fund_13f_alert(&fund, f, &policies, now))
+                .filter(|f| prev_max_period.is_none_or(|max_p| f.period_of_report >= max_p))
+                .filter_map(|f| evaluate_fund_13f_alert(&refreshed_fund, f, &policies, now))
                 .collect();
             new_alerts = store.insert_alerts_deduped(&cands)?;
             if !new_alerts.is_empty() {

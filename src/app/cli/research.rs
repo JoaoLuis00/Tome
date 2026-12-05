@@ -41,6 +41,8 @@ struct SyncJsonOutput {
     trial_errors: Vec<String>,
     prs_fetched: Option<usize>,
     prs_new: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +123,32 @@ pub(super) async fn handle_research<W: Write>(
                     .fetch_filings(&asset, active_cik.as_deref(), ua)
                     .await?;
                 let cik_changed = stored_cik.as_deref().is_some_and(|prev| prev != res.cik);
+                let prev_meta_obj = if cik_changed {
+                    None
+                } else {
+                    stored_meta
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|v| v.as_object().cloned())
+                };
+                let was_first_sync = prev_meta_obj
+                    .as_ref()
+                    .and_then(|m| m.get("filings_synced_at").and_then(|v| v.as_str()))
+                    .is_none();
+                let prev_entity_name = prev_meta_obj
+                    .as_ref()
+                    .and_then(|m| m.get("entity_name").and_then(|v| v.as_str()))
+                    .map(str::to_string);
+                let prev_baseline_accessions: Vec<String> = prev_meta_obj
+                    .as_ref()
+                    .and_then(|m| m.get("baseline_accessions").and_then(|v| v.as_array()))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 if cik_changed {
                     store.delete_sec_filings_for_asset(asset.id())?;
                 }
@@ -128,12 +156,27 @@ pub(super) async fn handle_research<W: Write>(
                 stored_cik = Some(res.cik.clone());
                 if res.entity_name.is_some() {
                     entity_name = res.entity_name.clone();
+                } else if entity_name.is_none() {
+                    entity_name = prev_entity_name;
                 }
+                let cutoff = now.date_naive() - chrono::Duration::days(7);
+                let baseline_accessions: Vec<String> = if was_first_sync || cik_changed {
+                    res.filings
+                        .iter()
+                        .filter(|f| f.filing_date >= cutoff)
+                        .map(|f| f.accession_number.clone())
+                        .collect()
+                } else {
+                    prev_baseline_accessions
+                };
                 let mut meta_map = serde_json::Map::new();
                 if let Some(name) = entity_name.as_deref() {
                     meta_map.insert("entity_name".into(), json!(name));
                 }
                 meta_map.insert("filings_synced_at".into(), json!(now.to_rfc3339()));
+                if !baseline_accessions.is_empty() {
+                    meta_map.insert("baseline_accessions".into(), json!(baseline_accessions));
+                }
                 let meta = Some(serde_json::Value::Object(meta_map).to_string());
                 stored_meta = meta.clone();
                 store.upsert_asset_external_id(&AssetExternalId {
@@ -241,6 +284,7 @@ pub(super) async fn handle_research<W: Write>(
                 }
             }
 
+            let mut pr_error: Option<String> = None;
             if sync_prs {
                 let ir_url = store.get_asset_feed(asset.id())?.and_then(|f| f.ir_rss_url);
                 let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
@@ -255,9 +299,8 @@ pub(super) async fn handle_research<W: Write>(
                         prs_new = Some(inserted.len());
                     }
                     Err(e) if prs_only => return Err(CliError::Research(e)),
-                    Err(_) => {
-                        prs_fetched = Some(0);
-                        prs_new = Some(0);
+                    Err(e) => {
+                        pr_error = Some(e.to_string());
                     }
                 }
             }
@@ -276,6 +319,7 @@ pub(super) async fn handle_research<W: Write>(
                     trial_errors,
                     prs_fetched,
                     prs_new,
+                    pr_error,
                 };
                 writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
                 return Ok(());
@@ -329,6 +373,9 @@ pub(super) async fn handle_research<W: Write>(
             }
             if let (Some(fetched), Some(new_c)) = (prs_fetched, prs_new) {
                 writeln!(out, "  Press Rels  : {fetched} fetched ({new_c} new)")?;
+            }
+            if let Some(err) = pr_error {
+                writeln!(out, "  ! PR sync error: {err}")?;
             }
             Ok(())
         }
@@ -392,8 +439,8 @@ pub(super) async fn handle_research<W: Write>(
             output,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
-            let dossier = build_asset_dossier(store, asset.id())?
-                .ok_or_else(|| CliError::AssetNotFound(ticker.clone()))?;
+            let dossier =
+                build_asset_dossier(store, asset.id())?.ok_or(CliError::AssetNotFound(ticker))?;
 
             let rendered = if as_json {
                 serde_json::to_string_pretty(&dossier)?

@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::dec;
 use serde::Serialize;
@@ -237,21 +237,43 @@ pub struct PressReleaseSyncReport {
     pub alerts_created: usize,
 }
 
+/// Shared per-asset sync guard keys used across HTTP endpoints and the background poller.
+pub(crate) const SYNC_KIND_TRIALS: &str = "trials";
+pub(crate) const SYNC_KIND_PRESS_RELEASES: &str = "press_releases";
+
+#[derive(Debug)]
+pub enum PressReleaseSyncError {
+    Provider(String),
+    Storage(String),
+}
+
+impl std::fmt::Display for PressReleaseSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PressReleaseSyncError::Provider(msg) | PressReleaseSyncError::Storage(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
 pub async fn sync_asset_press_releases(
     store: &Mutex<Store>,
     research: &ResearchServices,
     notifier: &Notifier,
     asset: &Asset,
     notify: bool,
-) -> Result<PressReleaseSyncReport, String> {
+) -> Result<PressReleaseSyncReport, PressReleaseSyncError> {
     let (ir_rss_url, keywords) = {
         let guard = store
             .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
+            .map_err(|_| PressReleaseSyncError::Storage("database lock poisoned".to_string()))?;
         let feed = guard
             .get_asset_feed(asset.id())
-            .map_err(|e| e.to_string())?;
-        let db_settings = guard.list_settings().map_err(|e| e.to_string())?;
+            .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?;
+        let db_settings = guard
+            .list_settings()
+            .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?;
         let resolved = ResolvedAlertSettings::from_db(&db_settings);
         (feed.and_then(|f| f.ir_rss_url), resolved.pr_keywords)
     };
@@ -260,25 +282,32 @@ pub async fn sync_asset_press_releases(
         .press_releases
         .fetch_press_releases(asset, ir_rss_url.as_deref(), &keywords)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| PressReleaseSyncError::Provider(e.to_string()))?;
     let fetched_count = fetched.len();
 
     let (was_first_sync, newly_inserted, new_alerts, enabled_channels) = {
         let guard = store
             .lock()
-            .map_err(|_| "database lock poisoned".to_string())?;
+            .map_err(|_| PressReleaseSyncError::Storage("database lock poisoned".to_string()))?;
         let (was_first, inserted) = guard
             .save_press_releases(asset.id(), &fetched)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?;
 
         let new_alerts = if was_first || inserted.is_empty() {
             Vec::new()
         } else {
-            let scope = resolve_asset_scope(&guard, asset.id()).map_err(|e| e.to_string())?;
+            let scope = resolve_asset_scope(&guard, asset.id())
+                .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?;
             if let Some(scope) = scope {
-                let policies = policy_map(&guard.list_alert_policies().map_err(|e| e.to_string())?);
+                let policies = policy_map(
+                    &guard
+                        .list_alert_policies()
+                        .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?,
+                );
                 let settings = ResolvedAlertSettings::from_db(
-                    &guard.list_settings().map_err(|e| e.to_string())?,
+                    &guard
+                        .list_settings()
+                        .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?,
                 );
                 let cands = evaluate_press_release_alerts(
                     asset,
@@ -290,7 +319,7 @@ pub async fn sync_asset_press_releases(
                 );
                 guard
                     .insert_alerts_deduped(&cands)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?
             } else {
                 Vec::new()
             }
@@ -299,7 +328,7 @@ pub async fn sync_asset_press_releases(
         let channels = if notify && !new_alerts.is_empty() {
             guard
                 .list_notification_channels()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?
                 .into_iter()
                 .filter(|c| c.enabled)
                 .collect()
@@ -341,13 +370,14 @@ pub struct AlertCheckReport {
 /// SEC filings, low runway, and intraday price spikes. Optionally syncs RSS PR
 /// feeds + live quotes first, and optionally pushes `InstantPush` alerts.
 pub async fn run_alert_check<P: MarketDataProvider>(
-    store: &Mutex<Store>,
-    provider: &P,
-    research: &ResearchServices,
-    notifier: &Notifier,
+    state: &AppState<P>,
     notify: bool,
     sync_feeds: bool,
 ) -> Result<AlertCheckReport, String> {
+    let store = state.store_arc();
+    let provider = state.provider_ref();
+    let research = state.research_services();
+    let notifier = state.notifier();
     let (scoped_assets, settings, policies, feeds_map) = {
         let guard = store
             .lock()
@@ -367,30 +397,32 @@ pub async fn run_alert_check<P: MarketDataProvider>(
 
     let mut prs_synced = 0usize;
     let mut fresh_prs_by_asset: HashMap<AssetId, Vec<PressRelease>> = HashMap::new();
-    let mut quotes_by_asset: HashMap<AssetId, (Decimal, Decimal)> = HashMap::new();
+    let mut quotes_by_asset: HashMap<AssetId, (Decimal, Decimal, DateTime<Utc>)> = HashMap::new();
 
     if sync_feeds {
         for (asset, _) in &scoped_assets {
-            // 1. Sync PRs (outside Store lock)
-            let ir_url = feeds_map
-                .get(&asset.id())
-                .and_then(|f| f.ir_rss_url.as_deref());
-            if let Ok(fetched) = research
-                .press_releases
-                .fetch_press_releases(asset, ir_url, &settings.pr_keywords)
-                .await
-            {
-                let saved = {
-                    let guard = store
-                        .lock()
-                        .map_err(|_| "database lock poisoned".to_string())?;
-                    guard.save_press_releases(asset.id(), &fetched).ok()
-                };
-                if let Some((was_first, newly_inserted)) = saved {
-                    prs_synced += 1;
-                    // First sync is a silent baseline (never floods push channels).
-                    if !was_first && !newly_inserted.is_empty() {
-                        fresh_prs_by_asset.insert(asset.id(), newly_inserted);
+            // 1. Sync PRs (outside Store lock, coordinated with manual PR sync)
+            if let Ok(_pr_guard) = state.try_begin_sync(asset.id(), SYNC_KIND_PRESS_RELEASES) {
+                let ir_url = feeds_map
+                    .get(&asset.id())
+                    .and_then(|f| f.ir_rss_url.as_deref());
+                if let Ok(fetched) = research
+                    .press_releases
+                    .fetch_press_releases(asset, ir_url, &settings.pr_keywords)
+                    .await
+                {
+                    let saved = {
+                        let guard = store
+                            .lock()
+                            .map_err(|_| "database lock poisoned".to_string())?;
+                        guard.save_press_releases(asset.id(), &fetched).ok()
+                    };
+                    if let Some((was_first, newly_inserted)) = saved {
+                        prs_synced += 1;
+                        // First sync is a silent baseline (never floods push channels).
+                        if !was_first && !newly_inserted.is_empty() {
+                            fresh_prs_by_asset.insert(asset.id(), newly_inserted);
+                        }
                     }
                 }
             }
@@ -398,7 +430,7 @@ pub async fn run_alert_check<P: MarketDataProvider>(
             // 2. Refresh quote summary for intraday price-spike safety net
             if let Ok(qs) = provider.quote_summary(asset).await {
                 if let Some(pct) = qs.day_change_pct {
-                    quotes_by_asset.insert(asset.id(), (qs.price, pct));
+                    quotes_by_asset.insert(asset.id(), (qs.price, pct, qs.as_of));
                 }
                 if let Ok(guard) = store.lock() {
                     let _ = guard.upsert_cached_quote(asset.market_symbol(), &qs);
@@ -426,30 +458,39 @@ pub async fn run_alert_check<P: MarketDataProvider>(
                 asset, *scope, &catalysts, &policies, &eval_cfg, now,
             ));
 
-            // Press releases: use newly fetched PRs if we synced, else recent cached PRs
-            // (only if the asset has already had a baseline sync).
-            let prs_to_check = if let Some(newly) = fresh_prs_by_asset.get(&asset.id()) {
-                newly.clone()
-            } else if !sync_feeds {
-                guard
-                    .list_press_releases(asset.id(), 25)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            candidates.extend(evaluate_press_release_alerts(
-                asset,
-                *scope,
-                &prs_to_check,
-                &policies,
-                &eval_cfg,
-                now,
-            ));
+            // Press releases: only evaluate newly fetched non-baseline PRs from this
+            // check cycle (manual PR syncs already evaluate non-baseline PRs at sync time,
+            // so baseline PRs from first sync are never leaked by `sync_feeds = false`).
+            if let Some(newly) = fresh_prs_by_asset.get(&asset.id()) {
+                candidates.extend(evaluate_press_release_alerts(
+                    asset, *scope, newly, &policies, &eval_cfg, now,
+                ));
+            }
 
-            // Fresh SEC filings (<=48h)
-            let filings = guard
-                .list_sec_filings(asset.id(), None, Some(20))
+            // Fresh SEC filings (<=48h), excluding baseline accessions captured during the
+            // initial SEC sync or CIK change so silent-first-sync stays respected.
+            let baseline_accessions: HashSet<String> = guard
+                .get_asset_external_id(asset.id(), PROVIDER_SEC_CIK)
+                .ok()
+                .flatten()
+                .and_then(|ext| ext.metadata_json)
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("baseline_accessions")
+                        .and_then(|a| a.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.as_str().map(str::to_string))
+                                .collect()
+                        })
+                })
                 .unwrap_or_default();
+            let filings: Vec<_> = guard
+                .list_sec_filings(asset.id(), None, Some(20))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| !baseline_accessions.contains(&f.accession_number))
+                .collect();
             candidates.extend(evaluate_sec_filing_alerts(
                 asset, *scope, &filings, &policies, &eval_cfg, now,
             ));
@@ -464,17 +505,24 @@ pub async fn run_alert_check<P: MarketDataProvider>(
                 }
             }
 
-            // Intraday price spike (from live refresh or cached quote)
-            let quote_pair = quotes_by_asset.get(&asset.id()).copied().or_else(|| {
+            // Intraday price spike (from live refresh or fresh cached quote)
+            let quote_triple = quotes_by_asset.get(&asset.id()).copied().or_else(|| {
                 guard
                     .get_cached_quote(asset.market_symbol())
                     .ok()
                     .flatten()
-                    .and_then(|q| q.day_change_pct.map(|pct| (q.price, pct)))
+                    .and_then(|q| q.day_change_pct.map(|pct| (q.price, pct, q.as_of)))
             });
-            if let Some((price, day_pct)) = quote_pair
+            if let Some((price, day_pct, quote_as_of)) = quote_triple
                 && let Some(alert) = evaluate_price_spike_alert(
-                    asset, *scope, price, day_pct, &policies, &eval_cfg, now,
+                    asset,
+                    *scope,
+                    price,
+                    day_pct,
+                    quote_as_of,
+                    &policies,
+                    &eval_cfg,
+                    now,
                 )
             {
                 candidates.push(alert);
@@ -626,11 +674,13 @@ pub async fn run_weekly_digest(
         let pending_alerts = guard
             .list_pending_digest_alerts()
             .map_err(|e| e.to_string())?;
+        let policies = policy_map(&guard.list_alert_policies().map_err(|e| e.to_string())?);
 
         let digest = build_weekly_digest(
             &inputs,
             &pending_alerts,
             &ticker_map,
+            &policies,
             settings.runway_warning_months,
             horizon_days,
             now,
@@ -673,13 +723,11 @@ pub async fn run_weekly_digest(
         }
 
         let included_ids = digest.included_alert_ids();
-        if let Ok(guard) = store.lock() {
-            if dispatched_channels > 0 || enabled_channels.is_empty() {
-                let _ = guard.mark_alerts_notified(&included_ids);
-            }
-            if let Some(ref iso_week) = record_iso_week
-                && (dispatched_channels > 0 || enabled_channels.is_empty())
-            {
+        if dispatched_channels > 0
+            && let Ok(guard) = store.lock()
+        {
+            let _ = guard.mark_alerts_notified(&included_ids);
+            if let Some(ref iso_week) = record_iso_week {
                 let _ = guard.set_setting(KEY_LAST_WEEKLY_DIGEST_ISO_WEEK, iso_week);
             }
         }
@@ -1002,26 +1050,32 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_intraday = tokio::time::Instant::now()
-            .checked_sub(Duration::from_secs(60 * 60))
-            .unwrap_or_else(tokio::time::Instant::now);
+        let mut last_intraday: Option<tokio::time::Instant> = None;
         let mut last_trials = tokio::time::Instant::now();
+        let mut digest_backoff_week: Option<String> = None;
+        let mut digest_fail_count: u32 = 0;
+        let mut digest_next_retry: Option<tokio::time::Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip the immediate startup tick so `tome serve` boots cleanly without network bursts.
         tick.tick().await;
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
                 _ = tick.tick() => {
-                    let settings = {
+                    let (settings, has_enabled_channel) = {
                         let Ok(guard) = state.store_arc().lock() else { continue; };
                         let Ok(db) = guard.list_settings() else { continue; };
-                        ResolvedAlertSettings::from_db(&db)
+                        let has_ch = guard
+                            .list_notification_channels()
+                            .map(|chs| chs.iter().any(|c| c.enabled))
+                            .unwrap_or(false);
+                        (ResolvedAlertSettings::from_db(&db), has_ch)
                     };
                     if !settings.poller_enabled {
                         continue;
@@ -1029,17 +1083,9 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
 
                     // 1. Intraday breaking alert poller
                     let intraday_interval = Duration::from_secs(settings.intraday_interval_minutes * 60);
-                    if last_intraday.elapsed() >= intraday_interval {
-                        last_intraday = tokio::time::Instant::now();
-                        let _ = run_alert_check(
-                            state.store_arc(),
-                            state.provider_ref(),
-                            state.research_services(),
-                            state.notifier(),
-                            true,
-                            true,
-                        )
-                        .await;
+                    if last_intraday.is_none_or(|t| t.elapsed() >= intraday_interval) {
+                        last_intraday = Some(tokio::time::Instant::now());
+                        let _ = run_alert_check(&state, true, true).await;
                     }
 
                     // 2. ClinicalTrials.gov tracked study diff sync
@@ -1049,22 +1095,48 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
                         run_background_trials_sync(&state).await;
                     }
 
-                    // 3. Restart-safe start-of-week digest check
-                    if let Some(iso_week) = should_send_weekly_digest(
-                        Utc::now(),
-                        &settings.weekly_digest_day,
-                        &settings.weekly_digest_time,
-                        &settings.weekly_digest_timezone,
-                        settings.last_weekly_digest_iso_week.as_deref(),
-                    ) {
-                        let _ = run_weekly_digest(
-                            state.store_arc(),
-                            state.notifier(),
-                            Some(settings.weekly_digest_horizon_days),
-                            true,
-                            Some(iso_week),
+                    // 3. Restart-safe start-of-week digest check (with retry backoff when channels fail)
+                    if has_enabled_channel
+                        && let Some(iso_week) = should_send_weekly_digest(
+                            Utc::now(),
+                            &settings.weekly_digest_day,
+                            &settings.weekly_digest_time,
+                            &settings.weekly_digest_timezone,
+                            settings.last_weekly_digest_iso_week.as_deref(),
                         )
-                        .await;
+                    {
+                        if digest_backoff_week.as_deref() != Some(iso_week.as_str()) {
+                            digest_backoff_week = Some(iso_week.clone());
+                            digest_fail_count = 0;
+                            digest_next_retry = None;
+                        }
+                        let ready = digest_next_retry
+                            .is_none_or(|until| tokio::time::Instant::now() >= until);
+                        if ready {
+                            match run_weekly_digest(
+                                state.store_arc(),
+                                state.notifier(),
+                                Some(settings.weekly_digest_horizon_days),
+                                true,
+                                Some(iso_week),
+                            )
+                            .await
+                            {
+                                Ok(rep) if rep.dispatched_channels > 0 => {
+                                    digest_fail_count = 0;
+                                    digest_next_retry = None;
+                                }
+                                _ => {
+                                    digest_fail_count = digest_fail_count.saturating_add(1);
+                                    let delay_secs = (300u64)
+                                        .saturating_mul(1u64 << digest_fail_count.min(6))
+                                        .min(6 * 3600);
+                                    digest_next_retry = Some(
+                                        tokio::time::Instant::now() + Duration::from_secs(delay_secs),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1096,7 +1168,7 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
         if trials.is_empty() {
             continue;
         }
-        let Ok(_sync_guard) = state.try_begin_sync(asset.id(), "clinical_trials") else {
+        let Ok(_sync_guard) = state.try_begin_sync(asset.id(), SYNC_KIND_TRIALS) else {
             continue;
         };
 
@@ -1137,7 +1209,7 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             if let Some(alert) =
                 evaluate_trial_shift_alert(&asset, scope, &existing, &diff, &policies, now)
             {
-                alert_candidates.push(alert);
+                alert_candidates.push((existing.id, alert));
             }
             updated_trials.push(existing);
         }
@@ -1146,9 +1218,16 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             let Ok(guard) = state.store_arc().lock() else {
                 continue;
             };
-            let _ = guard.update_clinical_trials_batch(&updated_trials);
+            let Ok(updated_ids) = guard.update_clinical_trials_batch(&updated_trials) else {
+                continue;
+            };
+            let persisted_candidates: Vec<_> = alert_candidates
+                .into_iter()
+                .filter(|(tid, _)| updated_ids.contains(tid))
+                .map(|(_, a)| a)
+                .collect();
             let inserted = guard
-                .insert_alerts_deduped(&alert_candidates)
+                .insert_alerts_deduped(&persisted_candidates)
                 .unwrap_or_default();
             let channels: Vec<_> = guard
                 .list_notification_channels()
@@ -1168,5 +1247,149 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             )
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use chrono::{Duration, Utc};
+    use rust_decimal::dec;
+
+    use super::*;
+    use crate::app::notifier::Notifier;
+    use crate::app::server::{AppState, ResearchServices};
+    use crate::app::storage::Store;
+    use crate::domain::alerts::{
+        AlertDeliveryMode, AlertKind, AlertScope, AlertSeverity, NewResearchAlert, PressRelease,
+    };
+    use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+    use crate::domain::transaction::{Transaction, TransactionType};
+    use crate::market_data::{MockProvider, QuoteSummary};
+
+    #[tokio::test]
+    async fn weekly_digest_does_not_drain_alerts_when_no_enabled_channels() {
+        let store = Store::open_in_memory().unwrap();
+        let portfolio = store.get_or_create_default_portfolio().unwrap();
+        let asset = Asset::new(
+            Ticker::new("VKTX"),
+            "Viking Therapeutics",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        store.upsert_asset(&asset).unwrap();
+        let buy = Transaction::new(
+            portfolio.id(),
+            asset.id(),
+            Utc::now().date_naive(),
+            TransactionType::buy(dec!(10), dec!(40)).unwrap(),
+            None,
+        )
+        .unwrap();
+        store.upsert_transaction(&buy).unwrap();
+
+        let now = Utc::now();
+        let inserted = store
+            .insert_alerts_deduped(&[NewResearchAlert {
+                asset_id: Some(asset.id()),
+                fund_id: None,
+                scope: AlertScope::Held,
+                kind: AlertKind::PressRelease,
+                severity: AlertSeverity::Warning,
+                delivery_mode: AlertDeliveryMode::WeeklyDigest,
+                title: "Pending digest PR".into(),
+                body: "Body".into(),
+                dedupe_key: "test:pending-digest:1".into(),
+                link_target: None,
+                triggered_at: now,
+            }])
+            .unwrap();
+        assert_eq!(inserted.len(), 1);
+
+        let store_mutex = std::sync::Mutex::new(store);
+        let notifier = Notifier::new();
+        let report = run_weekly_digest(&store_mutex, &notifier, Some(7), true, None)
+            .await
+            .expect("digest succeeds with 0 channels");
+        assert_eq!(report.dispatched_channels, 0);
+
+        let still_pending = store_mutex
+            .lock()
+            .unwrap()
+            .list_pending_digest_alerts()
+            .unwrap();
+        assert_eq!(
+            still_pending.len(),
+            1,
+            "pending digest alerts must not be marked notified when 0 channels delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn alert_check_skips_cached_baseline_prs_and_stale_quotes() {
+        let store = Store::open_in_memory().unwrap();
+        let portfolio = store.get_or_create_default_portfolio().unwrap();
+        let asset = Asset::new(
+            Ticker::new("VKTX"),
+            "Viking Therapeutics",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        store.upsert_asset(&asset).unwrap();
+        let buy = Transaction::new(
+            portfolio.id(),
+            asset.id(),
+            Utc::now().date_naive(),
+            TransactionType::buy(dec!(10), dec!(40)).unwrap(),
+            None,
+        )
+        .unwrap();
+        store.upsert_transaction(&buy).unwrap();
+
+        let now = Utc::now();
+        // Save a baseline material PR (first sync)
+        let pr = PressRelease {
+            asset_id: asset.id(),
+            guid: "baseline-pr-1".into(),
+            source: "GlobeNewswire".into(),
+            title: "FDA Approves Phase 3 Protocol".into(),
+            url: Some("https://example.com/pr".into()),
+            published_at: now - Duration::hours(2),
+            is_material_pr: true,
+            fetched_at: now,
+        };
+        let (was_first, _) = store.save_press_releases(asset.id(), &[pr]).unwrap();
+        assert!(was_first);
+
+        // Cache a stale Friday quote (> 24h old) with a huge price move
+        let stale_quote = QuoteSummary {
+            symbol: asset.market_symbol().to_string(),
+            price: dec!(55),
+            previous_close: Some(dec!(40)),
+            day_change: Some(dec!(15)),
+            day_change_pct: Some(dec!(37.5)),
+            day_high: None,
+            day_low: None,
+            volume: None,
+            fifty_two_week_high: None,
+            fifty_two_week_low: None,
+            as_of: now - Duration::hours(36),
+        };
+        store
+            .upsert_cached_quote(asset.market_symbol(), &stale_quote)
+            .unwrap();
+
+        let state = AppState::new(store, MockProvider::new(), Duration::minutes(15))
+            .with_research_services(ResearchServices::default());
+
+        let report = run_alert_check(&state, false, false).await.unwrap();
+        assert_eq!(
+            report.new_alerts, 0,
+            "baseline cached PRs (sync_feeds=false) and stale >24h quotes must not emit alerts"
+        );
+        assert!(Arc::strong_count(state.store_arc()) >= 1);
     }
 }

@@ -29,6 +29,7 @@
   // Data Sources drafts
   let secUserAgent = $state('');
   let openfigiKey = $state('');
+  let clearOpenfigi = $state(false);
   let prKeywords = $state('');
 
   // Poller & Schedule drafts
@@ -59,6 +60,7 @@
   let chWebhookHdrVal = $state('');
   let savingChannel = $state(false);
   let testingChannelId = $state<string | null>(null);
+  let busyChannelId = $state<string | null>(null);
   let sendingDigest = $state(false);
 
   const DELIVERY_MODES: { value: AlertDeliveryMode; label: string }[] = [
@@ -73,7 +75,8 @@
   function hydrateSettings(loaded: AppSettings) {
     settings = loaded;
     secUserAgent = loaded.sec_user_agent.value;
-    openfigiKey = loaded.openfigi_api_key.value;
+    openfigiKey = '';
+    clearOpenfigi = false;
     prKeywords = loaded.pr_keywords.value;
     pollerEnabled = loaded.poller_enabled.value;
     intradayMins = loaded.intraday_interval_minutes.value;
@@ -86,6 +89,18 @@
     runwayWarnMonths = loaded.runway_warning_months.value;
     spikeHeldPct = loaded.price_spike_held_pct.value;
     spikeWatchPct = loaded.price_spike_watch_pct.value;
+  }
+
+  function asSettingStr(val: string | number | null | undefined): string {
+    return val === null || val === undefined ? '' : String(val);
+  }
+
+  async function refreshChannelsQuietly() {
+    try {
+      channels = await researchApi.listNotificationChannels();
+    } catch {
+      // ignore secondary refresh error
+    }
   }
 
   onMount(async () => {
@@ -107,38 +122,71 @@
 
   async function handleSaveSettings(e: Event) {
     e.preventDefault();
+    if (!settings) return;
     saving = true;
     error = null;
     try {
       const payload: Partial<Record<keyof AppSettings, string>> = {};
-      if (!settings?.sec_user_agent.env_override) payload.sec_user_agent = secUserAgent;
-      if (!settings?.openfigi_api_key.env_override) payload.openfigi_api_key = openfigiKey;
-      if (!settings?.pr_keywords.env_override) payload.pr_keywords = prKeywords;
-      if (!settings?.poller_enabled.env_override) payload.poller_enabled = pollerEnabled;
-      if (!settings?.intraday_interval_minutes.env_override)
-        payload.intraday_interval_minutes = intradayMins;
-      if (!settings?.trials_interval_hours.env_override)
-        payload.trials_interval_hours = trialsHours;
-      if (!settings?.weekly_digest_day.env_override) payload.weekly_digest_day = digestDay;
-      if (!settings?.weekly_digest_time.env_override) payload.weekly_digest_time = digestTime;
-      if (!settings?.weekly_digest_timezone.env_override)
-        payload.weekly_digest_timezone = digestTz;
-      if (!settings?.weekly_digest_horizon_days.env_override)
-        payload.weekly_digest_horizon_days = digestHorizon;
-      if (!settings?.catalyst_lead_days.env_override) payload.catalyst_lead_days = catalystLeadDays;
-      if (!settings?.runway_warning_months.env_override)
-        payload.runway_warning_months = runwayWarnMonths;
-      if (!settings?.price_spike_held_pct.env_override)
-        payload.price_spike_held_pct = spikeHeldPct;
-      if (!settings?.price_spike_watch_pct.env_override)
-        payload.price_spike_watch_pct = spikeWatchPct;
+      if (!settings.sec_user_agent.env_override) payload.sec_user_agent = asSettingStr(secUserAgent);
+      if (!settings.openfigi_api_key.env_override) {
+        if (clearOpenfigi) {
+          payload.openfigi_api_key = '';
+        } else if (openfigiKey.trim().length > 0) {
+          payload.openfigi_api_key = openfigiKey.trim();
+        }
+      }
+      if (!settings.pr_keywords.env_override) payload.pr_keywords = asSettingStr(prKeywords);
+      if (!settings.poller_enabled.env_override) payload.poller_enabled = asSettingStr(pollerEnabled);
+      if (!settings.intraday_interval_minutes.env_override)
+        payload.intraday_interval_minutes = asSettingStr(intradayMins);
+      if (!settings.trials_interval_hours.env_override)
+        payload.trials_interval_hours = asSettingStr(trialsHours);
+      if (!settings.weekly_digest_day.env_override)
+        payload.weekly_digest_day = asSettingStr(digestDay);
+      if (!settings.weekly_digest_time.env_override)
+        payload.weekly_digest_time = asSettingStr(digestTime);
+      if (!settings.weekly_digest_timezone.env_override)
+        payload.weekly_digest_timezone = asSettingStr(digestTz);
+      if (!settings.weekly_digest_horizon_days.env_override)
+        payload.weekly_digest_horizon_days = asSettingStr(digestHorizon);
+      if (!settings.catalyst_lead_days.env_override)
+        payload.catalyst_lead_days = asSettingStr(catalystLeadDays);
+      if (!settings.runway_warning_months.env_override)
+        payload.runway_warning_months = asSettingStr(runwayWarnMonths);
+      if (!settings.price_spike_held_pct.env_override)
+        payload.price_spike_held_pct = asSettingStr(spikeHeldPct);
+      if (!settings.price_spike_watch_pct.env_override)
+        payload.price_spike_watch_pct = asSettingStr(spikeWatchPct);
 
-      const [updatedSettings, updatedPol] = await Promise.all([
+      const [settingsRes, policiesRes] = await Promise.allSettled([
         researchApi.saveSettings(payload),
         researchApi.putAlertPolicies(policies),
       ]);
-      hydrateSettings(updatedSettings);
-      policies = updatedPol.policies;
+
+      const errs: string[] = [];
+      if (settingsRes.status === 'fulfilled') {
+        hydrateSettings(settingsRes.value);
+      } else {
+        errs.push(
+          settingsRes.reason instanceof Error
+            ? settingsRes.reason.message
+            : 'Failed to save settings',
+        );
+      }
+      if (policiesRes.status === 'fulfilled') {
+        policies = policiesRes.value.policies;
+      } else {
+        errs.push(
+          policiesRes.reason instanceof Error
+            ? policiesRes.reason.message
+            : 'Failed to save alert policies',
+        );
+      }
+
+      if (errs.length > 0) {
+        error = errs.join('; ');
+        return;
+      }
       onSaved();
       onClose();
     } catch (err) {
@@ -182,6 +230,7 @@
       channels = [...channels, created];
       showAddChannel = false;
       chName = '';
+      chNtfyServer = 'https://ntfy.sh';
       chNtfyTopic = '';
       chNtfyToken = '';
       chDiscordUrl = '';
@@ -199,21 +248,32 @@
   }
 
   async function handleToggleChannel(ch: NotificationChannel) {
+    if (busyChannelId) return;
+    busyChannelId = ch.id;
+    error = null;
     try {
       const updated = await researchApi.updateNotificationChannel(ch.id, { enabled: !ch.enabled });
       channels = channels.map((c) => (c.id === ch.id ? updated : c));
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to update channel';
+    } finally {
+      busyChannelId = null;
     }
   }
 
   async function handleDeleteChannel(ch: NotificationChannel) {
+    if (busyChannelId) return;
+    if (!window.confirm(`Delete notification channel "${ch.name}"?`)) return;
+    busyChannelId = ch.id;
+    error = null;
     try {
       await researchApi.deleteNotificationChannel(ch.id);
       channels = channels.filter((c) => c.id !== ch.id);
       onToast?.(`Deleted channel "${ch.name}"`);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete channel';
+    } finally {
+      busyChannelId = null;
     }
   }
 
@@ -223,10 +283,10 @@
     try {
       const res = await researchApi.testNotificationChannel(ch.id);
       onToast?.(res.message);
-      channels = await researchApi.listNotificationChannels();
+      await refreshChannelsQuietly();
     } catch (err) {
       error = err instanceof Error ? err.message : 'Test delivery failed';
-      channels = await researchApi.listNotificationChannels();
+      await refreshChannelsQuietly();
     } finally {
       testingChannelId = null;
     }
@@ -246,7 +306,7 @@
             : 'No enabled channels configured to send digest',
         );
       }
-      channels = await researchApi.listNotificationChannels();
+      await refreshChannelsQuietly();
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to send weekly digest';
     } finally {
@@ -254,6 +314,8 @@
     }
   }
 </script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && onClose()} />
 
 <div
   class="modal-backdrop"
@@ -267,6 +329,8 @@
         <div class="mode-seg" role="tablist" aria-label="Settings Sections">
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'sources'}
             class="mode-seg-btn"
             class:active={tab === 'sources'}
             onclick={() => (tab = 'sources')}
@@ -275,6 +339,8 @@
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'alerts'}
             class="mode-seg-btn"
             class:active={tab === 'alerts'}
             onclick={() => (tab = 'alerts')}
@@ -283,6 +349,8 @@
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'channels'}
             class="mode-seg-btn"
             class:active={tab === 'channels'}
             onclick={() => (tab = 'channels')}
@@ -328,21 +396,42 @@
             <div class="res-field">
               <div class="setting-label-row">
                 <label for="openfigi-key">OpenFIGI API Key (Optional)</label>
-                {#if settings?.openfigi_api_key.env_override}
-                  <span class="env-badge" title="Overridden by TOME_OPENFIGI_API_KEY">Env Override</span>
-                {/if}
+                <div style="display:flex;align-items:center;gap:6px">
+                  {#if settings?.openfigi_api_key.env_override}
+                    <span class="env-badge" title="Overridden by TOME_OPENFIGI_API_KEY">Env Override</span>
+                  {:else if settings?.openfigi_api_key.is_set}
+                    <button
+                      type="button"
+                      class="btn sm"
+                      disabled={saving}
+                      onclick={() => {
+                        clearOpenfigi = !clearOpenfigi;
+                        if (clearOpenfigi) openfigiKey = '';
+                      }}
+                    >
+                      {clearOpenfigi ? 'Keep Key' : 'Clear Key'}
+                    </button>
+                  {/if}
+                </div>
               </div>
               <input
                 id="openfigi-key"
                 class="input mono"
-                type="text"
+                type="password"
                 bind:value={openfigiKey}
-                disabled={settings?.openfigi_api_key.env_override || saving}
-                placeholder="Optional free key for higher 13F CUSIP batch limits"
+                oninput={() => {
+                  if (openfigiKey.length > 0) clearOpenfigi = false;
+                }}
+                disabled={settings?.openfigi_api_key.env_override || saving || clearOpenfigi}
+                placeholder={clearOpenfigi
+                  ? 'Key will be cleared on Save'
+                  : settings?.openfigi_api_key.is_set
+                    ? `Configured (${settings.openfigi_api_key.value}) — enter new key to replace`
+                    : 'Optional free key for higher 13F CUSIP batch limits'}
               />
               <span class="field-hint">
-                Stored masked (<code class="mono">****1234</code>). Env:
-                <code class="mono">TOME_OPENFIGI_API_KEY</code>.
+                Stored masked (<code class="mono">****1234</code>). Leave blank to keep existing key.
+                Env: <code class="mono">TOME_OPENFIGI_API_KEY</code>.
               </span>
             </div>
 
@@ -380,11 +469,14 @@
                 <tbody>
                   {#each policies as policy, idx (policy.alert_kind)}
                     <tr>
-                      <td style="font-size:12.5px">{ALERT_KIND_LABELS[policy.alert_kind]}</td>
+                      <td style="font-size:12.5px">
+                        {ALERT_KIND_LABELS[policy.alert_kind] ?? policy.alert_kind}
+                      </td>
                       <td>
                         <select
-                          class="select sm"
+                          class="input sm"
                           bind:value={policies[idx].held_mode}
+                          disabled={saving}
                           aria-label="Held mode for {policy.alert_kind}"
                         >
                           {#each DELIVERY_MODES as m (m.value)}
@@ -394,8 +486,9 @@
                       </td>
                       <td>
                         <select
-                          class="select sm"
+                          class="input sm"
                           bind:value={policies[idx].watchlist_mode}
+                          disabled={saving}
                           aria-label="Watchlist mode for {policy.alert_kind}"
                         >
                           {#each DELIVERY_MODES as m (m.value)}
@@ -414,19 +507,29 @@
             </div>
             <div class="settings-grid">
               <div class="res-field">
-                <label for="poller-on">Background Poller</label>
+                <div class="setting-label-row">
+                  <label for="poller-on">Background Poller</label>
+                  {#if settings?.poller_enabled.env_override}
+                    <span class="env-badge" title="Overridden by TOME_POLLER_ENABLED">Env</span>
+                  {/if}
+                </div>
                 <select
                   id="poller-on"
-                  class="select"
+                  class="input"
                   bind:value={pollerEnabled}
-                  disabled={settings?.poller_enabled.env_override}
+                  disabled={settings?.poller_enabled.env_override || saving}
                 >
                   <option value="true">Enabled</option>
                   <option value="false">Disabled</option>
                 </select>
               </div>
               <div class="res-field">
-                <label for="intraday-mins">Intraday Check (mins)</label>
+                <div class="setting-label-row">
+                  <label for="intraday-mins">Intraday Check (mins)</label>
+                  {#if settings?.intraday_interval_minutes.env_override}
+                    <span class="env-badge" title="Overridden by TOME_INTRADAY_INTERVAL_MINUTES">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="intraday-mins"
                   class="input mono"
@@ -434,11 +537,16 @@
                   min="5"
                   max="1440"
                   bind:value={intradayMins}
-                  disabled={settings?.intraday_interval_minutes.env_override}
+                  disabled={settings?.intraday_interval_minutes.env_override || saving}
                 />
               </div>
               <div class="res-field">
-                <label for="trials-hrs">Trials Sync (hours)</label>
+                <div class="setting-label-row">
+                  <label for="trials-hrs">Trials Sync (hours)</label>
+                  {#if settings?.trials_interval_hours.env_override}
+                    <span class="env-badge" title="Overridden by TOME_TRIALS_INTERVAL_HOURS">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="trials-hrs"
                   class="input mono"
@@ -446,17 +554,22 @@
                   min="1"
                   max="168"
                   bind:value={trialsHours}
-                  disabled={settings?.trials_interval_hours.env_override}
+                  disabled={settings?.trials_interval_hours.env_override || saving}
                 />
               </div>
 
               <div class="res-field">
-                <label for="digest-day">Weekly Digest Day</label>
+                <div class="setting-label-row">
+                  <label for="digest-day">Weekly Digest Day</label>
+                  {#if settings?.weekly_digest_day.env_override}
+                    <span class="env-badge" title="Overridden by TOME_WEEKLY_DIGEST_DAY">Env</span>
+                  {/if}
+                </div>
                 <select
                   id="digest-day"
-                  class="select"
+                  class="input"
                   bind:value={digestDay}
-                  disabled={settings?.weekly_digest_day.env_override}
+                  disabled={settings?.weekly_digest_day.env_override || saving}
                 >
                   {#each WEEKDAYS as d (d)}
                     <option value={d}>{d[0].toUpperCase() + d.slice(1)}</option>
@@ -464,30 +577,45 @@
                 </select>
               </div>
               <div class="res-field">
-                <label for="digest-time">Local Time (HH:MM)</label>
+                <div class="setting-label-row">
+                  <label for="digest-time">Local Time (HH:MM)</label>
+                  {#if settings?.weekly_digest_time.env_override}
+                    <span class="env-badge" title="Overridden by TOME_WEEKLY_DIGEST_TIME">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="digest-time"
                   class="input mono"
                   type="text"
                   bind:value={digestTime}
-                  disabled={settings?.weekly_digest_time.env_override}
+                  disabled={settings?.weekly_digest_time.env_override || saving}
                   placeholder="08:00"
                 />
               </div>
               <div class="res-field">
-                <label for="digest-tz">IANA Timezone</label>
+                <div class="setting-label-row">
+                  <label for="digest-tz">IANA Timezone</label>
+                  {#if settings?.weekly_digest_timezone.env_override}
+                    <span class="env-badge" title="Overridden by TOME_WEEKLY_DIGEST_TIMEZONE">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="digest-tz"
                   class="input mono"
                   type="text"
                   bind:value={digestTz}
-                  disabled={settings?.weekly_digest_timezone.env_override}
+                  disabled={settings?.weekly_digest_timezone.env_override || saving}
                   placeholder="Europe/Lisbon"
                 />
               </div>
 
               <div class="res-field">
-                <label for="digest-horizon">Digest Lookahead (days)</label>
+                <div class="setting-label-row">
+                  <label for="digest-horizon">Digest Lookahead (days)</label>
+                  {#if settings?.weekly_digest_horizon_days.env_override}
+                    <span class="env-badge" title="Overridden by TOME_WEEKLY_DIGEST_HORIZON_DAYS">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="digest-horizon"
                   class="input mono"
@@ -495,22 +623,32 @@
                   min="1"
                   max="90"
                   bind:value={digestHorizon}
-                  disabled={settings?.weekly_digest_horizon_days.env_override}
+                  disabled={settings?.weekly_digest_horizon_days.env_override || saving}
                 />
               </div>
               <div class="res-field">
-                <label for="cat-leads">Catalyst Lead Days</label>
+                <div class="setting-label-row">
+                  <label for="cat-leads">Catalyst Lead Days</label>
+                  {#if settings?.catalyst_lead_days.env_override}
+                    <span class="env-badge" title="Overridden by TOME_CATALYST_LEAD_DAYS">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="cat-leads"
                   class="input mono"
                   type="text"
                   bind:value={catalystLeadDays}
-                  disabled={settings?.catalyst_lead_days.env_override}
+                  disabled={settings?.catalyst_lead_days.env_override || saving}
                   placeholder="7,1"
                 />
               </div>
               <div class="res-field">
-                <label for="runway-warn">Low Runway Alert (mo)</label>
+                <div class="setting-label-row">
+                  <label for="runway-warn">Low Runway Alert (mo)</label>
+                  {#if settings?.runway_warning_months.env_override}
+                    <span class="env-badge" title="Overridden by TOME_RUNWAY_WARNING_MONTHS">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="runway-warn"
                   class="input mono"
@@ -518,12 +656,17 @@
                   min="1"
                   max="120"
                   bind:value={runwayWarnMonths}
-                  disabled={settings?.runway_warning_months.env_override}
+                  disabled={settings?.runway_warning_months.env_override || saving}
                 />
               </div>
 
               <div class="res-field">
-                <label for="spike-held">Price Spike Held (±%)</label>
+                <div class="setting-label-row">
+                  <label for="spike-held">Price Spike Held (±%)</label>
+                  {#if settings?.price_spike_held_pct.env_override}
+                    <span class="env-badge" title="Overridden by TOME_PRICE_SPIKE_HELD_PCT">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="spike-held"
                   class="input mono"
@@ -531,11 +674,16 @@
                   step="0.5"
                   min="1"
                   bind:value={spikeHeldPct}
-                  disabled={settings?.price_spike_held_pct.env_override}
+                  disabled={settings?.price_spike_held_pct.env_override || saving}
                 />
               </div>
               <div class="res-field">
-                <label for="spike-watch">Price Spike Watchlist (±%)</label>
+                <div class="setting-label-row">
+                  <label for="spike-watch">Price Spike Watchlist (±%)</label>
+                  {#if settings?.price_spike_watch_pct.env_override}
+                    <span class="env-badge" title="Overridden by TOME_PRICE_SPIKE_WATCH_PCT">Env</span>
+                  {/if}
+                </div>
                 <input
                   id="spike-watch"
                   class="input mono"
@@ -543,7 +691,7 @@
                   step="0.5"
                   min="1"
                   bind:value={spikeWatchPct}
-                  disabled={settings?.price_spike_watch_pct.env_override}
+                  disabled={settings?.price_spike_watch_pct.env_override || saving}
                 />
               </div>
             </div>
@@ -584,7 +732,7 @@
                   </div>
                   <div class="res-field">
                     <label for="ch-kind">Provider</label>
-                    <select id="ch-kind" class="select" bind:value={chKind}>
+                    <select id="ch-kind" class="input" bind:value={chKind}>
                       <option value="ntfy">ntfy</option>
                       <option value="discord">Discord Webhook</option>
                       <option value="telegram">Telegram Bot</option>
@@ -718,9 +866,9 @@
                         {ch.config_json}
                       </div>
                       {#if ch.last_error}
-                        <div class="neg" style="font-size:11.5px">Last error: {ch.last_error}</div>
+                        <div class="down" style="font-size:11.5px">Last error: {ch.last_error}</div>
                       {:else if ch.last_sent_at}
-                        <div class="pos" style="font-size:11.5px">
+                        <div class="up" style="font-size:11.5px">
                           Last sent: {ch.last_sent_at.replace('T', ' ').slice(0, 16)} UTC
                         </div>
                       {/if}
@@ -729,7 +877,7 @@
                       <button
                         type="button"
                         class="btn sm"
-                        disabled={testingChannelId === ch.id}
+                        disabled={testingChannelId === ch.id || busyChannelId === ch.id}
                         onclick={() => handleTestChannel(ch)}
                       >
                         {testingChannelId === ch.id ? 'Testing…' : 'Send Test'}
@@ -737,6 +885,7 @@
                       <button
                         type="button"
                         class="btn sm"
+                        disabled={busyChannelId === ch.id}
                         onclick={() => handleToggleChannel(ch)}
                       >
                         {ch.enabled ? 'Disable' : 'Enable'}
@@ -744,6 +893,7 @@
                       <button
                         type="button"
                         class="btn sm"
+                        disabled={busyChannelId === ch.id}
                         onclick={() => handleDeleteChannel(ch)}
                       >
                         Delete
@@ -760,7 +910,7 @@
       <div class="modal-foot">
         <button type="button" class="btn" onclick={onClose}>Close</button>
         {#if tab !== 'channels'}
-          <button type="submit" class="btn btn-primary" disabled={loading || saving}>
+          <button type="submit" class="btn btn-primary" disabled={loading || saving || !settings}>
             {saving ? 'Saving…' : 'Save Settings & Policies'}
           </button>
         {/if}

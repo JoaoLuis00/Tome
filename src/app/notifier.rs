@@ -29,6 +29,7 @@ impl Notifier {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("TomeNotifier/1.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -88,8 +89,8 @@ impl Notifier {
             channel,
             &title,
             &body,
-            "3",
-            "newspaper,chart_with_upwards_trend",
+            3,
+            &["newspaper", "chart_with_upwards_trend"],
             &webhook_payload,
         )
         .await
@@ -112,8 +113,8 @@ impl Notifier {
             channel,
             &title,
             body,
-            "3",
-            "white_check_mark",
+            3,
+            &["white_check_mark"],
             &webhook_payload,
         )
         .await
@@ -124,8 +125,8 @@ impl Notifier {
         channel: &NotificationChannel,
         title: &str,
         body: &str,
-        ntfy_prio: &str,
-        ntfy_tags: &str,
+        ntfy_prio: u8,
+        ntfy_tags: &[&str],
         webhook_payload: &WebhookEventPayload<'_>,
     ) -> Result<(), String> {
         match channel.kind {
@@ -135,19 +136,22 @@ impl Notifier {
                 let base = cfg
                     .server_url
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(DEFAULT_NTFY_SERVER)
                     .trim_end_matches('/');
                 let topic = cfg.topic.trim().trim_start_matches('/');
-                let url = format!("{base}/{topic}");
 
-                let mut req = self
-                    .client
-                    .post(&url)
-                    .header("Title", sanitize_header(title))
-                    .header("Priority", ntfy_prio)
-                    .header("Tags", ntfy_tags)
-                    .body(body.to_string());
+                // Use ntfy's JSON publish API so UTF-8 titles (em-dashes, quotes, ®, ™)
+                // and control characters never break HTTP/1.1 header serialization.
+                let payload = NtfyJsonPayload {
+                    topic,
+                    title: truncate_chars(&strip_controls(title), 200),
+                    message: body,
+                    priority: ntfy_prio,
+                    tags: ntfy_tags,
+                };
+                let mut req = self.client.post(base).json(&payload);
                 if let Some(ref token) = cfg.token
                     && !token.trim().is_empty()
                 {
@@ -201,6 +205,15 @@ impl Notifier {
 }
 
 #[derive(Serialize)]
+struct NtfyJsonPayload<'a> {
+    topic: &'a str,
+    title: String,
+    message: &'a str,
+    priority: u8,
+    tags: &'a [&'a str],
+}
+
+#[derive(Serialize)]
 struct WebhookEventPayload<'a> {
     event: &'static str,
     title: &'a str,
@@ -215,7 +228,7 @@ async fn send_and_check(req: reqwest::RequestBuilder, label: &str) -> Result<(),
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("{label} request failed: {e}"))?;
+        .map_err(|e| format!("{label} request failed: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -225,28 +238,27 @@ async fn send_and_check(req: reqwest::RequestBuilder, label: &str) -> Result<(),
     Ok(())
 }
 
-fn ntfy_priority(scope: AlertScope, severity: AlertSeverity) -> &'static str {
+fn ntfy_priority(scope: AlertScope, severity: AlertSeverity) -> u8 {
     match (scope, severity) {
-        (AlertScope::Held, AlertSeverity::Critical) => "5",
-        (AlertScope::Held, _) | (_, AlertSeverity::Critical) => "4",
-        (_, AlertSeverity::Warning) => "3",
-        _ => "2",
+        (AlertScope::Held, AlertSeverity::Critical) => 5,
+        (AlertScope::Held, _) | (_, AlertSeverity::Critical) => 4,
+        (_, AlertSeverity::Warning) => 3,
+        _ => 2,
     }
 }
 
-fn ntfy_tags(scope: AlertScope, severity: AlertSeverity) -> &'static str {
+fn ntfy_tags(scope: AlertScope, severity: AlertSeverity) -> &'static [&'static str] {
     match (scope, severity) {
-        (AlertScope::Held, AlertSeverity::Critical) => "rotating_light,briefcase",
-        (AlertScope::Held, _) => "briefcase,bell",
-        (AlertScope::Watchlist, _) => "eyes,bell",
-        (AlertScope::Fund, _) => "classical_building,chart_with_upwards_trend",
+        (AlertScope::Held, AlertSeverity::Critical) => &["rotating_light", "briefcase"],
+        (AlertScope::Held, _) => &["briefcase", "bell"],
+        (AlertScope::Watchlist, _) => &["eyes", "bell"],
+        (AlertScope::Fund, _) => &["classical_building", "chart_with_upwards_trend"],
     }
 }
 
-fn sanitize_header(raw: &str) -> String {
+fn strip_controls(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
@@ -265,21 +277,52 @@ mod tests {
 
     #[test]
     fn ntfy_priority_elevates_held_alerts() {
-        assert_eq!(
-            ntfy_priority(AlertScope::Held, AlertSeverity::Critical),
-            "5"
-        );
-        assert_eq!(ntfy_priority(AlertScope::Held, AlertSeverity::Info), "4");
+        assert_eq!(ntfy_priority(AlertScope::Held, AlertSeverity::Critical), 5);
+        assert_eq!(ntfy_priority(AlertScope::Held, AlertSeverity::Info), 4);
         assert_eq!(
             ntfy_priority(AlertScope::Watchlist, AlertSeverity::Warning),
-            "3"
+            3
         );
     }
 
     #[test]
-    fn truncate_and_sanitize_are_safe() {
-        assert_eq!(sanitize_header("Line1\r\nLine2"), "Line1  Line2");
+    fn truncate_and_strip_controls_are_safe() {
+        assert_eq!(strip_controls("Line1\r\n\x00Line2"), "Line1   Line2");
         assert_eq!(truncate_chars("abcdef", 10), "abcdef");
         assert_eq!(truncate_chars("abcdefghij", 7), "abcd...");
+    }
+
+    #[test]
+    fn ntfy_json_payload_preserves_utf8_and_strips_controls() {
+        let payload = NtfyJsonPayload {
+            topic: "tome-alerts",
+            title: strip_controls("VKTX — Phase 3\r\nResults’®"),
+            message: "Topline met primary endpoint.",
+            priority: 5,
+            tags: &["rotating_light", "briefcase"],
+        };
+        let json = serde_json::to_value(&payload).expect("serialize ntfy json");
+        assert_eq!(json["topic"], "tome-alerts");
+        assert_eq!(json["title"], "VKTX — Phase 3  Results’®");
+        assert_eq!(json["priority"], 5);
+    }
+
+    #[tokio::test]
+    async fn transport_error_does_not_leak_secret_url() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let secret = "SUPER_SECRET_BOT_TOKEN_987654321";
+        let req = client.post(format!("http://127.0.0.1:1/bot{secret}/sendMessage"));
+        let err = send_and_check(req, "telegram")
+            .await
+            .expect_err("connection to port 1 must fail");
+        assert!(
+            !err.contains(secret),
+            "transport error leaked secret URL: {err}"
+        );
+        assert!(err.starts_with("telegram request failed:"));
     }
 }

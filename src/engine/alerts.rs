@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday,
+};
 use chrono_tz::Tz;
 use rust_decimal::{Decimal, dec};
 
@@ -50,7 +52,7 @@ pub fn parse_lead_days(raw: &str) -> Vec<i64> {
         .filter_map(|part| part.trim().parse::<i64>().ok())
         .filter(|&d| (0..=365).contains(&d))
         .collect();
-    days.sort_unstable_by(|a, b| b.cmp(a));
+    days.sort_unstable_by_key(|&d| std::cmp::Reverse(d));
     days.dedup();
     if days.is_empty() { vec![7, 1] } else { days }
 }
@@ -132,6 +134,11 @@ pub fn evaluate_catalyst_alerts(
         if cat.outcome != CatalystOutcome::Upcoming {
             continue;
         }
+        // Only Exact-date catalysts have meaningful day-countdowns; fuzzy windows
+        // (Month/Quarter/Half/Year) are surfaced by the weekly digest window check.
+        if cat.date_precision != DatePrecision::Exact {
+            continue;
+        }
         let days_until = (cat.target_date - today).num_days();
         if days_until < 0 {
             continue;
@@ -172,7 +179,14 @@ pub fn evaluate_catalyst_alerts(
             asset_id: Some(asset.id()),
             fund_id: None,
             scope,
-            dedupe_key: format!("catalyst:{}:{}d", cat.id, bucket),
+            dedupe_key: format!(
+                "catalyst:{}:{}:{}d:{}:{}",
+                cat.id,
+                cat.target_date,
+                bucket,
+                scope.as_str(),
+                effective_mode.as_str()
+            ),
             kind: AlertKind::CatalystUpcoming,
             delivery_mode: effective_mode,
             severity,
@@ -367,8 +381,9 @@ pub fn evaluate_trial_shift_alert(
         fund_id: None,
         scope,
         dedupe_key: format!(
-            "trial_shift:{}:{}:{}",
+            "trial_shift:{}:{}:{}:{}",
             trial.id,
+            now.date_naive(),
             diff.new_status,
             diff.new_primary_completion_date
                 .map(|d| d.to_string())
@@ -390,17 +405,25 @@ pub fn evaluate_trial_shift_alert(
 }
 
 /// Evaluate an intraday price spike safety-net alert (`±X%` move).
+/// Skips quotes older than 24h and keys deduplication on `quote_as_of`'s trading date
+/// so weekend or stale cached quotes never re-fire phantom alerts.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_price_spike_alert(
     asset: &Asset,
     scope: AlertScope,
     price: Decimal,
     day_change_pct: Decimal,
+    quote_as_of: DateTime<Utc>,
     policies: &HashMap<AlertKind, AlertPolicy>,
     config: &AlertEvalConfig,
     now: DateTime<Utc>,
 ) -> Option<NewResearchAlert> {
     let mode = resolve_delivery_mode(policies, AlertKind::PriceSpike, scope);
     if mode == AlertDeliveryMode::Off {
+        return None;
+    }
+
+    if now.signed_duration_since(quote_as_of) > Duration::hours(24) {
         return None;
     }
 
@@ -428,12 +451,12 @@ pub fn evaluate_price_spike_alert(
         AlertSeverity::Warning
     };
 
-    let today = now.date_naive();
+    let quote_date = quote_as_of.date_naive();
     Some(NewResearchAlert {
         asset_id: Some(asset.id()),
         fund_id: None,
         scope,
-        dedupe_key: format!("price_spike:{}:{today}:{dir}", asset.id()),
+        dedupe_key: format!("price_spike:{}:{quote_date}:{dir}", asset.id()),
         kind: AlertKind::PriceSpike,
         delivery_mode: mode,
         severity,
@@ -584,11 +607,23 @@ pub struct DigestAssetInput<'a> {
     pub runway: Option<&'a RunwaySummary>,
 }
 
+fn policy_includes_digest(
+    policies: &HashMap<AlertKind, AlertPolicy>,
+    kind: AlertKind,
+    scope: AlertScope,
+) -> bool {
+    matches!(
+        resolve_delivery_mode(policies, kind, scope),
+        AlertDeliveryMode::WeeklyDigest | AlertDeliveryMode::InstantPush
+    )
+}
+
 /// Build a prioritized weekly digest: Portfolio Holdings first, Watchlist second, Funds third.
 pub fn build_weekly_digest(
     assets: &[DigestAssetInput<'_>],
     pending_digest_alerts: &[ResearchAlert],
     asset_tickers: &HashMap<AssetId, String>,
+    policies: &HashMap<AlertKind, AlertPolicy>,
     runway_warning_months: Decimal,
     horizon_days: i64,
     now: DateTime<Utc>,
@@ -597,6 +632,7 @@ pub fn build_weekly_digest(
     let mut held = DigestSection::default();
     let mut watchlist = DigestSection::default();
     let mut fund_updates = Vec::new();
+    let mut covered_alert_ids = Vec::new();
 
     for input in assets {
         let section = match input.scope {
@@ -605,33 +641,36 @@ pub fn build_weekly_digest(
             AlertScope::Fund => continue,
         };
 
-        for cat in input.catalysts {
-            if cat.outcome != CatalystOutcome::Upcoming {
-                continue;
-            }
-            let days_until = (cat.target_date - today).num_days();
-            let is_fuzzy = cat.date_precision != DatePrecision::Exact;
-            let in_horizon = days_until >= 0 && days_until <= horizon_days;
-            let entering_fuzzy =
-                is_fuzzy && is_newly_entering_fuzzy_window(cat, today, horizon_days);
+        if policy_includes_digest(policies, AlertKind::CatalystUpcoming, input.scope) {
+            for cat in input.catalysts {
+                if cat.outcome != CatalystOutcome::Upcoming {
+                    continue;
+                }
+                let days_until = (cat.target_date - today).num_days();
+                let is_fuzzy = cat.date_precision != DatePrecision::Exact;
+                let in_horizon = days_until >= 0 && days_until <= horizon_days;
+                let entering_fuzzy =
+                    is_fuzzy && is_newly_entering_fuzzy_window(cat, today, horizon_days);
 
-            if in_horizon || entering_fuzzy {
-                section.catalysts.push(DigestCatalystItem {
-                    asset_id: input.asset.id(),
-                    ticker: input.asset.ticker().as_str().to_string(),
-                    asset_name: input.asset.name().to_string(),
-                    scope: input.scope,
-                    title: cat.title.clone(),
-                    date_label: cat.date_label.clone(),
-                    target_date: cat.target_date,
-                    days_until,
-                    impact: cat.impact.to_string(),
-                    is_fuzzy_window: is_fuzzy,
-                });
+                if in_horizon || entering_fuzzy {
+                    section.catalysts.push(DigestCatalystItem {
+                        asset_id: input.asset.id(),
+                        ticker: input.asset.ticker().as_str().to_string(),
+                        asset_name: input.asset.name().to_string(),
+                        scope: input.scope,
+                        title: cat.title.clone(),
+                        date_label: cat.date_label.clone(),
+                        target_date: cat.target_date,
+                        days_until,
+                        impact: cat.impact.to_string(),
+                        is_fuzzy_window: is_fuzzy,
+                    });
+                }
             }
         }
 
-        if let Some(runway) = input.runway
+        if policy_includes_digest(policies, AlertKind::LowRunway, input.scope)
+            && let Some(runway) = input.runway
             && runway.status == RunwayStatus::Burning
             && let Some(months) = runway.runway_months
             && months < runway_warning_months
@@ -648,6 +687,17 @@ pub fn build_weekly_digest(
     }
 
     for alert in pending_digest_alerts {
+        // Catalysts and low-runway warnings are already rendered in dedicated live sections;
+        // suppress them from `section.alerts` to prevent duplicate entries and double-counting,
+        // while keeping their IDs so `included_alert_ids()` marks them notified on delivery.
+        if matches!(
+            alert.kind,
+            AlertKind::CatalystUpcoming | AlertKind::LowRunway
+        ) && matches!(alert.scope, AlertScope::Held | AlertScope::Watchlist)
+        {
+            covered_alert_ids.push(alert.id);
+            continue;
+        }
         let item = DigestAlertItem {
             alert_id: alert.id,
             asset_id: alert.asset_id,
@@ -670,7 +720,7 @@ pub fn build_weekly_digest(
 
     sort_digest_section(&mut held);
     sort_digest_section(&mut watchlist);
-    fund_updates.sort_by(|a, b| b.triggered_at.cmp(&a.triggered_at));
+    fund_updates.sort_by_key(|a| std::cmp::Reverse((a.triggered_at, a.alert_id)));
 
     WeeklyDigest {
         generated_at: now,
@@ -679,6 +729,7 @@ pub fn build_weekly_digest(
         held,
         watchlist,
         fund_updates,
+        covered_alert_ids,
     }
 }
 
@@ -695,7 +746,7 @@ fn sort_digest_section(section: &mut DigestSection) {
     });
     section
         .alerts
-        .sort_by(|a, b| b.triggered_at.cmp(&a.triggered_at));
+        .sort_by_key(|a| std::cmp::Reverse((a.triggered_at, a.alert_id)));
 }
 
 /// Returns true if a fuzzy-date catalyst (`Month`/`Quarter`/`Half`) has its window
@@ -832,8 +883,31 @@ pub fn parse_timezone(raw: &str) -> Result<Tz, String> {
         .map_err(|_| format!("invalid IANA timezone: '{raw}'"))
 }
 
+/// Resolve a local date+time in an IANA timezone safely across DST transitions.
+/// Ambiguous fall-back times use the earliest instant; nonexistent spring-forward
+/// times advance to the first valid instant after the gap.
+fn resolve_local_datetime(tz: Tz, date: NaiveDate, time: NaiveTime) -> Option<DateTime<Tz>> {
+    let naive = date.and_time(time);
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => Some(dt),
+        LocalResult::Ambiguous(earliest, _) => Some(earliest),
+        LocalResult::None => {
+            for mins in 1..=180 {
+                let candidate = naive + Duration::minutes(mins);
+                match tz.from_local_datetime(&candidate) {
+                    LocalResult::Single(dt) => return Some(dt),
+                    LocalResult::Ambiguous(earliest, _) => return Some(earliest),
+                    LocalResult::None => continue,
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Returns `Some("YYYY-Www")` if the weekly digest is due now in the configured
-/// IANA timezone and has not yet been sent for this ISO week (restart-safe).
+/// IANA timezone (including a 48-hour DST-safe catch-up window if the host was
+/// offline on the scheduled weekday) and has not yet been sent for that ISO week.
 pub fn should_send_weekly_digest(
     now_utc: DateTime<Utc>,
     weekday_str: &str,
@@ -843,17 +917,25 @@ pub fn should_send_weekly_digest(
 ) -> Option<String> {
     let target_day = parse_weekday(weekday_str).ok()?;
     let target_time = parse_hh_mm(time_hh_mm).ok()?;
-    let tz = parse_timezone(tz_str).unwrap_or(chrono_tz::UTC);
+    let tz = parse_timezone(tz_str).ok()?;
 
     let local = now_utc.with_timezone(&tz);
-    if local.weekday() != target_day {
-        return None;
+    let days_since = (local.weekday().num_days_from_monday() as i64 + 7
+        - target_day.num_days_from_monday() as i64)
+        % 7;
+    let mut sched_date = local.date_naive() - Duration::days(days_since);
+    let mut sched_dt = resolve_local_datetime(tz, sched_date, target_time)?;
+    if sched_dt.with_timezone(&Utc) > now_utc {
+        sched_date -= Duration::days(7);
+        sched_dt = resolve_local_datetime(tz, sched_date, target_time)?;
     }
-    if local.time() < target_time {
+
+    let elapsed = now_utc.signed_duration_since(sched_dt.with_timezone(&Utc));
+    if elapsed < Duration::zero() || elapsed > Duration::hours(48) {
         return None;
     }
 
-    let iso = local.iso_week();
+    let iso = sched_date.iso_week();
     let iso_week = format!("{:04}-W{:02}", iso.year(), iso.week());
     if last_sent_iso_week == Some(iso_week.as_str()) {
         return None;
@@ -918,16 +1000,51 @@ mod tests {
         assert_eq!(held_alerts.len(), 1);
         assert_eq!(held_alerts[0].delivery_mode, AlertDeliveryMode::InstantPush);
         assert_eq!(held_alerts[0].severity, AlertSeverity::Critical);
-        assert!(held_alerts[0].dedupe_key.ends_with(":1d"));
+        assert!(
+            held_alerts[0]
+                .dedupe_key
+                .contains(":2026-08-14:1d:held:instant_push")
+        );
 
-        // Watchlist stays WeeklyDigest even at 1d
-        let watch_alerts =
-            evaluate_catalyst_alerts(&asset, AlertScope::Watchlist, &[cat], &policies, &cfg, now);
+        // Watchlist stays WeeklyDigest even at 1d, with a distinct dedupe key so
+        // buying the stock later the same day still triggers the promoted Held push.
+        let watch_alerts = evaluate_catalyst_alerts(
+            &asset,
+            AlertScope::Watchlist,
+            std::slice::from_ref(&cat),
+            &policies,
+            &cfg,
+            now,
+        );
         assert_eq!(watch_alerts.len(), 1);
         assert_eq!(
             watch_alerts[0].delivery_mode,
             AlertDeliveryMode::WeeklyDigest
         );
+        assert_ne!(held_alerts[0].dedupe_key, watch_alerts[0].dedupe_key);
+
+        // Rescheduling the catalyst changes target_date -> new dedupe key.
+        let mut rescheduled = cat.clone();
+        rescheduled.target_date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
+        let resched_now = Utc.with_ymd_and_hms(2026, 8, 19, 12, 0, 0).unwrap();
+        let resched_alerts = evaluate_catalyst_alerts(
+            &asset,
+            AlertScope::Held,
+            &[rescheduled],
+            &policies,
+            &cfg,
+            resched_now,
+        );
+        assert_eq!(resched_alerts.len(), 1);
+        assert_ne!(resched_alerts[0].dedupe_key, held_alerts[0].dedupe_key);
+
+        // Fuzzy-date catalysts must NOT fire exact 1d Critical InstantPush alerts.
+        let mut fuzzy = cat;
+        fuzzy.date_precision = DatePrecision::Quarter;
+        fuzzy.date_label = "Q3 2026".into();
+        let fuzzy_alerts =
+            evaluate_catalyst_alerts(&asset, AlertScope::Held, &[fuzzy], &policies, &cfg, now);
+        assert!(fuzzy_alerts.is_empty());
     }
 
     #[test]
@@ -944,6 +1061,7 @@ mod tests {
                 AlertScope::Held,
                 dec!(50),
                 dec!(9.5),
+                now,
                 &policies,
                 &cfg,
                 now
@@ -955,6 +1073,7 @@ mod tests {
             AlertScope::Held,
             dec!(55),
             dec!(-12.4),
+            now,
             &policies,
             &cfg,
             now,
@@ -963,6 +1082,22 @@ mod tests {
         assert_eq!(spike.delivery_mode, AlertDeliveryMode::InstantPush);
         assert!(spike.dedupe_key.ends_with(":2026-12-04:down"));
 
+        // Stale quote (>24h old, e.g. Sunday reading Friday's close) is skipped
+        let stale_as_of = now - Duration::hours(30);
+        assert!(
+            evaluate_price_spike_alert(
+                &asset,
+                AlertScope::Held,
+                dec!(55),
+                dec!(-15.0),
+                stale_as_of,
+                &policies,
+                &cfg,
+                now
+            )
+            .is_none()
+        );
+
         // Watchlist default for PriceSpike is Off
         assert!(
             evaluate_price_spike_alert(
@@ -970,6 +1105,7 @@ mod tests {
                 AlertScope::Watchlist,
                 dec!(55),
                 dec!(25),
+                now,
                 &policies,
                 &cfg,
                 now
@@ -1083,10 +1219,55 @@ mod tests {
             },
         ];
 
-        let digest = build_weekly_digest(&inputs, &[], &HashMap::new(), dec!(12), 7, now);
+        let policies = policy_map(&default_alert_policies());
+        let pending_cat_alert = ResearchAlert {
+            id: crate::ids::ResearchAlertId::new(),
+            asset_id: Some(held_asset.id()),
+            fund_id: None,
+            scope: AlertScope::Held,
+            dedupe_key: "catalyst:dup".into(),
+            kind: AlertKind::CatalystUpcoming,
+            delivery_mode: AlertDeliveryMode::WeeklyDigest,
+            severity: AlertSeverity::Info,
+            title: "Duplicate catalyst alert".into(),
+            body: "Already in live section".into(),
+            link_target: None,
+            triggered_at: now,
+            read_at: None,
+            notified_at: None,
+        };
+        let digest = build_weekly_digest(
+            &inputs,
+            std::slice::from_ref(&pending_cat_alert),
+            &HashMap::new(),
+            &policies,
+            dec!(12),
+            7,
+            now,
+        );
         assert_eq!(digest.held.catalysts.len(), 1);
         assert_eq!(digest.held.low_runway.len(), 1);
         assert_eq!(digest.watchlist.low_runway.len(), 1);
+        // Pending CatalystUpcoming is deduplicated from `held.alerts` yet still tracked for notification.
+        assert!(digest.held.alerts.is_empty());
+        assert_eq!(digest.included_alert_ids(), vec![pending_cat_alert.id]);
+
+        // Turning LowRunway Off for Watchlist hides it from the digest.
+        let mut custom_policies = policies.clone();
+        custom_policies
+            .get_mut(&AlertKind::LowRunway)
+            .unwrap()
+            .watchlist_mode = AlertDeliveryMode::Off;
+        let filtered = build_weekly_digest(
+            &inputs,
+            &[],
+            &HashMap::new(),
+            &custom_policies,
+            dec!(12),
+            7,
+            now,
+        );
+        assert!(filtered.watchlist.low_runway.is_empty());
 
         let md = render_digest_markdown(&digest);
         let held_pos = md.find("Portfolio Holdings").unwrap();
@@ -1113,6 +1294,26 @@ mod tests {
         // Restart-safe dedupe prevents sending twice in the same ISO week
         assert_eq!(
             should_send_weekly_digest(after, "monday", "08:00", "America/New_York", Some(&due)),
+            None
+        );
+
+        // Catch-up window: if host was off on Monday, Tuesday morning still sends W28
+        let tuesday = Utc.with_ymd_and_hms(2026, 7, 7, 14, 0, 0).unwrap();
+        assert_eq!(
+            should_send_weekly_digest(tuesday, "monday", "08:00", "America/New_York", None),
+            Some("2026-W28".to_string())
+        );
+
+        // Past 48h catch-up window does not fire mid-week
+        let thursday = Utc.with_ymd_and_hms(2026, 7, 9, 14, 0, 0).unwrap();
+        assert_eq!(
+            should_send_weekly_digest(thursday, "monday", "08:00", "America/New_York", None),
+            None
+        );
+
+        // Invalid timezone returns None rather than silently using UTC
+        assert_eq!(
+            should_send_weekly_digest(after, "monday", "08:00", "Not/A_Zone", None),
             None
         );
     }

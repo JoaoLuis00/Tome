@@ -612,10 +612,9 @@ where
         let _ = store.get_or_create_default_portfolio();
     }
 
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let poller_handle = spawn_background_poller(state.clone(), shutdown_rx);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let res = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;

@@ -541,7 +541,11 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
             CREATE INDEX idx_research_alerts_unread
                 ON research_alerts(read_at) WHERE read_at IS NULL;
             CREATE INDEX idx_research_alerts_digest_pending
-                ON research_alerts(delivery_mode, notified_at);",
+                ON research_alerts(delivery_mode, notified_at);
+            CREATE INDEX idx_research_alerts_asset
+                ON research_alerts(asset_id) WHERE asset_id IS NOT NULL;
+            CREATE INDEX idx_research_alerts_fund
+                ON research_alerts(fund_id) WHERE fund_id IS NOT NULL;",
         )?;
 
         {

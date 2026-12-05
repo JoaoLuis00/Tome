@@ -2119,6 +2119,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "url",
  "uuid",
  "yahoo_finance_api",
 ]
