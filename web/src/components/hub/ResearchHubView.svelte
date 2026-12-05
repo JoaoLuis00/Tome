@@ -3,18 +3,38 @@
   import { researchApi } from '../../lib/researchApi';
   import type { ResearchOverviewRow, ThesisStance } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
+  import AlertsInbox from './AlertsInbox.svelte';
   import BiotechMatrix from './BiotechMatrix.svelte';
   import CatalystCalendar from './CatalystCalendar.svelte';
   import HedgeFundsView from './HedgeFundsView.svelte';
 
   interface Props {
     refreshTick: number;
+    initialTab?: 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+    unreadAlerts?: number;
     onOpenAsset: (asset: Asset) => void;
+    onOpenAssetById?: (assetId: string) => void;
+    onUnreadChange?: (count: number) => void;
+    onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAsset }: Props = $props();
+  let {
+    refreshTick,
+    initialTab = 'matrix',
+    unreadAlerts = 0,
+    onOpenAsset,
+    onOpenAssetById,
+    onUnreadChange,
+    onToast,
+  }: Props = $props();
 
-  let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'coverage'>('matrix');
+  let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+
+  $effect(() => {
+    if (initialTab) {
+      hubTab = initialTab;
+    }
+  });
   let rows = $state<ResearchOverviewRow[]>([]);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -99,6 +119,19 @@
         <button
           type="button"
           role="tab"
+          aria-selected={hubTab === 'alerts'}
+          class="mode-seg-btn"
+          class:active={hubTab === 'alerts'}
+          onclick={() => (hubTab = 'alerts')}
+        >
+          Alerts
+          {#if unreadAlerts > 0}
+            <span class="unread-badge mono">{unreadAlerts}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={hubTab === 'coverage'}
           class="mode-seg-btn"
           class:active={hubTab === 'coverage'}
@@ -116,6 +149,13 @@
     <CatalystCalendar {refreshTick} {onOpenAsset} />
   {:else if hubTab === 'funds'}
     <HedgeFundsView {refreshTick} {onOpenAsset} />
+  {:else if hubTab === 'alerts'}
+    <AlertsInbox
+      {refreshTick}
+      onOpenAssetById={(id) => onOpenAssetById?.(id)}
+      {onUnreadChange}
+      {onToast}
+    />
   {:else}
     <!-- Active 6A Coverage Table -->
     <section class="res-card">
@@ -220,17 +260,4 @@
     {/if}
   </section>
   {/if}
-
-  <!-- Upcoming Research Hub Modules (6E) -->
-  <div class="hub-roadmap-grid">
-    <div class="hub-slot-card">
-      <div class="hub-slot-title">
-        <span>Alerts Inbox &amp; Weekly Digest</span>
-        <span class="ccy-tag mono">6E</span>
-      </div>
-      <span class="field-hint">
-        Breaking PRs, 8-K/dilution filings, trial shifts, 13F updates, and Portfolio-first weekly briefings.
-      </span>
-    </div>
-  </div>
 </div>

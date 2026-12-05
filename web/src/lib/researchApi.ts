@@ -1,11 +1,18 @@
 import { request } from './api';
 import type { WatchlistItem } from './types';
 import type {
+  AlertCheckReport,
+  AlertKind,
+  AlertPolicy,
+  AlertScope,
+  AlertsListResponse,
   AnalystAction,
   AnalystRating,
   AppSettings,
   AssetCatalystRow,
+  AssetFeed,
   AssetFilingsResponse,
+  AssetPressReleasesResponse,
   AssetProgramsResponse,
   AssetRunwayResponse,
   AssetThesis,
@@ -29,6 +36,9 @@ import type {
   FundSearchHit,
   FundSyncResponse,
   NoteCategory,
+  NotificationChannel,
+  NotificationChannelKind,
+  PressReleaseSyncReport,
   ProgramStage,
   ResearchNote,
   ResearchOverviewRow,
@@ -40,6 +50,7 @@ import type {
   TrackedFundSummary,
   TrialsSyncResponse,
   WatchlistSummary,
+  WeeklyDigestReport,
 } from './researchTypes';
 
 export const researchApi = {
@@ -457,10 +468,109 @@ export const researchApi = {
   getAssetFundOwnership: (assetId: string) =>
     request<TickerFundOwnershipSummary>(`/api/assets/${assetId}/fund-ownership`),
 
+  // ---- Press Releases, Alerts, Digest & Channels (6E) ----
+  listPressReleases: (assetId: string, limit = 50) =>
+    request<AssetPressReleasesResponse>(`/api/assets/${assetId}/press-releases?limit=${limit}`),
+
+  syncPressReleases: (assetId: string) =>
+    request<PressReleaseSyncReport>(`/api/assets/${assetId}/press-releases/sync`, {
+      method: 'POST',
+    }),
+
+  getAssetFeed: (assetId: string) => request<AssetFeed>(`/api/assets/${assetId}/feed`),
+
+  putAssetFeed: (assetId: string, irRssUrl: string | null) =>
+    request<AssetFeed>(`/api/assets/${assetId}/feed`, {
+      method: 'PUT',
+      body: JSON.stringify({ ir_rss_url: irRssUrl }),
+    }),
+
+  listAlerts: (opts?: {
+    unread_only?: boolean;
+    kind?: AlertKind | '';
+    scope?: AlertScope | '';
+    limit?: number;
+  }) => {
+    const params = new URLSearchParams();
+    if (opts?.unread_only) params.set('unread_only', 'true');
+    if (opts?.kind) params.set('kind', opts.kind);
+    if (opts?.scope) params.set('scope', opts.scope);
+    if (opts?.limit) params.set('limit', String(opts.limit));
+    const qs = params.toString();
+    return request<AlertsListResponse>(`/api/alerts${qs ? `?${qs}` : ''}`);
+  },
+
+  markAlertRead: (alertId: string) =>
+    request<{ marked: number; unread_count: number }>(`/api/alerts/${alertId}/read`, {
+      method: 'POST',
+    }),
+
+  markAllAlertsRead: () =>
+    request<{ marked: number; unread_count: number }>('/api/alerts/read-all', {
+      method: 'POST',
+    }),
+
+  checkAlerts: (payload?: { notify?: boolean; sync_feeds?: boolean }) =>
+    request<AlertCheckReport>('/api/alerts/check', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? { notify: true, sync_feeds: true }),
+    }),
+
+  previewWeeklyDigest: (days?: number) => {
+    const qs = days ? `?days=${days}` : '';
+    return request<WeeklyDigestReport>(`/api/alerts/digest${qs}`);
+  },
+
+  sendWeeklyDigest: (days?: number) => {
+    const qs = days ? `?days=${days}` : '';
+    return request<WeeklyDigestReport>(`/api/alerts/digest/send${qs}`, { method: 'POST' });
+  },
+
+  getAlertPolicies: () => request<{ policies: AlertPolicy[] }>('/api/alert-policies'),
+
+  putAlertPolicies: (policies: AlertPolicy[]) =>
+    request<{ policies: AlertPolicy[] }>('/api/alert-policies', {
+      method: 'PUT',
+      body: JSON.stringify({ policies }),
+    }),
+
+  listNotificationChannels: () => request<NotificationChannel[]>('/api/notification-channels'),
+
+  createNotificationChannel: (payload: {
+    name: string;
+    kind: NotificationChannelKind;
+    config_json: string;
+    enabled: boolean;
+  }) =>
+    request<NotificationChannel>('/api/notification-channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateNotificationChannel: (
+    id: string,
+    payload: { name?: string; config_json?: string; enabled?: boolean },
+  ) =>
+    request<NotificationChannel>(`/api/notification-channels/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteNotificationChannel: (id: string) =>
+    request<void>(`/api/notification-channels/${id}`, { method: 'DELETE' }),
+
+  testNotificationChannel: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/api/notification-channels/${id}/test`, {
+      method: 'POST',
+    }),
+
+  dossierExportUrl: (assetId: string, format: 'md' | 'json') =>
+    `/api/assets/${assetId}/dossier?format=${format}`,
+
   // ---- App Settings ----
   getSettings: () => request<AppSettings>('/api/settings'),
 
-  saveSettings: (payload: { sec_user_agent?: string; openfigi_api_key?: string }) =>
+  saveSettings: (payload: Partial<Record<keyof AppSettings, string>>) =>
     request<AppSettings>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),

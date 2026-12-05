@@ -5,6 +5,7 @@
 //! All monetary values are serialized as decimal strings to preserve exact
 //! `rust_decimal` precision for web and native clients.
 
+mod alerts;
 mod assets;
 mod filings;
 mod funds;
@@ -38,7 +39,11 @@ use tower_http::cors::{Any, CorsLayer};
 #[folder = "web/dist"]
 struct WebAssets;
 
-use crate::app::research_providers::{ClinicalTrialsGovProvider, Sec13fProvider, SecEdgarProvider};
+use crate::app::notifier::Notifier;
+use crate::app::poller::spawn_background_poller;
+use crate::app::research_providers::{
+    ClinicalTrialsGovProvider, RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
+};
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
@@ -48,8 +53,8 @@ use crate::market_data::MarketDataProvider;
 use crate::research_data::{
     AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider,
     NoopAnalystRatingsProvider, NoopClinicalTrialsProvider, NoopFilingsProvider,
-    NoopInstitutionalHoldingsProvider, NoopXbrlFinancialsProvider, ResearchDataError,
-    XbrlFinancialsProvider,
+    NoopInstitutionalHoldingsProvider, NoopPressReleaseProvider, NoopXbrlFinancialsProvider,
+    PressReleaseProvider, ResearchDataError, XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
@@ -61,6 +66,7 @@ pub struct ResearchServices {
     pub xbrl: Arc<dyn XbrlFinancialsProvider>,
     pub clinical_trials: Arc<dyn ClinicalTrialsProvider>,
     pub institutional_holdings: Arc<dyn InstitutionalHoldingsProvider>,
+    pub press_releases: Arc<dyn PressReleaseProvider>,
 }
 
 impl Default for ResearchServices {
@@ -71,6 +77,7 @@ impl Default for ResearchServices {
             xbrl: Arc::new(NoopXbrlFinancialsProvider),
             clinical_trials: Arc::new(NoopClinicalTrialsProvider),
             institutional_holdings: Arc::new(NoopInstitutionalHoldingsProvider),
+            press_releases: Arc::new(NoopPressReleaseProvider),
         }
     }
 }
@@ -78,7 +85,7 @@ impl Default for ResearchServices {
 impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
     /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
-    /// `ClinicalTrialsGovProvider` for API v2 study discovery & NCT syncing).
+    /// `ClinicalTrialsGovProvider` and `RssPressReleaseProvider`).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
@@ -88,12 +95,13 @@ impl ResearchServices {
             xbrl: sec as Arc<dyn XbrlFinancialsProvider>,
             clinical_trials: Arc::new(ClinicalTrialsGovProvider::new()),
             institutional_holdings: sec_13f as Arc<dyn InstitutionalHoldingsProvider>,
+            press_releases: Arc::new(RssPressReleaseProvider::new()),
         }
     }
 }
 
 /// RAII guard that releases an in-flight sync key when dropped.
-pub(super) struct SyncGuard {
+pub(crate) struct SyncGuard {
     in_flight: Arc<Mutex<HashSet<(AssetId, &'static str)>>>,
     key: (AssetId, &'static str),
 }
@@ -126,6 +134,7 @@ pub struct AppState<P: MarketDataProvider> {
     store: Arc<Mutex<Store>>,
     provider: Arc<P>,
     research: ResearchServices,
+    notifier: Arc<Notifier>,
     in_flight_syncs: Arc<Mutex<HashSet<(AssetId, &'static str)>>>,
     in_flight_fund_syncs: Arc<Mutex<HashSet<TrackedFundId>>>,
     default_cache_ttl: Duration,
@@ -137,6 +146,7 @@ impl<P: MarketDataProvider> Clone for AppState<P> {
             store: Arc::clone(&self.store),
             provider: Arc::clone(&self.provider),
             research: self.research.clone(),
+            notifier: Arc::clone(&self.notifier),
             in_flight_syncs: Arc::clone(&self.in_flight_syncs),
             in_flight_fund_syncs: Arc::clone(&self.in_flight_fund_syncs),
             default_cache_ttl: self.default_cache_ttl,
@@ -150,6 +160,7 @@ impl<P: MarketDataProvider> AppState<P> {
             store: Arc::new(Mutex::new(store)),
             provider: Arc::new(provider),
             research: ResearchServices::default(),
+            notifier: Arc::new(Notifier::new()),
             in_flight_syncs: Arc::new(Mutex::new(HashSet::new())),
             in_flight_fund_syncs: Arc::new(Mutex::new(HashSet::new())),
             default_cache_ttl,
@@ -165,13 +176,25 @@ impl<P: MarketDataProvider> AppState<P> {
         &self.research
     }
 
+    pub(crate) fn store_arc(&self) -> &Arc<Mutex<Store>> {
+        &self.store
+    }
+
+    pub(crate) fn provider_ref(&self) -> &P {
+        &self.provider
+    }
+
+    pub(crate) fn notifier(&self) -> &Notifier {
+        &self.notifier
+    }
+
     fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Store>, ApiError> {
         self.store
             .lock()
             .map_err(|_| ApiError::Internal("database lock poisoned".into()))
     }
 
-    pub(super) fn try_begin_sync(
+    pub(crate) fn try_begin_sync(
         &self,
         asset_id: AssetId,
         kind: &'static str,
@@ -523,6 +546,55 @@ where
             get(funds::get_asset_fund_ownership::<P>),
         )
         .route(
+            "/api/assets/{id}/press-releases",
+            get(alerts::list_press_releases::<P>),
+        )
+        .route(
+            "/api/assets/{id}/press-releases/sync",
+            post(alerts::sync_press_releases::<P>),
+        )
+        .route(
+            "/api/assets/{id}/feed",
+            get(alerts::get_asset_feed::<P>).put(alerts::put_asset_feed::<P>),
+        )
+        .route(
+            "/api/assets/{id}/dossier",
+            get(alerts::export_asset_dossier::<P>),
+        )
+        .route("/api/alerts", get(alerts::list_alerts::<P>))
+        .route("/api/alerts/{id}/read", post(alerts::mark_alert_read::<P>))
+        .route(
+            "/api/alerts/read-all",
+            post(alerts::mark_all_alerts_read::<P>),
+        )
+        .route("/api/alerts/check", post(alerts::check_alerts::<P>))
+        .route(
+            "/api/alerts/digest",
+            get(alerts::preview_weekly_digest::<P>),
+        )
+        .route(
+            "/api/alerts/digest/send",
+            post(alerts::send_weekly_digest::<P>),
+        )
+        .route(
+            "/api/alert-policies",
+            get(alerts::get_alert_policies::<P>).put(alerts::put_alert_policies::<P>),
+        )
+        .route(
+            "/api/notification-channels",
+            get(alerts::list_notification_channels::<P>)
+                .post(alerts::create_notification_channel::<P>),
+        )
+        .route(
+            "/api/notification-channels/{id}",
+            patch(alerts::update_notification_channel::<P>)
+                .delete(alerts::delete_notification_channel::<P>),
+        )
+        .route(
+            "/api/notification-channels/{id}/test",
+            post(alerts::test_notification_channel::<P>),
+        )
+        .route(
             "/api/settings",
             get(research::get_settings::<P>).put(research::put_settings::<P>),
         )
@@ -531,7 +603,7 @@ where
         .with_state(state)
 }
 
-/// Starts the HTTP server on `addr` with graceful Ctrl+C shutdown.
+/// Starts the HTTP server on `addr` with the dual-cadence background poller and graceful Ctrl+C shutdown.
 pub async fn serve<P>(addr: SocketAddr, state: AppState<P>) -> Result<(), std::io::Error>
 where
     P: MarketDataProvider + Send + Sync + 'static,
@@ -540,10 +612,18 @@ where
         let _ = store.get_or_create_default_portfolio();
     }
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let poller_handle = spawn_background_poller(state.clone(), shutdown_rx);
+
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    let res = axum::serve(listener, router(state))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await;
+    poller_handle.abort();
+    res
 }
 
 async fn shutdown_signal() {

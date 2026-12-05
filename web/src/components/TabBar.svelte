@@ -6,11 +6,19 @@
     openAssets: Asset[];
     activeTab: string;
     quotesByAssetId: Record<string, QuoteSummary>;
+    unreadAlerts?: number;
     onSelectTab: (tabId: string) => void;
     onCloseTab: (assetId: string) => void;
   }
 
-  let { openAssets, activeTab, quotesByAssetId, onSelectTab, onCloseTab }: Props = $props();
+  let {
+    openAssets,
+    activeTab,
+    quotesByAssetId,
+    unreadAlerts = 0,
+    onSelectTab,
+    onCloseTab,
+  }: Props = $props();
 </script>
 
 <nav class="tabbar" aria-label="Workspace Tabs">
@@ -65,6 +73,9 @@
       onclick={() => onSelectTab('RESEARCH')}
     >
       Research Hub
+      {#if unreadAlerts > 0}
+        <span class="unread-badge mono">{unreadAlerts}</span>
+      {/if}
     </button>
     <button
       class="tab-link"

@@ -1,6 +1,7 @@
 //! Ergonomic terminal interface (`clap`) over SQLite storage, the pure
 //! portfolio engine, and live cached market data.
 
+mod alerts;
 mod args;
 mod format;
 mod funds;
@@ -31,7 +32,8 @@ use crate::market_data::MarketDataProvider;
 use crate::research_data::ResearchDataError;
 
 pub use args::{
-    AssetCommand, Cli, Command, FundsCommand, PortfolioCommand, ResearchCommand, TxCommand,
+    AlertsCommand, AssetCommand, Cli, Command, FundsCommand, PortfolioCommand, ResearchCommand,
+    TxCommand,
 };
 
 use format::{format_money, format_qty, short_id};
@@ -323,6 +325,9 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
         } => research::handle_catalysts(store, held, days, all, json, out),
         Command::Funds { action } => {
             funds::handle_funds(action, store, research_services, out).await
+        }
+        Command::Alerts { action } => {
+            alerts::handle_alerts(action, store, provider, research_services, out).await
         }
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;

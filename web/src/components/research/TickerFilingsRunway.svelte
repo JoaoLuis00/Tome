@@ -9,6 +9,7 @@
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import TickerFundOwnership from './TickerFundOwnership.svelte';
+  import TickerPressReleases from './TickerPressReleases.svelte';
 
   interface Props {
     asset: Asset;
@@ -699,6 +700,8 @@
   {/if}
 </section>
 
+<TickerPressReleases {asset} {onToast} />
+
 <!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) -->
 <TickerFundOwnership {asset} />
 
@@ -822,3 +825,5 @@
     </div>
   {/if}
 </section>
+
+<TickerPressReleases {asset} {onToast} />

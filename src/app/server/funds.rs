@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::filings::resolve_sec_user_agent;
 use super::{ApiError, AppState};
+use crate::app::poller::dispatch_instant_alerts;
 use crate::app::storage::Store;
 use crate::domain::funds::{
     CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundCategory, FundQuarterSummary,
@@ -19,6 +20,7 @@ use crate::domain::funds::{
     normalize_cusip, normalize_exchange_override, normalize_ticker_override,
 };
 use crate::domain::research::normalize_sec_cik;
+use crate::engine::alerts::{evaluate_fund_13f_alert, policy_map};
 use crate::engine::funds::{
     FundLatestQuarter, compute_asset_fund_counts, compute_fund_quarter_diff,
     compute_smart_money_consensus, compute_ticker_fund_ownership,
@@ -617,7 +619,8 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         .filter(|m| m.ticker.is_some())
         .count();
 
-    let (filings_synced, unmapped_cusips) = {
+    let was_first_sync = known_accessions.is_empty();
+    let (filings_synced, unmapped_cusips, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         if store.get_tracked_fund(fund.id)?.is_none() {
             return Err(ApiError::NotFound(format!(
@@ -639,6 +642,28 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
             store.relink_fund_holding_assets()?;
         }
 
+        // Silent first-sync baseline: only emit 13F alerts on subsequent quarter updates.
+        let mut new_alerts = Vec::new();
+        let mut channels = Vec::new();
+        if !was_first_sync && saved > 0 {
+            let policies = policy_map(&store.list_alert_policies()?);
+            let now = Utc::now();
+            let all_fund_filings = store.list_fund_13f_filings(fund.id)?;
+            let cands: Vec<_> = all_fund_filings
+                .iter()
+                .filter(|f| !known_accessions.contains(&f.accession_number))
+                .filter_map(|f| evaluate_fund_13f_alert(&fund, f, &policies, now))
+                .collect();
+            new_alerts = store.insert_alerts_deduped(&cands)?;
+            if !new_alerts.is_empty() {
+                channels = store
+                    .list_notification_channels()?
+                    .into_iter()
+                    .filter(|c| c.enabled)
+                    .collect();
+            }
+        }
+
         let unmapped = all_fund_cusips
             .iter()
             .filter(|c| {
@@ -648,8 +673,18 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
                     .is_none()
             })
             .count();
-        (saved, unmapped)
+        (saved, unmapped, new_alerts, channels)
     };
+
+    if !new_alerts.is_empty() && !enabled_channels.is_empty() {
+        let _ = dispatch_instant_alerts(
+            state.store_arc(),
+            state.notifier(),
+            &new_alerts,
+            &enabled_channels,
+        )
+        .await;
+    }
 
     Ok(Json(FundSyncResponse {
         fund_id: fund.id,

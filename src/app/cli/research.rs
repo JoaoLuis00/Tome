@@ -9,12 +9,14 @@ use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier};
 use crate::app::server::ResearchServices;
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::research::{
     AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, PROVIDER_SEC_CIK, RunwayStatus,
     RunwaySummary, TrialDiff, normalize_sec_cik,
 };
+use crate::engine::dossier::render_dossier_markdown;
 use crate::engine::research::{compute_runway, diff_clinical_trial};
 use crate::ids::AssetId;
 use crate::research_data::ResearchDataError;
@@ -37,6 +39,8 @@ struct SyncJsonOutput {
     trial_diffs: Vec<TrialDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     trial_errors: Vec<String>,
+    prs_fetched: Option<usize>,
+    prs_new: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -71,12 +75,14 @@ pub(super) async fn handle_research<W: Write>(
             filings_only,
             runway_only,
             trials_only,
+            prs_only,
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
-            let sync_filings = !runway_only && !trials_only;
-            let sync_runway = !filings_only && !trials_only;
-            let sync_trials = !filings_only && !runway_only;
+            let sync_filings = !runway_only && !trials_only && !prs_only;
+            let sync_runway = !filings_only && !trials_only && !prs_only;
+            let sync_trials = !filings_only && !runway_only && !prs_only;
+            let sync_prs = !filings_only && !runway_only && !trials_only;
 
             let user_agent = if sync_filings || sync_runway {
                 Some(resolve_sec_user_agent_cli(store)?)
@@ -103,6 +109,8 @@ pub(super) async fn handle_research<W: Write>(
             let mut trials_synced: Option<usize> = None;
             let mut trials_changed: Option<usize> = None;
             let mut trial_diffs: Vec<TrialDiff> = Vec::new();
+            let mut prs_fetched: Option<usize> = None;
+            let mut prs_new: Option<usize> = None;
 
             let now = Utc::now();
 
@@ -233,6 +241,27 @@ pub(super) async fn handle_research<W: Write>(
                 }
             }
 
+            if sync_prs {
+                let ir_url = store.get_asset_feed(asset.id())?.and_then(|f| f.ir_rss_url);
+                let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+                match services
+                    .press_releases
+                    .fetch_press_releases(&asset, ir_url.as_deref(), &settings.pr_keywords)
+                    .await
+                {
+                    Ok(fetched) => {
+                        prs_fetched = Some(fetched.len());
+                        let (_, inserted) = store.save_press_releases(asset.id(), &fetched)?;
+                        prs_new = Some(inserted.len());
+                    }
+                    Err(e) if prs_only => return Err(CliError::Research(e)),
+                    Err(_) => {
+                        prs_fetched = Some(0);
+                        prs_new = Some(0);
+                    }
+                }
+            }
+
             if as_json {
                 let payload = SyncJsonOutput {
                     ticker: asset.ticker().as_str().to_string(),
@@ -245,6 +274,8 @@ pub(super) async fn handle_research<W: Write>(
                     trials_changed,
                     trial_diffs,
                     trial_errors,
+                    prs_fetched,
+                    prs_new,
                 };
                 writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
                 return Ok(());
@@ -296,6 +327,9 @@ pub(super) async fn handle_research<W: Write>(
                     writeln!(out, "    ! {err}")?;
                 }
             }
+            if let (Some(fetched), Some(new_c)) = (prs_fetched, prs_new) {
+                writeln!(out, "  Press Rels  : {fetched} fetched ({new_c} new)")?;
+            }
             Ok(())
         }
         ResearchCommand::Runway {
@@ -346,6 +380,40 @@ pub(super) async fn handle_research<W: Write>(
                         "  No cached financials yet. Run `tome research sync {}` or enter pro-forma overrides in the web UI.",
                         asset.ticker()
                     )?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::Export {
+            ticker,
+            exchange,
+            md: _,
+            json: as_json,
+            output,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let dossier = build_asset_dossier(store, asset.id())?
+                .ok_or_else(|| CliError::AssetNotFound(ticker.clone()))?;
+
+            let rendered = if as_json {
+                serde_json::to_string_pretty(&dossier)?
+            } else {
+                render_dossier_markdown(&dossier)
+            };
+
+            if let Some(path) = output {
+                std::fs::write(&path, &rendered)?;
+                writeln!(
+                    out,
+                    "Exported {} dossier ({}) to {}",
+                    asset.ticker(),
+                    if as_json { "JSON" } else { "Markdown" },
+                    path.display()
+                )?;
+            } else {
+                write!(out, "{rendered}")?;
+                if !rendered.ends_with('\n') {
+                    writeln!(out)?;
                 }
             }
             Ok(())

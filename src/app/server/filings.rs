@@ -11,12 +11,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::app::poller::{ResolvedAlertSettings, dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::storage::Store;
 use crate::domain::asset::Asset;
 use crate::domain::research::{
     AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, FilingCategory, PROVIDER_SEC_CIK,
     ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
 };
+use crate::engine::alerts::{evaluate_sec_filing_alerts, policy_map};
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
@@ -123,9 +125,10 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
 
     let now = Utc::now();
 
-    let (new_filings, filings, resolved_entity_name) = {
+    let (new_filings, filings, resolved_entity_name, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
+        let was_first_sync = existing_ext.is_none();
         let cik_changed = existing_ext
             .as_ref()
             .is_some_and(|e| e.external_id != result.cik);
@@ -150,8 +153,46 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         })?;
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
-        (new_count, cached, entity_name)
+
+        // Silent first-sync baseline: only emit SEC alerts after initial baseline sync.
+        let mut new_alerts = Vec::new();
+        let mut channels = Vec::new();
+        if !was_first_sync
+            && !cik_changed
+            && new_count > 0
+            && let Some(scope) = resolve_asset_scope(&store, asset_id)?
+        {
+            let policies = policy_map(&store.list_alert_policies()?);
+            let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+            let cands = evaluate_sec_filing_alerts(
+                &asset,
+                scope,
+                &cached,
+                &policies,
+                &settings.eval_config(),
+                now,
+            );
+            new_alerts = store.insert_alerts_deduped(&cands)?;
+            if !new_alerts.is_empty() {
+                channels = store
+                    .list_notification_channels()?
+                    .into_iter()
+                    .filter(|c| c.enabled)
+                    .collect();
+            }
+        }
+        (new_count, cached, entity_name, new_alerts, channels)
     };
+
+    if !new_alerts.is_empty() && !enabled_channels.is_empty() {
+        let _ = dispatch_instant_alerts(
+            state.store_arc(),
+            state.notifier(),
+            &new_alerts,
+            &enabled_channels,
+        )
+        .await;
+    }
 
     Ok(Json(FilingsSyncResponse {
         asset_id,

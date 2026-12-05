@@ -8,10 +8,27 @@ use chrono::{NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::app::poller::{
+    ENV_CATALYST_LEAD_DAYS, ENV_INTRADAY_INTERVAL_MINUTES, ENV_POLLER_ENABLED, ENV_PR_KEYWORDS,
+    ENV_PRICE_SPIKE_HELD_PCT, ENV_PRICE_SPIKE_WATCH_PCT, ENV_RUNWAY_WARNING_MONTHS,
+    ENV_TRIALS_INTERVAL_HOURS, ENV_WEEKLY_DIGEST_DAY, ENV_WEEKLY_DIGEST_HORIZON_DAYS,
+    ENV_WEEKLY_DIGEST_TIME, ENV_WEEKLY_DIGEST_TIMEZONE,
+};
+use crate::domain::alerts::{
+    DEFAULT_CATALYST_LEAD_DAYS, DEFAULT_INTRADAY_INTERVAL_MINUTES, DEFAULT_POLLER_ENABLED,
+    DEFAULT_PR_KEYWORDS, DEFAULT_PRICE_SPIKE_HELD_PCT, DEFAULT_PRICE_SPIKE_WATCH_PCT,
+    DEFAULT_RUNWAY_WARNING_MONTHS, DEFAULT_TRIALS_INTERVAL_HOURS, DEFAULT_WEEKLY_DIGEST_DAY,
+    DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS, DEFAULT_WEEKLY_DIGEST_TIME, DEFAULT_WEEKLY_DIGEST_TIMEZONE,
+    KEY_CATALYST_LEAD_DAYS, KEY_INTRADAY_INTERVAL_MINUTES, KEY_POLLER_ENABLED, KEY_PR_KEYWORDS,
+    KEY_PRICE_SPIKE_HELD_PCT, KEY_PRICE_SPIKE_WATCH_PCT, KEY_RUNWAY_WARNING_MONTHS,
+    KEY_TRIALS_INTERVAL_HOURS, KEY_WEEKLY_DIGEST_DAY, KEY_WEEKLY_DIGEST_HORIZON_DAYS,
+    KEY_WEEKLY_DIGEST_TIME, KEY_WEEKLY_DIGEST_TIMEZONE,
+};
 use crate::domain::asset::Asset;
 use crate::domain::research::{
     AnalystAction, AnalystRating, AssetThesis, Conviction, NoteCategory, ResearchNote, ThesisStance,
 };
+use crate::engine::alerts::{parse_hh_mm, parse_timezone, parse_weekday};
 use crate::ids::{AnalystRatingId, AssetId, ResearchNoteId};
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
@@ -349,12 +366,36 @@ pub(super) struct SettingFieldResponse {
 pub(super) struct AppSettingsResponse {
     sec_user_agent: SettingFieldResponse,
     openfigi_api_key: SettingFieldResponse,
+    poller_enabled: SettingFieldResponse,
+    intraday_interval_minutes: SettingFieldResponse,
+    trials_interval_hours: SettingFieldResponse,
+    weekly_digest_day: SettingFieldResponse,
+    weekly_digest_time: SettingFieldResponse,
+    weekly_digest_timezone: SettingFieldResponse,
+    weekly_digest_horizon_days: SettingFieldResponse,
+    catalyst_lead_days: SettingFieldResponse,
+    runway_warning_months: SettingFieldResponse,
+    price_spike_held_pct: SettingFieldResponse,
+    price_spike_watch_pct: SettingFieldResponse,
+    pr_keywords: SettingFieldResponse,
 }
 
 #[derive(Deserialize)]
 pub(super) struct UpdateSettingsRequest {
     sec_user_agent: Option<String>,
     openfigi_api_key: Option<String>,
+    poller_enabled: Option<String>,
+    intraday_interval_minutes: Option<String>,
+    trials_interval_hours: Option<String>,
+    weekly_digest_day: Option<String>,
+    weekly_digest_time: Option<String>,
+    weekly_digest_timezone: Option<String>,
+    weekly_digest_horizon_days: Option<String>,
+    catalyst_lead_days: Option<String>,
+    runway_warning_months: Option<String>,
+    price_spike_held_pct: Option<String>,
+    price_spike_watch_pct: Option<String>,
+    pr_keywords: Option<String>,
 }
 
 pub(super) async fn get_settings<P: MarketDataProvider>(
@@ -395,8 +436,160 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
         }
     }
 
+    if let Some(val) = req.poller_enabled {
+        let lower = val.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "true" | "false") {
+            return Err(ApiError::BadRequest(
+                "poller_enabled must be 'true' or 'false'".into(),
+            ));
+        }
+        store.set_setting(KEY_POLLER_ENABLED, &lower)?;
+    }
+
+    if let Some(val) = req.intraday_interval_minutes {
+        let mins: u64 = val.trim().parse().map_err(|_| {
+            ApiError::BadRequest("intraday_interval_minutes must be an integer".into())
+        })?;
+        if !(5..=1440).contains(&mins) {
+            return Err(ApiError::BadRequest(
+                "intraday_interval_minutes must be between 5 and 1440".into(),
+            ));
+        }
+        store.set_setting(KEY_INTRADAY_INTERVAL_MINUTES, &mins.to_string())?;
+    }
+
+    if let Some(val) = req.trials_interval_hours {
+        let hrs: u64 = val
+            .trim()
+            .parse()
+            .map_err(|_| ApiError::BadRequest("trials_interval_hours must be an integer".into()))?;
+        if !(1..=168).contains(&hrs) {
+            return Err(ApiError::BadRequest(
+                "trials_interval_hours must be between 1 and 168".into(),
+            ));
+        }
+        store.set_setting(KEY_TRIALS_INTERVAL_HOURS, &hrs.to_string())?;
+    }
+
+    if let Some(val) = req.weekly_digest_day {
+        let trimmed = val.trim().to_ascii_lowercase();
+        parse_weekday(&trimmed).map_err(ApiError::BadRequest)?;
+        store.set_setting(KEY_WEEKLY_DIGEST_DAY, &trimmed)?;
+    }
+
+    if let Some(val) = req.weekly_digest_time {
+        let trimmed = val.trim();
+        parse_hh_mm(trimmed).map_err(ApiError::BadRequest)?;
+        store.set_setting(KEY_WEEKLY_DIGEST_TIME, trimmed)?;
+    }
+
+    if let Some(val) = req.weekly_digest_timezone {
+        let trimmed = val.trim();
+        parse_timezone(trimmed).map_err(ApiError::BadRequest)?;
+        store.set_setting(KEY_WEEKLY_DIGEST_TIMEZONE, trimmed)?;
+    }
+
+    if let Some(val) = req.weekly_digest_horizon_days {
+        let days: i64 = val.trim().parse().map_err(|_| {
+            ApiError::BadRequest("weekly_digest_horizon_days must be an integer".into())
+        })?;
+        if !(1..=90).contains(&days) {
+            return Err(ApiError::BadRequest(
+                "weekly_digest_horizon_days must be between 1 and 90".into(),
+            ));
+        }
+        store.set_setting(KEY_WEEKLY_DIGEST_HORIZON_DAYS, &days.to_string())?;
+    }
+
+    if let Some(val) = req.catalyst_lead_days {
+        let trimmed = val.trim();
+        let parsed: Result<Vec<i64>, _> = trimmed
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<i64>())
+            .collect();
+        let days = parsed.map_err(|_| {
+            ApiError::BadRequest("catalyst_lead_days must be comma-separated integers".into())
+        })?;
+        if days.is_empty() || days.iter().any(|&d| !(0..=365).contains(&d)) {
+            return Err(ApiError::BadRequest(
+                "catalyst_lead_days values must be between 0 and 365".into(),
+            ));
+        }
+        store.set_setting(KEY_CATALYST_LEAD_DAYS, trimmed)?;
+    }
+
+    if let Some(val) = req.runway_warning_months {
+        let d = Decimal::from_str(val.trim())
+            .map_err(|_| ApiError::BadRequest("runway_warning_months must be a number".into()))?;
+        if d <= Decimal::ZERO || d > Decimal::from(120) {
+            return Err(ApiError::BadRequest(
+                "runway_warning_months must be between 1 and 120".into(),
+            ));
+        }
+        store.set_setting(KEY_RUNWAY_WARNING_MONTHS, &d.to_string())?;
+    }
+
+    if let Some(val) = req.price_spike_held_pct {
+        let d = Decimal::from_str(val.trim())
+            .map_err(|_| ApiError::BadRequest("price_spike_held_pct must be a number".into()))?;
+        if d <= Decimal::ZERO || d > Decimal::from(500) {
+            return Err(ApiError::BadRequest(
+                "price_spike_held_pct must be > 0 and <= 500".into(),
+            ));
+        }
+        store.set_setting(KEY_PRICE_SPIKE_HELD_PCT, &d.to_string())?;
+    }
+
+    if let Some(val) = req.price_spike_watch_pct {
+        let d = Decimal::from_str(val.trim())
+            .map_err(|_| ApiError::BadRequest("price_spike_watch_pct must be a number".into()))?;
+        if d <= Decimal::ZERO || d > Decimal::from(500) {
+            return Err(ApiError::BadRequest(
+                "price_spike_watch_pct must be > 0 and <= 500".into(),
+            ));
+        }
+        store.set_setting(KEY_PRICE_SPIKE_WATCH_PCT, &d.to_string())?;
+    }
+
+    if let Some(val) = req.pr_keywords {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            store.delete_setting(KEY_PR_KEYWORDS)?;
+        } else {
+            store.set_setting(KEY_PR_KEYWORDS, trimmed)?;
+        }
+    }
+
     let db_settings = store.list_settings()?;
     Ok(Json(build_settings_response(&db_settings)))
+}
+
+fn plain_setting_field(
+    db: &HashMap<String, String>,
+    db_key: &str,
+    env_key: &str,
+    default: &str,
+) -> SettingFieldResponse {
+    if let Some(val) = read_non_empty_env(env_key) {
+        return SettingFieldResponse {
+            value: val,
+            env_override: true,
+            is_set: true,
+        };
+    }
+    match db.get(db_key).filter(|s| !s.trim().is_empty()) {
+        Some(val) => SettingFieldResponse {
+            value: val.clone(),
+            env_override: false,
+            is_set: true,
+        },
+        None => SettingFieldResponse {
+            value: default.to_string(),
+            env_override: false,
+            is_set: false,
+        },
+    }
 }
 
 fn build_settings_response(db: &HashMap<String, String>) -> AppSettingsResponse {
@@ -442,6 +635,73 @@ fn build_settings_response(db: &HashMap<String, String>) -> AppSettingsResponse 
     AppSettingsResponse {
         sec_user_agent,
         openfigi_api_key,
+        poller_enabled: plain_setting_field(
+            db,
+            KEY_POLLER_ENABLED,
+            ENV_POLLER_ENABLED,
+            DEFAULT_POLLER_ENABLED,
+        ),
+        intraday_interval_minutes: plain_setting_field(
+            db,
+            KEY_INTRADAY_INTERVAL_MINUTES,
+            ENV_INTRADAY_INTERVAL_MINUTES,
+            DEFAULT_INTRADAY_INTERVAL_MINUTES,
+        ),
+        trials_interval_hours: plain_setting_field(
+            db,
+            KEY_TRIALS_INTERVAL_HOURS,
+            ENV_TRIALS_INTERVAL_HOURS,
+            DEFAULT_TRIALS_INTERVAL_HOURS,
+        ),
+        weekly_digest_day: plain_setting_field(
+            db,
+            KEY_WEEKLY_DIGEST_DAY,
+            ENV_WEEKLY_DIGEST_DAY,
+            DEFAULT_WEEKLY_DIGEST_DAY,
+        ),
+        weekly_digest_time: plain_setting_field(
+            db,
+            KEY_WEEKLY_DIGEST_TIME,
+            ENV_WEEKLY_DIGEST_TIME,
+            DEFAULT_WEEKLY_DIGEST_TIME,
+        ),
+        weekly_digest_timezone: plain_setting_field(
+            db,
+            KEY_WEEKLY_DIGEST_TIMEZONE,
+            ENV_WEEKLY_DIGEST_TIMEZONE,
+            DEFAULT_WEEKLY_DIGEST_TIMEZONE,
+        ),
+        weekly_digest_horizon_days: plain_setting_field(
+            db,
+            KEY_WEEKLY_DIGEST_HORIZON_DAYS,
+            ENV_WEEKLY_DIGEST_HORIZON_DAYS,
+            DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS,
+        ),
+        catalyst_lead_days: plain_setting_field(
+            db,
+            KEY_CATALYST_LEAD_DAYS,
+            ENV_CATALYST_LEAD_DAYS,
+            DEFAULT_CATALYST_LEAD_DAYS,
+        ),
+        runway_warning_months: plain_setting_field(
+            db,
+            KEY_RUNWAY_WARNING_MONTHS,
+            ENV_RUNWAY_WARNING_MONTHS,
+            DEFAULT_RUNWAY_WARNING_MONTHS,
+        ),
+        price_spike_held_pct: plain_setting_field(
+            db,
+            KEY_PRICE_SPIKE_HELD_PCT,
+            ENV_PRICE_SPIKE_HELD_PCT,
+            DEFAULT_PRICE_SPIKE_HELD_PCT,
+        ),
+        price_spike_watch_pct: plain_setting_field(
+            db,
+            KEY_PRICE_SPIKE_WATCH_PCT,
+            ENV_PRICE_SPIKE_WATCH_PCT,
+            DEFAULT_PRICE_SPIKE_WATCH_PCT,
+        ),
+        pr_keywords: plain_setting_field(db, KEY_PR_KEYWORDS, ENV_PR_KEYWORDS, DEFAULT_PR_KEYWORDS),
     }
 }
 

@@ -59,8 +59,19 @@
   }>({ open: false });
   let portfolioModalOpen = $state(false);
   let settingsModalOpen = $state(false);
+  let unreadAlerts = $state(0);
+  let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function refreshUnreadAlerts() {
+    try {
+      const res = await researchApi.listAlerts({ unread_only: true, limit: 1 });
+      unreadAlerts = res.unread_count;
+    } catch {
+      // ignore transient alert badge errors
+    }
+  }
 
   function showToast(msg: string) {
     toast = msg;
@@ -445,19 +456,21 @@
             loadWatchlist(),
             loadPortfolioData(initial.id),
             loadTransactions(initial.id),
+            refreshUnreadAlerts(),
           ]);
         } else {
-          await loadWatchlist();
+          await Promise.all([loadWatchlist(), refreshUnreadAlerts()]);
         }
       } catch (err) {
         snapshotError = err instanceof Error ? err.message : 'Failed to connect to Tome API';
       }
     })();
 
-    // Auto-refresh live intraday quotes every 45s while visible & online
+    // Auto-refresh live intraday quotes & unread alert count every 45s while visible & online
     const interval = setInterval(() => {
       if (!offline && document.visibilityState === 'visible') {
         refreshAll(true);
+        void refreshUnreadAlerts();
       }
     }, 45_000);
 
@@ -488,6 +501,11 @@
     onWatchSymbol={addWatchSymbol}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
+    {unreadAlerts}
+    onOpenAlerts={() => {
+      researchHubInitialTab = 'alerts';
+      activeTab = 'RESEARCH';
+    }}
   />
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
@@ -542,6 +560,7 @@
         {openAssets}
         {activeTab}
         {quotesByAssetId}
+        {unreadAlerts}
         onSelectTab={(id) => {
           if (id === 'TRANSACTIONS') txFilterPrefill = '';
           activeTab = id;
@@ -565,7 +584,18 @@
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
       {:else if activeTab === 'RESEARCH'}
-        <ResearchHubView {refreshTick} onOpenAsset={openAssetTab} />
+        <ResearchHubView
+          {refreshTick}
+          initialTab={researchHubInitialTab}
+          {unreadAlerts}
+          onOpenAsset={openAssetTab}
+          onOpenAssetById={(assetId) => {
+            const a = assetsById[assetId];
+            if (a) openAssetTab(a);
+          }}
+          onUnreadChange={(cnt) => (unreadAlerts = cnt)}
+          onToast={showToast}
+        />
       {:else if activeTab === 'TRANSACTIONS'}
         <TransactionsView
           {transactions}
@@ -645,6 +675,7 @@
   <SettingsModal
     onClose={() => (settingsModalOpen = false)}
     onSaved={() => showToast('Settings saved')}
+    onToast={showToast}
   />
 {/if}
 

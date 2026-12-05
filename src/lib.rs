@@ -14,9 +14,20 @@ pub mod research_data;
 
 pub use app::cli::{Cli, CliError};
 pub use app::market_data::{CachedMarketData, YahooFinanceProvider};
-pub use app::research_providers::{ClinicalTrialsGovProvider, Sec13fProvider, SecEdgarProvider};
+pub use app::notifier::Notifier;
+pub use app::research_providers::{
+    ClinicalTrialsGovProvider, RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
+};
 pub use app::server::{ApiError, AppState, ResearchServices};
-pub use app::storage::{CachedPrice, CatalystFilter, DailyPriceMeta, StorageError, Store};
+pub use app::storage::{
+    AlertFilter, CachedPrice, CatalystFilter, DailyPriceMeta, StorageError, Store,
+};
+pub use domain::alerts::{
+    AlertDeliveryMode, AlertKind, AlertPolicy, AlertScope, AlertSeverity, AssetDossier, AssetFeed,
+    DigestAlertItem, DigestCatalystItem, DigestRunwayItem, DigestSection, DossierMarketSnapshot,
+    NewResearchAlert, NotificationChannel, NotificationChannelKind, PressRelease, ResearchAlert,
+    WeeklyDigest, default_alert_policies,
+};
 pub use domain::asset::{Asset, AssetType, Currency, Ticker};
 pub use domain::funds::{
     AmendmentType, ConsensusFundBrief, CusipTickerMapping, Fund13fFiling, Fund13fHolding,
@@ -37,6 +48,13 @@ pub use domain::research::{
 };
 pub use domain::snapshot::PortfolioSnapshot;
 pub use domain::transaction::{Transaction, TransactionType};
+pub use engine::alerts::{
+    AlertEvalConfig, DigestAssetInput, build_weekly_digest, evaluate_catalyst_alerts,
+    evaluate_fund_13f_alert, evaluate_low_runway_alert, evaluate_press_release_alerts,
+    evaluate_price_spike_alert, evaluate_sec_filing_alerts, evaluate_trial_shift_alert,
+    render_digest_markdown, should_send_weekly_digest,
+};
+pub use engine::dossier::render_dossier_markdown;
 pub use engine::funds::{
     FundLatestQuarter, compute_asset_fund_counts, compute_fund_quarter_diff,
     compute_smart_money_consensus, compute_ticker_fund_ownership,
@@ -50,7 +68,8 @@ pub use engine::research::{
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{
     AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, FundFilingId,
-    PortfolioId, ResearchNoteId, TrackedFundId, TransactionId, WatchlistId,
+    NotificationChannelId, PortfolioId, ResearchAlertId, ResearchNoteId, TrackedFundId,
+    TransactionId, WatchlistId,
 };
 pub use market_data::{
     AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, HistoricalFxRates, MarketData,
@@ -60,8 +79,9 @@ pub use research_data::{
     AnalystRatingsProvider, ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding,
     FilingsProvider, FilingsSyncResult, InstitutionalHoldingsProvider, MockAnalystRatingsProvider,
     MockResearchProvider, NoopAnalystRatingsProvider, NoopClinicalTrialsProvider,
-    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopXbrlFinancialsProvider,
-    ResearchDataError, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
+    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopPressReleaseProvider,
+    NoopXbrlFinancialsProvider, PressReleaseProvider, ResearchDataError, XbrlFinancialsProvider,
+    XbrlFinancialsSnapshot,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

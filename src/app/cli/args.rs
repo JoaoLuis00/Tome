@@ -210,6 +210,12 @@ pub enum Command {
         action: FundsCommand,
     },
 
+    /// Evaluate breaking research alerts and generate/send the weekly digest.
+    Alerts {
+        #[command(subcommand)]
+        action: AlertsCommand,
+    },
+
     /// Start the self-hosted HTTP API server.
     Serve {
         /// Bind address (use 0.0.0.0 to listen on the local network).
@@ -301,7 +307,7 @@ pub enum TxCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ResearchCommand {
-    /// Refresh SEC EDGAR filings, XBRL cash runway, and tracked ClinicalTrials.gov studies.
+    /// Refresh SEC EDGAR filings, XBRL cash runway, ClinicalTrials.gov studies, and press releases.
     Sync {
         /// Ticker or Yahoo symbol (must already be registered in Tome).
         ticker: String,
@@ -309,17 +315,20 @@ pub enum ResearchCommand {
         #[arg(long)]
         exchange: Option<String>,
         /// Optional 10-digit SEC CIK override (saved for future syncs).
-        #[arg(long, conflicts_with = "trials_only")]
+        #[arg(long, conflicts_with_all = ["trials_only", "prs_only"])]
         cik: Option<String>,
-        /// Sync SEC filings only (skip XBRL company facts and clinical trials).
-        #[arg(long, conflicts_with_all = ["runway_only", "trials_only"])]
+        /// Sync SEC filings only.
+        #[arg(long, conflicts_with_all = ["runway_only", "trials_only", "prs_only"])]
         filings_only: bool,
-        /// Sync XBRL cash runway only (skip SEC filings and clinical trials).
-        #[arg(long, conflicts_with_all = ["filings_only", "trials_only"])]
+        /// Sync XBRL cash runway only.
+        #[arg(long, conflicts_with_all = ["filings_only", "trials_only", "prs_only"])]
         runway_only: bool,
-        /// Sync tracked ClinicalTrials.gov NCT studies only (skip SEC EDGAR).
-        #[arg(long, conflicts_with_all = ["filings_only", "runway_only"])]
+        /// Sync tracked ClinicalTrials.gov NCT studies only.
+        #[arg(long, conflicts_with_all = ["filings_only", "runway_only", "prs_only"])]
         trials_only: bool,
+        /// Sync RSS / Company IR press releases only.
+        #[arg(long, conflicts_with_all = ["filings_only", "runway_only", "trials_only"])]
+        prs_only: bool,
         /// Output sync result as JSON.
         #[arg(long)]
         json: bool,
@@ -332,6 +341,51 @@ pub enum ResearchCommand {
         #[arg(long)]
         exchange: Option<String>,
         /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a complete single-asset research dossier as Markdown or JSON (offline).
+    Export {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Export as Markdown (default).
+        #[arg(long, conflicts_with = "json")]
+        md: bool,
+        /// Export as structured JSON.
+        #[arg(long, conflicts_with = "md")]
+        json: bool,
+        /// Optional output file path (prints to stdout when omitted).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AlertsCommand {
+    /// Evaluate breaking alerts across held and watchlisted assets (cron-friendly).
+    Check {
+        /// Dispatch InstantPush alerts to enabled notification channels.
+        #[arg(long)]
+        notify: bool,
+        /// Sync press releases and live quotes before evaluating alerts.
+        #[arg(long)]
+        sync: bool,
+        /// Output check report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build and optionally send the prioritized Portfolio-first / Watchlist-second weekly digest.
+    Digest {
+        /// Lookahead horizon in days (defaults to configured `weekly_digest_horizon_days`).
+        #[arg(long)]
+        days: Option<i64>,
+        /// Dispatch the weekly digest to all enabled notification channels.
+        #[arg(long)]
+        notify: bool,
+        /// Output structured digest as JSON.
         #[arg(long)]
         json: bool,
     },

@@ -12,6 +12,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use thiserror::Error;
 
+use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, SecFiling};
@@ -336,8 +337,43 @@ impl InstitutionalHoldingsProvider for NoopInstitutionalHoldingsProvider {
     }
 }
 
+/// Press release provider (Phase 6E).
+///
+/// Day 1 implementation is `RssPressReleaseProvider` (wire-filtered Yahoo Finance
+/// RSS + optional per-asset direct Company IR RSS). Future paid newswires plug in
+/// behind this trait.
+pub trait PressReleaseProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_press_releases<'a>(
+        &'a self,
+        asset: &'a Asset,
+        ir_rss_url: Option<&'a str>,
+        keywords: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<PressRelease>, ResearchDataError>>;
+}
+
+/// Default no-op press release provider returning empty results.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPressReleaseProvider;
+
+impl PressReleaseProvider for NoopPressReleaseProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_press_releases<'a>(
+        &'a self,
+        _asset: &'a Asset,
+        _ir_rss_url: Option<&'a str>,
+        _keywords: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<PressRelease>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`,
-/// `ClinicalTrialsProvider`, and `InstitutionalHoldingsProvider`.
+/// `ClinicalTrialsProvider`, `InstitutionalHoldingsProvider`, and `PressReleaseProvider`.
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
@@ -348,6 +384,7 @@ pub struct MockResearchProvider {
     cusip_mappings: HashMap<String, CusipTickerMapping>,
     cusip_error: Option<String>,
     manager_hits: Vec<FundSearchHit>,
+    press_releases: HashMap<AssetId, Vec<PressRelease>>,
     require_user_agent: bool,
 }
 
@@ -410,6 +447,11 @@ impl MockResearchProvider {
 
     pub fn with_manager_hits(mut self, hits: Vec<FundSearchHit>) -> Self {
         self.manager_hits = hits;
+        self
+    }
+
+    pub fn with_press_releases(mut self, asset_id: AssetId, prs: Vec<PressRelease>) -> Self {
+        self.press_releases.insert(asset_id, prs);
         self
     }
 }
@@ -645,6 +687,26 @@ impl InstitutionalHoldingsProvider for MockResearchProvider {
             }
             Ok(hits)
         })
+    }
+}
+
+impl PressReleaseProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_rss"
+    }
+
+    fn fetch_press_releases<'a>(
+        &'a self,
+        asset: &'a Asset,
+        _ir_rss_url: Option<&'a str>,
+        _keywords: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<PressRelease>, ResearchDataError>> {
+        let rows = self
+            .press_releases
+            .get(&asset.id())
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { Ok(rows) })
     }
 }
 

@@ -529,6 +529,7 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
             as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
         institutional_holdings: mock_sec
             as Arc<dyn crate::research_data::InstitutionalHoldingsProvider>,
+        ..ResearchServices::default()
     };
 
     let cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX"]).unwrap();
@@ -676,6 +677,7 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
         institutional_holdings: mock as Arc<
             dyn crate::research_data::InstitutionalHoldingsProvider,
         >,
+        ..ResearchServices::default()
     };
 
     // 1. `tome catalysts --held --days 90` table + json
@@ -868,6 +870,7 @@ async fn cli_funds_list_add_sync_and_consensus() {
         xbrl: Arc::clone(&mock) as Arc<dyn XbrlFinancialsProvider>,
         clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
         institutional_holdings: mock as Arc<dyn InstitutionalHoldingsProvider>,
+        ..ResearchServices::default()
     };
 
     // 1. `tome funds list`
@@ -989,4 +992,145 @@ async fn cli_funds_list_add_sync_and_consensus() {
     .unwrap();
     let empty_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
     assert_eq!(empty_json, serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn cli_alerts_check_digest_and_research_export_work_offline() {
+    use std::sync::Arc;
+
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::alerts::PressRelease;
+    use crate::domain::research::{
+        Catalyst, CatalystImpact, CatalystOutcome, CatalystType, DatePrecision,
+    };
+    use crate::domain::transaction::{Transaction, TransactionType};
+    use crate::ids::CatalystId;
+    use crate::research_data::{MockResearchProvider, PressReleaseProvider};
+
+    let store = Store::open_in_memory().unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    let buy = Transaction::new(
+        portfolio.id(),
+        vktx.id(),
+        Utc::now().date_naive(),
+        TransactionType::buy(dec!(50), dec!(40)).unwrap(),
+        None,
+    )
+    .unwrap();
+    store.upsert_transaction(&buy).unwrap();
+
+    let now = Utc::now();
+    let in_2d = now.date_naive() + chrono::Duration::days(2);
+    store
+        .create_catalyst(&Catalyst {
+            id: CatalystId::new(),
+            asset_id: vktx.id(),
+            program_id: None,
+            trial_id: None,
+            title: "FDA Type C meeting".into(),
+            catalyst_type: CatalystType::Other,
+            date_precision: DatePrecision::Exact,
+            target_date: in_2d,
+            date_label: in_2d.to_string(),
+            impact: CatalystImpact::High,
+            outcome: CatalystOutcome::Upcoming,
+            outcome_notes: String::new(),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let pr = PressRelease {
+        asset_id: vktx.id(),
+        guid: "cli-pr-1".into(),
+        source: "GlobeNewswire".into(),
+        title: "Viking Reports Phase 2 Topline Results".into(),
+        url: Some("https://example.com/cli-pr".into()),
+        published_at: now - chrono::Duration::hours(1),
+        is_material_pr: true,
+        fetched_at: now,
+    };
+    let mock = Arc::new(MockResearchProvider::new().with_press_releases(vktx.id(), vec![pr]));
+    let services = ResearchServices {
+        press_releases: Arc::clone(&mock) as Arc<dyn PressReleaseProvider>,
+        ..ResearchServices::default()
+    };
+
+    // 1. `tome research sync VKTX --prs-only`
+    let sync_cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--prs-only"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(sync_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let out = String::from_utf8(buf).unwrap();
+    assert!(out.contains("Press Rels  : 1 fetched (1 new)"));
+
+    // 2. `tome alerts check --json`
+    let check_cli = Cli::try_parse_from(["tome", "alerts", "check", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(check_cli, &store, &MockProvider::new(), &services, &mut buf)
+        .await
+        .unwrap();
+    let check_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert!(check_json["new_alerts"].as_u64().unwrap() >= 1);
+
+    // 3. `tome alerts digest --days 7`
+    let digest_cli = Cli::try_parse_from(["tome", "alerts", "digest", "--days", "7"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        digest_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let digest_md = String::from_utf8(buf).unwrap();
+    assert!(digest_md.contains("Portfolio Holdings"));
+    assert!(digest_md.contains("FDA Type C meeting"));
+
+    // 4. `tome research export VKTX --md` and `--json`
+    let exp_md_cli = Cli::try_parse_from(["tome", "research", "export", "VKTX", "--md"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        exp_md_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let md = String::from_utf8(buf).unwrap();
+    assert!(md.contains("# VKTX — Viking Therapeutics"));
+    assert!(md.contains("Viking Reports Phase 2 Topline Results"));
+
+    let exp_json_cli =
+        Cli::try_parse_from(["tome", "research", "export", "VKTX", "--json"]).unwrap();
+    let mut buf = Vec::new();
+    execute_with_research(
+        exp_json_cli,
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let dossier_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(dossier_json["asset"]["ticker"], "VKTX");
+    assert_eq!(dossier_json["press_releases"].as_array().unwrap().len(), 1);
 }

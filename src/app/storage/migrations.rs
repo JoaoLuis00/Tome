@@ -1,6 +1,7 @@
 use chrono::Utc;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
+use crate::domain::alerts::default_alert_policies;
 use crate::ids::{TrackedFundId, WatchlistId};
 
 use super::{DEFAULT_WATCHLIST_NAME, StorageError};
@@ -471,6 +472,93 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         }
 
         tx.execute_batch("PRAGMA user_version = 9;")?;
+        tx.commit()?;
+        version = 9;
+    }
+
+    if version < 10 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE asset_feeds (
+                asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+                ir_rss_url TEXT,
+                last_pr_synced_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE press_releases (
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                guid TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                published_at TEXT NOT NULL,
+                is_material_pr INTEGER NOT NULL DEFAULT 0,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (asset_id, guid)
+            );
+
+            CREATE INDEX idx_press_releases_asset_published
+                ON press_releases(asset_id, published_at DESC);
+
+            CREATE TABLE alert_policies (
+                alert_kind TEXT PRIMARY KEY,
+                held_mode TEXT NOT NULL,
+                watchlist_mode TEXT NOT NULL
+            );
+
+            CREATE TABLE notification_channels (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sent_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE research_alerts (
+                id TEXT PRIMARY KEY,
+                asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,
+                fund_id TEXT REFERENCES tracked_funds(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                delivery_mode TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                link_target TEXT,
+                triggered_at TEXT NOT NULL,
+                read_at TEXT,
+                notified_at TEXT
+            );
+
+            CREATE INDEX idx_research_alerts_triggered
+                ON research_alerts(triggered_at DESC);
+            CREATE INDEX idx_research_alerts_unread
+                ON research_alerts(read_at) WHERE read_at IS NULL;
+            CREATE INDEX idx_research_alerts_digest_pending
+                ON research_alerts(delivery_mode, notified_at);",
+        )?;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO alert_policies (alert_kind, held_mode, watchlist_mode)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for policy in default_alert_policies() {
+                stmt.execute(params![
+                    policy.alert_kind.as_str(),
+                    policy.held_mode.as_str(),
+                    policy.watchlist_mode.as_str(),
+                ])?;
+            }
+        }
+
+        tx.execute_batch("PRAGMA user_version = 10;")?;
         tx.commit()?;
     }
 

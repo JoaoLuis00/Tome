@@ -12,13 +12,16 @@ use rust_decimal::{Decimal, dec};
 use serde::{Deserialize, Serialize};
 
 use super::{ApiError, AppState};
+use crate::app::poller::{dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::storage::{CatalystFilter, StorageError, Store};
+use crate::domain::alerts::NewResearchAlert;
 use crate::domain::asset::{Asset, Currency};
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, ClinicalTrialSearchHit,
     DatePrecision, DrugModality, DrugProgram, PipelineValuationSummary, ProgramStage, TrialDiff,
     normalize_nct_id, resolve_catalyst_date,
 };
+use crate::engine::alerts::{evaluate_trial_shift_alert, policy_map};
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
 };
@@ -671,7 +674,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         }
     }
 
-    let (updated_ids, trials) = {
+    let (updated_ids, trials, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         let updated_ids = if !updated_trials.is_empty() {
             store.update_clinical_trials_batch(&updated_trials)?
@@ -679,8 +682,45 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
             HashSet::new()
         };
         let trials = store.list_clinical_trials(asset_id)?;
-        (updated_ids, trials)
+
+        // Emit TrialShift alerts for any changed trials on Held/Watchlist assets.
+        let mut new_alerts = Vec::new();
+        let mut channels = Vec::new();
+        if !diffs.is_empty()
+            && let Some(asset) = store.get_asset(asset_id)?
+            && let Some(scope) = resolve_asset_scope(&store, asset_id)?
+        {
+            let policies = policy_map(&store.list_alert_policies()?);
+            let trials_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t)).collect();
+            let cands: Vec<NewResearchAlert> = diffs
+                .iter()
+                .filter(|d| updated_ids.contains(&d.trial_id))
+                .filter_map(|d| {
+                    let t = trials_by_id.get(&d.trial_id)?;
+                    evaluate_trial_shift_alert(&asset, scope, t, d, &policies, now)
+                })
+                .collect();
+            new_alerts = store.insert_alerts_deduped(&cands)?;
+            if !new_alerts.is_empty() {
+                channels = store
+                    .list_notification_channels()?
+                    .into_iter()
+                    .filter(|c| c.enabled)
+                    .collect();
+            }
+        }
+        (updated_ids, trials, new_alerts, channels)
     };
+
+    if !new_alerts.is_empty() && !enabled_channels.is_empty() {
+        let _ = dispatch_instant_alerts(
+            state.store_arc(),
+            state.notifier(),
+            &new_alerts,
+            &enabled_channels,
+        )
+        .await;
+    }
 
     diffs.retain(|d| updated_ids.contains(&d.trial_id));
     let synced = updated_ids.len();

@@ -18,6 +18,8 @@
     onWatchSymbol: (symbol: string) => void;
     onGoOverview: () => void;
     onOpenSettings: () => void;
+    unreadAlerts?: number;
+    onOpenAlerts?: () => void;
   }
 
   let {
@@ -36,6 +38,8 @@
     onWatchSymbol,
     onGoOverview,
     onOpenSettings,
+    unreadAlerts = 0,
+    onOpenAlerts,
   }: Props = $props();
 
   let query = $state('');
@@ -250,6 +254,18 @@
       aria-label="Toggle Theme"
     >
       {theme === 'dark' ? '☀' : '☾'}
+    </button>
+
+    <button
+      class="icon-btn alerts-bell-btn"
+      onclick={() => onOpenAlerts?.()}
+      title={unreadAlerts > 0 ? `${unreadAlerts} unread research alert(s)` : 'Research Alerts Inbox'}
+      aria-label="Research Alerts"
+    >
+      🔔
+      {#if unreadAlerts > 0}
+        <span class="bell-badge mono">{unreadAlerts > 99 ? '99+' : unreadAlerts}</span>
+      {/if}
     </button>
 
     <button
