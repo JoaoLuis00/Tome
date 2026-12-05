@@ -16,17 +16,29 @@
     RunwayTier,
     ThesisStance,
     TickerNavTarget,
+    WatchlistSummary,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
     refreshTick: number;
+    activePortfolioName?: string;
+    activePortfolioAssetIds?: string[];
+    watchlists?: WatchlistSummary[];
+    activeWatchlistId?: string | null;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
   }
 
-  let { refreshTick, onOpenAsset }: Props = $props();
+  let {
+    refreshTick,
+    activePortfolioName = 'Portfolio',
+    activePortfolioAssetIds = [],
+    watchlists = [],
+    activeWatchlistId = null,
+    onOpenAsset,
+  }: Props = $props();
 
-  type ScopeFilter = 'all' | 'held' | 'watchlist';
+  type ScopeFilter = 'portfolio' | 'watchlist' | 'all';
   type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
   type SortKey =
     | 'ticker'
@@ -47,11 +59,58 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
 
-  let scopeFilter = $state<ScopeFilter>('all');
+  let scopeFilter = $state<ScopeFilter>('portfolio');
+  let selectedWatchlistId = $state<string>('ALL');
+  let selectedWatchlistAssetIds = $state<Set<string> | null>(null);
+  let watchlistFilterLoading = $state(false);
   let tierFilter = $state<TierFilter>('all');
   let query = $state('');
   let sortKey = $state<SortKey>('runway');
   let sortDir = $state<'asc' | 'desc'>('asc');
+
+  const activePortfolioSet = $derived(new Set(activePortfolioAssetIds));
+
+  // Sync default watchlist picker when switching into Watchlist scope
+  $effect(() => {
+    if (
+      selectedWatchlistId !== 'ALL' &&
+      watchlists.length > 0 &&
+      !watchlists.some((w) => w.id === selectedWatchlistId)
+    ) {
+      selectedWatchlistId = activeWatchlistId ?? 'ALL';
+    }
+  });
+
+  $effect(() => {
+    const scope = scopeFilter;
+    const wid = selectedWatchlistId;
+    const _tick = refreshTick;
+    if (scope !== 'watchlist' || wid === 'ALL') {
+      selectedWatchlistAssetIds = null;
+      watchlistFilterLoading = false;
+      return;
+    }
+    let cancelled = false;
+    watchlistFilterLoading = true;
+    researchApi
+      .listWatchlistItems(wid, { offline: true })
+      .then((items) => {
+        if (!cancelled) {
+          selectedWatchlistAssetIds = new Set(items.map((it) => it.asset.id));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          selectedWatchlistAssetIds = new Set();
+        }
+      })
+      .finally(() => {
+        if (!cancelled) watchlistFilterLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   $effect(() => {
     const _tick = refreshTick;
@@ -119,12 +178,23 @@
     return dir * (ra < rb ? -1 : 1);
   }
 
+  const scopedRows = $derived.by(() => {
+    return rows.filter((row) => {
+      if (scopeFilter === 'portfolio') {
+        return activePortfolioSet.has(row.asset.id);
+      }
+      if (scopeFilter === 'watchlist') {
+        if (selectedWatchlistId === 'ALL') return row.is_watchlisted;
+        if (!selectedWatchlistAssetIds) return false;
+        return selectedWatchlistAssetIds.has(row.asset.id);
+      }
+      return true;
+    });
+  });
+
   const filteredRows = $derived.by(() => {
     const q = query.trim().toLowerCase();
-    const list = rows.filter((row) => {
-      if (scopeFilter === 'held' && !row.is_held) return false;
-      if (scopeFilter === 'watchlist' && !row.is_watchlisted) return false;
-
+    const list = scopedRows.filter((row) => {
       if (tierFilter === 'critical' && row.runway?.tier !== 'critical') return false;
       if (
         tierFilter === 'watch_or_less' &&
@@ -221,8 +291,8 @@
     });
   });
 
-  const criticalCount = $derived(rows.filter((r) => r.runway?.tier === 'critical').length);
-  const watchCount = $derived(rows.filter((r) => r.runway?.tier === 'watch').length);
+  const criticalCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'critical').length);
+  const watchCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'watch').length);
 
   function fmtCompactMoney(val: string | null | undefined, ccy: string): string {
     if (val === null || val === undefined || val === '') return '—';
@@ -344,7 +414,7 @@
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <span class="micro-label">Biotech Runway &amp; Dilution Matrix</span>
       <span class="dim mono" style="font-size:11.5px">
-        {filteredRows.length} of {rows.length} ticker{rows.length === 1 ? '' : 's'}
+        {filteredRows.length} of {scopedRows.length} ticker{scopedRows.length === 1 ? '' : 's'}
       </span>
       {#if criticalCount > 0}
         <span class="runway-pill critical mono">{criticalCount} &lt;12m</span>
@@ -359,32 +429,53 @@
   </div>
 
   <div class="matrix-toolbar">
-    <div class="mode-seg" role="group" aria-label="Scope Filter">
+    <div class="mode-seg" role="group" aria-label="Scope filter">
       <button
         type="button"
         class="mode-seg-btn"
-        class:active={scopeFilter === 'all'}
-        onclick={() => (scopeFilter = 'all')}
+        class:active={scopeFilter === 'portfolio'}
+        onclick={() => (scopeFilter = 'portfolio')}
+        title="Show only open positions in the active portfolio"
       >
-        All
-      </button>
-      <button
-        type="button"
-        class="mode-seg-btn"
-        class:active={scopeFilter === 'held'}
-        onclick={() => (scopeFilter = 'held')}
-      >
-        Held
+        {activePortfolioName}
       </button>
       <button
         type="button"
         class="mode-seg-btn"
         class:active={scopeFilter === 'watchlist'}
-        onclick={() => (scopeFilter = 'watchlist')}
+        onclick={() => {
+          scopeFilter = 'watchlist';
+          if (selectedWatchlistId === 'ALL' && activeWatchlistId) {
+            selectedWatchlistId = activeWatchlistId;
+          }
+        }}
       >
         Watchlist
       </button>
+      <button
+        type="button"
+        class="mode-seg-btn"
+        class:active={scopeFilter === 'all'}
+        onclick={() => (scopeFilter = 'all')}
+        title="Show all held, watchlisted, and researched tickers across every portfolio"
+      >
+        All
+      </button>
     </div>
+
+    {#if scopeFilter === 'watchlist' && watchlists.length > 0}
+      <select
+        class="input input-sm"
+        style="width:auto;min-width:130px"
+        bind:value={selectedWatchlistId}
+        aria-label="Filter by watchlist"
+      >
+        <option value="ALL">All watchlists</option>
+        {#each watchlists as wl (wl.id)}
+          <option value={wl.id}>{wl.name}</option>
+        {/each}
+      </select>
+    {/if}
 
     <div class="chip-bar" style="margin:0">
       <button
@@ -431,13 +522,45 @@
 
   {#if error}
     <div class="form-error">{error}</div>
-  {:else if !loading && rows.length === 0}
-    <div class="empty-state" style="padding:24px">
-      <div style="color:var(--fg);font-weight:500">No tracked assets in Matrix yet</div>
-      <div style="font-size:13px">
-        Hold a position, add tickers to a Watchlist, or open a ticker's
-        <strong>Research → Filings &amp; Runway</strong> tab to sync SEC EDGAR data.
-      </div>
+  {:else if loading || watchlistFilterLoading}
+    <div class="empty-state" style="padding:24px">Loading matrix…</div>
+  {:else if scopedRows.length === 0}
+    <div class="empty-state" style="padding:28px">
+      {#if scopeFilter === 'portfolio'}
+        <h2 class="empty-title">No open positions in {activePortfolioName}</h2>
+        <p class="empty-desc">
+          Log a trade in <strong>{activePortfolioName}</strong> to track its cash runway, pipeline,
+          and catalysts here — or switch scope to a Watchlist or All.
+        </p>
+        <div style="display:flex;gap:8px;margin-top:4px">
+          {#if watchlists.length > 0}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => {
+                scopeFilter = 'watchlist';
+                if (activeWatchlistId) selectedWatchlistId = activeWatchlistId;
+              }}
+            >
+              View Watchlist
+            </button>
+          {/if}
+          <button type="button" class="btn btn-sm" onclick={() => (scopeFilter = 'all')}>
+            View all tickers
+          </button>
+        </div>
+      {:else if scopeFilter === 'watchlist'}
+        <h2 class="empty-title">No tickers in this watchlist</h2>
+        <p class="empty-desc">
+          Add tickers to this watchlist in the left rail or pick another watchlist above.
+        </p>
+      {:else}
+        <h2 class="empty-title">No tracked assets in matrix yet</h2>
+        <p class="empty-desc">
+          Hold a position, add tickers to a watchlist, or open a ticker's
+          <strong>Research → Filings &amp; Runway</strong> tab to sync SEC EDGAR data.
+        </p>
+      {/if}
     </div>
   {:else if filteredRows.length === 0}
     <div class="empty-state" style="padding:20px;font-size:13px">

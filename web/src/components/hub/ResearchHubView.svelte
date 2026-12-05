@@ -1,7 +1,12 @@
 <script lang="ts">
   import { assetSymbol, fmtMoney, fmtPct, num, signClass } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
-  import type { ResearchOverviewRow, ThesisStance, TickerNavTarget } from '../../lib/researchTypes';
+  import type {
+    ResearchOverviewRow,
+    ThesisStance,
+    TickerNavTarget,
+    WatchlistSummary,
+  } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import AlertsInbox from './AlertsInbox.svelte';
   import BiotechMatrix from './BiotechMatrix.svelte';
@@ -15,6 +20,10 @@
     initialTab?: HubTab;
     navTick?: number;
     unreadAlerts?: number;
+    activePortfolioName?: string;
+    activePortfolioAssetIds?: string[];
+    watchlists?: WatchlistSummary[];
+    activeWatchlistId?: string | null;
     onTabChange?: (tab: HubTab) => void;
     onOpenSettings?: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
@@ -28,6 +37,10 @@
     initialTab = 'matrix',
     navTick = 0,
     unreadAlerts = 0,
+    activePortfolioName = 'Portfolio',
+    activePortfolioAssetIds = [],
+    watchlists = [],
+    activeWatchlistId = null,
     onTabChange,
     onOpenSettings,
     onOpenAsset,
@@ -154,7 +167,14 @@
   </header>
 
   {#if hubTab === 'matrix'}
-    <BiotechMatrix {refreshTick} {onOpenAsset} />
+    <BiotechMatrix
+      {refreshTick}
+      {activePortfolioName}
+      {activePortfolioAssetIds}
+      {watchlists}
+      {activeWatchlistId}
+      {onOpenAsset}
+    />
   {:else if hubTab === 'catalysts'}
     <CatalystCalendar {refreshTick} {onOpenAsset} {onToast} />
   {:else if hubTab === 'funds'}

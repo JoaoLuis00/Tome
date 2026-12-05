@@ -665,6 +665,10 @@
           initialTab={researchHubInitialTab}
           navTick={researchHubNavTick}
           {unreadAlerts}
+          activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
+          activePortfolioAssetIds={snapshot?.positions.map((p) => p.asset.id) ?? []}
+          {watchlists}
+          {activeWatchlistId}
           onTabChange={(t) => (researchHubInitialTab = t)}
           onOpenSettings={() => (settingsModalOpen = true)}
           onOpenAsset={openAssetTab}
