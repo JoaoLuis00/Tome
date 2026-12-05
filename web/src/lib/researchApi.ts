@@ -219,6 +219,7 @@ export const researchApi = {
     payload: {
       reporting_currency?: string | null;
       override_cash?: string | null;
+      override_debt?: string | null;
       override_quarterly_burn?: string | null;
       stated_runway_note?: string | null;
       shelf_atm_notes?: string | null;

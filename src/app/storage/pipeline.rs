@@ -300,10 +300,14 @@ impl Store {
     }
 
     pub fn delete_drug_program(&self, id: DrugProgramId) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM drug_programs WHERE id = ?1",
-            params![id.to_string()],
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let id_str = id.to_string();
+        tx.execute(
+            "UPDATE research_notes SET program_id = NULL WHERE program_id = ?1",
+            params![id_str],
         )?;
+        let changed = tx.execute("DELETE FROM drug_programs WHERE id = ?1", params![id_str])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -708,10 +712,14 @@ impl Store {
     }
 
     pub fn delete_catalyst(&self, id: CatalystId) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM catalysts WHERE id = ?1",
-            params![id.to_string()],
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let id_str = id.to_string();
+        tx.execute(
+            "UPDATE research_notes SET catalyst_id = NULL WHERE catalyst_id = ?1",
+            params![id_str],
         )?;
+        let changed = tx.execute("DELETE FROM catalysts WHERE id = ?1", params![id_str])?;
+        tx.commit()?;
         Ok(changed > 0)
     }
 

@@ -171,6 +171,19 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             RunwayStatus::Unknown => "Unknown".into(),
         };
         let _ = writeln!(out, "- **Total Cash:** {cash}");
+        if let Some(debt) = runway.total_debt {
+            let debt_str = format!(
+                "{} {}{}",
+                runway.reporting_currency,
+                fmt_compact_money(debt),
+                if runway.debt_is_override {
+                    " (override)"
+                } else {
+                    ""
+                }
+            );
+            let _ = writeln!(out, "- **Total Debt:** {debt_str}");
+        }
         let _ = writeln!(out, "- **Operating Burn:** {burn}");
         let _ = writeln!(out, "- **Runway:** {months} (`{:?}`)", runway.tier);
         if let Some(d) = runway.cash_out_date {
@@ -540,6 +553,8 @@ mod tests {
                 reporting_currency: "EUR".into(),
                 total_cash: Some(dec!(3_200_000_000)),
                 cash_is_override: false,
+                total_debt: None,
+                debt_is_override: false,
                 effective_quarterly_burn: Some(dec!(180_000_000)),
                 burn_is_override: false,
                 monthly_burn: Some(dec!(60_000_000)),

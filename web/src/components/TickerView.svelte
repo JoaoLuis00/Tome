@@ -30,7 +30,12 @@
   import { computeEma, computeSma } from '../lib/indicators';
   import { readStoredSize, saveStoredSize, startResizeDrag } from '../lib/resize';
   import { researchApi } from '../lib/researchApi';
-  import type { AssetCatalystRow, SecFiling } from '../lib/researchTypes';
+  import type {
+    AssetCatalystRow,
+    DrugProgram,
+    PipelineValuationSummary,
+    SecFiling,
+  } from '../lib/researchTypes';
   import TickerResearchView from './research/TickerResearchView.svelte';
   import type {
     Asset,
@@ -91,6 +96,10 @@
   let researchSubTab = $state<'thesis' | 'pipeline' | 'catalysts' | 'filings'>('thesis');
   let dockFilings = $state<SecFiling[]>([]);
   let dockFilingsLoading = $state(false);
+  let dockPrograms = $state<DrugProgram[]>([]);
+  let dockPipelineVal = $state<PipelineValuationSummary | null>(null);
+  let dockTrialsCount = $state(0);
+  let dockPipelineLoading = $state(false);
   let assetCatalysts = $state<AssetCatalystRow[]>([]);
   let catalystsLoading = $state(false);
   let catalystsRev = $state(0);
@@ -103,7 +112,7 @@
   let showMeanTarget = $state(false);
   let showMarkers = $state(true);
   let showCatalysts = $state(true);
-  let dockTab = $state<'notes' | 'filings' | 'catalysts'>('notes');
+  let dockTab = $state<'notes' | 'filings' | 'catalysts' | 'pipeline'>('notes');
 
   let candles = $state<Candle[]>([]);
   let loadingChart = $state(false);
@@ -185,6 +194,38 @@
       })
       .finally(() => {
         if (!cancelled) dockFilingsLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Lazily load cached drug pipeline & trial count when the bottom dock's Pipeline tab is visible
+  $effect(() => {
+    const aid = asset.id;
+    const mode = viewMode;
+    const tab = dockTab;
+    const _tick = refreshTick;
+    if (tab !== 'pipeline' || mode !== 'chart') return;
+    let cancelled = false;
+    dockPipelineLoading = true;
+    Promise.all([researchApi.listPrograms(aid), researchApi.listTrials(aid)])
+      .then(([progRes, trials]) => {
+        if (!cancelled) {
+          dockPrograms = progRes.programs;
+          dockPipelineVal = progRes.valuation;
+          dockTrialsCount = trials.length;
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          dockPrograms = [];
+          dockPipelineVal = null;
+          dockTrialsCount = 0;
+        }
+      })
+      .finally(() => {
+        if (!cancelled) dockPipelineLoading = false;
       });
     return () => {
       cancelled = true;
@@ -1051,6 +1092,14 @@
           >
             Catalysts
           </button>
+          <button
+            type="button"
+            class="dock-tab"
+            class:active={dockTab === 'pipeline'}
+            onclick={() => (dockTab = 'pipeline')}
+          >
+            Pipeline
+          </button>
         </div>
 
         <div class="dock-body">
@@ -1132,7 +1181,7 @@
                 </div>
               {/if}
             </div>
-          {:else}
+          {:else if dockTab === 'catalysts'}
             <div style="display:flex;flex-direction:column;height:100%;gap:6px">
               <div style="display:flex;justify-content:space-between;align-items:center">
                 <span class="micro-label">Catalysts ({assetCatalysts.length})</span>
@@ -1200,6 +1249,75 @@
                               in {c.days_until}d
                             {:else}
                               {Math.abs(c.days_until)}d late
+                            {/if}
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <div style="display:flex;flex-direction:column;height:100%;gap:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span class="micro-label">
+                  Drug Pipeline ({dockPrograms.length}
+                  {#if dockTrialsCount > 0}
+                    · {dockTrialsCount} tracked {dockTrialsCount === 1 ? 'trial' : 'trials'}
+                  {/if})
+                  {#if dockPipelineVal?.pipeline_to_ev_ratio}
+                    <span class="mono up" style="margin-left:8px">
+                      rNPV/EV {dockPipelineVal.pipeline_to_ev_ratio}x
+                    </span>
+                  {/if}
+                </span>
+                <button
+                  type="button"
+                  class="insp-link"
+                  onclick={() => {
+                    researchSubTab = 'pipeline';
+                    viewMode = 'research';
+                  }}
+                >
+                  Open Pipeline &amp; Trials ↗
+                </button>
+              </div>
+              {#if dockPipelineLoading}
+                <div class="empty-state" style="padding:18px">Loading pipeline…</div>
+              {:else if dockPrograms.length === 0}
+                <div class="empty-state" style="padding:18px">
+                  <div style="color:var(--fg);font-weight:500">No drug programs tracked yet</div>
+                  <div style="font-size:12.5px">
+                    Open <strong>Research → Pipeline &amp; Trials</strong> to add drug candidates,
+                    track ClinicalTrials.gov NCTs, and model rNPV-lite valuation.
+                  </div>
+                </div>
+              {:else}
+                <div style="overflow:auto;flex:1">
+                  <table class="data-table">
+                    <tbody>
+                      {#each dockPrograms.slice(0, 10) as p (p.id)}
+                        <tr>
+                          <td style="white-space:nowrap;width:140px">
+                            <strong>{p.name}</strong>
+                            {#if p.is_lead}
+                              <span class="scope-pill held" style="margin-left:5px">LEAD</span>
+                            {/if}
+                          </td>
+                          <td style="width:94px;white-space:nowrap">
+                            <span class="stage-pill {p.stage}">{p.stage.replace('_', '/')}</span>
+                          </td>
+                          <td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:260px">
+                            {p.indication || p.mechanism_of_action || '—'}
+                          </td>
+                          <td class="num mono dim" style="width:120px;white-space:nowrap">
+                            {#if p.peak_sales_usd && p.probability_of_success}
+                              ${fmtCompact(num(p.peak_sales_usd))} · {p.probability_of_success}% PoS
+                            {:else if p.partner_name}
+                              {p.partner_name}
+                            {:else}
+                              —
                             {/if}
                           </td>
                         </tr>

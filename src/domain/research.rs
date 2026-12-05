@@ -346,6 +346,8 @@ pub struct BiotechFinancials {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub marketable_securities: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub total_debt: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub quarterly_operating_burn: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub rd_expense_ttm: Option<Decimal>,
@@ -360,6 +362,8 @@ pub struct BiotechFinancials {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub override_cash: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub override_debt: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub override_quarterly_burn: Option<Decimal>,
     pub stated_runway_note: Option<String>,
     pub shelf_atm_notes: Option<String>,
@@ -373,6 +377,7 @@ impl BiotechFinancials {
             reporting_currency: reporting_currency.into(),
             cash_and_equivalents: None,
             marketable_securities: None,
+            total_debt: None,
             quarterly_operating_burn: None,
             rd_expense_ttm: None,
             shares_outstanding: None,
@@ -381,6 +386,7 @@ impl BiotechFinancials {
             period_end_date: None,
             xbrl_synced_at: None,
             override_cash: None,
+            override_debt: None,
             override_quarterly_burn: None,
             stated_runway_note: None,
             shelf_atm_notes: None,
@@ -414,6 +420,10 @@ pub struct RunwaySummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub total_cash: Option<Decimal>,
     pub cash_is_override: bool,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub total_debt: Option<Decimal>,
+    #[serde(default)]
+    pub debt_is_override: bool,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub effective_quarterly_burn: Option<Decimal>,
     pub burn_is_override: bool,

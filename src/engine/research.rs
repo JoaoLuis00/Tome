@@ -41,6 +41,11 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
         },
     };
 
+    let (total_debt, debt_is_override) = match fin.override_debt {
+        Some(override_val) => (Some(override_val), true),
+        None => (fin.total_debt, false),
+    };
+
     let (effective_quarterly_burn, burn_is_override) = match fin.override_quarterly_burn {
         Some(override_val) => (Some(override_val), true),
         None => (fin.quarterly_operating_burn, false),
@@ -138,6 +143,8 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
         reporting_currency: fin.reporting_currency.clone(),
         total_cash,
         cash_is_override,
+        total_debt,
+        debt_is_override,
         effective_quarterly_burn,
         burn_is_override,
         monthly_burn,
@@ -177,14 +184,15 @@ fn to_usd(amount: Decimal, from: Currency, fx: &FxRates) -> Option<Decimal> {
     amount.checked_mul(rate)
 }
 
-/// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd`) after aligning
-/// currencies via cached FX rates. Returns `None` if market cap, cash currency support,
-/// or a needed FX rate is missing.
+/// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd + total_debt_usd`) after
+/// aligning currencies via cached FX rates. Returns `None` if market cap, reporting currency
+/// support, or a needed FX rate is missing.
 pub fn compute_enterprise_value_usd(
     market_cap: Option<Decimal>,
     market_cap_currency: Currency,
     total_cash: Option<Decimal>,
-    cash_currency_code: Option<&str>,
+    total_debt: Option<Decimal>,
+    reporting_currency_code: Option<&str>,
     fx: &FxRates,
 ) -> Option<Decimal> {
     let mc = market_cap?;
@@ -193,21 +201,40 @@ pub fn compute_enterprise_value_usd(
     }
     let mc_usd = to_usd(mc, market_cap_currency, fx)?;
 
+    let resolve_reporting_ccy = || match reporting_currency_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Some(Currency::Usd),
+        Some(code) => Currency::from_str(code).ok(),
+    };
+
     let cash_usd = match total_cash {
         Some(cash) => {
             if cash < Decimal::ZERO {
                 return None;
             }
-            let cash_ccy = match cash_currency_code.map(str::trim).filter(|s| !s.is_empty()) {
-                None => Currency::Usd,
-                Some(code) => Currency::from_str(code).ok()?,
-            };
-            to_usd(cash, cash_ccy, fx)?
+            let ccy = resolve_reporting_ccy()?;
+            to_usd(cash, ccy, fx)?
         }
         None => Decimal::ZERO,
     };
 
-    let mut ev = mc_usd.checked_sub(cash_usd)?.round_dp(2);
+    let debt_usd = match total_debt {
+        Some(debt) => {
+            if debt < Decimal::ZERO {
+                return None;
+            }
+            let ccy = resolve_reporting_ccy()?;
+            to_usd(debt, ccy, fx)?
+        }
+        None => Decimal::ZERO,
+    };
+
+    let mut ev = mc_usd
+        .checked_sub(cash_usd)?
+        .checked_add(debt_usd)?
+        .round_dp(2);
     ev.rescale(2);
     Some(ev)
 }
@@ -589,21 +616,23 @@ mod tests {
         let mut fx = FxRates::new();
         fx.insert(Currency::Eur, Currency::Usd, dec!(1.10));
 
-        // 1B EUR market cap ($1.1B) - 200M EUR cash ($220M) = $880M EV
+        // 1B EUR market cap ($1.1B) - 200M EUR cash ($220M) + 50M EUR debt ($55M) = $935M EV
         let ev = compute_enterprise_value_usd(
             Some(dec!(1_000_000_000)),
             Currency::Eur,
             Some(dec!(200_000_000)),
+            Some(dec!(50_000_000)),
             Some("EUR"),
             &fx,
         );
-        assert_eq!(ev, Some(dec!(880_000_000.00)));
+        assert_eq!(ev, Some(dec!(935_000_000.00)));
 
         // Missing FX rate returns None rather than mixing currencies.
         let missing = compute_enterprise_value_usd(
             Some(dec!(1_000_000_000)),
             Currency::Gbp,
             Some(dec!(100_000_000)),
+            None,
             Some("USD"),
             &fx,
         );
@@ -731,6 +760,7 @@ mod tests {
                 Some(dec!(1_000_000_000)),
                 Currency::Usd,
                 Some(dec!(5_000_000_000)),
+                None,
                 Some("CNY"),
                 &fx,
             ),
@@ -743,6 +773,20 @@ mod tests {
                 Some(dec!(500_000_000)),
                 Currency::Usd,
                 Some(dec!(-50_000_000)),
+                None,
+                Some("USD"),
+                &fx,
+            ),
+            None
+        );
+
+        // Negative debt must not deflate EV.
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(500_000_000)),
+                Currency::Usd,
+                Some(dec!(50_000_000)),
+                Some(dec!(-10_000_000)),
                 Some("USD"),
                 &fx,
             ),
@@ -751,7 +795,14 @@ mod tests {
 
         // Zero/non-positive FX rate must return None.
         assert_eq!(
-            compute_enterprise_value_usd(Some(dec!(500_000_000)), Currency::Eur, None, None, &fx,),
+            compute_enterprise_value_usd(
+                Some(dec!(500_000_000)),
+                Currency::Eur,
+                None,
+                None,
+                None,
+                &fx,
+            ),
             None
         );
     }

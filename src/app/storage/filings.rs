@@ -300,9 +300,9 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT asset_id, reporting_currency, cash_and_equivalents, marketable_securities,
-                        quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
+                        total_debt, quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
                         shares_1y_ago, shares_3y_ago, period_end_date, xbrl_synced_at,
-                        override_cash, override_quarterly_burn, stated_runway_note,
+                        override_cash, override_debt, override_quarterly_burn, stated_runway_note,
                         shelf_atm_notes, override_updated_at
                  FROM biotech_financials
                  WHERE asset_id = ?1",
@@ -317,17 +317,18 @@ impl Store {
         self.conn.execute(
             "INSERT INTO biotech_financials (
                 asset_id, reporting_currency, cash_and_equivalents, marketable_securities,
-                quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
+                total_debt, quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
                 shares_1y_ago, shares_3y_ago, period_end_date, xbrl_synced_at,
-                override_cash, override_quarterly_burn, stated_runway_note,
+                override_cash, override_debt, override_quarterly_burn, stated_runway_note,
                 shelf_atm_notes, override_updated_at
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18
              )
              ON CONFLICT(asset_id) DO UPDATE SET
                 reporting_currency = excluded.reporting_currency,
                 cash_and_equivalents = excluded.cash_and_equivalents,
                 marketable_securities = excluded.marketable_securities,
+                total_debt = excluded.total_debt,
                 quarterly_operating_burn = excluded.quarterly_operating_burn,
                 rd_expense_ttm = excluded.rd_expense_ttm,
                 shares_outstanding = excluded.shares_outstanding,
@@ -336,6 +337,7 @@ impl Store {
                 period_end_date = excluded.period_end_date,
                 xbrl_synced_at = excluded.xbrl_synced_at,
                 override_cash = excluded.override_cash,
+                override_debt = excluded.override_debt,
                 override_quarterly_burn = excluded.override_quarterly_burn,
                 stated_runway_note = excluded.stated_runway_note,
                 shelf_atm_notes = excluded.shelf_atm_notes,
@@ -345,6 +347,7 @@ impl Store {
                 fin.reporting_currency,
                 fin.cash_and_equivalents.map(|d| d.to_string()),
                 fin.marketable_securities.map(|d| d.to_string()),
+                fin.total_debt.map(|d| d.to_string()),
                 fin.quarterly_operating_burn.map(|d| d.to_string()),
                 fin.rd_expense_ttm.map(|d| d.to_string()),
                 fin.shares_outstanding.map(|d| d.to_string()),
@@ -354,6 +357,7 @@ impl Store {
                     .map(|d| d.format("%Y-%m-%d").to_string()),
                 fin.xbrl_synced_at.map(|ts| ts.to_rfc3339()),
                 fin.override_cash.map(|d| d.to_string()),
+                fin.override_debt.map(|d| d.to_string()),
                 fin.override_quarterly_burn.map(|d| d.to_string()),
                 fin.stated_runway_note,
                 fin.shelf_atm_notes,
@@ -380,6 +384,7 @@ impl Store {
         }
         fin.cash_and_equivalents = snap.cash_and_equivalents;
         fin.marketable_securities = snap.marketable_securities;
+        fin.total_debt = snap.total_debt;
         fin.quarterly_operating_burn = snap.quarterly_operating_burn;
         fin.rd_expense_ttm = snap.rd_expense_ttm;
         fin.shares_outstanding = snap.shares_outstanding;
@@ -395,9 +400,9 @@ impl Store {
     pub fn list_biotech_financials(&self) -> Result<Vec<BiotechFinancials>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT asset_id, reporting_currency, cash_and_equivalents, marketable_securities,
-                    quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
+                    total_debt, quarterly_operating_burn, rd_expense_ttm, shares_outstanding,
                     shares_1y_ago, shares_3y_ago, period_end_date, xbrl_synced_at,
-                    override_cash, override_quarterly_burn, stated_runway_note,
+                    override_cash, override_debt, override_quarterly_burn, stated_runway_note,
                     shelf_atm_notes, override_updated_at
              FROM biotech_financials",
         )?;
@@ -412,18 +417,20 @@ impl Store {
         let reporting_currency: String = row.get(1)?;
         let cash_raw: Option<String> = row.get(2)?;
         let mkt_raw: Option<String> = row.get(3)?;
-        let burn_raw: Option<String> = row.get(4)?;
-        let rd_raw: Option<String> = row.get(5)?;
-        let shares_raw: Option<String> = row.get(6)?;
-        let shares_1y_raw: Option<String> = row.get(7)?;
-        let shares_3y_raw: Option<String> = row.get(8)?;
-        let period_end_raw: Option<String> = row.get(9)?;
-        let xbrl_synced_raw: Option<String> = row.get(10)?;
-        let override_cash_raw: Option<String> = row.get(11)?;
-        let override_burn_raw: Option<String> = row.get(12)?;
-        let stated_runway_note: Option<String> = row.get(13)?;
-        let shelf_atm_notes: Option<String> = row.get(14)?;
-        let override_updated_raw: Option<String> = row.get(15)?;
+        let debt_raw: Option<String> = row.get(4)?;
+        let burn_raw: Option<String> = row.get(5)?;
+        let rd_raw: Option<String> = row.get(6)?;
+        let shares_raw: Option<String> = row.get(7)?;
+        let shares_1y_raw: Option<String> = row.get(8)?;
+        let shares_3y_raw: Option<String> = row.get(9)?;
+        let period_end_raw: Option<String> = row.get(10)?;
+        let xbrl_synced_raw: Option<String> = row.get(11)?;
+        let override_cash_raw: Option<String> = row.get(12)?;
+        let override_debt_raw: Option<String> = row.get(13)?;
+        let override_burn_raw: Option<String> = row.get(14)?;
+        let stated_runway_note: Option<String> = row.get(15)?;
+        let shelf_atm_notes: Option<String> = row.get(16)?;
+        let override_updated_raw: Option<String> = row.get(17)?;
 
         Ok((|| {
             let asset_id = AssetId::from_str(&asset_raw).map_err(invalid)?;
@@ -450,6 +457,7 @@ impl Store {
                 reporting_currency,
                 cash_and_equivalents: parse_optional_decimal(cash_raw)?,
                 marketable_securities: parse_optional_decimal(mkt_raw)?,
+                total_debt: parse_optional_decimal(debt_raw)?,
                 quarterly_operating_burn: parse_optional_decimal(burn_raw)?,
                 rd_expense_ttm: parse_optional_decimal(rd_raw)?,
                 shares_outstanding: parse_optional_decimal(shares_raw)?,
@@ -458,6 +466,7 @@ impl Store {
                 period_end_date,
                 xbrl_synced_at,
                 override_cash: parse_optional_decimal(override_cash_raw)?,
+                override_debt: parse_optional_decimal(override_debt_raw)?,
                 override_quarterly_burn: parse_optional_decimal(override_burn_raw)?,
                 stated_runway_note,
                 shelf_atm_notes,

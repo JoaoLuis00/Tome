@@ -511,6 +511,7 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
                     reporting_currency: "USD".into(),
                     cash_and_equivalents: Some(dec!(360_000_000)),
                     marketable_securities: None,
+                    total_debt: Some(dec!(25_000_000)),
                     quarterly_operating_burn: Some(dec!(60_000_000)),
                     rd_expense_ttm: Some(dec!(140_000_000)),
                     shares_outstanding: Some(dec!(110_000_000)),
@@ -1246,6 +1247,7 @@ async fn cli_pr6_regressions_validate_digest_days_pr_error_and_filings_baseline(
                     period_end_date: Some(now.date_naive()),
                     cash_and_equivalents: Some(dec!(500_000_000)),
                     marketable_securities: None,
+                    total_debt: None,
                     quarterly_operating_burn: Some(dec!(50_000_000)),
                     rd_expense_ttm: None,
                     shares_outstanding: Some(dec!(100_000_000)),
@@ -1308,4 +1310,348 @@ async fn cli_pr6_regressions_validate_digest_days_pr_error_and_filings_baseline(
         check_json["new_alerts"], 0,
         "CLI first filings sync baseline must not emit SEC alerts on subsequent alert check"
     );
+}
+
+#[tokio::test]
+async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
+    use std::sync::Arc;
+
+    use chrono::NaiveDate;
+
+    use super::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::app::storage::AlertFilter;
+    use crate::domain::alerts::{AlertKind, PressRelease};
+    use crate::domain::funds::PutCall;
+    use crate::domain::research::{
+        ClinicalTrial, ClinicalTrialSearchHit, DatePrecision, FilingCategory, SecFiling,
+    };
+    use crate::ids::ClinicalTrialId;
+    use crate::research_data::{
+        ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
+        FilingsSyncResult, InstitutionalHoldingsProvider, MockResearchProvider,
+        PressReleaseProvider, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
+    };
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .set_setting("sec_user_agent", "Tome/0.1 (dev@example.com)")
+        .unwrap();
+
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+    store.add_to_watchlist(vktx.id()).unwrap();
+
+    let now = Utc::now();
+    let trial = ClinicalTrial {
+        id: ClinicalTrialId::new(),
+        asset_id: vktx.id(),
+        program_id: None,
+        nct_id: "NCT06068946".into(),
+        brief_title: "VANQUISH-1".into(),
+        phase: "PHASE2".into(),
+        overall_status: "RECRUITING".into(),
+        conditions: vec!["Obesity".into()],
+        interventions: vec!["VK2735".into()],
+        enrollment: Some(200),
+        primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+        primary_completion_precision: Some(DatePrecision::Exact),
+        completion_date: None,
+        prev_status: None,
+        prev_primary_completion_date: None,
+        last_synced_at: Some(now),
+        source: "clinicaltrials_gov".into(),
+        external_id: Some("NCT06068946".into()),
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_clinical_trial(&trial).unwrap();
+
+    // Sync 1: silent baseline for filings + PRs, healthy runway, unchanged trial.
+    let mock1 = Arc::new(
+        MockResearchProvider::new()
+            .with_filings(
+                vktx.id(),
+                FilingsSyncResult {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    filings: vec![SecFiling {
+                        asset_id: vktx.id(),
+                        accession_number: "0001607678-26-000010".into(),
+                        form_type: "8-K".into(),
+                        category: FilingCategory::Material,
+                        filing_date: now.date_naive(),
+                        report_date: None,
+                        primary_document: None,
+                        description: Some("Baseline 8-K".into()),
+                        sec_url: "https://www.sec.gov/base".into(),
+                        source: "sec_edgar".into(),
+                    }],
+                },
+            )
+            .with_xbrl(
+                vktx.id(),
+                XbrlFinancialsSnapshot {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    reporting_currency: "USD".into(),
+                    cash_and_equivalents: Some(dec!(800_000_000)),
+                    marketable_securities: None,
+                    total_debt: None,
+                    quarterly_operating_burn: Some(dec!(40_000_000)), // 60m Healthy
+                    rd_expense_ttm: None,
+                    shares_outstanding: Some(dec!(100_000_000)),
+                    shares_1y_ago: None,
+                    shares_3y_ago: None,
+                    period_end_date: Some(now.date_naive()),
+                },
+            )
+            .with_trial(ClinicalTrialSearchHit {
+                nct_id: "NCT06068946".into(),
+                brief_title: "VANQUISH-1".into(),
+                phase: "PHASE2".into(),
+                overall_status: "RECRUITING".into(),
+                sponsor: "Viking".into(),
+                conditions: vec!["Obesity".into()],
+                interventions: vec!["VK2735".into()],
+                enrollment: Some(200),
+                primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+                primary_completion_precision: Some(DatePrecision::Exact),
+                completion_date: None,
+            })
+            .with_press_releases(
+                vktx.id(),
+                vec![PressRelease {
+                    asset_id: vktx.id(),
+                    guid: "pr-base".into(),
+                    source: "GlobeNewswire".into(),
+                    title: "Viking Announces Baseline Phase 2 Data".into(),
+                    url: Some("https://example.com/base".into()),
+                    published_at: now,
+                    is_material_pr: true,
+                    fetched_at: now,
+                }],
+            ),
+    );
+    let services1 = ResearchServices {
+        filings: Arc::clone(&mock1) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock1) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock1) as Arc<dyn ClinicalTrialsProvider>,
+        press_releases: Arc::clone(&mock1) as Arc<dyn PressReleaseProvider>,
+        ..ResearchServices::default()
+    };
+
+    let mut buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--json"]).unwrap(),
+        &store,
+        &MockProvider::new(),
+        &services1,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let s1: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(s1["alerts_created"], 0);
+
+    // Sync 2: new dilution S-3, low runway (<12m), trial status shift, and new material PR.
+    let mock2 = Arc::new(
+        MockResearchProvider::new()
+            .with_filings(
+                vktx.id(),
+                FilingsSyncResult {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    filings: vec![
+                        SecFiling {
+                            asset_id: vktx.id(),
+                            accession_number: "0001607678-26-000010".into(),
+                            form_type: "8-K".into(),
+                            category: FilingCategory::Material,
+                            filing_date: now.date_naive(),
+                            report_date: None,
+                            primary_document: None,
+                            description: Some("Baseline 8-K".into()),
+                            sec_url: "https://www.sec.gov/base".into(),
+                            source: "sec_edgar".into(),
+                        },
+                        SecFiling {
+                            asset_id: vktx.id(),
+                            accession_number: "0001607678-26-000099".into(),
+                            form_type: "S-3ASR".into(),
+                            category: FilingCategory::Dilution,
+                            filing_date: now.date_naive(),
+                            report_date: None,
+                            primary_document: None,
+                            description: Some("Shelf registration".into()),
+                            sec_url: "https://www.sec.gov/s3".into(),
+                            source: "sec_edgar".into(),
+                        },
+                    ],
+                },
+            )
+            .with_xbrl(
+                vktx.id(),
+                XbrlFinancialsSnapshot {
+                    cik: "0001607678".into(),
+                    entity_name: Some("Viking Therapeutics".into()),
+                    reporting_currency: "USD".into(),
+                    cash_and_equivalents: Some(dec!(80_000_000)),
+                    marketable_securities: None,
+                    total_debt: None,
+                    quarterly_operating_burn: Some(dec!(40_000_000)), // 6.0m Critical
+                    rd_expense_ttm: None,
+                    shares_outstanding: Some(dec!(100_000_000)),
+                    shares_1y_ago: None,
+                    shares_3y_ago: None,
+                    period_end_date: Some(now.date_naive()),
+                },
+            )
+            .with_trial(ClinicalTrialSearchHit {
+                nct_id: "NCT06068946".into(),
+                brief_title: "VANQUISH-1".into(),
+                phase: "PHASE2".into(),
+                overall_status: "COMPLETED".into(),
+                sponsor: "Viking".into(),
+                conditions: vec!["Obesity".into()],
+                interventions: vec!["VK2735".into()],
+                enrollment: Some(200),
+                primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+                primary_completion_precision: Some(DatePrecision::Exact),
+                completion_date: None,
+            })
+            .with_press_releases(
+                vktx.id(),
+                vec![PressRelease {
+                    asset_id: vktx.id(),
+                    guid: "pr-new-topline".into(),
+                    source: "GlobeNewswire".into(),
+                    title: "Viking Reports Positive Phase 2 Topline Results".into(),
+                    url: Some("https://example.com/new".into()),
+                    published_at: now,
+                    is_material_pr: true,
+                    fetched_at: now,
+                }],
+            ),
+    );
+    let services2 = ResearchServices {
+        filings: Arc::clone(&mock2) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock2) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock2) as Arc<dyn ClinicalTrialsProvider>,
+        press_releases: Arc::clone(&mock2) as Arc<dyn PressReleaseProvider>,
+        ..ResearchServices::default()
+    };
+
+    let mut buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--json"]).unwrap(),
+        &store,
+        &MockProvider::new(),
+        &services2,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let s2: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(s2["alerts_created"], 4);
+
+    let alerts = store
+        .list_research_alerts(&AlertFilter {
+            asset_id: Some(vktx.id()),
+            limit: Some(20),
+            ..AlertFilter::default()
+        })
+        .unwrap();
+    let kinds: std::collections::HashSet<AlertKind> = alerts.iter().map(|a| a.kind).collect();
+    assert!(kinds.contains(&AlertKind::SecDilution));
+    assert!(kinds.contains(&AlertKind::LowRunway));
+    assert!(kinds.contains(&AlertKind::TrialShift));
+    assert!(kinds.contains(&AlertKind::PressRelease));
+
+    // Funds sync: baseline Q1 is silent, subsequent Q2 emits Fund13fUpdate alert.
+    let baker = store.find_tracked_fund("Baker Bros").unwrap().unwrap();
+    let q1_mock = Arc::new(MockResearchProvider::new().with_13f_filings(
+        &baker.cik,
+        vec![Fetched13fFiling {
+            accession_number: "0001263508-26-000101".into(),
+            period_of_report: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+            filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+            is_amendment: false,
+            amendment_type: None,
+            holdings: vec![Fetched13fHolding {
+                cusip: "92686J106".into(),
+                put_call: PutCall::Equity,
+                issuer_name: "VIKING THERAPEUTICS".into(),
+                title_of_class: "COM".into(),
+                shares: dec!(1_000_000),
+                value_usd: dec!(50_000_000),
+            }],
+        }],
+    ));
+    let fund_svc1 = ResearchServices {
+        institutional_holdings: Arc::clone(&q1_mock) as Arc<dyn InstitutionalHoldingsProvider>,
+        ..ResearchServices::default()
+    };
+    let mut buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from(["tome", "funds", "sync", "--fund", "Baker", "--json"]).unwrap(),
+        &store,
+        &MockProvider::new(),
+        &fund_svc1,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let f1: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(f1[0]["alerts_created"], 0);
+
+    let q2_mock = Arc::new(MockResearchProvider::new().with_13f_filings(
+        &baker.cik,
+        vec![Fetched13fFiling {
+            accession_number: "0001263508-26-000202".into(),
+            period_of_report: NaiveDate::from_ymd_opt(2026, 3, 31).unwrap(),
+            filing_date: NaiveDate::from_ymd_opt(2026, 5, 15).unwrap(),
+            is_amendment: false,
+            amendment_type: None,
+            holdings: vec![Fetched13fHolding {
+                cusip: "92686J106".into(),
+                put_call: PutCall::Equity,
+                issuer_name: "VIKING THERAPEUTICS".into(),
+                title_of_class: "COM".into(),
+                shares: dec!(1_500_000),
+                value_usd: dec!(75_000_000),
+            }],
+        }],
+    ));
+    let fund_svc2 = ResearchServices {
+        institutional_holdings: Arc::clone(&q2_mock) as Arc<dyn InstitutionalHoldingsProvider>,
+        ..ResearchServices::default()
+    };
+    let mut buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from(["tome", "funds", "sync", "--fund", "Baker", "--json"]).unwrap(),
+        &store,
+        &MockProvider::new(),
+        &fund_svc2,
+        &mut buf,
+    )
+    .await
+    .unwrap();
+    let f2: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    assert_eq!(f2[0]["alerts_created"], 1);
+    let fund_alerts = store
+        .list_research_alerts(&AlertFilter {
+            kind: Some(AlertKind::Fund13fUpdate),
+            limit: Some(10),
+            ..AlertFilter::default()
+        })
+        .unwrap();
+    assert_eq!(fund_alerts.len(), 1);
 }

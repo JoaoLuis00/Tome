@@ -114,6 +114,7 @@ pub struct XbrlFinancialsSnapshot {
     pub reporting_currency: String,
     pub cash_and_equivalents: Option<Decimal>,
     pub marketable_securities: Option<Decimal>,
+    pub total_debt: Option<Decimal>,
     /// Positive = cash burned per quarter; <= 0 = cash-flow positive.
     pub quarterly_operating_burn: Option<Decimal>,
     pub rd_expense_ttm: Option<Decimal>,

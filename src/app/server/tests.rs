@@ -1042,6 +1042,7 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
                     reporting_currency: "USD".into(),
                     cash_and_equivalents: Some(dec!(100_000_000)),
                     marketable_securities: Some(dec!(200_000_000)),
+                    total_debt: Some(dec!(50_000_000)),
                     quarterly_operating_burn: Some(dec!(60_000_000)), // 15.0m (Watch)
                     rd_expense_ttm: Some(dec!(180_000_000)),
                     shares_outstanding: Some(dec!(110_000_000)),
@@ -1712,6 +1713,7 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
             reporting_currency: "USD".into(),
             cash_and_equivalents: Some(dec!(800_000_000)),
             marketable_securities: None,
+            total_debt: None,
             quarterly_operating_burn: Some(dec!(40_000_000)),
             rd_expense_ttm: None,
             shares_outstanding: Some(dec!(100_000_000)),
@@ -1720,6 +1722,7 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
             period_end_date: NaiveDate::from_ymd_opt(2025, 12, 31),
             xbrl_synced_at: None,
             override_cash: None,
+            override_debt: None,
             override_quarterly_burn: None,
             stated_runway_note: None,
             shelf_atm_notes: None,

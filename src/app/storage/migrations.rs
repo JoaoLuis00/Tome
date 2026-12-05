@@ -566,5 +566,26 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 11 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE biotech_financials ADD COLUMN total_debt TEXT;
+            ALTER TABLE biotech_financials ADD COLUMN override_debt TEXT;
+
+            UPDATE research_notes
+               SET program_id = NULL
+             WHERE program_id IS NOT NULL
+               AND program_id NOT IN (SELECT id FROM drug_programs);
+
+            UPDATE research_notes
+               SET catalyst_id = NULL
+             WHERE catalyst_id IS NOT NULL
+               AND catalyst_id NOT IN (SELECT id FROM catalysts);
+
+            PRAGMA user_version = 11;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

@@ -45,8 +45,9 @@
   let spikeHeldPct = $state('10');
   let spikeWatchPct = $state('15');
 
-  // Add Channel form
+  // Add / Edit Channel form
   let showAddChannel = $state(false);
+  let editingChannelId = $state<string | null>(null);
   let chName = $state('');
   let chKind = $state<NotificationChannelKind>('ntfy');
   let chNtfyServer = $state('https://ntfy.sh');
@@ -217,31 +218,92 @@
     });
   }
 
-  async function handleAddChannel() {
+  function resetChannelForm() {
+    editingChannelId = null;
+    chName = '';
+    chKind = 'ntfy';
+    chNtfyServer = 'https://ntfy.sh';
+    chNtfyTopic = '';
+    chNtfyToken = '';
+    chDiscordUrl = '';
+    chTgToken = '';
+    chTgChatId = '';
+    chWebhookUrl = '';
+    chWebhookHdrName = '';
+    chWebhookHdrVal = '';
+  }
+
+  function startNewChannel() {
+    if (showAddChannel && editingChannelId === null) {
+      showAddChannel = false;
+      resetChannelForm();
+      return;
+    }
+    resetChannelForm();
+    showAddChannel = true;
+  }
+
+  function startEditChannel(ch: NotificationChannel) {
+    resetChannelForm();
+    editingChannelId = ch.id;
+    chName = ch.name;
+    chKind = ch.kind;
+    try {
+      const cfg = JSON.parse(ch.config_json) as Record<string, unknown>;
+      if (ch.kind === 'ntfy') {
+        chNtfyServer = typeof cfg.server_url === 'string' && cfg.server_url ? cfg.server_url : 'https://ntfy.sh';
+        chNtfyTopic = typeof cfg.topic === 'string' ? cfg.topic : '';
+        chNtfyToken = typeof cfg.token === 'string' ? cfg.token : '';
+      } else if (ch.kind === 'discord') {
+        chDiscordUrl = typeof cfg.webhook_url === 'string' ? cfg.webhook_url : '';
+      } else if (ch.kind === 'telegram') {
+        chTgToken = typeof cfg.bot_token === 'string' ? cfg.bot_token : '';
+        chTgChatId = typeof cfg.chat_id === 'string' ? cfg.chat_id : '';
+      } else {
+        chWebhookUrl = typeof cfg.url === 'string' ? cfg.url : '';
+        chWebhookHdrName = typeof cfg.secret_header_name === 'string' ? cfg.secret_header_name : '';
+        chWebhookHdrVal = typeof cfg.secret_header_value === 'string' ? cfg.secret_header_value : '';
+      }
+    } catch {
+      // Leave form fields at defaults if stored JSON cannot be parsed
+    }
+    showAddChannel = true;
+  }
+
+  async function handleSaveChannel() {
     savingChannel = true;
     error = null;
     try {
-      const created = await researchApi.createNotificationChannel({
-        name: chName.trim() || `${chKind.toUpperCase()} Channel`,
-        kind: chKind,
-        config_json: buildNewChannelConfigJson(),
-        enabled: true,
-      });
-      channels = [...channels, created];
-      showAddChannel = false;
-      chName = '';
-      chNtfyServer = 'https://ntfy.sh';
-      chNtfyTopic = '';
-      chNtfyToken = '';
-      chDiscordUrl = '';
-      chTgToken = '';
-      chTgChatId = '';
-      chWebhookUrl = '';
-      chWebhookHdrName = '';
-      chWebhookHdrVal = '';
-      onToast?.(`Added channel "${created.name}"`);
+      const config_json = buildNewChannelConfigJson();
+      const name = chName.trim() || `${chKind.toUpperCase()} Channel`;
+      if (editingChannelId) {
+        const updated = await researchApi.updateNotificationChannel(editingChannelId, {
+          name,
+          config_json,
+        });
+        channels = channels.map((c) => (c.id === updated.id ? updated : c));
+        showAddChannel = false;
+        resetChannelForm();
+        onToast?.(`Updated channel "${updated.name}"`);
+      } else {
+        const created = await researchApi.createNotificationChannel({
+          name,
+          kind: chKind,
+          config_json,
+          enabled: true,
+        });
+        channels = [...channels, created];
+        showAddChannel = false;
+        resetChannelForm();
+        onToast?.(`Added channel "${created.name}"`);
+      }
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to create channel';
+      error =
+        err instanceof Error
+          ? err.message
+          : editingChannelId
+            ? 'Failed to update channel'
+            : 'Failed to create channel';
     } finally {
       savingChannel = false;
     }
@@ -269,6 +331,10 @@
     try {
       await researchApi.deleteNotificationChannel(ch.id);
       channels = channels.filter((c) => c.id !== ch.id);
+      if (editingChannelId === ch.id) {
+        showAddChannel = false;
+        resetChannelForm();
+      }
       onToast?.(`Deleted channel "${ch.name}"`);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete channel';
@@ -710,15 +776,21 @@
                 <button
                   type="button"
                   class="btn btn-primary sm"
-                  onclick={() => (showAddChannel = !showAddChannel)}
+                  onclick={startNewChannel}
                 >
-                  {showAddChannel ? 'Cancel' : '+ Add Channel'}
+                  {showAddChannel && editingChannelId === null ? 'Cancel' : '+ Add Channel'}
                 </button>
               </div>
             </div>
 
             {#if showAddChannel}
               <div class="channel-form-box">
+                {#if editingChannelId}
+                  <div class="dim" style="font-size:12px;margin-bottom:8px">
+                    Editing channel — secrets showing <span class="mono">****</span> are preserved
+                    unless replaced.
+                  </div>
+                {/if}
                 <div class="settings-grid">
                   <div class="res-field">
                     <label for="ch-name">Channel Name</label>
@@ -732,7 +804,12 @@
                   </div>
                   <div class="res-field">
                     <label for="ch-kind">Provider</label>
-                    <select id="ch-kind" class="input" bind:value={chKind}>
+                    <select
+                      id="ch-kind"
+                      class="input"
+                      bind:value={chKind}
+                      disabled={editingChannelId !== null}
+                    >
                       <option value="ntfy">ntfy</option>
                       <option value="discord">Discord Webhook</option>
                       <option value="telegram">Telegram Bot</option>
@@ -832,14 +909,31 @@
                   </div>
                 {/if}
 
-                <div style="display:flex;justify-content:flex-end;margin-top:8px">
+                <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+                  {#if editingChannelId}
+                    <button
+                      type="button"
+                      class="btn sm"
+                      disabled={savingChannel}
+                      onclick={() => {
+                        showAddChannel = false;
+                        resetChannelForm();
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-primary sm"
                     disabled={savingChannel}
-                    onclick={handleAddChannel}
+                    onclick={handleSaveChannel}
                   >
-                    {savingChannel ? 'Adding…' : 'Create Channel'}
+                    {#if editingChannelId}
+                      {savingChannel ? 'Saving…' : 'Save Channel'}
+                    {:else}
+                      {savingChannel ? 'Adding…' : 'Create Channel'}
+                    {/if}
                   </button>
                 </div>
               </div>
@@ -881,6 +975,14 @@
                         onclick={() => handleTestChannel(ch)}
                       >
                         {testingChannelId === ch.id ? 'Testing…' : 'Send Test'}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn sm"
+                        disabled={busyChannelId === ch.id}
+                        onclick={() => startEditChannel(ch)}
+                      >
+                        Edit
                       </button>
                       <button
                         type="button"

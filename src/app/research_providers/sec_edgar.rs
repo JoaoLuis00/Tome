@@ -497,6 +497,52 @@ pub(crate) fn parse_company_facts_json(
     let (cash_and_equivalents, marketable_securities, cash_end_date) =
         select_cash_buckets(combined_cash.as_ref(), cash_only.as_ref(), mkt_sec.as_ref());
 
+    // 1b. Total Debt (non-overlapping priority hierarchy, ignoring stale historical debt)
+    let combined_debt = latest_instant_from_tags(
+        facts,
+        &[
+            ("us-gaap", "DebtAndCapitalLeaseObligations"),
+            (
+                "us-gaap",
+                "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+            ),
+            ("us-gaap", "LongTermDebt"),
+        ],
+        &currency,
+    );
+    let noncurrent_debt = latest_instant_from_tags(
+        facts,
+        &[
+            ("us-gaap", "LongTermDebtNoncurrent"),
+            ("us-gaap", "LongTermDebtAndCapitalLeaseObligations"),
+            ("us-gaap", "ConvertibleLongTermNotesPayable"),
+            ("ifrs-full", "NoncurrentBorrowings"),
+            ("ifrs-full", "LongtermBorrowings"),
+        ],
+        &currency,
+    );
+    let current_debt = latest_instant_from_tags(
+        facts,
+        &[
+            ("us-gaap", "LongTermDebtCurrent"),
+            ("us-gaap", "LongTermDebtAndCapitalLeaseObligationsCurrent"),
+            ("us-gaap", "ShortTermBorrowings"),
+            ("us-gaap", "DebtCurrent"),
+            (
+                "ifrs-full",
+                "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
+            ),
+            ("ifrs-full", "ShorttermBorrowings"),
+        ],
+        &currency,
+    );
+    let total_debt = select_total_debt(
+        combined_debt.as_ref(),
+        noncurrent_debt.as_ref(),
+        current_debt.as_ref(),
+        cash_end_date,
+    );
+
     // 2. Quarterly Operating Burn (exact period-duration normalization)
     let ocf_points = collect_duration_points(
         facts,
@@ -545,6 +591,7 @@ pub(crate) fn parse_company_facts_json(
         reporting_currency: currency,
         cash_and_equivalents,
         marketable_securities,
+        total_debt,
         quarterly_operating_burn,
         rd_expense_ttm,
         shares_outstanding,
@@ -598,6 +645,58 @@ fn select_cash_buckets(
     }
 
     (None, None, None)
+}
+
+fn select_total_debt(
+    combined: Option<&XbrlPoint>,
+    noncurrent: Option<&XbrlPoint>,
+    current: Option<&XbrlPoint>,
+    cash_end_date: Option<NaiveDate>,
+) -> Option<Decimal> {
+    let combined = combined.filter(|pt| pt.val >= Decimal::ZERO);
+    let noncurrent = noncurrent.filter(|pt| pt.val >= Decimal::ZERO);
+    let current = current.filter(|pt| pt.val >= Decimal::ZERO);
+
+    let target_end = [combined, noncurrent, current]
+        .into_iter()
+        .flatten()
+        .map(|p| p.end)
+        .max()?;
+
+    // Ignore stale debt facts from prior years when newer balance-sheet cash is available
+    // (e.g. a biotech that retired its debt and stopped reporting debt line items).
+    if let Some(cash_end) = cash_end_date
+        && (cash_end - target_end).num_days() > 180
+    {
+        return None;
+    }
+
+    let nc_fresh = noncurrent.is_some_and(|p| (target_end - p.end).num_days().abs() <= 7);
+    let cur_fresh = current.is_some_and(|p| (target_end - p.end).num_days().abs() <= 7);
+    let comb_fresh = combined.is_some_and(|p| p.end == target_end);
+
+    if nc_fresh && cur_fresh {
+        let sum = noncurrent
+            .unwrap()
+            .val
+            .checked_add(current.unwrap().val)?
+            .round_dp(0);
+        return Some(sum);
+    }
+
+    if comb_fresh {
+        return Some(combined.unwrap().val.round_dp(0));
+    }
+
+    if nc_fresh {
+        return Some(noncurrent.unwrap().val.round_dp(0));
+    }
+
+    if cur_fresh {
+        return Some(current.unwrap().val.round_dp(0));
+    }
+
+    None
 }
 
 fn compute_quarterly_burn_from_ocf(points: &[XbrlPoint]) -> (Option<Decimal>, Option<NaiveDate>) {
@@ -1261,5 +1360,65 @@ mod tests {
         assert_eq!(snap.marketable_securities, Some(dec!(350000000)));
         assert_eq!(snap.quarterly_operating_burn, Some(dec!(25000000)));
         assert_eq!(snap.period_end_date, NaiveDate::from_ymd_opt(2026, 3, 31));
+    }
+
+    #[test]
+    fn xbrl_parser_extracts_total_debt_and_ignores_stale_retired_debt() {
+        // Fresh noncurrent + current debt are summed cleanly without double-counting.
+        let with_debt = serde_json::json!({
+            "entityName": "Levered Biotech Inc.",
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 300000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebtNoncurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 80000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebtCurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 20000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let snap = parse_company_facts_json("0002223334", &with_debt).unwrap();
+        assert_eq!(snap.total_debt, Some(dec!(100000000)));
+
+        // Stale debt from >180 days before the latest balance-sheet cash date is ignored.
+        let retired_debt = serde_json::json!({
+            "entityName": "Debt-Free Biotech Inc.",
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 300000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "LongTermDebtNoncurrent": {
+                        "units": {
+                            "USD": [
+                                { "end": "2024-12-31", "val": 50000000, "form": "10-K", "filed": "2025-03-01" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let snap_retired = parse_company_facts_json("0002223335", &retired_debt).unwrap();
+        assert_eq!(snap_retired.total_debt, None);
     }
 }

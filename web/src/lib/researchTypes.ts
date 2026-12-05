@@ -141,6 +141,7 @@ export interface BiotechFinancials {
   reporting_currency: string;
   cash_and_equivalents?: string | null;
   marketable_securities?: string | null;
+  total_debt?: string | null;
   quarterly_operating_burn?: string | null;
   rd_expense_ttm?: string | null;
   shares_outstanding?: string | null;
@@ -149,6 +150,7 @@ export interface BiotechFinancials {
   period_end_date?: string | null;
   xbrl_synced_at?: string | null;
   override_cash?: string | null;
+  override_debt?: string | null;
   override_quarterly_burn?: string | null;
   stated_runway_note?: string | null;
   shelf_atm_notes?: string | null;
@@ -162,6 +164,8 @@ export interface RunwaySummary {
   reporting_currency: string;
   total_cash?: string | null;
   cash_is_override: boolean;
+  total_debt?: string | null;
+  debt_is_override?: boolean;
   effective_quarterly_burn?: string | null;
   burn_is_override: boolean;
   monthly_burn?: string | null;

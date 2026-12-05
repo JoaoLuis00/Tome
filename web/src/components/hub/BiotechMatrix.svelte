@@ -414,7 +414,7 @@
             <th class="sortable" onclick={() => toggleSort('ticker')}>
               Ticker{sortIndicator('ticker')}
             </th>
-            <th>Stance</th>
+            <th>Stance / Conviction</th>
             <th class="sortable" onclick={() => toggleSort('stage')}>
               Lead Stage{sortIndicator('stage')}
             </th>
@@ -480,6 +480,12 @@
                   <span class="consensus-pill {stanceClass(row.thesis.stance)}">
                     {row.thesis.stance}
                   </span>
+                  <div
+                    class="dim"
+                    style="font-size:11px;text-transform:capitalize;margin-top:2px"
+                  >
+                    {row.thesis.conviction}
+                  </div>
                 {:else}
                   <span class="dim">—</span>
                 {/if}
