@@ -32,6 +32,7 @@
 
   let transactions = $state<TransactionEntry[]>([]);
   let txLoading = $state(false);
+  let txError = $state<string | null>(null);
 
   let watchlists = $state<WatchlistSummary[]>([]);
   let activeWatchlistId = $state<string | null>(null);
@@ -41,6 +42,7 @@
   let openTabIds = $state<string[]>([]);
   let activeTab = $state<string>('OVERVIEW');
   let txFilterPrefill = $state('');
+  let txFilterTick = $state(0);
 
   const DEFAULT_RAIL_W = 216;
   let railOpen = $state(true);
@@ -186,10 +188,11 @@
 
   async function loadTransactions(pid: string) {
     txLoading = true;
+    txError = null;
     try {
       transactions = await api.listTransactions(pid);
-    } catch {
-      transactions = [];
+    } catch (err) {
+      txError = err instanceof Error ? err.message : 'Failed to load transactions';
     } finally {
       txLoading = false;
     }
@@ -455,7 +458,6 @@
 
   async function handleDeleteTx(txId: string) {
     if (!activePortfolioId) return;
-    if (!confirm('Delete this transaction?')) return;
     try {
       await api.deleteTransaction(activePortfolioId, txId);
       await refreshAll(true);
@@ -556,6 +558,8 @@
     onWatchSymbol={addWatchSymbol}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
+    {refreshing}
+    onRefreshQuotes={() => refreshAll(true)}
     {unreadAlerts}
     onOpenAlerts={() => {
       researchHubInitialTab = 'alerts';
@@ -627,9 +631,9 @@
         {quotesByAssetId}
         {unreadAlerts}
         onSelectTab={(id) => {
-          if (id === 'TRANSACTIONS') txFilterPrefill = '';
-          if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
-            researchHubInitialTab = 'matrix';
+          if (id === 'TRANSACTIONS') {
+            txFilterPrefill = '';
+            txFilterTick += 1;
           }
           tickerNavTarget = null;
           activeTab = id;
@@ -647,8 +651,11 @@
           {offline}
           {theme}
           {refreshTick}
+          {refreshing}
+          onRefreshQuotes={() => refreshAll(true)}
           onOpenAsset={openAssetTab}
-          onQuickTrade={(symbol, kind) => (tradeModal = { open: true, symbol, kind })}
+          onQuickTrade={(symbol, kind, price) =>
+            (tradeModal = { open: true, symbol, kind, price })}
           onNewTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
@@ -658,6 +665,8 @@
           initialTab={researchHubInitialTab}
           navTick={researchHubNavTick}
           {unreadAlerts}
+          onTabChange={(t) => (researchHubInitialTab = t)}
+          onOpenSettings={() => (settingsModalOpen = true)}
           onOpenAsset={openAssetTab}
           onOpenAssetById={(assetId) => {
             void openAssetById(assetId);
@@ -669,12 +678,14 @@
         <TransactionsView
           {transactions}
           loading={txLoading}
+          error={txError}
           initialFilter={txFilterPrefill}
+          filterTick={txFilterTick}
+          onRetry={() => activePortfolioId && loadTransactions(activePortfolioId)}
           onDelete={handleDeleteTx}
           onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
           onOpenTickerById={(assetId) => {
-            const a = assetsById[assetId];
-            if (a) openAssetTab(a);
+            void openAssetById(assetId);
           }}
         />
       {:else if activeTickerAsset}
@@ -713,6 +724,7 @@
               (tradeModal = { open: true, symbol, kind, price })}
             onViewTransactions={(ticker) => {
               txFilterPrefill = ticker;
+              txFilterTick += 1;
               activeTab = 'TRANSACTIONS';
             }}
             onToast={showToast}
@@ -727,6 +739,7 @@
   <TradeModal
     portfolioId={activePortfolio.id}
     portfolioName={activePortfolio.name}
+    positions={snapshot?.positions ?? []}
     initialSymbol={tradeModal.symbol ?? ''}
     initialKind={tradeModal.kind ?? 'buy'}
     initialPrice={tradeModal.price ?? ''}

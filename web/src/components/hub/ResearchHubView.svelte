@@ -8,11 +8,15 @@
   import CatalystCalendar from './CatalystCalendar.svelte';
   import HedgeFundsView from './HedgeFundsView.svelte';
 
+  type HubTab = 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+
   interface Props {
     refreshTick: number;
-    initialTab?: 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+    initialTab?: HubTab;
     navTick?: number;
     unreadAlerts?: number;
+    onTabChange?: (tab: HubTab) => void;
+    onOpenSettings?: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenAssetById?: (assetId: string) => void;
     onUnreadChange?: (count: number) => void;
@@ -24,13 +28,20 @@
     initialTab = 'matrix',
     navTick = 0,
     unreadAlerts = 0,
+    onTabChange,
+    onOpenSettings,
     onOpenAsset,
     onOpenAssetById,
     onUnreadChange,
     onToast,
   }: Props = $props();
 
-  let hubTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+  let hubTab = $state<HubTab>('matrix');
+
+  function selectHubTab(t: HubTab) {
+    hubTab = t;
+    onTabChange?.(t);
+  }
 
   $effect(() => {
     const _n = navTick;
@@ -91,7 +102,7 @@
         aria-selected={hubTab === 'matrix'}
         class="hub-tab"
         class:active={hubTab === 'matrix'}
-        onclick={() => (hubTab = 'matrix')}
+        onclick={() => selectHubTab('matrix')}
       >
         Biotech Matrix
       </button>
@@ -101,7 +112,7 @@
         aria-selected={hubTab === 'catalysts'}
         class="hub-tab"
         class:active={hubTab === 'catalysts'}
-        onclick={() => (hubTab = 'catalysts')}
+        onclick={() => selectHubTab('catalysts')}
       >
         Catalyst Calendar
       </button>
@@ -111,7 +122,7 @@
         aria-selected={hubTab === 'funds'}
         class="hub-tab"
         class:active={hubTab === 'funds'}
-        onclick={() => (hubTab = 'funds')}
+        onclick={() => selectHubTab('funds')}
       >
         Hedge Funds (13F)
       </button>
@@ -121,7 +132,7 @@
         aria-selected={hubTab === 'alerts'}
         class="hub-tab"
         class:active={hubTab === 'alerts'}
-        onclick={() => (hubTab = 'alerts')}
+        onclick={() => selectHubTab('alerts')}
       >
         <span>Alerts</span>
         {#if unreadAlerts > 0}
@@ -134,7 +145,7 @@
         aria-selected={hubTab === 'coverage'}
         class="hub-tab"
         class:active={hubTab === 'coverage'}
-        onclick={() => (hubTab = 'coverage')}
+        onclick={() => selectHubTab('coverage')}
       >
         <span>Theses &amp; Coverage</span>
         <span class="hub-tab-count mono">{rows.length}</span>
@@ -147,7 +158,7 @@
   {:else if hubTab === 'catalysts'}
     <CatalystCalendar {refreshTick} {onOpenAsset} {onToast} />
   {:else if hubTab === 'funds'}
-    <HedgeFundsView {refreshTick} {onOpenAsset} />
+    <HedgeFundsView {refreshTick} {onOpenAsset} {onOpenSettings} {onToast} />
   {:else if hubTab === 'alerts'}
     <AlertsInbox
       {refreshTick}

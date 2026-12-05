@@ -6,7 +6,10 @@
   interface Props {
     transactions: TransactionEntry[];
     loading: boolean;
+    error?: string | null;
     initialFilter?: string;
+    filterTick?: number;
+    onRetry?: () => void;
     onDelete: (txId: string) => Promise<void>;
     onOpenTrade: () => void;
     onOpenTickerById: (assetId: string) => void;
@@ -15,7 +18,10 @@
   let {
     transactions,
     loading,
+    error = null,
     initialFilter = '',
+    filterTick = 0,
+    onRetry,
     onDelete,
     onOpenTrade,
     onOpenTickerById,
@@ -35,9 +41,8 @@
   ];
 
   $effect(() => {
-    if (initialFilter) {
-      filterText = initialFilter;
-    }
+    const _tick = filterTick;
+    filterText = initialFilter;
   });
 
   function getKind(tx: TransactionEntry): 'buy' | 'sell' | 'dividend' | 'split' {
@@ -150,8 +155,27 @@
     </button>
   </div>
 
+  {#if error}
+    <div style="padding:12px 16px 0">
+      <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+        <span>{error}</span>
+        {#if onRetry}
+          <button type="button" class="btn btn-xs" onclick={onRetry}>Retry</button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
   {#if loading && transactions.length === 0}
     <div class="empty-state">Loading transactions…</div>
+  {:else if error && transactions.length === 0}
+    <div class="empty-state">
+      <h2 class="empty-title">Could not load transaction ledger</h2>
+      <p class="empty-desc">Check the server connection and try again.</p>
+      {#if onRetry}
+        <button type="button" class="btn btn-primary" onclick={onRetry}>Retry</button>
+      {/if}
+    </div>
   {:else if filtered.length === 0}
     <div class="empty-state">
       <h2 class="empty-title">No matching transactions</h2>

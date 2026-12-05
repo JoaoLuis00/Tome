@@ -344,14 +344,47 @@
     }
   }
 
+  let confirmDeleteChannelId = $state<string | null>(null);
+
+  function formatChannelSummary(ch: NotificationChannel): string {
+    try {
+      const cfg = JSON.parse(ch.config_json) as Record<string, unknown>;
+      if (ch.kind === 'ntfy') {
+        const srv = typeof cfg.server === 'string' && cfg.server ? cfg.server : 'https://ntfy.sh';
+        const topic = typeof cfg.topic === 'string' ? cfg.topic : '';
+        return `${srv.replace(/\/$/, '')}/${topic}`;
+      }
+      if (ch.kind === 'discord' || ch.kind === 'webhook') {
+        const url = typeof cfg.url === 'string' ? cfg.url : '';
+        return url || 'Configured endpoint';
+      }
+      if (ch.kind === 'telegram') {
+        const chatId = typeof cfg.chat_id === 'string' ? cfg.chat_id : '';
+        return chatId ? `Chat ID ${chatId}` : 'Telegram bot configured';
+      }
+    } catch {
+      // fall through
+    }
+    return ch.config_json;
+  }
+
+  function useBrowserTimezone() {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) digestTz = tz;
+    } catch {
+      // ignore
+    }
+  }
+
   async function handleDeleteChannel(ch: NotificationChannel) {
     if (busyChannelId) return;
-    if (!window.confirm(`Delete notification channel "${ch.name}"?`)) return;
     busyChannelId = ch.id;
     error = null;
     try {
       await researchApi.deleteNotificationChannel(ch.id);
       channels = channels.filter((c) => c.id !== ch.id);
+      confirmDeleteChannelId = null;
       if (editingChannelId === ch.id) {
         showAddChannel = false;
         resetChannelForm();
@@ -449,7 +482,16 @@
       <button class="icon-btn sm" onclick={onClose} aria-label="Close">×</button>
     </div>
 
-    <form onsubmit={handleSaveSettings}>
+    <form
+      onsubmit={(e) => {
+        if (tab === 'channels') {
+          e.preventDefault();
+          if (showAddChannel) void handleSaveChannel();
+          return;
+        }
+        void handleSaveSettings(e);
+      }}
+    >
       <div class="modal-body settings-body">
         {#if loading}
           <div class="muted" style="font-size:13px">Loading settings…</div>
@@ -688,6 +730,15 @@
                   <label for="digest-tz">IANA Timezone</label>
                   {#if settings?.weekly_digest_timezone.env_override}
                     <span class="env-badge" title="Overridden by TOME_WEEKLY_DIGEST_TIMEZONE">Env</span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="max-btn"
+                      onclick={useBrowserTimezone}
+                      disabled={saving}
+                    >
+                      Use browser
+                    </button>
                   {/if}
                 </div>
                 <input
@@ -981,7 +1032,7 @@
                         {/if}
                       </div>
                       <div class="mono dim" style="font-size:11.5px;word-break:break-all">
-                        {ch.config_json}
+                        {formatChannelSummary(ch)}
                       </div>
                       {#if ch.last_error}
                         <div class="down" style="font-size:11.5px">Last error: {ch.last_error}</div>
@@ -1016,14 +1067,35 @@
                       >
                         {ch.enabled ? 'Disable' : 'Enable'}
                       </button>
-                      <button
-                        type="button"
-                        class="btn sm"
-                        disabled={busyChannelId === ch.id}
-                        onclick={() => handleDeleteChannel(ch)}
-                      >
-                        Delete
-                      </button>
+                      {#if confirmDeleteChannelId === ch.id}
+                        <span class="inline-confirm">
+                          <button
+                            type="button"
+                            class="btn btn-xs btn-danger"
+                            disabled={busyChannelId === ch.id}
+                            onclick={() => handleDeleteChannel(ch)}
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            disabled={busyChannelId === ch.id}
+                            onclick={() => (confirmDeleteChannelId = null)}
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      {:else}
+                        <button
+                          type="button"
+                          class="btn sm btn-danger"
+                          disabled={busyChannelId === ch.id}
+                          onclick={() => (confirmDeleteChannelId = ch.id)}
+                        >
+                          Delete
+                        </button>
+                      {/if}
                     </div>
                   </div>
                 {/each}

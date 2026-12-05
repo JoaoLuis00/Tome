@@ -72,6 +72,8 @@
   let editingSelected = $state(false);
   let editTitle = $state('');
   let editImpact = $state<CatalystImpact>('high');
+  let searchQuery = $state('');
+  let confirmDeleteSelected = $state(false);
   let editOutcome = $state<CatalystOutcome>('upcoming');
   let editNotes = $state('');
   let editOutcomeNotes = $state('');
@@ -124,11 +126,26 @@
     };
   });
 
+  const visibleRows = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((row) => {
+      const sym = assetSymbol(row.asset).toLowerCase();
+      return (
+        sym.includes(q) ||
+        row.asset.name.toLowerCase().includes(q) ||
+        row.catalyst.title.toLowerCase().includes(q) ||
+        (row.catalyst.notes?.toLowerCase().includes(q) ?? false) ||
+        (row.program_name?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  });
+
   // Group timeline rows cleanly by Quarter or Month bucket
   const timelineGroups = $derived.by(() => {
     const groups: { key: string; label: string; items: CrossPortfolioCatalystRow[] }[] = [];
     const byKey = new Map<string, { key: string; label: string; items: CrossPortfolioCatalystRow[] }>();
-    for (const row of rows) {
+    for (const row of visibleRows) {
       const [yStr, mStr] = row.catalyst.target_date.split('-');
       const y = Number(yStr);
       const m = Number(mStr);
@@ -162,7 +179,7 @@
   // Exact-date catalysts in the selected month keyed by day-of-month (1..31)
   const exactByDay = $derived.by(() => {
     const map = new Map<number, CrossPortfolioCatalystRow[]>();
-    for (const row of rows) {
+    for (const row of visibleRows) {
       if (row.catalyst.date_precision !== 'exact') continue;
       if (!row.catalyst.target_date.startsWith(monthPrefix)) continue;
       const day = Number(row.catalyst.target_date.slice(8, 10));
@@ -176,7 +193,7 @@
   // Fuzzy-window catalysts whose window overlaps the selected month
   const fuzzyInMonth = $derived.by(() => {
     const mNum = gridMonth + 1;
-    return rows.filter((row) => {
+    return visibleRows.filter((row) => {
       const c = row.catalyst;
       if (c.date_precision === 'exact') return false;
       const y = Number(c.target_date.slice(0, 4));
@@ -316,13 +333,13 @@
 
   async function deleteSelectedCatalyst() {
     if (!selectedRow || deletingSelected) return;
-    if (!confirm(`Delete catalyst "${selectedRow.catalyst.title}"?`)) return;
     deletingSelected = true;
     modalError = null;
     try {
       const id = selectedRow.catalyst.id;
       await researchApi.deleteCatalyst(id);
       rows = rows.filter((r) => r.catalyst.id !== id);
+      confirmDeleteSelected = false;
       closeDetail(true);
       onToast?.('Catalyst deleted');
     } catch (err) {
@@ -417,6 +434,14 @@
         Watchlist
       </button>
     </div>
+
+    <input
+      class="input input-sm"
+      style="max-width:210px"
+      bind:value={searchQuery}
+      placeholder="Search ticker, drug, catalyst…"
+      aria-label="Search catalysts"
+    />
 
     <select class="input" style="max-width:165px" bind:value={typeFilter} aria-label="Catalyst type">
       {#each CATALYST_TYPES as ct}
@@ -787,24 +812,48 @@
               </div>
             {/if}
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-              <button
-                type="button"
-                class="btn"
-                disabled={deletingSelected || savingEdit}
-                onclick={deleteSelectedCatalyst}
-              >
-                {deletingSelected ? 'Deleting…' : 'Delete Catalyst'}
-              </button>
+              {#if confirmDeleteSelected}
+                <span class="inline-confirm">
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-danger"
+                    disabled={deletingSelected || savingEdit}
+                    onclick={deleteSelectedCatalyst}
+                  >
+                    {deletingSelected ? 'Deleting…' : 'Confirm delete'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    disabled={deletingSelected || savingEdit}
+                    onclick={() => (confirmDeleteSelected = false)}
+                  >
+                    Cancel
+                  </button>
+                </span>
+              {:else}
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  disabled={deletingSelected || savingEdit}
+                  onclick={() => (confirmDeleteSelected = true)}
+                >
+                  Delete catalyst
+                </button>
+              {/if}
               <div style="display:flex;gap:8px">
                 <button
                   type="button"
                   class="btn"
-                  onclick={() => (editingSelected = false)}
+                  onclick={() => {
+                    editingSelected = false;
+                    confirmDeleteSelected = false;
+                  }}
                 >
                   Cancel
                 </button>
                 <button type="submit" class="btn btn-primary" disabled={savingEdit}>
-                  {savingEdit ? 'Saving…' : 'Save Changes'}
+                  {savingEdit ? 'Saving…' : 'Save changes'}
                 </button>
               </div>
             </div>

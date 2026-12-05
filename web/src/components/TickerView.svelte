@@ -116,17 +116,41 @@
       onNavConsumed?.();
     }
   });
+  const VALID_CHART_RANGES: ChartRange[] = ['1d', '1w', '1m', '3m', '6m', '1y', 'all'];
+  const VALID_DOCK_TABS = ['notes', 'filings', 'catalysts', 'pipeline'] as const;
+
+  function readStoredRange(): ChartRange {
+    if (typeof localStorage === 'undefined') return '1y';
+    const raw = localStorage.getItem('tome:chartRange') as ChartRange | null;
+    return raw && VALID_CHART_RANGES.includes(raw) ? raw : '1y';
+  }
+
+  function readStoredDockTab(): 'notes' | 'filings' | 'catalysts' | 'pipeline' {
+    if (typeof localStorage === 'undefined') return 'notes';
+    const raw = localStorage.getItem('tome:dockTab') as (typeof VALID_DOCK_TABS)[number] | null;
+    return raw && VALID_DOCK_TABS.includes(raw) ? raw : 'notes';
+  }
+
   let dockFilings = $state<SecFiling[]>([]);
   let dockFilingsLoading = $state(false);
+  let dockFilingsError = $state<string | null>(null);
   let dockPrograms = $state<DrugProgram[]>([]);
   let dockPipelineVal = $state<PipelineValuationSummary | null>(null);
   let dockTrialsCount = $state(0);
   let dockPipelineLoading = $state(false);
+  let dockPipelineError = $state<string | null>(null);
   let assetCatalysts = $state<AssetCatalystRow[]>([]);
   let catalystsLoading = $state(false);
+  let catalystsError = $state<string | null>(null);
   let catalystsRev = $state(0);
-  let range = $state<ChartRange>('1y');
-  let chartMode = $state<'candles' | 'line'>('candles');
+  let dockRetryTick = $state(0);
+  let chartRetryTick = $state(0);
+  let range = $state<ChartRange>(readStoredRange());
+  let chartMode = $state<'candles' | 'line'>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('tome:chartMode') === 'line'
+      ? 'line'
+      : 'candles',
+  );
   let showEma = $state(true);
   let showSma = $state(true);
   let showVol = $state(true);
@@ -134,7 +158,22 @@
   let showMeanTarget = $state(false);
   let showMarkers = $state(true);
   let showCatalysts = $state(true);
-  let dockTab = $state<'notes' | 'filings' | 'catalysts' | 'pipeline'>('notes');
+  let dockTab = $state<'notes' | 'filings' | 'catalysts' | 'pipeline'>(readStoredDockTab());
+
+  function selectRange(r: ChartRange) {
+    range = r;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:chartRange', r);
+  }
+
+  function toggleChartMode() {
+    chartMode = chartMode === 'candles' ? 'line' : 'candles';
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:chartMode', chartMode);
+  }
+
+  function selectDockTab(t: 'notes' | 'filings' | 'catalysts' | 'pipeline') {
+    dockTab = t;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('tome:dockTab', t);
+  }
 
   let candles = $state<Candle[]>([]);
   let loadingChart = $state(false);
@@ -143,6 +182,7 @@
   let loadingFundamentals = $state(false);
   let assetTxs = $state<TransactionEntry[]>([]);
   let hoverBar = $state<{
+    ts: number;
     o: number;
     h: number;
     l: number;
@@ -151,6 +191,26 @@
     ema?: number;
     sma?: number;
   } | null>(null);
+
+  let savedRangeKey = '';
+  let savedLogicalRange: { from: number; to: number } | null = null;
+
+  function fmtBarPrice(v: number): string {
+    if (!Number.isFinite(v)) return '—';
+    return Math.abs(v) > 0 && Math.abs(v) < 1 ? v.toFixed(4) : v.toFixed(2);
+  }
+
+  function fmtBarTime(ts: number, isIntraday: boolean): string {
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    if (!isIntraday) return `${y}-${m}-${day}`;
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    return `${m}-${day} ${hh}:${mm}`;
+  }
 
   const DEFAULT_INSPECTOR_W = 259;
   const DEFAULT_DOCK_H = 235;
@@ -200,10 +260,11 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick;
+    const _tick = refreshTick + dockRetryTick;
     if (tab !== 'filings' || mode !== 'chart') return;
     let cancelled = false;
     dockFilingsLoading = true;
+    dockFilingsError = null;
     researchApi
       .getFilings(aid, { limit: 12 })
       .then((res) => {
@@ -211,8 +272,10 @@
           dockFilings = res.filings;
         }
       })
-      .catch(() => {
-        if (!cancelled) dockFilings = [];
+      .catch((err) => {
+        if (!cancelled) {
+          dockFilingsError = err instanceof Error ? err.message : 'Failed to load SEC filings';
+        }
       })
       .finally(() => {
         if (!cancelled) dockFilingsLoading = false;
@@ -227,10 +290,11 @@
     const aid = asset.id;
     const mode = viewMode;
     const tab = dockTab;
-    const _tick = refreshTick;
+    const _tick = refreshTick + dockRetryTick;
     if (tab !== 'pipeline' || mode !== 'chart') return;
     let cancelled = false;
     dockPipelineLoading = true;
+    dockPipelineError = null;
     Promise.all([researchApi.listPrograms(aid), researchApi.listTrials(aid)])
       .then(([progRes, trials]) => {
         if (!cancelled) {
@@ -239,11 +303,9 @@
           dockTrialsCount = trials.length;
         }
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
-          dockPrograms = [];
-          dockPipelineVal = null;
-          dockTrialsCount = 0;
+          dockPipelineError = err instanceof Error ? err.message : 'Failed to load pipeline data';
         }
       })
       .finally(() => {
@@ -257,17 +319,20 @@
   // Fetch cached catalysts for Next Catalyst strip, historical chart markers, and bottom dock
   $effect(() => {
     const aid = asset.id;
-    const _tick = refreshTick;
+    const _tick = refreshTick + dockRetryTick;
     const _rev = catalystsRev;
     let cancelled = false;
     catalystsLoading = true;
+    catalystsError = null;
     researchApi
       .listAssetCatalysts(aid)
       .then((rows) => {
         if (!cancelled) assetCatalysts = rows;
       })
-      .catch(() => {
-        if (!cancelled) assetCatalysts = [];
+      .catch((err) => {
+        if (!cancelled) {
+          catalystsError = err instanceof Error ? err.message : 'Failed to load catalysts';
+        }
       })
       .finally(() => {
         if (!cancelled) catalystsLoading = false;
@@ -364,6 +429,7 @@
     const aid = asset.id;
     const r = range;
     const isOffline = offline;
+    const _retry = chartRetryTick;
     let cancelled = false;
 
     async function loadHistory() {
@@ -667,6 +733,7 @@
     const lastCandle = deduped[deduped.length - 1];
     if (lastCandle) {
       hoverBar = {
+        ts: lastCandle.timestamp,
         o: Number(lastCandle.open),
         h: Number(lastCandle.high),
         l: Number(lastCandle.low),
@@ -684,6 +751,7 @@
       const bar = ts !== null ? barByTs.get(ts) : lastCandle;
       if (bar) {
         hoverBar = {
+          ts: bar.timestamp,
           o: Number(bar.open),
           h: Number(bar.high),
           l: Number(bar.low),
@@ -695,7 +763,14 @@
       }
     });
 
-    chart.timeScale().fitContent();
+    const curKey = `${asset.id}:${range}`;
+    if (savedRangeKey === curKey && savedLogicalRange && deduped.length > 0) {
+      chart.timeScale().setVisibleLogicalRange(savedLogicalRange);
+    } else {
+      savedRangeKey = curKey;
+      savedLogicalRange = null;
+      chart.timeScale().fitContent();
+    }
 
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
@@ -706,6 +781,11 @@
     ro.observe(container);
 
     return () => {
+      const lr = chart.timeScale().getVisibleLogicalRange();
+      if (lr && deduped.length > 0) {
+        savedRangeKey = curKey;
+        savedLogicalRange = { from: lr.from, to: lr.to };
+      }
       ro.disconnect();
       if (avgPriceLine) mainSeries.removePriceLine(avgPriceLine);
       if (targetPriceLine) mainSeries.removePriceLine(targetPriceLine);
@@ -918,7 +998,7 @@
               type="button"
               class="tf-btn mono"
               class:active={range === r.id}
-              onclick={() => (range = r.id)}
+              onclick={() => selectRange(r.id)}
             >
               {r.label}
             </button>
@@ -931,7 +1011,7 @@
           <button
             type="button"
             class="ind-chip on"
-            onclick={() => (chartMode = chartMode === 'candles' ? 'line' : 'candles')}
+            onclick={toggleChartMode}
           >
             {chartMode === 'candles' ? 'Candles' : 'Line'}
           </button>
@@ -1057,19 +1137,20 @@
       <div class="chart-stage">
         {#if hoverBar}
           {@const barUp = hoverBar.c >= hoverBar.o}
+          {@const isIntraday = range === '1d' || range === '1w'}
           <div class="ohlc-bar mono">
             <strong>{sym}</strong>
-            <span class="dim">{range.toUpperCase()}</span>
-            <span>O <span class={barUp ? 'up' : 'down'}>{hoverBar.o.toFixed(2)}</span></span>
-            <span>H <span class={barUp ? 'up' : 'down'}>{hoverBar.h.toFixed(2)}</span></span>
-            <span>L <span class={barUp ? 'up' : 'down'}>{hoverBar.l.toFixed(2)}</span></span>
-            <span>C <span class={barUp ? 'up' : 'down'}>{hoverBar.c.toFixed(2)}</span></span>
+            <span class="dim">{fmtBarTime(hoverBar.ts, isIntraday)}</span>
+            <span>O <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.o)}</span></span>
+            <span>H <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.h)}</span></span>
+            <span>L <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.l)}</span></span>
+            <span>C <span class={barUp ? 'up' : 'down'}>{fmtBarPrice(hoverBar.c)}</span></span>
             <span>Vol {fmtCompact(hoverBar.v)}</span>
             {#if showEma && hoverBar.ema !== undefined}
-              <span style="color:var(--ema)">EMA20 {hoverBar.ema.toFixed(2)}</span>
+              <span style="color:var(--ema)">EMA20 {fmtBarPrice(hoverBar.ema)}</span>
             {/if}
             {#if showSma && hoverBar.sma !== undefined}
-              <span style="color:var(--sma)">SMA50 {hoverBar.sma.toFixed(2)}</span>
+              <span style="color:var(--sma)">SMA50 {fmtBarPrice(hoverBar.sma)}</span>
             {/if}
           </div>
         {/if}
@@ -1079,7 +1160,12 @@
         {#if loadingChart && candles.length === 0}
           <div class="chart-status mono">Loading {sym} {range.toUpperCase()} candles…</div>
         {:else if chartError && candles.length === 0}
-          <div class="chart-status">{chartError}</div>
+          <div class="chart-status" style="pointer-events:auto;gap:10px">
+            <span style="color:var(--down)">{chartError}</span>
+            <button type="button" class="btn btn-xs" onclick={() => (chartRetryTick += 1)}>
+              Retry
+            </button>
+          </div>
         {/if}
       </div>
 
@@ -1117,15 +1203,15 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'notes'}
-            onclick={() => (dockTab = 'notes')}
+            onclick={() => selectDockTab('notes')}
           >
-            Research &amp; Notes
+            Scratchpad (local)
           </button>
           <button
             type="button"
             class="dock-tab"
             class:active={dockTab === 'filings'}
-            onclick={() => (dockTab = 'filings')}
+            onclick={() => selectDockTab('filings')}
           >
             SEC Filings
           </button>
@@ -1133,7 +1219,7 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'catalysts'}
-            onclick={() => (dockTab = 'catalysts')}
+            onclick={() => selectDockTab('catalysts')}
           >
             Catalysts
           </button>
@@ -1141,7 +1227,7 @@
             type="button"
             class="dock-tab"
             class:active={dockTab === 'pipeline'}
-            onclick={() => (dockTab = 'pipeline')}
+            onclick={() => selectDockTab('pipeline')}
           >
             Pipeline
           </button>
@@ -1150,8 +1236,10 @@
         <div class="dock-body">
           {#if dockTab === 'notes'}
             <div class="notes-wrap">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <span class="micro-label">Quick Scratchpad for {sym}</span>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                <span class="micro-label">
+                  Browser scratchpad for {sym} (not exported — use Research mode for database notes)
+                </span>
                 <button
                   type="button"
                   class="insp-link mono"
@@ -1167,13 +1255,13 @@
                 class="notes-textarea"
                 value={noteText}
                 oninput={(e) => saveNotes((e.currentTarget as HTMLTextAreaElement).value)}
-                placeholder="Quick local TA scratchpad (or switch to Research mode for full persisted Living Thesis & Journal)…"
+                placeholder="Quick local browser scratchpad — open Research → Thesis & Journal to save notes in SQLite & dossier exports…"
               ></textarea>
             </div>
           {:else if dockTab === 'filings'}
             <div class="notes-wrap">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                <span class="micro-label">Recent Cached SEC Filings · {sym}</span>
+                <span class="micro-label">Recent cached SEC filings ({sym})</span>
                 <button
                   type="button"
                   class="insp-link mono"
@@ -1185,7 +1273,12 @@
                   Open Filings &amp; Runway ↗
                 </button>
               </div>
-              {#if dockFilingsLoading}
+              {#if dockFilingsError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{dockFilingsError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if dockFilingsLoading}
                 <div class="dim" style="font-size:12px;padding:8px 0">Loading cached filings…</div>
               {:else if dockFilings.length === 0}
                 <div class="empty-state" style="padding:14px">
@@ -1253,7 +1346,12 @@
                   </button>
                 </div>
               </div>
-              {#if catalystsLoading}
+              {#if catalystsError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{catalystsError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if catalystsLoading}
                 <div class="empty-state" style="padding:18px">Loading catalysts…</div>
               {:else if assetCatalysts.length === 0}
                 <div class="empty-state" style="padding:18px">
@@ -1334,7 +1432,12 @@
                   Open Pipeline &amp; Trials ↗
                 </button>
               </div>
-              {#if dockPipelineLoading}
+              {#if dockPipelineError}
+                <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <span>{dockPipelineError}</span>
+                  <button type="button" class="btn btn-xs" onclick={() => (dockRetryTick += 1)}>Retry</button>
+                </div>
+              {:else if dockPipelineLoading}
                 <div class="empty-state" style="padding:18px">Loading pipeline…</div>
               {:else if dockPrograms.length === 0}
                 <div class="empty-state" style="padding:18px">

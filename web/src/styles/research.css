@@ -1664,6 +1664,74 @@ textarea.input {
   color: var(--accent);
 }
 
+/* Sticky ticker column & deep-link cells in Biotech Matrix */
+.matrix-scroll {
+  overflow: auto;
+  max-height: 70vh;
+}
+.matrix-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-elev);
+}
+.matrix-table th:first-child,
+.matrix-table td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--border-subtle);
+}
+.matrix-table thead th:first-child {
+  z-index: 3;
+}
+.matrix-table tbody tr:hover td:first-child {
+  background: var(--bg-hover);
+}
+
+.cell-jump {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--radius-xs);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.cell-jump.num {
+  align-items: flex-end;
+}
+.cell-jump:hover {
+  background: var(--accent-soft);
+}
+
+.fund-chip-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-family: inherit;
+}
+.fund-chip-btn:hover {
+  border-color: var(--accent-border);
+  filter: brightness(1.08);
+}
+
+.alert-item.clickable {
+  cursor: pointer;
+  transition: background 100ms, border-color 100ms, opacity 120ms;
+}
+.alert-item.clickable:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.alert-item.just-read {
+  opacity: 0.62;
+}
+
 .alert-item-title {
   font-size: 13.5px;
   font-weight: 600;

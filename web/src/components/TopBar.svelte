@@ -9,6 +9,8 @@
     railOpen: boolean;
     offline: boolean;
     theme: 'dark' | 'light';
+    refreshing?: boolean;
+    onRefreshQuotes?: () => void;
     onToggleRail: () => void;
     onSelectPortfolio: (id: string) => void;
     onOpenPortfolioModal: () => void;
@@ -29,6 +31,8 @@
     railOpen,
     offline,
     theme,
+    refreshing = false,
+    onRefreshQuotes,
     onToggleRail,
     onSelectPortfolio,
     onOpenPortfolioModal,
@@ -47,6 +51,7 @@
   let results = $state<SearchResult[]>([]);
   let searching = $state(false);
   let open = $state(false);
+  let highlightedIndex = $state(0);
   let searchInput = $state<HTMLInputElement | null>(null);
   let searchWrap = $state<HTMLDivElement | null>(null);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -56,6 +61,7 @@
 
   function handleSearchInput(value: string) {
     query = value;
+    highlightedIndex = 0;
     if (debounceTimer) clearTimeout(debounceTimer);
     const trimmed = value.trim();
     if (!trimmed) {
@@ -69,6 +75,7 @@
     debounceTimer = setTimeout(async () => {
       try {
         results = await api.searchAssets(trimmed, 8);
+        highlightedIndex = 0;
       } catch {
         results = [];
       } finally {
@@ -81,12 +88,43 @@
     open = false;
     query = '';
     results = [];
+    highlightedIndex = 0;
+  }
+
+  function handleSearchKeydown(e: KeyboardEvent) {
+    if (!open) return;
+    if (e.key === 'ArrowDown') {
+      if (results.length === 0) return;
+      e.preventDefault();
+      highlightedIndex = (highlightedIndex + 1) % results.length;
+    } else if (e.key === 'ArrowUp') {
+      if (results.length === 0) return;
+      e.preventDefault();
+      highlightedIndex = (highlightedIndex - 1 + results.length) % results.length;
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (results.length > 0) {
+        const picked = results[highlightedIndex] ?? results[0];
+        if (picked) {
+          const sym = picked.symbol;
+          closeDropdown();
+          searchInput?.blur();
+          onOpenSymbolTab(sym);
+        }
+      } else if (!searching && query.trim()) {
+        const sym = query.trim().toUpperCase();
+        closeDropdown();
+        searchInput?.blur();
+        onOpenSymbolTab(sym);
+      }
+    }
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       searchInput?.focus();
+      searchInput?.select();
     } else if (e.key === 'Escape' && open) {
       closeDropdown();
       searchInput?.blur();
@@ -164,15 +202,20 @@
         type="text"
         value={query}
         oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+        onkeydown={handleSearchKeydown}
         onfocus={() => query.trim() && (open = true)}
         placeholder="Search ticker, ETF, or ISIN…"
+        role="combobox"
         aria-label="Search ticker, ETF, or ISIN"
+        aria-expanded={open}
+        aria-controls="topbar-search-results"
+        aria-autocomplete="list"
       />
       <kbd>{shortcutLabel}</kbd>
     </div>
 
     {#if open}
-      <div class="search-dropdown">
+      <div id="topbar-search-results" class="search-dropdown" role="listbox" aria-label="Search results">
         {#if searching}
           <div class="rail-empty">Searching Yahoo Finance…</div>
         {:else if results.length === 0}
@@ -192,36 +235,28 @@
             </button>
           </div>
         {:else}
-          {#each results as r (r.symbol)}
-            <div
-              class="search-item"
-              role="button"
-              tabindex="0"
-              onclick={() => {
-                const sym = r.symbol;
-                closeDropdown();
-                onOpenSymbolTab(sym);
-              }}
-              onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
+          {#each results as r, idx (r.symbol)}
+            <div class="search-item" class:highlighted={idx === highlightedIndex}>
+              <button
+                type="button"
+                class="search-item-open"
+                role="option"
+                aria-selected={idx === highlightedIndex}
+                onmouseenter={() => (highlightedIndex = idx)}
+                onclick={() => {
                   const sym = r.symbol;
                   closeDropdown();
                   onOpenSymbolTab(sym);
-                }
-              }}
-            >
-              <div class="search-item-main">
-                <div class="search-item-meta">
+                }}
+              >
+                <span class="search-item-meta">
                   <span class="search-item-sym mono">{r.symbol}</span>
                   <span class="ccy-tag mono">{r.exchange}</span>
                   <span class="dim search-item-type">{r.quote_type}</span>
-                </div>
+                </span>
                 <span class="search-item-name">{r.name}</span>
-              </div>
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="search-item-actions" onclick={(e) => e.stopPropagation()}>
+              </button>
+              <div class="search-item-actions">
                 <button
                   type="button"
                   class="btn btn-xs"
@@ -260,13 +295,28 @@
       class="live-toggle"
       class:is-offline={offline}
       onclick={onToggleOffline}
-      title={offline ? 'Using local SQLite cache only — click for live quotes' : 'Fetching live quotes — click for offline cache mode'}
+      title={offline
+        ? 'Using local SQLite cache only — click for live quotes'
+        : 'Fetching live quotes — click for offline cache mode'}
     >
       <span class="live-dot" class:offline></span>
       <span>{offline ? 'Offline' : 'Live'}</span>
     </button>
 
     <div class="topbar-utility">
+      {#if onRefreshQuotes}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={onRefreshQuotes}
+          disabled={refreshing}
+          title="Refresh quotes & portfolio data"
+          aria-label="Refresh quotes"
+        >
+          <Icon name="refresh" size={14} class={refreshing ? 'spin' : ''} />
+        </button>
+      {/if}
+
       <button
         type="button"
         class="icon-btn"

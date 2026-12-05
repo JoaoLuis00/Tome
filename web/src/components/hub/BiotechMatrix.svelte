@@ -15,12 +15,13 @@
     ProgramStage,
     RunwayTier,
     ThesisStance,
+    TickerNavTarget,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
     refreshTick: number;
-    onOpenAsset: (asset: Asset) => void;
+    onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
   }
 
   let { refreshTick, onOpenAsset }: Props = $props();
@@ -443,8 +444,8 @@
       No tickers match the active filters.
     </div>
   {:else}
-    <div style="overflow-x:auto">
-      <table class="data-table">
+    <div class="matrix-scroll">
+      <table class="data-table matrix-table">
         <thead>
           <tr>
             <th class="sortable" onclick={() => toggleSort('ticker')}>
@@ -497,7 +498,14 @@
             {@const streetUp = calcUpside(row.fundamentals?.target_mean, price)}
             <tr
               style="cursor:pointer"
+              tabindex="0"
               onclick={() => onOpenAsset(row.asset)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onOpenAsset(row.asset);
+                }
+              }}
               title="Open {assetSymbol(row.asset)}"
             >
               <td>
@@ -583,9 +591,19 @@
                   {#if runway.status === 'cash_flow_positive'}
                     <span class="runway-pill cash_flow_positive">CF+</span>
                   {:else if runway.runway_months}
-                    <span class="runway-pill {runway.tier}">
-                      {runway.runway_months}m · {tierShort(runway.tier)}
-                    </span>
+                    <button
+                      type="button"
+                      class="cell-jump"
+                      title="Open {assetSymbol(row.asset)} Filings & Runway"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' });
+                      }}
+                    >
+                      <span class="runway-pill {runway.tier}">
+                        {runway.runway_months}m · {tierShort(runway.tier)}
+                      </span>
+                    </button>
                   {:else}
                     <span class="dim">—</span>
                   {/if}
@@ -612,20 +630,30 @@
 
               <td class="num mono" style="white-space:nowrap">
                 {#if row.pipeline_to_ev_ratio}
-                  <span
-                    class={num(row.pipeline_to_ev_ratio) >= 1.2
-                      ? 'up'
-                      : num(row.pipeline_to_ev_ratio) < 0.7
-                        ? 'down'
-                        : ''}
+                  <button
+                    type="button"
+                    class="cell-jump num"
+                    title="Open {assetSymbol(row.asset)} Pipeline & Trials"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' });
+                    }}
                   >
-                    {row.pipeline_to_ev_ratio}×
-                  </span>
-                  {#if row.total_pipeline_value_usd}
-                    <div class="dim" style="font-size:10.5px">
-                      {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
-                    </div>
-                  {/if}
+                    <span
+                      class={num(row.pipeline_to_ev_ratio) >= 1.2
+                        ? 'up'
+                        : num(row.pipeline_to_ev_ratio) < 0.7
+                          ? 'down'
+                          : ''}
+                    >
+                      {row.pipeline_to_ev_ratio}×
+                    </span>
+                    {#if row.total_pipeline_value_usd}
+                      <div class="dim" style="font-size:10.5px">
+                        {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
+                      </div>
+                    {/if}
+                  </button>
                 {:else if row.total_pipeline_value_usd}
                   <span>{fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}</span>
                 {:else}
@@ -648,31 +676,41 @@
 
               <td style="max-width:190px">
                 {#if row.next_catalyst}
-                  <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-                    <span class="mono" style="font-size:11.5px;font-weight:600">
-                      {row.next_catalyst.date_label}
-                    </span>
-                    {#if row.next_catalyst_days !== null && row.next_catalyst_days !== undefined}
-                      <span
-                        class="countdown-pill"
-                        class:soon={row.next_catalyst_days >= 0 && row.next_catalyst_days <= 30}
-                        class:overdue={row.next_catalyst_days < 0}
-                      >
-                        {row.next_catalyst_days === 0
-                          ? 'Today'
-                          : row.next_catalyst_days > 0
-                            ? `${row.next_catalyst_days}d`
-                            : `${Math.abs(row.next_catalyst_days)}d late`}
-                      </span>
-                    {/if}
-                  </div>
-                  <div
-                    class="muted"
-                    style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-                    title={row.next_catalyst.title}
+                  <button
+                    type="button"
+                    class="cell-jump"
+                    title="Open {assetSymbol(row.asset)} Catalysts"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'catalysts' });
+                    }}
                   >
-                    {row.next_catalyst.title}
-                  </div>
+                    <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                      <span class="mono" style="font-size:11.5px;font-weight:600">
+                        {row.next_catalyst.date_label}
+                      </span>
+                      {#if row.next_catalyst_days !== null && row.next_catalyst_days !== undefined}
+                        <span
+                          class="countdown-pill"
+                          class:soon={row.next_catalyst_days >= 0 && row.next_catalyst_days <= 30}
+                          class:overdue={row.next_catalyst_days < 0}
+                        >
+                          {row.next_catalyst_days === 0
+                            ? 'Today'
+                            : row.next_catalyst_days > 0
+                              ? `${row.next_catalyst_days}d`
+                              : `${Math.abs(row.next_catalyst_days)}d late`}
+                        </span>
+                      {/if}
+                    </div>
+                    <div
+                      class="muted"
+                      style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:175px"
+                      title={row.next_catalyst.title}
+                    >
+                      {row.next_catalyst.title}
+                    </div>
+                  </button>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

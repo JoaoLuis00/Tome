@@ -43,6 +43,7 @@
   let ovRunwayNote = $state('');
   let ovShelfNote = $state('');
   let savingOverrides = $state(false);
+  let confirmClearOverrides = $state(false);
   let overrideError = $state<string | null>(null);
 
   const sym = $derived(assetSymbol(asset));
@@ -709,18 +710,51 @@
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-        <button
-          type="button"
-          class="btn"
-          disabled={savingOverrides}
-          onclick={handleClearOverrides}
-        >
-          Clear All Overrides
-        </button>
+        {#if confirmClearOverrides}
+          <span class="inline-confirm">
+            <button
+              type="button"
+              class="btn btn-xs btn-danger"
+              disabled={savingOverrides}
+              onclick={async () => {
+                await handleClearOverrides();
+                confirmClearOverrides = false;
+              }}
+            >
+              Confirm clear
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={savingOverrides}
+              onclick={() => (confirmClearOverrides = false)}
+            >
+              Cancel
+            </button>
+          </span>
+        {:else}
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={savingOverrides}
+            onclick={() => (confirmClearOverrides = true)}
+          >
+            Clear all overrides
+          </button>
+        {/if}
         <div style="display:flex;gap:8px">
-          <button type="button" class="btn" onclick={() => (showOverrides = false)}>Cancel</button>
+          <button
+            type="button"
+            class="btn"
+            onclick={() => {
+              showOverrides = false;
+              confirmClearOverrides = false;
+            }}
+          >
+            Cancel
+          </button>
           <button type="submit" class="btn btn-primary" disabled={savingOverrides}>
-            {savingOverrides ? 'Saving…' : 'Save Overrides'}
+            {savingOverrides ? 'Saving…' : 'Save overrides'}
           </button>
         </div>
       </div>

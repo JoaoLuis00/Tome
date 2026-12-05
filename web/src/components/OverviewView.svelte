@@ -32,8 +32,10 @@
     offline: boolean;
     theme: 'dark' | 'light';
     refreshTick: number;
+    refreshing?: boolean;
+    onRefreshQuotes?: () => void;
     onOpenAsset: (asset: Asset) => void;
-    onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend') => void;
+    onQuickTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend', price?: string) => void;
     onNewTrade: () => void;
     onRetry: () => void;
   }
@@ -47,6 +49,8 @@
     offline,
     theme,
     refreshTick,
+    refreshing = false,
+    onRefreshQuotes,
     onOpenAsset,
     onQuickTrade,
     onNewTrade,
@@ -136,12 +140,92 @@
     };
   });
 
+  type HoldingSortKey =
+    | 'ticker'
+    | 'price'
+    | 'day'
+    | 'shares'
+    | 'avg'
+    | 'value'
+    | 'pnl'
+    | 'weight';
+
+  let sortKey = $state<HoldingSortKey>('weight');
+  let sortDir = $state<'asc' | 'desc'>('desc');
+
+  function toggleSort(key: HoldingSortKey) {
+    if (sortKey === key) {
+      sortDir = sortDir === 'desc' ? 'asc' : 'desc';
+    } else {
+      sortKey = key;
+      sortDir = key === 'ticker' ? 'asc' : 'desc';
+    }
+  }
+
+  function sortGlyph(key: HoldingSortKey): string {
+    if (sortKey !== key) return '';
+    return sortDir === 'desc' ? ' ↓' : ' ↑';
+  }
+
   const baseCcy = $derived<Currency>(snapshot?.base_currency ?? 'USD');
   const positions = $derived<SnapshotPositionEntry[]>(snapshot?.positions ?? []);
 
-  const sortedByWeight = $derived(
-    [...positions].sort((a, b) => num(b.allocation_pct) - num(a.allocation_pct)),
-  );
+  const dayTelemetry = $derived.by(() => {
+    if (!snapshot || positions.length === 0) return null;
+    let totalDayBase = 0;
+    let covered = 0;
+    for (const entry of positions) {
+      const q = quotesByAssetId[entry.asset.id] ?? entry.quote;
+      if (q?.day_change == null) continue;
+      const qty = num(entry.valuation.position.quantity);
+      const mv = num(entry.valuation.market_value);
+      const bmv = num(entry.valuation.base_market_value);
+      const fx = mv > 0 ? bmv / mv : 1;
+      totalDayBase += num(q.day_change) * qty * fx;
+      covered += 1;
+    }
+    if (covered === 0) return null;
+    const prevBase = num(snapshot.total_market_value) - totalDayBase;
+    const pct = prevBase > 0 ? (totalDayBase / prevBase) * 100 : null;
+    return { amount: totalDayBase, pct };
+  });
+
+  const sortedPositions = $derived.by(() => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...positions].sort((a, b) => {
+      const qa = quotesByAssetId[a.asset.id] ?? a.quote;
+      const qb = quotesByAssetId[b.asset.id] ?? b.quote;
+      let cmp = 0;
+      switch (sortKey) {
+        case 'ticker':
+          cmp = assetSymbol(a.asset).localeCompare(assetSymbol(b.asset));
+          break;
+        case 'price':
+          cmp = num(qa?.price ?? a.valuation.market_price) - num(qb?.price ?? b.valuation.market_price);
+          break;
+        case 'day':
+          cmp = num(qa?.day_change_pct) - num(qb?.day_change_pct);
+          break;
+        case 'shares':
+          cmp = num(a.valuation.position.quantity) - num(b.valuation.position.quantity);
+          break;
+        case 'avg':
+          cmp = avgCost(a) - avgCost(b);
+          break;
+        case 'value':
+          cmp = num(a.valuation.base_market_value) - num(b.valuation.base_market_value);
+          break;
+        case 'pnl':
+          cmp = num(a.valuation.unrealized_pnl) - num(b.valuation.unrealized_pnl);
+          break;
+        case 'weight':
+        default:
+          cmp = num(a.allocation_pct) - num(b.allocation_pct);
+          break;
+      }
+      return cmp * dir;
+    });
+  });
 
   const showMidCharts = $derived(
     positions.length > 0 || (performance !== null && performance.series.length > 0),
@@ -206,6 +290,15 @@
             {/if}
           </span>
           <span class="ledger-sub">total return</span>
+          {#if dayTelemetry}
+            <span class="day-delta mono {signClass(dayTelemetry.amount)}">
+              {fmtMoney(dayTelemetry.amount, baseCcy, { signed: true })}
+              {#if dayTelemetry.pct !== null}
+                ({fmtPct(dayTelemetry.pct)})
+              {/if}
+              <span class="muted">today</span>
+            </span>
+          {/if}
         </div>
       {:else}
         <span class="ledger-val hero mono muted">{loading ? 'Loading…' : '—'}</span>
@@ -353,10 +446,24 @@
           </span>
         {/if}
       </div>
-      <button type="button" class="btn btn-sm" onclick={onNewTrade}>
-        <Icon name="plus" size={13} />
-        <span>Log trade</span>
-      </button>
+      <div style="display:flex;align-items:center;gap:6px">
+        {#if onRefreshQuotes}
+          <button
+            type="button"
+            class="icon-btn sm"
+            onclick={onRefreshQuotes}
+            disabled={refreshing}
+            title="Refresh holdings quotes"
+            aria-label="Refresh holdings quotes"
+          >
+            <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />
+          </button>
+        {/if}
+        <button type="button" class="btn btn-sm" onclick={onNewTrade}>
+          <Icon name="plus" size={13} />
+          <span>Log trade</span>
+        </button>
+      </div>
     </div>
 
     {#if positions.length === 0 && !loading}
@@ -378,25 +485,68 @@
         <table>
           <thead>
             <tr>
-              <th>Ticker</th>
-              <th class="right">Price</th>
-              <th class="right">Day %</th>
-              <th class="right">Shares</th>
-              <th class="right">Avg cost</th>
-              <th class="right">Market value</th>
-              <th class="right">Unrealized P&amp;L</th>
-              <th class="right">Weight</th>
+              <th>
+                <button type="button" class="th-sort" onclick={() => toggleSort('ticker')}>
+                  Ticker{sortGlyph('ticker')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('price')}>
+                  Price{sortGlyph('price')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('day')}>
+                  Day %{sortGlyph('day')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('shares')}>
+                  Shares{sortGlyph('shares')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('avg')}>
+                  Avg cost{sortGlyph('avg')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('value')}>
+                  Market value{sortGlyph('value')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('pnl')}>
+                  Unrealized P&amp;L{sortGlyph('pnl')}
+                </button>
+              </th>
+              <th class="right">
+                <button type="button" class="th-sort right" onclick={() => toggleSort('weight')}>
+                  Weight{sortGlyph('weight')}
+                </button>
+              </th>
               <th class="right">Actions</th>
             </tr>
           </thead>
           <tbody>
-            {#each sortedByWeight as entry (entry.asset.id)}
+            {#each sortedPositions as entry (entry.asset.id)}
               {@const q = quotesByAssetId[entry.asset.id] ?? entry.quote}
               {@const sym = assetSymbol(entry.asset)}
+              {@const livePrice = q?.price ?? entry.valuation.market_price}
               {@const foreign = entry.asset.currency !== baseCcy}
               {@const pct = posUnrealPct(entry)}
               {@const wt = num(entry.allocation_pct)}
-              <tr class="clickable" onclick={() => onOpenAsset(entry.asset)}>
+              <tr
+                class="clickable"
+                tabindex="0"
+                onclick={() => onOpenAsset(entry.asset)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenAsset(entry.asset);
+                  }
+                }}
+              >
                 <td>
                   <div class="ticker-cell">
                     <span class="ticker-sym mono">{sym}</span>
@@ -407,7 +557,7 @@
                   </div>
                 </td>
                 <td class="right mono">
-                  {fmtMoney(q?.price ?? entry.valuation.market_price, entry.asset.currency)}
+                  {fmtMoney(livePrice, entry.asset.currency)}
                 </td>
                 <td class="right mono {signClass(q?.day_change_pct)}">
                   {q?.day_change_pct != null ? fmtPct(q.day_change_pct) : '—'}
@@ -456,7 +606,7 @@
                       class="icon-btn sm"
                       title="Buy more {sym}"
                       aria-label="Buy more {sym}"
-                      onclick={() => onQuickTrade(sym, 'buy')}
+                      onclick={() => onQuickTrade(sym, 'buy', livePrice)}
                     >
                       <Icon name="plus" size={13} />
                     </button>
@@ -465,7 +615,7 @@
                       class="icon-btn sm"
                       title="Sell {sym}"
                       aria-label="Sell {sym}"
-                      onclick={() => onQuickTrade(sym, 'sell')}
+                      onclick={() => onQuickTrade(sym, 'sell', livePrice)}
                     >
                       <Icon name="minus" size={13} />
                     </button>

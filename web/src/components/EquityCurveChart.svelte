@@ -51,7 +51,19 @@
     { id: 'all', label: 'ALL' },
   ];
 
-  let mode = $state<'value' | 'twr'>('value');
+  function readStoredEqMode(): 'value' | 'twr' {
+    if (typeof localStorage === 'undefined') return 'value';
+    return localStorage.getItem('tome:eqMode') === 'twr' ? 'twr' : 'value';
+  }
+
+  let mode = $state<'value' | 'twr'>(readStoredEqMode());
+
+  function selectMode(m: 'value' | 'twr') {
+    mode = m;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('tome:eqMode', m);
+    }
+  }
   let chartContainer = $state<HTMLDivElement | null>(null);
   let hoverPoint = $state<PerformancePoint | null>(null);
 
@@ -229,7 +241,7 @@
           type="button"
           class="mode-seg-btn"
           class:active={mode === 'value'}
-          onclick={() => (mode = 'value')}
+          onclick={() => selectMode('value')}
           title="Portfolio market value vs. cost basis"
         >
           Value
@@ -238,7 +250,7 @@
           type="button"
           class="mode-seg-btn"
           class:active={mode === 'twr'}
-          onclick={() => (mode = 'twr')}
+          onclick={() => selectMode('twr')}
           title="Cumulative Time-Weighted Return (%)"
         >
           TWR %

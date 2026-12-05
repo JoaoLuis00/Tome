@@ -38,34 +38,36 @@
     {#each openAssets as asset (asset.id)}
       {@const q = quotesByAssetId[asset.id]}
       <div
-        class="tab tab-ticker"
+        class="tab-wrap"
         class:active={activeTab === asset.id}
-        role="tab"
-        tabindex="0"
-        aria-selected={activeTab === asset.id}
-        onclick={() => onSelectTab(asset.id)}
-        onkeydown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+        onauxclick={(e) => {
+          if (e.button === 1) {
             e.preventDefault();
-            onSelectTab(asset.id);
+            onCloseTab(asset.id);
           }
         }}
       >
-        <span class="mono tab-sym">{assetSymbol(asset)}</span>
-        {#if q?.day_change_pct != null}
-          <span class="tab-pct mono {signClass(q.day_change_pct)}">
-            {fmtPct(q.day_change_pct)}
-          </span>
-        {/if}
+        <button
+          type="button"
+          class="tab tab-ticker"
+          class:active={activeTab === asset.id}
+          role="tab"
+          aria-selected={activeTab === asset.id}
+          onclick={() => onSelectTab(asset.id)}
+        >
+          <span class="mono tab-sym">{assetSymbol(asset)}</span>
+          {#if q?.day_change_pct != null}
+            <span class="tab-pct mono {signClass(q.day_change_pct)}">
+              {fmtPct(q.day_change_pct)}
+            </span>
+          {/if}
+        </button>
         <button
           type="button"
           class="tab-close"
-          title="Close {assetSymbol(asset)} tab"
+          title="Close {assetSymbol(asset)} tab (middle-click)"
           aria-label="Close {assetSymbol(asset)} tab"
-          onclick={(e) => {
-            e.stopPropagation();
-            onCloseTab(asset.id);
-          }}
+          onclick={() => onCloseTab(asset.id)}
         >
           <Icon name="close" size={11} />
         </button>
