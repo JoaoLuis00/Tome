@@ -59,8 +59,20 @@
   }>({ open: false });
   let portfolioModalOpen = $state(false);
   let settingsModalOpen = $state(false);
+  let unreadAlerts = $state(0);
+  let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+  let researchHubNavTick = $state(0);
   let toast = $state<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function refreshUnreadAlerts() {
+    try {
+      const res = await researchApi.listAlerts({ unread_only: true, limit: 1 });
+      unreadAlerts = res.unread_count;
+    } catch {
+      // ignore transient alert badge errors
+    }
+  }
 
   function showToast(msg: string) {
     toast = msg;
@@ -288,7 +300,7 @@
   async function refreshAll(silent = false) {
     refreshing = true;
     try {
-      const tasks: Promise<unknown>[] = [loadWatchlist({ silent })];
+      const tasks: Promise<unknown>[] = [loadWatchlist({ silent }), refreshUnreadAlerts()];
       if (activePortfolioId) {
         tasks.push(loadPortfolioData(activePortfolioId, { silent }));
         tasks.push(loadTransactions(activePortfolioId));
@@ -297,6 +309,26 @@
       refreshTick += 1;
     } finally {
       refreshing = false;
+    }
+  }
+
+  async function openAssetById(assetId: string) {
+    const cached = assetsById[assetId];
+    if (cached) {
+      openAssetTab(cached);
+      return;
+    }
+    try {
+      const allAssets = await api.listAssets();
+      registerAssets(allAssets);
+      const found = assetsById[assetId];
+      if (found) {
+        openAssetTab(found);
+      } else {
+        showToast('Asset not found');
+      }
+    } catch {
+      showToast('Failed to load asset details');
     }
   }
 
@@ -445,23 +477,36 @@
             loadWatchlist(),
             loadPortfolioData(initial.id),
             loadTransactions(initial.id),
+            refreshUnreadAlerts(),
           ]);
         } else {
-          await loadWatchlist();
+          await Promise.all([loadWatchlist(), refreshUnreadAlerts()]);
         }
       } catch (err) {
         snapshotError = err instanceof Error ? err.message : 'Failed to connect to Tome API';
       }
     })();
 
-    // Auto-refresh live intraday quotes every 45s while visible & online
+    const onAlertsUpdated = () => {
+      void refreshUnreadAlerts();
+    };
+    window.addEventListener('tome:alerts-updated', onAlertsUpdated);
+
+    // Auto-refresh live intraday quotes (online) & unread alert count (local SQLite) every 45s while visible
     const interval = setInterval(() => {
-      if (!offline && document.visibilityState === 'visible') {
-        refreshAll(true);
+      if (document.visibilityState === 'visible') {
+        if (!offline) {
+          refreshAll(true);
+        } else {
+          void refreshUnreadAlerts();
+        }
       }
     }, 45_000);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('tome:alerts-updated', onAlertsUpdated);
+    };
   });
 </script>
 
@@ -488,6 +533,12 @@
     onWatchSymbol={addWatchSymbol}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
+    {unreadAlerts}
+    onOpenAlerts={() => {
+      researchHubInitialTab = 'alerts';
+      researchHubNavTick += 1;
+      activeTab = 'RESEARCH';
+    }}
   />
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
@@ -542,8 +593,12 @@
         {openAssets}
         {activeTab}
         {quotesByAssetId}
+        {unreadAlerts}
         onSelectTab={(id) => {
           if (id === 'TRANSACTIONS') txFilterPrefill = '';
+          if (id === 'RESEARCH' && activeTab !== 'RESEARCH') {
+            researchHubInitialTab = 'matrix';
+          }
           activeTab = id;
         }}
         onCloseTab={closeTab}
@@ -565,7 +620,18 @@
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
       {:else if activeTab === 'RESEARCH'}
-        <ResearchHubView {refreshTick} onOpenAsset={openAssetTab} />
+        <ResearchHubView
+          {refreshTick}
+          initialTab={researchHubInitialTab}
+          navTick={researchHubNavTick}
+          {unreadAlerts}
+          onOpenAsset={openAssetTab}
+          onOpenAssetById={(assetId) => {
+            void openAssetById(assetId);
+          }}
+          onUnreadChange={(cnt) => (unreadAlerts = cnt)}
+          onToast={showToast}
+        />
       {:else if activeTab === 'TRANSACTIONS'}
         <TransactionsView
           {transactions}
@@ -645,6 +711,7 @@
   <SettingsModal
     onClose={() => (settingsModalOpen = false)}
     onSaved={() => showToast('Settings saved')}
+    onToast={showToast}
   />
 {/if}
 

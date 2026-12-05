@@ -5,6 +5,7 @@
 //! `PositionValuation`, `PortfolioSnapshot`). Nothing in this module knows
 //! about SQL, HTTP, or the CLI.
 
+pub mod alerts;
 pub mod asset;
 pub mod errors;
 pub mod funds;

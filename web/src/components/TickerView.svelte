@@ -812,6 +812,25 @@
         </button>
       </div>
 
+      <div class="export-group" title="Export complete research dossier">
+        <a
+          class="btn sm"
+          href={researchApi.dossierExportUrl(asset.id, 'md')}
+          download
+          style="text-decoration:none"
+        >
+          ↓ .md
+        </a>
+        <a
+          class="btn sm"
+          href={researchApi.dossierExportUrl(asset.id, 'json')}
+          download
+          style="text-decoration:none"
+        >
+          ↓ .json
+        </a>
+      </div>
+
       {#if viewMode === 'chart'}
         <span class="v-sep"></span>
 

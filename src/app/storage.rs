@@ -3,6 +3,7 @@
 //! Decimals and dates are stored as `TEXT` to preserve `rust_decimal` precision
 //! and ISO-8601 ordering through round trips.
 
+mod alerts;
 mod cache;
 mod filings;
 mod funds;
@@ -13,6 +14,7 @@ mod research;
 #[cfg(test)]
 mod tests;
 
+pub use alerts::AlertFilter;
 pub use pipeline::CatalystFilter;
 
 use std::path::Path;

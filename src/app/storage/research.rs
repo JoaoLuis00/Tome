@@ -586,4 +586,33 @@ impl Store {
             .execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
         Ok(deleted > 0)
     }
+
+    pub fn apply_settings_batch(
+        &self,
+        updates: &[(&str, Option<String>)],
+    ) -> Result<(), StorageError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        for (key, value) in updates {
+            match value {
+                Some(v) => {
+                    tx.execute(
+                        "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![key, v],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }

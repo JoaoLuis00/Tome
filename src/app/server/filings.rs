@@ -11,12 +11,14 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::app::poller::{ResolvedAlertSettings, dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::storage::Store;
 use crate::domain::asset::Asset;
 use crate::domain::research::{
     AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, FilingCategory, PROVIDER_SEC_CIK,
     ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
 };
+use crate::engine::alerts::{evaluate_sec_filing_alerts, policy_map};
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
@@ -123,23 +125,47 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
 
     let now = Utc::now();
 
-    let (new_filings, filings, resolved_entity_name) = {
+    let (new_filings, filings, resolved_entity_name, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
         let cik_changed = existing_ext
             .as_ref()
             .is_some_and(|e| e.external_id != result.cik);
-        if cik_changed {
-            store.delete_sec_filings_for_asset(asset_id)?;
-        }
-
-        let prev_entity_name = if cik_changed {
-            None
+        let (_, prev_entity_name, prev_filings_synced_at, prev_baseline_accessions) = if cik_changed
+        {
+            (None, None, None, Vec::new())
         } else {
-            extract_cik_info(existing_ext.as_ref()).1
+            extract_cik_info_full(existing_ext.as_ref())
         };
+        let was_first_sync = prev_filings_synced_at.is_none();
+        let existing_accessions: std::collections::HashSet<String> = if cik_changed {
+            store.delete_sec_filings_for_asset(asset_id)?;
+            std::collections::HashSet::new()
+        } else {
+            store
+                .list_sec_filings(asset_id, None, None)?
+                .into_iter()
+                .map(|f| f.accession_number)
+                .collect()
+        };
+
         let entity_name = result.entity_name.clone().or(prev_entity_name);
-        let metadata_json = build_cik_metadata(entity_name.as_deref(), Some(now));
+        let cutoff = now.date_naive() - chrono::Duration::days(7);
+        let baseline_accessions = if was_first_sync || cik_changed {
+            result
+                .filings
+                .iter()
+                .filter(|f| f.filing_date >= cutoff)
+                .map(|f| f.accession_number.clone())
+                .collect()
+        } else {
+            prev_baseline_accessions
+        };
+        let metadata_json = build_cik_metadata_with_baseline(
+            entity_name.as_deref(),
+            Some(now),
+            &baseline_accessions,
+        );
 
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
@@ -150,8 +176,52 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         })?;
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
-        (new_count, cached, entity_name)
+
+        // Silent first-sync baseline: only emit SEC alerts for newly inserted filings
+        // after the initial baseline sync.
+        let mut new_alerts = Vec::new();
+        let mut channels = Vec::new();
+        if !was_first_sync
+            && !cik_changed
+            && new_count > 0
+            && let Some(scope) = resolve_asset_scope(&store, asset_id)?
+        {
+            let newly_inserted: Vec<_> = cached
+                .iter()
+                .filter(|f| !existing_accessions.contains(&f.accession_number))
+                .cloned()
+                .collect();
+            let policies = policy_map(&store.list_alert_policies()?);
+            let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+            let cands = evaluate_sec_filing_alerts(
+                &asset,
+                scope,
+                &newly_inserted,
+                &policies,
+                &settings.eval_config(),
+                now,
+            );
+            new_alerts = store.insert_alerts_deduped(&cands)?;
+            if !new_alerts.is_empty() {
+                channels = store
+                    .list_notification_channels()?
+                    .into_iter()
+                    .filter(|c| c.enabled)
+                    .collect();
+            }
+        }
+        (new_count, cached, entity_name, new_alerts, channels)
     };
+
+    if !new_alerts.is_empty() && !enabled_channels.is_empty() {
+        let _ = dispatch_instant_alerts(
+            state.store_arc(),
+            state.notifier(),
+            &new_alerts,
+            &enabled_channels,
+        )
+        .await;
+    }
 
     Ok(Json(FilingsSyncResponse {
         asset_id,
@@ -409,13 +479,18 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
             store.delete_sec_filings_for_asset(asset_id)?;
         }
 
-        let (_, prev_entity_name, prev_filings_synced_at) = if cik_changed {
-            (None, None, None)
+        let (_, prev_entity_name, prev_filings_synced_at, prev_baseline_accessions) = if cik_changed
+        {
+            (None, None, None, Vec::new())
         } else {
-            extract_cik_info(existing_ext.as_ref())
+            extract_cik_info_full(existing_ext.as_ref())
         };
         let entity_name = snap.entity_name.clone().or(prev_entity_name);
-        let metadata_json = build_cik_metadata(entity_name.as_deref(), prev_filings_synced_at);
+        let metadata_json = build_cik_metadata_with_baseline(
+            entity_name.as_deref(),
+            prev_filings_synced_at,
+            &prev_baseline_accessions,
+        );
 
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
@@ -653,9 +728,10 @@ fn ensure_asset_exists(store: &Store, asset_id: AssetId) -> Result<(), ApiError>
     require_asset(store, asset_id).map(|_| ())
 }
 
-fn build_cik_metadata(
+fn build_cik_metadata_with_baseline(
     entity_name: Option<&str>,
     filings_synced_at: Option<DateTime<Utc>>,
+    baseline_accessions: &[String],
 ) -> Option<String> {
     let mut map = serde_json::Map::new();
     if let Some(name) = entity_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -663,6 +739,9 @@ fn build_cik_metadata(
     }
     if let Some(ts) = filings_synced_at {
         map.insert("filings_synced_at".into(), json!(ts.to_rfc3339()));
+    }
+    if !baseline_accessions.is_empty() {
+        map.insert("baseline_accessions".into(), json!(baseline_accessions));
     }
     if map.is_empty() {
         None
@@ -674,8 +753,20 @@ fn build_cik_metadata(
 fn extract_cik_info(
     ext: Option<&AssetExternalId>,
 ) -> (Option<String>, Option<String>, Option<DateTime<Utc>>) {
+    let (cik, entity, synced, _) = extract_cik_info_full(ext);
+    (cik, entity, synced)
+}
+
+fn extract_cik_info_full(
+    ext: Option<&AssetExternalId>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Vec<String>,
+) {
     let Some(e) = ext else {
-        return (None, None, None);
+        return (None, None, None, Vec::new());
     };
     let meta = e
         .metadata_json
@@ -690,7 +781,21 @@ fn extract_cik_info(
         .and_then(|v| v.get("filings_synced_at").and_then(|n| n.as_str()))
         .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .map(|dt| dt.with_timezone(&Utc));
-    (Some(e.external_id.clone()), entity_name, filings_synced_at)
+    let baseline_accessions = meta
+        .as_ref()
+        .and_then(|v| v.get("baseline_accessions").and_then(|a| a.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    (
+        Some(e.external_id.clone()),
+        entity_name,
+        filings_synced_at,
+        baseline_accessions,
+    )
 }
 
 fn parse_optional_non_negative_decimal(

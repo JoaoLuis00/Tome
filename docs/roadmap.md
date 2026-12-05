@@ -68,7 +68,7 @@ Single self-hosted binary (`tome serve`) serving a Rust JSON API (`axum`) and an
 
 ---
 
-## Phase 6 — Investment & Biotech Research Hub (In Progress)
+## Phase 6 — Investment & Biotech Research Hub (Done)
 
 Separate module(s) keyed by `AssetId` behind swappable provider traits (free public feeds on day 1, upgradeable to paid biotech/market providers later). Full design blueprint in [`docs/phase6_research_hub.md`](phase6_research_hub.md).
 
@@ -76,4 +76,4 @@ Separate module(s) keyed by `AssetId` behind swappable provider traits (free pub
 - [x] **6B — SEC EDGAR & Biotech Cash Runway:** Filterable EDGAR filings feed (`10-K/Q`, `8-K`, `S-3/424B5` dilution, `Form 4/13D/G`), auto XBRL cash/burn/runway/dilution with manual pro-forma overrides, and cross-portfolio Biotech Matrix
 - [x] **6C — Drug Pipeline, ClinicalTrials.gov & Catalysts:** Curated drug programs + selective ClinicalTrials.gov v2 NCT tracking/diffing, optional rNPV-lite vs EV, exact + fuzzy catalyst tracker (`Q3 2026` / `2H 2026`), chart overlays, and cross-portfolio Catalyst Calendar
 - [x] **6D — Specialist Hedge Funds (13F):** Quarterly SEC `13F-HR` holdings & QoQ variance (`NEW / ADDED / TRIMMED / EXITED`) for tracked biotech funds (Baker Bros, RA Capital, Perceptive, etc.), OpenFIGI CUSIP→Ticker mapping, Smart Money Consensus, and per-ticker fund ownership table
-- [ ] **6E — Live Alerts, PRs, Weekly Digest & Dossier Export:** Wire-filtered PR / Company IR RSS alerts, intraday price-spike safety net, Held vs Watchlist policy matrix (`Off | In-App | Weekly Digest | Instant Push`), dual-cadence scheduler, push channels (`ntfy`, Discord, Telegram, Webhook), and full Markdown/JSON dossier export
+- [x] **6E — Live Alerts, PRs, Weekly Digest & Dossier Export:** Wire-filtered PR / Company IR RSS alerts, intraday price-spike safety net, Held vs Watchlist policy matrix (`Off | In-App | Weekly Digest | Instant Push`), dual-cadence scheduler, push channels (`ntfy`, Discord, Telegram, Webhook), and full Markdown/JSON dossier export
