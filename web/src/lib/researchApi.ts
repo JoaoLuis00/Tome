@@ -23,6 +23,7 @@ import type {
   CatalystType,
   ClinicalTrial,
   ClinicalTrialSearchHit,
+  CommandPaletteIndex,
   Conviction,
   CrossPortfolioCatalystRow,
   CusipTickerMapping,
@@ -567,6 +568,9 @@ export const researchApi = {
 
   dossierExportUrl: (assetId: string, format: 'md' | 'json') =>
     `/api/assets/${assetId}/dossier?format=${format}`,
+
+  // ---- Command Palette ----
+  getCommandPalette: () => request<CommandPaletteIndex>('/api/command-palette'),
 
   // ---- App Settings ----
   getSettings: () => request<AppSettings>('/api/settings'),

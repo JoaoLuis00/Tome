@@ -772,3 +772,53 @@ export interface WeeklyDigestReport {
   dispatched_channels: number;
   push_errors: string[];
 }
+
+// ---- Command Palette (Ctrl+K) ----
+
+export interface PaletteAssetEntry {
+  asset_id: string;
+  is_held: boolean;
+  is_watchlisted: boolean;
+  has_biotech: boolean;
+  lead_stage?: ProgramStage | null;
+  next_catalyst_type?: CatalystType | null;
+  next_catalyst_title?: string | null;
+  next_catalyst_date?: string | null;
+  program_names: string[];
+  trial_nct_ids: string[];
+  cached_quote?: QuoteSummary | null;
+}
+
+export interface PaletteCatalystEntry {
+  id: string;
+  asset_id: string;
+  symbol: string;
+  asset_name: string;
+  title: string;
+  catalyst_type: CatalystType;
+  date_precision: DatePrecision;
+  target_date: string;
+  date_label: string;
+  impact: CatalystImpact;
+  program_name?: string | null;
+  trial_nct_id?: string | null;
+  is_held: boolean;
+  is_watchlisted: boolean;
+  days_until: number;
+}
+
+export interface PaletteFundEntry {
+  id: string;
+  name: string;
+  short_name: string;
+  cik: string;
+  category: FundCategory;
+  enabled: boolean;
+}
+
+export interface CommandPaletteIndex {
+  assets: PaletteAssetEntry[];
+  catalysts: PaletteCatalystEntry[];
+  funds: PaletteFundEntry[];
+  unread_alerts: number;
+}

@@ -1,7 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import { api } from '../lib/api';
-  import type { Portfolio, SearchResult } from '../lib/types';
+  import type { Portfolio } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -18,8 +16,7 @@
     onToggleOffline: () => void;
     onToggleTheme: () => void;
     onOpenTrade: (symbol?: string) => void;
-    onOpenSymbolTab: (symbol: string) => void;
-    onWatchSymbol: (symbol: string) => void;
+    onOpenCommandPalette: () => void;
     onGoOverview: () => void;
     onOpenSettings: () => void;
     unreadAlerts?: number;
@@ -40,147 +37,17 @@
     onToggleOffline,
     onToggleTheme,
     onOpenTrade,
-    onOpenSymbolTab,
-    onWatchSymbol,
+    onOpenCommandPalette,
     onGoOverview,
     onOpenSettings,
     unreadAlerts = 0,
     onOpenAlerts,
   }: Props = $props();
 
-  let query = $state('');
-  let results = $state<SearchResult[]>([]);
-  let searching = $state(false);
-  let open = $state(false);
-  let mobileSearchOpen = $state(false);
-  let highlightedIndex = $state(0);
-  let searchInput = $state<HTMLInputElement | null>(null);
-  let searchWrap = $state<HTMLDivElement | null>(null);
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let searchSeq = 0;
   const isMac =
     typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
   const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
-
-  $effect(() => {
-    return () => {
-      searchSeq += 1;
-      if (debounceTimer) clearTimeout(debounceTimer);
-    };
-  });
-
-  function handleSearchInput(value: string) {
-    query = value;
-    highlightedIndex = 0;
-    searchSeq += 1;
-    const seq = searchSeq;
-    if (debounceTimer) clearTimeout(debounceTimer);
-    const trimmed = value.trim();
-    if (!trimmed) {
-      results = [];
-      open = false;
-      searching = false;
-      return;
-    }
-    open = true;
-    results = [];
-    searching = true;
-    debounceTimer = setTimeout(async () => {
-      try {
-        const res = await api.searchAssets(trimmed, 8);
-        if (seq !== searchSeq) return;
-        results = res;
-        highlightedIndex = 0;
-      } catch {
-        if (seq !== searchSeq) return;
-        results = [];
-      } finally {
-        if (seq === searchSeq) searching = false;
-      }
-    }, 220);
-  }
-
-  function closeDropdown() {
-    searchSeq += 1;
-    if (debounceTimer) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
-    open = false;
-    mobileSearchOpen = false;
-    query = '';
-    results = [];
-    searching = false;
-    highlightedIndex = 0;
-  }
-
-  async function toggleMobileSearch() {
-    mobileSearchOpen = !mobileSearchOpen;
-    if (mobileSearchOpen) {
-      await tick();
-      searchInput?.focus();
-    } else {
-      closeDropdown();
-    }
-  }
-
-  function handleSearchKeydown(e: KeyboardEvent) {
-    if (!open) return;
-    if (e.key === 'ArrowDown') {
-      if (results.length === 0) return;
-      e.preventDefault();
-      highlightedIndex = (highlightedIndex + 1) % results.length;
-    } else if (e.key === 'ArrowUp') {
-      if (results.length === 0) return;
-      e.preventDefault();
-      highlightedIndex = (highlightedIndex - 1 + results.length) % results.length;
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (!searching && results.length > 0) {
-        const picked = results[highlightedIndex] ?? results[0];
-        if (picked) {
-          const sym = picked.symbol;
-          closeDropdown();
-          searchInput?.blur();
-          onOpenSymbolTab(sym);
-        }
-      } else if (!searching && query.trim()) {
-        const sym = query.trim().toUpperCase();
-        closeDropdown();
-        searchInput?.blur();
-        onOpenSymbolTab(sym);
-      }
-    }
-  }
-
-  function handleWindowKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      if (document.querySelector('[aria-modal="true"]')) return;
-      e.preventDefault();
-      if (window.matchMedia('(max-width: 680px)').matches) {
-        mobileSearchOpen = true;
-      }
-      void tick().then(() => {
-        searchInput?.focus();
-        searchInput?.select();
-      });
-    } else if (e.key === 'Escape' && (open || mobileSearchOpen)) {
-      closeDropdown();
-      searchInput?.blur();
-    }
-  }
-
-  function handleWindowPointerDown(e: PointerEvent) {
-    if ((open || mobileSearchOpen) && searchWrap && !searchWrap.contains(e.target as Node)) {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('.mobile-search-trigger')) return;
-      open = false;
-      mobileSearchOpen = false;
-    }
-  }
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} onpointerdown={handleWindowPointerDown} />
 
 <header class="topbar">
   <div class="topbar-left">
@@ -189,7 +56,7 @@
       class="icon-btn"
       class:active={railOpen}
       onclick={onToggleRail}
-      title={railOpen ? 'Hide watchlist rail' : 'Show watchlist rail'}
+      title={railOpen ? 'Hide watchlist rail ([)' : 'Show watchlist rail ([)'}
       aria-label="Toggle watchlist rail"
       aria-pressed={railOpen}
     >
@@ -236,99 +103,19 @@
     </div>
   </div>
 
-  <div class="search-wrap" class:mobile-open={mobileSearchOpen} bind:this={searchWrap}>
-    <div class="search-box">
+  <div class="search-wrap">
+    <button
+      type="button"
+      class="search-trigger"
+      onclick={onOpenCommandPalette}
+      title="Open command palette ({shortcutLabel})"
+      aria-label="Open command palette"
+      aria-haspopup="dialog"
+    >
       <Icon name="search" size={14} class="search-icon" />
-      <input
-        bind:this={searchInput}
-        type="text"
-        value={query}
-        oninput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
-        onkeydown={handleSearchKeydown}
-        onfocus={() => query.trim() && (open = true)}
-        placeholder="Search ticker, ETF, or ISIN…"
-        role="combobox"
-        aria-label="Search ticker, ETF, or ISIN"
-        aria-expanded={open}
-        aria-controls="topbar-search-results"
-        aria-autocomplete="list"
-      />
+      <span class="search-trigger-placeholder">Jump to ticker, action, fund, or catalyst…</span>
       <kbd>{shortcutLabel}</kbd>
-    </div>
-
-    {#if open}
-      <div id="topbar-search-results" class="search-dropdown" role="listbox" aria-label="Search results">
-        {#if searching}
-          <div class="rail-empty">Searching Yahoo Finance…</div>
-        {:else if results.length === 0}
-          <div class="rail-empty">
-            No matches for "{query.trim()}".
-            <button
-              type="button"
-              class="btn btn-xs"
-              style="margin-left:8px"
-              onclick={() => {
-                const sym = query.trim().toUpperCase();
-                closeDropdown();
-                onOpenSymbolTab(sym);
-              }}
-            >
-              Open {query.trim().toUpperCase()}
-            </button>
-          </div>
-        {:else}
-          {#each results as r, idx (r.symbol)}
-            <div class="search-item" class:highlighted={idx === highlightedIndex}>
-              <button
-                type="button"
-                class="search-item-open"
-                role="option"
-                aria-selected={idx === highlightedIndex}
-                onmouseenter={() => (highlightedIndex = idx)}
-                onclick={() => {
-                  const sym = r.symbol;
-                  closeDropdown();
-                  onOpenSymbolTab(sym);
-                }}
-              >
-                <span class="search-item-meta">
-                  <span class="search-item-sym mono">{r.symbol}</span>
-                  <span class="ccy-tag mono">{r.exchange}</span>
-                  <span class="dim search-item-type">{r.quote_type}</span>
-                </span>
-                <span class="search-item-name">{r.name}</span>
-              </button>
-              <div class="search-item-actions">
-                <button
-                  type="button"
-                  class="btn btn-xs"
-                  title="Pin to watchlist"
-                  onclick={() => {
-                    const sym = r.symbol;
-                    closeDropdown();
-                    onWatchSymbol(sym);
-                  }}
-                >
-                  Watch
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-xs btn-buy"
-                  title="Log buy trade"
-                  onclick={() => {
-                    const sym = r.symbol;
-                    closeDropdown();
-                    onOpenTrade(sym);
-                  }}
-                >
-                  Buy
-                </button>
-              </div>
-            </div>
-          {/each}
-        {/if}
-      </div>
-    {/if}
+    </button>
   </div>
 
   <div class="topbar-right">
@@ -349,11 +136,9 @@
       <button
         type="button"
         class="icon-btn mobile-search-trigger"
-        class:active={mobileSearchOpen}
-        onclick={toggleMobileSearch}
-        title="Search ticker, ETF, or ISIN"
-        aria-label="Search tickers"
-        aria-expanded={mobileSearchOpen}
+        onclick={onOpenCommandPalette}
+        title="Open command palette ({shortcutLabel})"
+        aria-label="Open command palette"
       >
         <Icon name="search" size={15} />
       </button>
@@ -364,7 +149,7 @@
           class="icon-btn hide-sm"
           onclick={onRefreshQuotes}
           disabled={refreshing}
-          title="Refresh quotes & portfolio data"
+          title="Refresh quotes & portfolio data (R)"
           aria-label="Refresh quotes"
         >
           <Icon name="refresh" size={14} class={refreshing ? 'spin' : ''} />
@@ -409,6 +194,7 @@
       type="button"
       class="btn btn-primary topbar-trade"
       onclick={() => onOpenTrade()}
+      title="Log trade (T)"
       aria-label="Log trade"
     >
       <Icon name="plus" size={13} />

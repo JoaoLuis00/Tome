@@ -18,6 +18,8 @@
   interface Props {
     refreshTick: number;
     initialTab?: HubTab;
+    initialCatalystId?: string | null;
+    initialFundId?: string | null;
     navTick?: number;
     unreadAlerts?: number;
     activePortfolioName?: string;
@@ -26,6 +28,8 @@
     watchlists?: WatchlistSummary[];
     activeWatchlistId?: string | null;
     onTabChange?: (tab: HubTab) => void;
+    onCatalystNavConsumed?: () => void;
+    onFundNavConsumed?: () => void;
     onOpenSettings?: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenAssetById?: (assetId: string) => void;
@@ -36,6 +40,8 @@
   let {
     refreshTick,
     initialTab = 'matrix',
+    initialCatalystId = null,
+    initialFundId = null,
     navTick = 0,
     unreadAlerts = 0,
     activePortfolioName = 'Portfolio',
@@ -44,6 +50,8 @@
     watchlists = [],
     activeWatchlistId = null,
     onTabChange,
+    onCatalystNavConsumed,
+    onFundNavConsumed,
     onOpenSettings,
     onOpenAsset,
     onOpenAssetById,
@@ -179,9 +187,24 @@
       {onOpenAsset}
     />
   {:else if hubTab === 'catalysts'}
-    <CatalystCalendar {refreshTick} {onOpenAsset} {onToast} />
+    <CatalystCalendar
+      {refreshTick}
+      {initialCatalystId}
+      {navTick}
+      {onOpenAsset}
+      {onCatalystNavConsumed}
+      {onToast}
+    />
   {:else if hubTab === 'funds'}
-    <HedgeFundsView {refreshTick} {onOpenAsset} {onOpenSettings} {onToast} />
+    <HedgeFundsView
+      {refreshTick}
+      {initialFundId}
+      {navTick}
+      {onOpenAsset}
+      {onOpenSettings}
+      {onFundNavConsumed}
+      {onToast}
+    />
   {:else if hubTab === 'alerts'}
     <AlertsInbox
       {refreshTick}
