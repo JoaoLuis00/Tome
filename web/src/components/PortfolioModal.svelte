@@ -172,18 +172,14 @@
         </div>
       </form>
 
-      <div style="border-top:1px solid var(--border);padding-top:12px">
+      <div class="portfolio-list-section">
         <div class="pane-head-left" style="margin-bottom:8px">
           <span class="micro-label">Existing portfolios</span>
           <span class="count-pill mono">{portfolios.length}</span>
         </div>
-        <div
-          style="display:flex;flex-direction:column;border:1px solid var(--border);border-radius:var(--radius-sm);overflow:hidden"
-        >
+        <div class="portfolio-list">
           {#each portfolios as p (p.id)}
-            <div
-              style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;border-bottom:1px solid var(--border-subtle)"
-            >
+            <div class="portfolio-row">
               {#if editingId === p.id}
                 <form
                   onsubmit={(e) => {

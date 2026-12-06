@@ -44,7 +44,7 @@
   let txFilterPrefill = $state('');
   let txFilterTick = $state(0);
 
-  const DEFAULT_RAIL_W = 216;
+  const DEFAULT_RAIL_W = 232;
   let railOpen = $state(true);
   let railWidth = $state(readStoredSize('tome:railWidth', DEFAULT_RAIL_W, 160, 460));
   let draggingRail = $state(false);
@@ -144,6 +144,17 @@
       ? snapshot.positions.find((p) => p.asset.id === activeTickerAsset.id) ?? null
       : null,
   );
+
+  const asOfLabel = $derived.by(() => {
+    if (!snapshot?.generated_at) return null;
+    const d = new Date(snapshot.generated_at);
+    if (Number.isNaN(d.getTime())) return null;
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return `AS OF ${yyyy}-${mm}-${dd} · ${time}`;
+  });
 
   async function loadPortfolioData(pid: string, opts: { silent?: boolean } = {}) {
     snapshotError = null;
@@ -659,6 +670,7 @@
         {activeTab}
         {quotesByAssetId}
         {unreadAlerts}
+        {asOfLabel}
         onSelectTab={(id) => {
           if (id === 'TRANSACTIONS') {
             txFilterPrefill = '';

@@ -57,8 +57,8 @@
     onRetry,
   }: Props = $props();
 
-  const DEFAULT_ALLOC_W = 370;
-  const DEFAULT_MID_H = 310;
+  const DEFAULT_ALLOC_W = 368;
+  const DEFAULT_MID_H = 320;
   let allocWidth = $state(readStoredSize('tome:allocWidth', DEFAULT_ALLOC_W, 240, 560));
   let midHeight = $state(readStoredSize('tome:overviewMidHeight', DEFAULT_MID_H, 230, 520));
   let draggingAlloc = $state(false);
@@ -251,6 +251,15 @@
     return (num(snapshot.total_return) / cost) * 100;
   });
 
+  const mobileAsOfLabel = $derived.by(() => {
+    if (!snapshot?.generated_at) return null;
+    const d = new Date(snapshot.generated_at);
+    if (Number.isNaN(d.getTime())) return null;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `AS OF ${mm}-${dd}`;
+  });
+
   function avgCost(entry: SnapshotPositionEntry): number {
     const qty = num(entry.valuation.position.quantity);
     if (qty <= 0) return 0;
@@ -278,15 +287,20 @@
   <section class="ledger-strip" aria-label="Portfolio summary">
     <div class="ledger-hero">
       <div class="ledger-hero-head">
-        <h1 class="ledger-portfolio-name">
-          {snapshot?.portfolio.name ?? 'Portfolio'}
-        </h1>
-        <span class="ccy-tag mono">{baseCcy}</span>
+        <div class="ledger-hero-title-group">
+          <h1 class="ledger-portfolio-name">
+            {snapshot?.portfolio.name ?? 'Portfolio'}
+          </h1>
+          <span class="ccy-tag mono">{baseCcy}</span>
+        </div>
+        {#if mobileAsOfLabel}
+          <span class="ledger-mobile-asof mono">{mobileAsOfLabel}</span>
+        {/if}
       </div>
       {#if snapshot}
         {@const parts = fmtMoneyParts(snapshot.total_market_value, baseCcy)}
         <div class="ledger-hero-row">
-          <span class="ledger-val hero mono">
+          <span class="ledger-val hero display-hero">
             {parts.whole}<span class="cents">{parts.frac}</span>
           </span>
           <div class="ledger-hero-deltas">
@@ -300,6 +314,7 @@
               <span class="ledger-sub">total return</span>
             </span>
             {#if dayTelemetry}
+              <span class="delta-sep" aria-hidden="true">·</span>
               <span class="day-delta mono {signClass(dayTelemetry.amount)}">
                 {fmtMoney(dayTelemetry.amount, baseCcy, { signed: true })}
                 {#if dayTelemetry.pct !== null}
@@ -311,7 +326,7 @@
           </div>
         </div>
       {:else}
-        <span class="ledger-val hero mono muted">{loading ? 'Loading…' : '—'}</span>
+        <span class="ledger-val hero display-hero muted">{loading ? 'Loading…' : '—'}</span>
       {/if}
     </div>
 
@@ -469,7 +484,7 @@
             <Icon name="refresh" size={13} class={refreshing ? 'spin' : ''} />
           </button>
         {/if}
-        <button type="button" class="btn btn-sm" onclick={onNewTrade}>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={onNewTrade}>
           <Icon name="plus" size={13} />
           <span>Log trade</span>
         </button>
@@ -491,7 +506,7 @@
         </button>
       </div>
     {:else}
-      <div class="table-wrap">
+      <div class="table-wrap holdings-desktop-table">
         <table>
           <thead>
             <tr>
@@ -620,7 +635,7 @@
                     </button>
                     <button
                       type="button"
-                      class="icon-btn sm"
+                      class="icon-btn sm row-act-buy"
                       title="Buy more {sym}"
                       aria-label="Buy more {sym}"
                       onclick={() => onQuickTrade(sym, 'buy', livePrice)}
@@ -629,7 +644,7 @@
                     </button>
                     <button
                       type="button"
-                      class="icon-btn sm"
+                      class="icon-btn sm row-act-sell"
                       title="Sell {sym}"
                       aria-label="Sell {sym}"
                       onclick={() => onQuickTrade(sym, 'sell', livePrice)}
@@ -642,6 +657,41 @@
             {/each}
           </tbody>
         </table>
+      </div>
+
+      <div class="holdings-mobile-list" aria-label="Portfolio holdings">
+        {#each sortedPositions as entry (entry.asset.id)}
+          {@const sym = assetSymbol(entry.asset)}
+          {@const q = quotesByAssetId[entry.asset.id] ?? entry.quote}
+          {@const livePrice = q?.price ?? entry.valuation.market_price}
+          {@const foreign = entry.asset.currency !== baseCcy}
+          {@const wt = num(entry.allocation_pct)}
+          <button
+            type="button"
+            class="holdings-mobile-row"
+            onclick={() => onOpenAsset(entry.asset)}
+          >
+            <div class="hmr-left">
+              <div class="hmr-title">
+                <span class="ticker-sym">{sym}</span>
+                {#if foreign}
+                  <span class="ccy-tag mono">{entry.asset.currency}</span>
+                {/if}
+              </div>
+              <div class="hmr-sub mono">
+                {fmtQty(entry.valuation.position.quantity)} sh · {fmtMoney(livePrice, entry.asset.currency)}
+              </div>
+            </div>
+            <div class="hmr-right">
+              <div class="hmr-val mono">
+                {fmtMoney(entry.valuation.base_market_value, baseCcy)}
+              </div>
+              <div class="hmr-pnl mono {signClass(entry.valuation.base_unrealized_pnl)}">
+                {fmtMoney(entry.valuation.base_unrealized_pnl, baseCcy, { signed: true })} · {wt.toFixed(1)}%
+              </div>
+            </div>
+          </button>
+        {/each}
       </div>
     {/if}
   </div>

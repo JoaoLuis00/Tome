@@ -126,14 +126,17 @@
 <div class="view-scroll">
   <div class="pane-header ledger-bar">
     <div class="ledger-bar-left">
-      <span class="pane-title">Transaction ledger</span>
+      <h1 class="ledger-page-title">Transaction ledger</h1>
       <span class="count-pill mono">{filtered.length}</span>
-      <input
-        class="input input-sm ledger-filter-input"
-        placeholder="Filter ticker or notes…"
-        bind:value={filterText}
-        aria-label="Filter transactions by ticker or notes"
-      />
+      <div class="search-field-wrap">
+        <Icon name="search" size={13} class="search-field-icon" />
+        <input
+          class="input input-sm ledger-filter-input"
+          placeholder="Filter ticker or notes…"
+          bind:value={filterText}
+          aria-label="Filter transactions by ticker or notes"
+        />
+      </div>
       <div class="mode-seg compact" role="group" aria-label="Filter by transaction type">
         {#each KIND_OPTIONS as opt (opt.id)}
           <button
@@ -147,7 +150,7 @@
         {/each}
       </div>
     </div>
-    <button type="button" class="btn btn-sm btn-primary" onclick={onOpenTrade}>
+    <button type="button" class="btn btn-sm btn-ghost" onclick={onOpenTrade}>
       <Icon name="plus" size={13} />
       <span>Log trade</span>
     </button>
