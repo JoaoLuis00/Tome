@@ -119,16 +119,20 @@ export function highlightFuzzy(text: string, query: string): TextSegment[] {
     }
     if (token.length < 2) continue;
     const indices: number[] = [];
+    let boundaryHits = 0;
     let ti = 0;
     for (let i = 0; i < lower.length && ti < token.length; i += 1) {
       if (lower[i] === token[ti]) {
+        if (i === 0 || WORD_BOUNDARY.test(lower[i - 1])) {
+          boundaryHits += 1;
+        }
         indices.push(i);
         ti += 1;
       }
     }
     if (ti === token.length) {
       const span = indices[indices.length - 1] - indices[0] + 1;
-      if (token.length / span >= 0.28) {
+      if (token.length / span >= 0.28 || boundaryHits >= 2) {
         for (const i of indices) mask[i] = true;
       }
     }

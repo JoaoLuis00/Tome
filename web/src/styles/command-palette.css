@@ -198,7 +198,10 @@
   font-weight: 500;
   color: var(--fg);
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex-shrink: 1;
 }
 
 .cmd-row-title.mono {
@@ -206,6 +209,7 @@
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.1px;
+  flex-shrink: 0;
 }
 
 .cmd-row-sub {
@@ -216,6 +220,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex-shrink: 2;
 }
 
 .cmd-hit {

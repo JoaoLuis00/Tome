@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { assetSymbol } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
   import Icon from '../Icon.svelte';
@@ -104,16 +105,31 @@
     if (targetId && tickVal > 0 && tickVal !== lastHandledNavTick) {
       lastHandledNavTick = tickVal;
       pendingCatalystId = targetId;
-      scopeFilter = 'all';
-      typeFilter = 'all';
-      impactFilter = 'all';
-      outcomeFilter = 'all';
+      let filtersChanged = false;
+      if (scopeFilter !== 'all') {
+        scopeFilter = 'all';
+        filtersChanged = true;
+      }
+      if (typeFilter !== 'all') {
+        typeFilter = 'all';
+        filtersChanged = true;
+      }
+      if (impactFilter !== 'all') {
+        impactFilter = 'all';
+        filtersChanged = true;
+      }
+      if (outcomeFilter !== 'upcoming' && outcomeFilter !== 'all') {
+        outcomeFilter = 'all';
+        filtersChanged = true;
+      }
       searchQuery = '';
-      const immediate = rows.find((r) => r.catalyst.id === targetId);
+      const immediate = untrack(() => rows).find((r) => r.catalyst.id === targetId);
       if (immediate) {
         openDetail(immediate);
         pendingCatalystId = null;
         onCatalystNavConsumed?.();
+      } else if (!filtersChanged && !untrack(() => loading)) {
+        reloadSeq += 1;
       }
     }
   });
@@ -156,6 +172,10 @@
       .catch((err) => {
         if (!cancelled) {
           error = err instanceof Error ? err.message : 'Failed to load Catalyst Calendar';
+          if (pendingCatalystId) {
+            pendingCatalystId = null;
+            onCatalystNavConsumed?.();
+          }
         }
       })
       .finally(() => {

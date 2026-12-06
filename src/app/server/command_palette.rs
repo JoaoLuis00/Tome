@@ -23,7 +23,7 @@ use crate::engine::research::compute_pipeline_valuation;
 use crate::ids::{AssetId, CatalystId, DrugProgramId, TrackedFundId};
 use crate::market_data::{MarketDataProvider, QuoteSummary};
 
-const MAX_PALETTE_CATALYSTS: usize = 60;
+const MAX_PALETTE_CATALYSTS: usize = 300;
 
 #[derive(Serialize)]
 pub(super) struct PaletteAssetEntry {
@@ -89,7 +89,32 @@ pub(super) async fn get_command_palette<P: MarketDataProvider>(
     let mut programs_map = store.list_all_drug_programs_grouped()?;
     let mut trial_ncts_by_asset = store.list_trial_ncts_by_asset()?;
     let trial_ncts_by_id = store.list_all_trial_ncts()?;
-    let mut next_catalysts = store.list_next_upcoming_catalysts_by_asset()?;
+    let upcoming_catalysts = store.list_catalysts(&CatalystFilter {
+        asset_id: None,
+        catalyst_type: None,
+        impact: None,
+        outcome: Some(CatalystOutcome::Upcoming),
+        from_date: None,
+        to_date: None,
+    })?;
+
+    let mut next_catalyst_idx: HashMap<AssetId, usize> = HashMap::new();
+    let mut biotech_catalyst_assets: HashSet<AssetId> = HashSet::new();
+    for (idx, cat) in upcoming_catalysts.iter().enumerate() {
+        next_catalyst_idx.entry(cat.asset_id).or_insert(idx);
+        if matches!(
+            cat.catalyst_type,
+            CatalystType::Pdufa
+                | CatalystType::AdCom
+                | CatalystType::Phase1Readout
+                | CatalystType::Phase2Readout
+                | CatalystType::Phase3Readout
+                | CatalystType::IndFiling
+                | CatalystType::NdaBlaFiling
+        ) {
+            biotech_catalyst_assets.insert(cat.asset_id);
+        }
+    }
 
     let symbols: Vec<String> = assets_vec
         .iter()
@@ -116,22 +141,13 @@ pub(super) async fn get_command_palette<P: MarketDataProvider>(
 
         let programs = programs_map.remove(&id).unwrap_or_default();
         let trial_nct_ids = trial_ncts_by_asset.remove(&id).unwrap_or_default();
-        let next_cat = next_catalysts.remove(&id);
+        let next_cat = next_catalyst_idx
+            .get(&id)
+            .map(|&idx| &upcoming_catalysts[idx]);
 
         let has_biotech = !programs.is_empty()
             || !trial_nct_ids.is_empty()
-            || next_cat.as_ref().is_some_and(|c| {
-                matches!(
-                    c.catalyst_type,
-                    CatalystType::Pdufa
-                        | CatalystType::AdCom
-                        | CatalystType::Phase1Readout
-                        | CatalystType::Phase2Readout
-                        | CatalystType::Phase3Readout
-                        | CatalystType::IndFiling
-                        | CatalystType::NdaBlaFiling
-                )
-            });
+            || biotech_catalyst_assets.contains(&id);
 
         let lead_stage = if programs.is_empty() {
             None
@@ -157,17 +173,11 @@ pub(super) async fn get_command_palette<P: MarketDataProvider>(
         });
     }
 
-    let upcoming_catalysts = store.list_catalysts(&CatalystFilter {
-        asset_id: None,
-        catalyst_type: None,
-        impact: None,
-        outcome: Some(CatalystOutcome::Upcoming),
-        from_date: None,
-        to_date: None,
-    })?;
-
     let mut catalysts = Vec::with_capacity(upcoming_catalysts.len().min(MAX_PALETTE_CATALYSTS));
-    for cat in upcoming_catalysts.into_iter().take(MAX_PALETTE_CATALYSTS) {
+    for cat in upcoming_catalysts {
+        if catalysts.len() >= MAX_PALETTE_CATALYSTS {
+            break;
+        }
         let Some((symbol, asset_name)) = asset_lookup.get(&cat.asset_id) else {
             continue;
         };

@@ -440,6 +440,10 @@
     }
   }
 
+  function triggerRefresh() {
+    if (!refreshing) void refreshAll(true);
+  }
+
   function openCommandPalette(initialMode: PaletteMode = 'all') {
     commandPaletteMode = initialMode;
     commandPaletteOpen = true;
@@ -473,12 +477,16 @@
     if (!(target instanceof HTMLElement)) return false;
     if (target.isContentEditable) return true;
     const tag = target.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return Boolean(target.closest('[contenteditable="true"], [role="textbox"]'));
   }
 
   function handleGlobalKeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
+
     // Ctrl+K / ⌘K toggles the Command Palette (blocked only if another modal is open)
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+      if (e.repeat) return;
       if (commandPaletteOpen) {
         e.preventDefault();
         commandPaletteOpen = false;
@@ -492,7 +500,7 @@
     }
 
     // Single-key workstation shortcuts (only when idle & no modal/input is active)
-    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     if (anyModalOpen || isEditableTarget(e.target)) return;
     if (document.querySelector('[aria-modal="true"]')) return;
 
@@ -510,7 +518,7 @@
       }
     } else if (key === 'r') {
       e.preventDefault();
-      if (!refreshing) void refreshAll(true);
+      triggerRefresh();
     } else if (e.key === '[') {
       e.preventDefault();
       railOpen = !railOpen;
@@ -685,7 +693,7 @@
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
     {refreshing}
-    onRefreshQuotes={() => refreshAll(true)}
+    onRefreshQuotes={triggerRefresh}
     {unreadAlerts}
     onOpenAlerts={() => openHubTab('alerts')}
   />
@@ -716,7 +724,7 @@
         onOpenAsset={openAssetTab}
         onAddWatchSymbol={addWatchSymbol}
         onRemoveWatchAsset={removeWatchAsset}
-        onRefreshQuotes={() => refreshAll(true)}
+        onRefreshQuotes={triggerRefresh}
       />
       <div class="resize-x">
         <div
@@ -775,7 +783,7 @@
           {theme}
           {refreshTick}
           {refreshing}
-          onRefreshQuotes={() => refreshAll(true)}
+          onRefreshQuotes={triggerRefresh}
           onOpenAsset={openAssetTab}
           onQuickTrade={(symbol, kind, price) =>
             (tradeModal = { open: true, symbol, kind, price })}
@@ -931,7 +939,6 @@
   {theme}
   {railOpen}
   {unreadAlerts}
-  {refreshTick}
   onClose={() => (commandPaletteOpen = false)}
   onOpenAsset={openAssetTab}
   onOpenSymbolTab={openSymbolTab}
@@ -949,7 +956,7 @@
     railOpen = !railOpen;
     localStorage.setItem('tome:railOpen', String(railOpen));
   }}
-  onRefreshQuotes={() => refreshAll(true)}
+  onRefreshQuotes={triggerRefresh}
   onOpenSettings={() => (settingsModalOpen = true)}
   onGoOverview={() => (activeTab = 'OVERVIEW')}
   onGoTransactions={() => {

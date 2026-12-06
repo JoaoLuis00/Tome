@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api } from '../lib/api';
   import { assetSymbol, fmtMoney, fmtPct, fmtQty, num, signClass } from '../lib/format';
   import { fuzzyScore, highlightFuzzy, type FuzzyField } from '../lib/fuzzy';
@@ -41,7 +41,6 @@
     theme: 'dark' | 'light';
     railOpen: boolean;
     unreadAlerts: number;
-    refreshTick: number;
     onClose: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenSymbolTab: (symbol: string, target?: TickerNavTarget) => void;
@@ -77,7 +76,6 @@
     theme,
     railOpen,
     unreadAlerts,
-    refreshTick,
     onClose,
     onOpenAsset,
     onOpenSymbolTab,
@@ -138,7 +136,6 @@
   let listEl = $state<HTMLDivElement | null>(null);
 
   let paletteIndex = $state<CommandPaletteIndex | null>(null);
-  let indexLoadedTick = $state(-1);
   let indexLoading = $state(false);
 
   let marketResults = $state<SearchResult[]>([]);
@@ -146,6 +143,8 @@
   let marketSeq = 0;
   let marketTimer: ReturnType<typeof setTimeout> | null = null;
   let previouslyFocused: HTMLElement | null = null;
+  let wasOpen = false;
+  let suppressRestore = false;
 
   const STAGE_LABELS: Record<ProgramStage, string> = {
     preclinical: 'Preclinical',
@@ -175,19 +174,15 @@
 
   function closeAndRestore() {
     onClose();
-    if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
-      const target = previouslyFocused;
-      previouslyFocused = null;
-      void tick().then(() => target.focus());
-    }
   }
 
   function runAndClose(fn: () => void) {
-    closeAndRestore();
+    suppressRestore = true;
+    onClose();
     fn();
   }
 
-  // Open/close lifecycle & lazy local SQLite index load
+  // Open/close lifecycle & stale-while-revalidate local SQLite index load
   $effect(() => {
     if (!open) {
       marketSeq += 1;
@@ -195,12 +190,26 @@
         clearTimeout(marketTimer);
         marketTimer = null;
       }
+      if (wasOpen) {
+        wasOpen = false;
+        const shouldRestore = !suppressRestore;
+        suppressRestore = false;
+        const target = previouslyFocused;
+        previouslyFocused = null;
+        if (shouldRestore && target && target.isConnected && typeof target.focus === 'function') {
+          void tick().then(() => {
+            if (target.isConnected) target.focus();
+          });
+        }
+      }
       return;
     }
 
+    wasOpen = true;
+    suppressRestore = false;
     previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    mode = initialMode;
+    mode = untrack(() => initialMode);
     query = '';
     activeIndex = 0;
     marketResults = [];
@@ -210,27 +219,24 @@
       inputEl?.focus();
     });
 
-    if (paletteIndex === null || indexLoadedTick !== refreshTick) {
-      let cancelled = false;
-      indexLoading = true;
-      researchApi
-        .getCommandPalette()
-        .then((idx) => {
-          if (!cancelled) {
-            paletteIndex = idx;
-            indexLoadedTick = refreshTick;
-          }
-        })
-        .catch(() => {
-          // Graceful degradation: palette still works with in-memory App.svelte state
-        })
-        .finally(() => {
-          if (!cancelled) indexLoading = false;
-        });
-      return () => {
-        cancelled = true;
-      };
-    }
+    let cancelled = false;
+    indexLoading = true;
+    researchApi
+      .getCommandPalette()
+      .then((idx) => {
+        if (!cancelled) {
+          paletteIndex = idx;
+        }
+      })
+      .catch(() => {
+        // Graceful degradation: palette still works with in-memory App.svelte state
+      })
+      .finally(() => {
+        if (!cancelled) indexLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
   });
 
   // Debounced remote Yahoo search when typing in 'all' mode while online
@@ -254,7 +260,7 @@
       marketTimer = null;
     }
 
-    if (trimmed.length < 2) {
+    if (trimmed.length < 1) {
       marketResults = [];
       marketSearching = false;
       return;
@@ -301,10 +307,6 @@
   });
 
   const activeWatchSet = $derived(new Set(watchlist.map((w) => w.asset.id)));
-
-  const effectiveUnread = $derived(
-    unreadAlerts > 0 ? unreadAlerts : (paletteIndex?.unread_alerts ?? 0),
-  );
 
   function buildTickerSubtitle(asset: Asset, pos?: SnapshotPositionEntry, meta?: PaletteAssetEntry): string {
     const parts: string[] = [asset.name];
@@ -809,8 +811,8 @@
         kind: 'action',
         icon: 'bell',
         title: 'Open Alerts Inbox',
-        badgeText: effectiveUnread > 0 ? `${effectiveUnread} unread` : 'Research Hub',
-        badgeAccent: effectiveUnread > 0,
+        badgeText: unreadAlerts > 0 ? `${unreadAlerts} unread` : 'Research Hub',
+        badgeAccent: unreadAlerts > 0,
         defaultVisible: true,
         fields: [
           { text: 'Open Alerts Inbox', weight: 1.5 },
@@ -854,15 +856,17 @@
           { text: 'hedge fund 13f institutional', weight: 0.6 },
         ]);
         if (s === 0) continue;
+        const baseSub =
+          f.short_name && f.short_name !== f.name ? `${f.name} · 13F` : '13F Holdings';
         matchedFunds.push({
           id: `fund:${f.id}`,
           group: 'research',
           kind: 'fund',
           icon: 'bank',
           title: f.short_name || f.name,
-          subtitle: f.short_name && f.short_name !== f.name ? `${f.name} · 13F` : '13F Holdings',
+          subtitle: f.enabled ? baseSub : `${baseSub} · Disabled`,
           badgeText: `CIK ${f.cik.replace(/^0+/, '') || f.cik}`,
-          score: s,
+          score: s + (f.enabled ? 2 : 0),
           onPrimary: () => runAndClose(() => onOpenHubTab('funds', { fundId: f.id })),
         });
       }
@@ -881,7 +885,7 @@
     }
 
     // 4. Remote Market Search (Yahoo Finance)
-    if (hasQuery && q.length >= 2) {
+    if (hasQuery && !offline) {
       const remoteRows: PaletteRow[] = [];
       for (const r of marketResults) {
         if (seenSymbols.has(r.symbol.toUpperCase())) continue;
@@ -910,7 +914,7 @@
       const alreadyListed =
         seenSymbols.has(upper) ||
         remoteRows.some((r) => r.title.toUpperCase() === upper);
-      if (looksLikeSymbol && !alreadyListed && !marketSearching && remoteRows.length === 0) {
+      if (looksLikeSymbol && !alreadyListed && !marketSearching) {
         remoteRows.push({
           id: `mkt:direct:${upper}`,
           group: 'market',
@@ -918,7 +922,7 @@
           icon: 'arrow-up-right',
           title: upper,
           monoTitle: true,
-          subtitle: offline ? 'Open symbol from local lookup' : `Open ${upper} via Yahoo Finance`,
+          subtitle: `Open ${upper} via Yahoo Finance`,
           score: 10,
           onPrimary: () => runAndClose(() => onOpenSymbolTab(upper, { viewMode: 'chart' })),
           onSecondary: () =>
@@ -931,7 +935,7 @@
       if (remoteRows.length > 0 || marketSearching) {
         out.push({
           id: 'market',
-          label: offline ? 'Direct symbol' : 'Market search (Yahoo Finance)',
+          label: 'Market search (Yahoo Finance)',
           hint: '↵ Chart · Tab Research',
           items: remoteRows,
         });
@@ -968,7 +972,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (!open) return;
+    if (!open || e.isComposing) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -977,6 +981,7 @@
       e.preventDefault();
       moveSelection(-1);
     } else if (e.key === 'Enter') {
+      if (e.target instanceof HTMLButtonElement) return;
       e.preventDefault();
       const item = flatItems[activeIndex];
       if (item) item.onPrimary();
@@ -994,10 +999,11 @@
         mode = 'all';
         query = '';
         activeIndex = 0;
+        void tick().then(() => inputEl?.focus());
       } else {
         closeAndRestore();
       }
-    } else if (e.key === 'Backspace' && query === '' && mode !== 'all') {
+    } else if (e.key === 'Backspace' && e.target === inputEl && query === '' && mode !== 'all') {
       e.preventDefault();
       mode = 'all';
       activeIndex = 0;
@@ -1021,6 +1027,8 @@
   );
 </script>
 
+<svelte:window onkeydown={handleKeydown} />
+
 {#if open}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -1035,7 +1043,6 @@
       aria-modal="true"
       aria-label="Command palette"
       tabindex="-1"
-      onkeydown={handleKeydown}
     >
       <div class="cmd-header">
         <Icon name="search" size={15} class="cmd-search-icon" />
@@ -1222,7 +1229,7 @@
           </span>
           <span class="cmd-hint-item mono">
             <kbd>Tab</kbd>
-            <span>{flatItems[activeIndex]?.secondaryHint ?? 'Chart / Research'}</span>
+            <span>{flatItems[activeIndex]?.secondaryHint ?? 'Next'}</span>
           </span>
         </div>
         <span class="cmd-footer-meta mono">
