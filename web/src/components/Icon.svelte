@@ -17,7 +17,12 @@
     | 'download'
     | 'trash'
     | 'calendar'
-    | 'bank';
+    | 'bank'
+    | 'candlestick'
+    | 'biotech'
+    | 'wallet'
+    | 'table'
+    | 'layers';
 
   interface Props {
     name: IconName;
@@ -109,5 +114,28 @@
     <line x1="8" y1="6.5" x2="8" y2="12.2" />
     <line x1="11.8" y1="6.5" x2="11.8" y2="12.2" />
     <line x1="2" y1="13.2" x2="14" y2="13.2" />
+  {:else if name === 'candlestick'}
+    <line x1="5" y1="2.2" x2="5" y2="4.6" />
+    <rect x="3.4" y="4.6" width="3.2" height="5.4" rx="0.6" />
+    <line x1="5" y1="10" x2="5" y2="13.6" />
+    <line x1="11" y1="2.4" x2="11" y2="6" />
+    <rect x="9.4" y="6" width="3.2" height="5.2" rx="0.6" />
+    <line x1="11" y1="11.2" x2="11" y2="13.8" />
+  {:else if name === 'biotech'}
+    <line x1="6" y1="2.2" x2="10" y2="2.2" />
+    <path d="M6.8 2.2v3.6L3.4 11.8a1.4 1.4 0 0 0 1.2 2.1h6.8a1.4 1.4 0 0 0 1.2-2.1L9.2 5.8V2.2" />
+    <line x1="4.9" y1="10.2" x2="11.1" y2="10.2" />
+  {:else if name === 'wallet'}
+    <rect x="2" y="3.5" width="12" height="9.2" rx="1.6" />
+    <path d="M10.2 7.2H14v2.2h-3.8a1.1 1.1 0 0 1 0-2.2Z" />
+  {:else if name === 'table'}
+    <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+    <line x1="2" y1="6.2" x2="14" y2="6.2" />
+    <line x1="2" y1="9.8" x2="14" y2="9.8" />
+    <line x1="6.5" y1="6.2" x2="6.5" y2="13.5" />
+  {:else if name === 'layers'}
+    <polygon points="8 2.2 14 5.4 8 8.6 2 5.4 8 2.2" />
+    <polyline points="2 8.4 8 11.6 14 8.4" />
+    <polyline points="2 11.2 8 14.2 14 11.2" />
   {/if}
 </svg>

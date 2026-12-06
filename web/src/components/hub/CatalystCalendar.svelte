@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { assetSymbol } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
   import Icon from '../Icon.svelte';
@@ -14,11 +15,21 @@
 
   interface Props {
     refreshTick: number;
+    initialCatalystId?: string | null;
+    navTick?: number;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
+    onCatalystNavConsumed?: () => void;
     onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAsset, onToast }: Props = $props();
+  let {
+    refreshTick,
+    initialCatalystId = null,
+    navTick = 0,
+    onOpenAsset,
+    onCatalystNavConsumed,
+    onToast,
+  }: Props = $props();
 
   type ViewMode = 'timeline' | 'month';
   type TimelineGrouping = 'quarter' | 'month';
@@ -70,6 +81,8 @@
 
   // Catalyst detail / quick-edit modal state
   let selectedRow = $state<CrossPortfolioCatalystRow | null>(null);
+  let pendingCatalystId = $state<string | null>(null);
+  let lastHandledNavTick = 0;
   let editingSelected = $state(false);
   let editTitle = $state('');
   let editImpact = $state<CatalystImpact>('high');
@@ -85,6 +98,41 @@
   const now = new Date();
   let gridYear = $state(now.getFullYear());
   let gridMonth = $state(now.getMonth()); // 0..11
+
+  $effect(() => {
+    const tickVal = navTick;
+    const targetId = initialCatalystId;
+    if (targetId && tickVal > 0 && tickVal !== lastHandledNavTick) {
+      lastHandledNavTick = tickVal;
+      pendingCatalystId = targetId;
+      let filtersChanged = false;
+      if (scopeFilter !== 'all') {
+        scopeFilter = 'all';
+        filtersChanged = true;
+      }
+      if (typeFilter !== 'all') {
+        typeFilter = 'all';
+        filtersChanged = true;
+      }
+      if (impactFilter !== 'all') {
+        impactFilter = 'all';
+        filtersChanged = true;
+      }
+      if (outcomeFilter !== 'upcoming' && outcomeFilter !== 'all') {
+        outcomeFilter = 'all';
+        filtersChanged = true;
+      }
+      searchQuery = '';
+      const immediate = untrack(() => rows).find((r) => r.catalyst.id === targetId);
+      if (immediate) {
+        openDetail(immediate);
+        pendingCatalystId = null;
+        onCatalystNavConsumed?.();
+      } else if (!filtersChanged && !untrack(() => loading)) {
+        reloadSeq += 1;
+      }
+    }
+  });
 
   $effect(() => {
     const _tick = refreshTick;
@@ -106,7 +154,14 @@
       .then((data) => {
         if (!cancelled) {
           rows = data;
-          if (selectedRow) {
+          if (pendingCatalystId) {
+            const match = data.find((r) => r.catalyst.id === pendingCatalystId);
+            if (match) {
+              openDetail(match);
+            }
+            pendingCatalystId = null;
+            onCatalystNavConsumed?.();
+          } else if (selectedRow) {
             const refreshed = data.find((r) => r.catalyst.id === selectedRow?.catalyst.id);
             if (refreshed) {
               selectedRow = refreshed;
@@ -117,6 +172,10 @@
       .catch((err) => {
         if (!cancelled) {
           error = err instanceof Error ? err.message : 'Failed to load Catalyst Calendar';
+          if (pendingCatalystId) {
+            pendingCatalystId = null;
+            onCatalystNavConsumed?.();
+          }
         }
       })
       .finally(() => {

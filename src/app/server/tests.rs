@@ -2855,3 +2855,235 @@ async fn pr8_regressions_debt_override_preserves_anchor_and_shared_symbol_cache_
         assert_eq!(row["fundamentals"]["market_cap"], 500_000_000_000_u64);
     }
 }
+
+#[tokio::test]
+async fn command_palette_index_returns_local_assets_catalysts_funds_and_alerts() {
+    let store = Store::open_in_memory().unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+
+    let nvda = Asset::new(
+        Ticker::new("NVDA"),
+        "NVIDIA Corporation",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let vrtx = Asset::new(
+        Ticker::new("VRTX"),
+        "Vertex Pharmaceuticals",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    let bio_cat = Asset::new(
+        Ticker::new("BMRN"),
+        "BioMarin Pharmaceutical",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&nvda).unwrap();
+    store.upsert_asset(&vrtx).unwrap();
+    store.upsert_asset(&bio_cat).unwrap();
+
+    // Hold NVDA and watchlist VRTX
+    let tx = Transaction::new(
+        portfolio.id(),
+        nvda.id(),
+        Utc::now().date_naive(),
+        TransactionType::Buy {
+            quantity: dec!(10),
+            price: dec!(120.00),
+            fee: dec!(0),
+        },
+        None,
+    )
+    .unwrap();
+    store.upsert_transaction(&tx).unwrap();
+    store.add_to_watchlist(vrtx.id()).unwrap();
+
+    // Seed cached quote for VRTX
+    store
+        .upsert_cached_quote(
+            "VRTX",
+            &QuoteSummary {
+                symbol: "VRTX".into(),
+                price: dec!(547.34),
+                previous_close: Some(dec!(532.74)),
+                day_change: Some(dec!(14.60)),
+                day_change_pct: Some(dec!(2.74)),
+                day_high: None,
+                day_low: None,
+                fifty_two_week_high: None,
+                fifty_two_week_low: None,
+                volume: None,
+                as_of: Utc::now(),
+            },
+        )
+        .unwrap();
+
+    let app = router(AppState::new(
+        store,
+        sample_provider(),
+        Duration::minutes(15),
+    ));
+
+    // Add a drug program, clinical trial, and upcoming PDUFA catalyst for VRTX
+    let (status, prog) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{}/programs", vrtx.id()),
+        Some(json!({
+            "name": "VX-548 (Suzetrigine)",
+            "stage": "phase3",
+            "is_lead": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let program_id = prog["id"].as_str().unwrap().to_string();
+
+    let (status, trial) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{}/trials", vrtx.id()),
+        Some(json!({
+            "nct_id": "NCT05558410",
+            "program_id": program_id,
+            "brief_title": "Phase 3 Acute Pain Study",
+            "phase": "PHASE3",
+            "overall_status": "ACTIVE_NOT_RECRUITING"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let trial_id = trial["id"].as_str().unwrap().to_string();
+
+    let earnings_date = (Utc::now().date_naive() + Duration::days(5))
+        .format("%Y-%m-%d")
+        .to_string();
+    let pdufa_date = (Utc::now().date_naive() + Duration::days(14))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // Add an earlier non-biotech catalyst + later biotech catalyst on BMRN (with no programs/trials)
+    // to verify `has_biotech` inspects all upcoming catalysts rather than only the earliest one.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{}/catalysts", bio_cat.id()),
+        Some(json!({
+            "title": "Q4 Earnings Release",
+            "catalyst_type": "earnings",
+            "date_precision": "exact",
+            "target_date": earnings_date,
+            "impact": "medium",
+            "outcome": "upcoming"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{}/catalysts", bio_cat.id()),
+        Some(json!({
+            "title": "Phase 2 Top-Line Readout",
+            "catalyst_type": "phase2_readout",
+            "date_precision": "exact",
+            "target_date": pdufa_date,
+            "impact": "high",
+            "outcome": "upcoming"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, cat) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/assets/{}/catalysts", vrtx.id()),
+        Some(json!({
+            "title": "VX-548 PDUFA Decision",
+            "catalyst_type": "pdufa",
+            "date_precision": "exact",
+            "target_date": pdufa_date,
+            "impact": "binary",
+            "outcome": "upcoming",
+            "program_id": program_id,
+            "trial_id": trial_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cat_id = cat["id"].as_str().unwrap().to_string();
+
+    // Add a custom tracked 13F fund (in addition to seeded specialist funds)
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/funds",
+        Some(json!({
+            "cik": "0009999999",
+            "name": "Custom Biotech Capital LP",
+            "short_name": "Custom Bio",
+            "category": "biotech_specialist"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = send_json(&app, Method::GET, "/api/command-palette", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let assets = body["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 3);
+
+    let nvda_entry = assets
+        .iter()
+        .find(|a| a["asset_id"] == nvda.id().to_string())
+        .unwrap();
+    assert_eq!(nvda_entry["is_held"], true);
+    assert_eq!(nvda_entry["has_biotech"], false);
+
+    let bmrn_entry = assets
+        .iter()
+        .find(|a| a["asset_id"] == bio_cat.id().to_string())
+        .unwrap();
+    assert_eq!(bmrn_entry["has_biotech"], true);
+    assert_eq!(bmrn_entry["next_catalyst_type"], "earnings");
+
+    let vrtx_entry = assets
+        .iter()
+        .find(|a| a["asset_id"] == vrtx.id().to_string())
+        .unwrap();
+    assert_eq!(vrtx_entry["is_watchlisted"], true);
+    assert_eq!(vrtx_entry["has_biotech"], true);
+    assert_eq!(vrtx_entry["lead_stage"], "phase3");
+    assert_eq!(vrtx_entry["next_catalyst_type"], "pdufa");
+    assert_eq!(vrtx_entry["program_names"][0], "VX-548 (Suzetrigine)");
+    assert_eq!(vrtx_entry["trial_nct_ids"][0], "NCT05558410");
+    assert_eq!(vrtx_entry["cached_quote"]["price"], "547.34");
+
+    let catalysts = body["catalysts"].as_array().unwrap();
+    assert_eq!(catalysts.len(), 3);
+    assert_eq!(catalysts[0]["symbol"], "BMRN");
+    assert_eq!(catalysts[0]["days_until"], 5);
+    let vrtx_cat = catalysts
+        .iter()
+        .find(|c| c["id"] == cat_id)
+        .expect("expected VRTX PDUFA catalyst");
+    assert_eq!(vrtx_cat["symbol"], "VRTX");
+    assert_eq!(vrtx_cat["title"], "VX-548 PDUFA Decision");
+    assert_eq!(vrtx_cat["program_name"], "VX-548 (Suzetrigine)");
+    assert_eq!(vrtx_cat["trial_nct_id"], "NCT05558410");
+    assert_eq!(vrtx_cat["days_until"], 14);
+
+    let funds = body["funds"].as_array().unwrap();
+    assert!(
+        funds.iter().any(|f| f["short_name"] == "Custom Bio"),
+        "expected custom tracked fund in palette index"
+    );
+    assert_eq!(body["unread_alerts"], 0);
+}

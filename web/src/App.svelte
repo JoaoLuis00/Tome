@@ -13,6 +13,7 @@
     TransactionEntry,
     WatchlistItem,
   } from './lib/types';
+  import CommandPalette, { type HubTab, type PaletteMode } from './components/CommandPalette.svelte';
   import ResearchHubView from './components/hub/ResearchHubView.svelte';
   import OverviewView from './components/OverviewView.svelte';
   import PortfolioModal from './components/PortfolioModal.svelte';
@@ -61,9 +62,15 @@
   }>({ open: false });
   let portfolioModalOpen = $state(false);
   let settingsModalOpen = $state(false);
-  const anyModalOpen = $derived(tradeModal.open || portfolioModalOpen || settingsModalOpen);
+  let commandPaletteOpen = $state(false);
+  let commandPaletteMode = $state<PaletteMode>('all');
+  const anyModalOpen = $derived(
+    tradeModal.open || portfolioModalOpen || settingsModalOpen || commandPaletteOpen,
+  );
   let unreadAlerts = $state(0);
-  let researchHubInitialTab = $state<'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage'>('matrix');
+  let researchHubInitialTab = $state<HubTab>('matrix');
+  let researchHubCatalystId = $state<string | null>(null);
+  let researchHubFundId = $state<string | null>(null);
   let researchHubNavTick = $state(0);
   let tickerNavTarget = $state<{
     assetId: string;
@@ -399,7 +406,7 @@
     activeTab = asset.id;
   }
 
-  async function openSymbolTab(symbol: string) {
+  async function openSymbolTab(symbol: string, target?: TickerNavTarget) {
     const upper = symbol.trim().toUpperCase();
     if (!upper) return;
 
@@ -407,13 +414,13 @@
       (a) => assetSymbol(a).toUpperCase() === upper || a.ticker.toUpperCase() === upper,
     );
     if (existing) {
-      openAssetTab(existing);
+      openAssetTab(existing, target);
       return;
     }
 
     try {
       const created = await api.createAsset(upper);
-      openAssetTab(created);
+      openAssetTab(created, target);
     } catch {
       // If 409 Conflict, reload assets list and find it
       try {
@@ -423,13 +430,99 @@
           (a) => assetSymbol(a).toUpperCase() === upper || a.ticker.toUpperCase() === upper,
         );
         if (found) {
-          openAssetTab(found);
+          openAssetTab(found, target);
         } else {
           showToast(`Could not open ${upper}`);
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : `Failed to lookup ${upper}`);
       }
+    }
+  }
+
+  function triggerRefresh() {
+    if (!refreshing) void refreshAll(true);
+  }
+
+  function openCommandPalette(initialMode: PaletteMode = 'all') {
+    commandPaletteMode = initialMode;
+    commandPaletteOpen = true;
+  }
+
+  function openHubTab(tab: HubTab, opts?: { catalystId?: string; fundId?: string }) {
+    researchHubInitialTab = tab;
+    researchHubCatalystId = opts?.catalystId ?? null;
+    researchHubFundId = opts?.fundId ?? null;
+    researchHubNavTick += 1;
+    activeTab = 'RESEARCH';
+  }
+
+  async function handleRunAlertCheck() {
+    try {
+      showToast('Checking research alerts…');
+      const report = await researchApi.checkAlerts({ notify: true, sync_feeds: true });
+      await refreshUnreadAlerts();
+      refreshTick += 1;
+      showToast(
+        report.new_alerts > 0
+          ? `${report.new_alerts} new research alert${report.new_alerts === 1 ? '' : 's'}`
+          : 'Alert check complete — no new alerts',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Alert check failed');
+    }
+  }
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return Boolean(target.closest('[contenteditable="true"], [role="textbox"]'));
+  }
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
+
+    // Ctrl+K / ⌘K toggles the Command Palette (blocked only if another modal is open)
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+      if (e.repeat) return;
+      if (commandPaletteOpen) {
+        e.preventDefault();
+        commandPaletteOpen = false;
+        return;
+      }
+      if (tradeModal.open || portfolioModalOpen || settingsModalOpen) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      e.preventDefault();
+      openCommandPalette('all');
+      return;
+    }
+
+    // Single-key workstation shortcuts (only when idle & no modal/input is active)
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (anyModalOpen || isEditableTarget(e.target)) return;
+    if (document.querySelector('[aria-modal="true"]')) return;
+
+    const key = e.key.toLowerCase();
+    if (key === 't') {
+      e.preventDefault();
+      const sym = activeTickerAsset ? assetSymbol(activeTickerAsset) : undefined;
+      tradeModal = { open: true, symbol: sym, kind: 'buy' };
+    } else if (key === 'p') {
+      e.preventDefault();
+      if (portfolios.length <= 1) {
+        portfolioModalOpen = true;
+      } else {
+        openCommandPalette('portfolio');
+      }
+    } else if (key === 'r') {
+      e.preventDefault();
+      triggerRefresh();
+    } else if (e.key === '[') {
+      e.preventDefault();
+      railOpen = !railOpen;
+      localStorage.setItem('tome:railOpen', String(railOpen));
     }
   }
 
@@ -575,6 +668,8 @@
   });
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 <div class="shell" class:modal-open={anyModalOpen}>
   <TopBar
     {portfolios}
@@ -594,18 +689,13 @@
     }}
     onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
     onOpenTrade={(symbol) => (tradeModal = { open: true, symbol, kind: 'buy' })}
-    onOpenSymbolTab={openSymbolTab}
-    onWatchSymbol={addWatchSymbol}
+    onOpenCommandPalette={() => openCommandPalette('all')}
     onGoOverview={() => (activeTab = 'OVERVIEW')}
     onOpenSettings={() => (settingsModalOpen = true)}
     {refreshing}
-    onRefreshQuotes={() => refreshAll(true)}
+    onRefreshQuotes={triggerRefresh}
     {unreadAlerts}
-    onOpenAlerts={() => {
-      researchHubInitialTab = 'alerts';
-      researchHubNavTick += 1;
-      activeTab = 'RESEARCH';
-    }}
+    onOpenAlerts={() => openHubTab('alerts')}
   />
 
   <div class="shell-body" style="--rail-w:{railWidth}px">
@@ -634,7 +724,7 @@
         onOpenAsset={openAssetTab}
         onAddWatchSymbol={addWatchSymbol}
         onRemoveWatchAsset={removeWatchAsset}
-        onRefreshQuotes={() => refreshAll(true)}
+        onRefreshQuotes={triggerRefresh}
       />
       <div class="resize-x">
         <div
@@ -693,7 +783,7 @@
           {theme}
           {refreshTick}
           {refreshing}
-          onRefreshQuotes={() => refreshAll(true)}
+          onRefreshQuotes={triggerRefresh}
           onOpenAsset={openAssetTab}
           onQuickTrade={(symbol, kind, price) =>
             (tradeModal = { open: true, symbol, kind, price })}
@@ -704,6 +794,8 @@
         <ResearchHubView
           {refreshTick}
           initialTab={researchHubInitialTab}
+          initialCatalystId={researchHubCatalystId}
+          initialFundId={researchHubFundId}
           navTick={researchHubNavTick}
           {unreadAlerts}
           activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
@@ -715,6 +807,8 @@
           {watchlists}
           {activeWatchlistId}
           onTabChange={(t) => (researchHubInitialTab = t)}
+          onCatalystNavConsumed={() => (researchHubCatalystId = null)}
+          onFundNavConsumed={() => (researchHubFundId = null)}
           onOpenSettings={() => (settingsModalOpen = true)}
           onOpenAsset={openAssetTab}
           onOpenAssetById={(assetId) => {
@@ -828,6 +922,51 @@
     onToast={showToast}
   />
 {/if}
+
+<CommandPalette
+  open={commandPaletteOpen}
+  initialMode={commandPaletteMode}
+  {portfolios}
+  {activePortfolioId}
+  positions={snapshot?.positions ?? []}
+  {watchlists}
+  {activeWatchlistId}
+  {watchlist}
+  {assetsById}
+  {quotesByAssetId}
+  {activeTickerAsset}
+  {offline}
+  {theme}
+  {railOpen}
+  {unreadAlerts}
+  onClose={() => (commandPaletteOpen = false)}
+  onOpenAsset={openAssetTab}
+  onOpenSymbolTab={openSymbolTab}
+  onWatchSymbol={addWatchSymbol}
+  onOpenTrade={(symbol) => (tradeModal = { open: true, symbol, kind: 'buy' })}
+  onSelectPortfolio={handleSelectPortfolio}
+  onOpenPortfolioModal={() => (portfolioModalOpen = true)}
+  onSelectWatchlist={handleSelectWatchlist}
+  onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+  onToggleOffline={() => {
+    offline = !offline;
+    refreshAll(false);
+  }}
+  onToggleRail={() => {
+    railOpen = !railOpen;
+    localStorage.setItem('tome:railOpen', String(railOpen));
+  }}
+  onRefreshQuotes={triggerRefresh}
+  onOpenSettings={() => (settingsModalOpen = true)}
+  onGoOverview={() => (activeTab = 'OVERVIEW')}
+  onGoTransactions={() => {
+    txFilterPrefill = '';
+    txFilterTick += 1;
+    activeTab = 'TRANSACTIONS';
+  }}
+  onOpenHubTab={openHubTab}
+  onCheckAlerts={handleRunAlertCheck}
+/>
 
 {#if toast}
   <div class="toast">{toast}</div>

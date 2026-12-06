@@ -7,6 +7,7 @@
 
 mod alerts;
 mod assets;
+mod command_palette;
 mod filings;
 mod funds;
 mod market;
@@ -369,6 +370,10 @@ where
 
     Router::new()
         .route("/api/health", get(health))
+        .route(
+            "/api/command-palette",
+            get(command_palette::get_command_palette::<P>),
+        )
         .route(
             "/api/portfolios",
             get(portfolios::list_portfolios::<P>).post(portfolios::create_portfolio::<P>),

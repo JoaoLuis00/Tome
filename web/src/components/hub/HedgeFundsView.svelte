@@ -18,12 +18,23 @@
 
   interface Props {
     refreshTick: number;
+    initialFundId?: string | null;
+    navTick?: number;
     onOpenAsset: (asset: Asset) => void;
     onOpenSettings?: () => void;
+    onFundNavConsumed?: () => void;
     onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAsset, onOpenSettings, onToast }: Props = $props();
+  let {
+    refreshTick,
+    initialFundId = null,
+    navTick = 0,
+    onOpenAsset,
+    onOpenSettings,
+    onFundNavConsumed,
+    onToast,
+  }: Props = $props();
 
   type SubView = 'quarter' | 'consensus' | 'manage';
   type ActionFilter = 'all' | FundPositionAction;
@@ -67,7 +78,18 @@
 
   // Quarter view state
   let selectedFundId = $state<string>('');
+  let lastHandledFundNavTick = 0;
   let selectedPeriod = $state<string>('');
+
+  $effect(() => {
+    const tickVal = navTick;
+    const targetFundId = initialFundId;
+    if (targetFundId && tickVal > 0 && tickVal !== lastHandledFundNavTick) {
+      lastHandledFundNavTick = tickVal;
+      jumpToFundQuarter(targetFundId);
+      onFundNavConsumed?.();
+    }
+  });
   let holdingsData = $state<FundHoldingsResponse | null>(null);
   let loadingHoldings = $state(false);
   let syncingFundId = $state<string | null>(null);

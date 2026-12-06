@@ -566,6 +566,25 @@ impl Store {
         Ok(map)
     }
 
+    /// Bulk-loads `asset_id -> Vec<nct_id>` for zero-N+1 search indexing in the command palette.
+    pub fn list_trial_ncts_by_asset(&self) -> Result<HashMap<AssetId, Vec<String>>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_id, nct_id FROM clinical_trials ORDER BY nct_id ASC")?;
+        let rows = stmt.query_map([], |row| {
+            let asset_s: String = row.get(0)?;
+            let nct: String = row.get(1)?;
+            Ok((asset_s, nct))
+        })?;
+        let mut map: HashMap<AssetId, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (asset_s, nct) = row?;
+            let asset_id = AssetId::from_str(&asset_s).map_err(invalid)?;
+            map.entry(asset_id).or_default().push(nct);
+        }
+        Ok(map)
+    }
+
     pub fn delete_clinical_trial(&self, id: ClinicalTrialId) -> Result<bool, StorageError> {
         let changed = self.conn.execute(
             "DELETE FROM clinical_trials WHERE id = ?1",
