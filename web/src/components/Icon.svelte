@@ -17,8 +17,7 @@
     | 'download'
     | 'trash'
     | 'calendar'
-    | 'bank'
-    | 'chevron-down';
+    | 'bank';
 
   interface Props {
     name: IconName;
@@ -110,7 +109,5 @@
     <line x1="8" y1="6.5" x2="8" y2="12.2" />
     <line x1="11.8" y1="6.5" x2="11.8" y2="12.2" />
     <line x1="2" y1="13.2" x2="14" y2="13.2" />
-  {:else if name === 'chevron-down'}
-    <polyline points="4 6 8 10 12 6" />
   {/if}
 </svg>

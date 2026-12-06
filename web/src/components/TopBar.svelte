@@ -157,7 +157,9 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       if (document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
-      mobileSearchOpen = true;
+      if (window.matchMedia('(max-width: 680px)').matches) {
+        mobileSearchOpen = true;
+      }
       void tick().then(() => {
         searchInput?.focus();
         searchInput?.select();

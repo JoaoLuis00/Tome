@@ -251,6 +251,15 @@
     return (num(snapshot.total_return) / cost) * 100;
   });
 
+  const mobileAsOfLabel = $derived.by(() => {
+    if (!snapshot?.generated_at) return null;
+    const d = new Date(snapshot.generated_at);
+    if (Number.isNaN(d.getTime())) return null;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `AS OF ${mm}-${dd}`;
+  });
+
   function avgCost(entry: SnapshotPositionEntry): number {
     const qty = num(entry.valuation.position.quantity);
     if (qty <= 0) return 0;
@@ -284,11 +293,8 @@
           </h1>
           <span class="ccy-tag mono">{baseCcy}</span>
         </div>
-        {#if snapshot?.generated_at}
-          {@const d = new Date(snapshot.generated_at)}
-          <span class="ledger-mobile-asof mono">
-            AS OF {String(d.getMonth() + 1).padStart(2, '0')}-{String(d.getDate()).padStart(2, '0')}
-          </span>
+        {#if mobileAsOfLabel}
+          <span class="ledger-mobile-asof mono">{mobileAsOfLabel}</span>
         {/if}
       </div>
       {#if snapshot}
@@ -680,8 +686,8 @@
               <div class="hmr-val mono">
                 {fmtMoney(entry.valuation.base_market_value, baseCcy)}
               </div>
-              <div class="hmr-pnl mono {signClass(entry.valuation.unrealized_pnl)}">
-                {fmtMoney(entry.valuation.unrealized_pnl, entry.asset.currency, { signed: true })} · {wt.toFixed(1)}%
+              <div class="hmr-pnl mono {signClass(entry.valuation.base_unrealized_pnl)}">
+                {fmtMoney(entry.valuation.base_unrealized_pnl, baseCcy, { signed: true })} · {wt.toFixed(1)}%
               </div>
             </div>
           </button>
