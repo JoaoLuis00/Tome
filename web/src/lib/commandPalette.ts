@@ -20,9 +20,16 @@ import type {
 export type PaletteMode = 'all' | 'portfolio' | 'watchlist';
 export type HubTab = 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
 
+export type PaletteSectionId =
+  | 'portfolios'
+  | 'watchlists'
+  | 'tickers'
+  | 'actions'
+  | 'research'
+  | 'market';
+
 export interface PaletteRow {
   id: string;
-  group: 'tickers' | 'actions' | 'research' | 'market';
   kind: 'ticker' | 'action' | 'catalyst' | 'fund' | 'market';
   icon: IconName;
   title: string;
@@ -44,7 +51,7 @@ export interface PaletteRow {
 }
 
 export interface PaletteSection {
-  id: string;
+  id: PaletteSectionId;
   label: string;
   hint?: string;
   items: PaletteRow[];
@@ -182,7 +189,6 @@ function buildPortfolioPickerSection(
     const isCurrent = p.id === input.activePortfolioId;
     items.push({
       id: `pf:${p.id}`,
-      group: 'actions',
       kind: 'action',
       icon: 'wallet',
       title: p.name,
@@ -196,7 +202,6 @@ function buildPortfolioPickerSection(
   if (hasQuery) items.sort((a, b) => b.score - a.score);
   items.push({
     id: 'pf:manage',
-    group: 'actions',
     kind: 'action',
     icon: 'plus',
     title: 'Manage portfolios',
@@ -212,7 +217,7 @@ function buildWatchlistPickerSection(
   actions: PaletteActions,
   q: string,
   hasQuery: boolean,
-): PaletteSection {
+): PaletteSection | null {
   const items: PaletteRow[] = [];
   for (const w of input.watchlists) {
     const s = fuzzyScore(q, [{ text: w.name, weight: 1.5 }]);
@@ -220,7 +225,6 @@ function buildWatchlistPickerSection(
     const isCurrent = w.id === input.activeWatchlistId;
     items.push({
       id: `wl:${w.id}`,
-      group: 'actions',
       kind: 'action',
       icon: 'star',
       title: w.name,
@@ -230,6 +234,7 @@ function buildWatchlistPickerSection(
       onPrimary: () => actions.selectWatchlist(w.id),
     });
   }
+  if (items.length === 0) return null;
   if (hasQuery) items.sort((a, b) => b.score - a.score);
   return { id: 'watchlists', label: 'Switch watchlist', items };
 }
@@ -292,7 +297,6 @@ function buildTickersSection(
 
     tickerRows.push({
       id: `asset:${asset.id}`,
-      group: 'tickers',
       kind: 'ticker',
       icon: meta?.has_biotech ? 'biotech' : 'candlestick',
       title: sym,
@@ -343,7 +347,6 @@ function buildActionsSection(
   const coreActions: SearchableRowSpec[] = [
     {
       id: 'act:trade',
-      group: 'actions',
       kind: 'action',
       icon: 'plus',
       title: activeSym ? `Log transaction (${activeSym})` : 'Log transaction',
@@ -358,7 +361,6 @@ function buildActionsSection(
     },
     {
       id: 'act:portfolio',
-      group: 'actions',
       kind: 'action',
       icon: 'wallet',
       title: 'Switch portfolio',
@@ -379,7 +381,6 @@ function buildActionsSection(
     },
     {
       id: 'act:refresh',
-      group: 'actions',
       kind: 'action',
       icon: 'refresh',
       title: 'Refresh quotes & data',
@@ -394,7 +395,6 @@ function buildActionsSection(
     },
     {
       id: 'act:rail',
-      group: 'actions',
       kind: 'action',
       icon: 'sidebar',
       title: input.railOpen ? 'Hide watchlist rail' : 'Show watchlist rail',
@@ -408,7 +408,6 @@ function buildActionsSection(
     },
     {
       id: 'act:offline',
-      group: 'actions',
       kind: 'action',
       icon: 'layers',
       title: input.offline ? 'Switch to Live quotes' : 'Switch to Offline cache mode',
@@ -424,7 +423,6 @@ function buildActionsSection(
     },
     {
       id: 'act:overview',
-      group: 'actions',
       kind: 'action',
       icon: 'layers',
       title: 'Go to Portfolio Overview',
@@ -437,7 +435,6 @@ function buildActionsSection(
     },
     {
       id: 'act:transactions',
-      group: 'actions',
       kind: 'action',
       icon: 'table',
       title: 'Go to Transactions Ledger',
@@ -450,7 +447,6 @@ function buildActionsSection(
     },
     {
       id: 'act:settings',
-      group: 'actions',
       kind: 'action',
       icon: 'settings',
       title: 'Open Settings',
@@ -464,7 +460,6 @@ function buildActionsSection(
     },
     {
       id: 'act:check-alerts',
-      group: 'actions',
       kind: 'action',
       icon: 'bell',
       title: 'Run alert check now',
@@ -478,7 +473,6 @@ function buildActionsSection(
     },
     {
       id: 'act:manage-pf',
-      group: 'actions',
       kind: 'action',
       icon: 'wallet',
       title: 'Manage portfolios',
@@ -492,7 +486,6 @@ function buildActionsSection(
     },
     {
       id: 'act:theme',
-      group: 'actions',
       kind: 'action',
       icon: input.theme === 'dark' ? 'sun' : 'moon',
       title:
@@ -511,7 +504,6 @@ function buildActionsSection(
   if (input.watchlists.length > 1) {
     coreActions.push({
       id: 'act:watchlist-switch',
-      group: 'actions',
       kind: 'action',
       icon: 'star',
       title: 'Switch watchlist',
@@ -529,7 +521,6 @@ function buildActionsSection(
     for (const p of input.portfolios) {
       coreActions.push({
         id: `act:pf:${p.id}`,
-        group: 'actions',
         kind: 'action',
         icon: 'wallet',
         title: `Portfolio: ${p.name}`,
@@ -583,7 +574,6 @@ function buildResearchSection(
       cat.date_precision === 'exact' ? cat.target_date : cat.date_label || cat.target_date;
     matchedCatalysts.push({
       id: `cat:${cat.id}`,
-      group: 'research',
       kind: 'catalyst',
       icon: 'calendar',
       title: `${cat.symbol} · ${cat.title}`,
@@ -608,7 +598,6 @@ function buildResearchSection(
   const hubItems: SearchableRowSpec[] = [
     {
       id: 'hub:matrix',
-      group: 'research',
       kind: 'action',
       icon: 'table',
       title: 'Open Biotech Matrix',
@@ -622,7 +611,6 @@ function buildResearchSection(
     },
     {
       id: 'hub:catalysts',
-      group: 'research',
       kind: 'action',
       icon: 'calendar',
       title: 'Open Catalyst Calendar',
@@ -636,7 +624,6 @@ function buildResearchSection(
     },
     {
       id: 'hub:funds',
-      group: 'research',
       kind: 'action',
       icon: 'bank',
       title: 'Open Hedge Funds 13F',
@@ -650,7 +637,6 @@ function buildResearchSection(
     },
     {
       id: 'hub:alerts',
-      group: 'research',
       kind: 'action',
       icon: 'bell',
       title: 'Open Alerts Inbox',
@@ -665,7 +651,6 @@ function buildResearchSection(
     },
     {
       id: 'hub:coverage',
-      group: 'research',
       kind: 'action',
       icon: 'layers',
       title: 'Open Research Coverage',
@@ -694,7 +679,6 @@ function buildResearchSection(
         f.short_name && f.short_name !== f.name ? `${f.name} · 13F` : '13F Holdings';
       matchedFunds.push({
         id: `fund:${f.id}`,
-        group: 'research',
         kind: 'fund',
         icon: 'bank',
         title: f.short_name || f.name,
@@ -729,7 +713,6 @@ function buildMarketSection(
     if (seenSymbols.has(r.symbol.toUpperCase())) continue;
     remoteRows.push({
       id: `mkt:${r.symbol}`,
-      group: 'market',
       kind: 'market',
       icon: 'candlestick',
       title: r.symbol,
@@ -751,7 +734,6 @@ function buildMarketSection(
   if (looksLikeSymbol && !alreadyListed && !input.marketSearching) {
     remoteRows.push({
       id: `mkt:direct:${upper}`,
-      group: 'market',
       kind: 'market',
       icon: 'arrow-up-right',
       title: upper,
@@ -785,7 +767,8 @@ export function buildPaletteSections(
     return [buildPortfolioPickerSection(input, actions, q, hasQuery)];
   }
   if (input.mode === 'watchlist') {
-    return [buildWatchlistPickerSection(input, actions, q, hasQuery)];
+    const watchlistSection = buildWatchlistPickerSection(input, actions, q, hasQuery);
+    return watchlistSection ? [watchlistSection] : [];
   }
 
   const out: PaletteSection[] = [];

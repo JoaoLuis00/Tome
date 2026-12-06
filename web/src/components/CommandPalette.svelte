@@ -284,30 +284,32 @@
   const activeWatchSet = $derived(new Set(watchlist.map((w) => w.asset.id)));
 
   const sections: PaletteSection[] = $derived(
-    buildPaletteSections(
-      {
-        mode,
-        query,
-        portfolios,
-        activePortfolioId,
-        watchlists,
-        activeWatchlistId,
-        assetsById,
-        quotesByAssetId,
-        activeTickerAsset,
-        offline,
-        theme,
-        railOpen,
-        unreadAlerts,
-        paletteIndex,
-        paletteMetaByAssetId,
-        positionByAssetId,
-        activeWatchSet,
-        marketResults,
-        marketSearching,
-      },
-      paletteActions,
-    ),
+    open
+      ? buildPaletteSections(
+          {
+            mode,
+            query,
+            portfolios,
+            activePortfolioId,
+            watchlists,
+            activeWatchlistId,
+            assetsById,
+            quotesByAssetId,
+            activeTickerAsset,
+            offline,
+            theme,
+            railOpen,
+            unreadAlerts,
+            paletteIndex,
+            paletteMetaByAssetId,
+            positionByAssetId,
+            activeWatchSet,
+            marketResults,
+            marketSearching,
+          },
+          paletteActions,
+        )
+      : [],
   );
 
   const flatItems = $derived(sections.flatMap((s) => s.items));
@@ -367,8 +369,7 @@
       }
     } else if (e.key === 'Backspace' && e.target === inputEl && query === '' && mode !== 'all') {
       e.preventDefault();
-      mode = 'all';
-      activeIndex = 0;
+      enterMode('all');
     }
   }
 
