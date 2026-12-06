@@ -8,6 +8,7 @@
     activeTab: string;
     quotesByAssetId: Record<string, QuoteSummary>;
     unreadAlerts?: number;
+    asOfLabel?: string | null;
     onSelectTab: (tabId: string) => void;
     onCloseTab: (assetId: string) => void;
   }
@@ -17,6 +18,7 @@
     activeTab,
     quotesByAssetId,
     unreadAlerts = 0,
+    asOfLabel = null,
     onSelectTab,
     onCloseTab,
   }: Props = $props();
@@ -87,4 +89,8 @@
       </div>
     {/each}
   </div>
+
+  {#if asOfLabel}
+    <div class="tabbar-asof mono">{asOfLabel}</div>
+  {/if}
 </nav>

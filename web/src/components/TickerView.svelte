@@ -220,7 +220,7 @@
     return `${m}-${day} ${hh}:${mm}`;
   }
 
-  const DEFAULT_INSPECTOR_W = 259;
+  const DEFAULT_INSPECTOR_W = 272;
   const DEFAULT_DOCK_H = 235;
   let inspectorWidth = $state(
     readStoredSize('tome:inspectorWidth', DEFAULT_INSPECTOR_W, 210, 540),
@@ -525,7 +525,7 @@
       width: container.clientWidth || 640,
       height: container.clientHeight || 320,
       layout: {
-        background: { type: ColorType.Solid, color: pal.bg },
+        background: { type: ColorType.Solid, color: 'transparent' },
         textColor: pal.text,
         fontFamily: CHART_FONT_FAMILY,
         fontSize: 12,
@@ -968,7 +968,7 @@
 
         <div class="export-group" title="Export complete research dossier">
           <a
-            class="btn btn-xs"
+            class="btn btn-xs btn-ghost"
             href={researchApi.dossierExportUrl(asset.id, 'md')}
             download
             style="text-decoration:none"
@@ -977,7 +977,7 @@
             <span>MD</span>
           </a>
           <a
-            class="btn btn-xs"
+            class="btn btn-xs btn-ghost"
             href={researchApi.dossierExportUrl(asset.id, 'json')}
             download
             style="text-decoration:none"

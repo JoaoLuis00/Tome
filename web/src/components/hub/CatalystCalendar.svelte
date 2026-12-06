@@ -1,6 +1,7 @@
 <script lang="ts">
   import { assetSymbol } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
+  import Icon from '../Icon.svelte';
   import type {
     CatalystImpact,
     CatalystOutcome,
@@ -480,17 +481,18 @@
     <div class="form-error">{error}</div>
   {:else if viewMode === 'timeline'}
     {#if !loading && visibleRows.length === 0}
-      <div class="empty-state" style="padding:28px">
+      <div class="empty-state editorial-empty">
+        <span class="editorial-empty-icon"><Icon name="calendar" size={22} /></span>
         {#if rows.length > 0 && searchQuery.trim()}
-          <div style="color:var(--fg);font-weight:500">
+          <div class="editorial-empty-title">
             No catalysts match "{searchQuery.trim()}"
           </div>
-          <div style="font-size:13px">
+          <div class="editorial-empty-desc">
             Clear the search filter to see all {rows.length} catalyst{rows.length === 1 ? '' : 's'}.
           </div>
         {:else}
-          <div style="color:var(--fg);font-weight:500">No matching catalysts</div>
-          <div style="font-size:13px">
+          <div class="editorial-empty-title">No matching catalysts</div>
+          <div class="editorial-empty-desc">
             Open any ticker's <strong>Research → Catalysts</strong> (or <strong>Pipeline &amp; Trials</strong>)
             tab to track exact PDUFA dates or fuzzy quarterly readout windows.
           </div>

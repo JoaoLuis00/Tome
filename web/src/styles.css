@@ -726,7 +726,7 @@ textarea {
 .rail-row:focus-within .rail-row-right {
   transform: translateX(-28px);
 }
-@media (hover: none) {
+@media (hover: none) and (pointer: coarse) {
   .rail-remove {
     display: inline-flex;
   }

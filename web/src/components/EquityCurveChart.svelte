@@ -102,7 +102,7 @@
       width: container.clientWidth || 640,
       height: container.clientHeight || 240,
       layout: {
-        background: { type: ColorType.Solid, color: pal.bg },
+        background: { type: ColorType.Solid, color: 'transparent' },
         textColor: pal.text,
         fontFamily: CHART_FONT_FAMILY,
         fontSize: 11.5,

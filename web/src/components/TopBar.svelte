@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { api } from '../lib/api';
   import type { Portfolio, SearchResult } from '../lib/types';
   import Icon from './Icon.svelte';
@@ -51,6 +52,7 @@
   let results = $state<SearchResult[]>([]);
   let searching = $state(false);
   let open = $state(false);
+  let mobileSearchOpen = $state(false);
   let highlightedIndex = $state(0);
   let searchInput = $state<HTMLInputElement | null>(null);
   let searchWrap = $state<HTMLDivElement | null>(null);
@@ -105,10 +107,21 @@
       debounceTimer = null;
     }
     open = false;
+    mobileSearchOpen = false;
     query = '';
     results = [];
     searching = false;
     highlightedIndex = 0;
+  }
+
+  async function toggleMobileSearch() {
+    mobileSearchOpen = !mobileSearchOpen;
+    if (mobileSearchOpen) {
+      await tick();
+      searchInput?.focus();
+    } else {
+      closeDropdown();
+    }
   }
 
   function handleSearchKeydown(e: KeyboardEvent) {
@@ -144,17 +157,23 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       if (document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
-      searchInput?.focus();
-      searchInput?.select();
-    } else if (e.key === 'Escape' && open) {
+      mobileSearchOpen = true;
+      void tick().then(() => {
+        searchInput?.focus();
+        searchInput?.select();
+      });
+    } else if (e.key === 'Escape' && (open || mobileSearchOpen)) {
       closeDropdown();
       searchInput?.blur();
     }
   }
 
   function handleWindowPointerDown(e: PointerEvent) {
-    if (open && searchWrap && !searchWrap.contains(e.target as Node)) {
+    if ((open || mobileSearchOpen) && searchWrap && !searchWrap.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.mobile-search-trigger')) return;
       open = false;
+      mobileSearchOpen = false;
     }
   }
 </script>
@@ -215,7 +234,7 @@
     </div>
   </div>
 
-  <div class="search-wrap" bind:this={searchWrap}>
+  <div class="search-wrap" class:mobile-open={mobileSearchOpen} bind:this={searchWrap}>
     <div class="search-box">
       <Icon name="search" size={14} class="search-icon" />
       <input
@@ -325,6 +344,18 @@
     </button>
 
     <div class="topbar-utility">
+      <button
+        type="button"
+        class="icon-btn mobile-search-trigger"
+        class:active={mobileSearchOpen}
+        onclick={toggleMobileSearch}
+        title="Search ticker, ETF, or ISIN"
+        aria-label="Search tickers"
+        aria-expanded={mobileSearchOpen}
+      >
+        <Icon name="search" size={15} />
+      </button>
+
       {#if onRefreshQuotes}
         <button
           type="button"

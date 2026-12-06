@@ -180,12 +180,12 @@
         <div class="donut-center">
           {#if hoveredSlice}
             <span class="donut-center-title mono">{hoveredSlice.label}</span>
-            <span class="donut-center-pct mono">{hoveredSlice.pct.toFixed(1)}%</span>
+            <span class="donut-center-pct display-num">{hoveredSlice.pct.toFixed(1)}%</span>
             <span class="donut-center-val mono">
               {fmtMoney(hoveredSlice.value, baseCurrency)}
             </span>
           {:else}
-            <span class="donut-center-pct mono">{fmtMoneyCompact(totalValue, baseCurrency)}</span>
+            <span class="donut-center-pct display-num">{fmtMoneyCompact(totalValue, baseCurrency)}</span>
             <span class="donut-center-title dim">{centerNoun}</span>
           {/if}
         </div>

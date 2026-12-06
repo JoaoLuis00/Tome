@@ -2,6 +2,7 @@
   import { api, ApiClientError } from '../../lib/api';
   import { assetSymbol, fmtCompact, fmtPct, num } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
+  import Icon from '../Icon.svelte';
   import type {
     FundCategory,
     FundHoldingDiff,
@@ -775,11 +776,12 @@
     {#if loadingFunds || loadingHoldings}
       <div class="empty-state" style="padding:24px">Loading 13F holdings…</div>
     {:else if !holdingsData?.summary}
-      <div class="empty-state" style="padding:28px">
-        <div style="color:var(--fg);font-weight:500">
+      <div class="empty-state editorial-empty">
+        <span class="editorial-empty-icon"><Icon name="bank" size={22} /></span>
+        <div class="editorial-empty-title">
           No 13F-HR filings cached for {selectedFund?.short_name ?? 'this fund'} yet
         </div>
-        <div style="font-size:13px;max-width:520px">
+        <div class="editorial-empty-desc">
           Click <strong>Sync 13F</strong> to pull the last 4 quarters from SEC EDGAR and map
           CUSIPs to tickers via OpenFIGI (requires SEC User-Agent in Settings; optional free
           OpenFIGI API key increases mapping speed).

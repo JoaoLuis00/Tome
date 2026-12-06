@@ -15,7 +15,10 @@
     | 'star-filled'
     | 'arrow-up-right'
     | 'download'
-    | 'trash';
+    | 'trash'
+    | 'calendar'
+    | 'bank'
+    | 'chevron-down';
 
   interface Props {
     name: IconName;
@@ -95,5 +98,19 @@
     <polyline points="3 4.5 13 4.5" />
     <path d="M5.5 4.5V3.2c0-.4.3-.7.7-.7h3.6c.4 0 .7.3.7.7v1.3" />
     <path d="M4.3 4.5l.6 8.3c0 .4.4.7.8.7h4.6c.4 0 .8-.3.8-.7l.6-8.3" />
+  {:else if name === 'calendar'}
+    <rect x="2.2" y="3.5" width="11.6" height="10.3" rx="1.5" />
+    <line x1="2.2" y1="6.8" x2="13.8" y2="6.8" />
+    <line x1="5.2" y1="2" x2="5.2" y2="4.4" />
+    <line x1="10.8" y1="2" x2="10.8" y2="4.4" />
+  {:else if name === 'bank'}
+    <path d="M2.2 6.2L8 2.6l5.8 3.6" />
+    <line x1="2.5" y1="6.5" x2="13.5" y2="6.5" />
+    <line x1="4.2" y1="6.5" x2="4.2" y2="12.2" />
+    <line x1="8" y1="6.5" x2="8" y2="12.2" />
+    <line x1="11.8" y1="6.5" x2="11.8" y2="12.2" />
+    <line x1="2" y1="13.2" x2="14" y2="13.2" />
+  {:else if name === 'chevron-down'}
+    <polyline points="4 6 8 10 12 6" />
   {/if}
 </svg>

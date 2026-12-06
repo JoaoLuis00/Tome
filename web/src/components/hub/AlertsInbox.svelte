@@ -1,5 +1,6 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import Icon from '../Icon.svelte';
   import {
     ALERT_KIND_LABELS,
     type AlertKind,
@@ -390,9 +391,10 @@
     </div>
 
     {#if !loading && alerts.length === 0}
-      <div class="empty-state" style="padding:28px">
-        <div style="color:var(--fg);font-weight:500">No alerts match this filter</div>
-        <div style="font-size:13px">
+      <div class="empty-state editorial-empty">
+        <span class="editorial-empty-icon"><Icon name="bell" size={22} /></span>
+        <div class="editorial-empty-title">No alerts match this filter</div>
+        <div class="editorial-empty-desc">
           Click <strong>Run Check Now</strong> to evaluate catalysts, press releases, SEC filings,
           cash runway, and intraday price spikes across your portfolio and watchlists.
         </div>
