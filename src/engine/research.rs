@@ -4,8 +4,6 @@
 //! 1Y/3Y share dilution. Phase 6C (rNPV-lite), 6D (13F QoQ diff), and 6E
 //! (alert evaluation) will extend this module.
 
-use std::str::FromStr;
-
 use chrono::{Duration, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
@@ -27,9 +25,9 @@ const MAX_PROJECTED_MONTHS: Decimal = dec!(600);
 pub const DEFAULT_OWNERSHIP_PCT: Decimal = dec!(100);
 pub const DEFAULT_PEAK_SALES_MULTIPLE: Decimal = dec!(3.0);
 
-/// Computes effective cash, burn rate, runway months, projected cash-out date,
-/// runway health tier, and 1Y/3Y share dilution from cached XBRL data and any
-/// manual pro-forma overrides.
+/// Computes effective cash, net cash, burn rate, time-adjusted remaining runway months
+/// (rolled forward from `anchor_date` to `today`), reported runway months, projected
+/// cash-out date, runway health tier, and 1Y/3Y share dilution.
 pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummary {
     let (total_cash, cash_is_override) = match fin.override_cash {
         Some(override_val) => (Some(override_val), true),
@@ -46,16 +44,33 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
         None => (fin.total_debt, false),
     };
 
+    let net_cash = total_cash.and_then(|c| c.checked_sub(total_debt.unwrap_or(Decimal::ZERO)));
+
     let (effective_quarterly_burn, burn_is_override) = match fin.override_quarterly_burn {
         Some(override_val) => (Some(override_val), true),
         None => (fin.quarterly_operating_burn, false),
     };
 
-    let (status, tier, monthly_burn, runway_months, cash_out_date) = match effective_quarterly_burn
-    {
+    let anchor_date = if cash_is_override {
+        fin.override_updated_at.map(|ts| ts.date_naive())
+    } else {
+        fin.period_end_date
+    };
+
+    let (
+        status,
+        tier,
+        monthly_burn,
+        runway_months,
+        reported_runway_months,
+        elapsed_months,
+        cash_out_date,
+    ) = match effective_quarterly_burn {
         Some(burn) if burn <= Decimal::ZERO => (
             RunwayStatus::CashFlowPositive,
             RunwayTier::CashFlowPositive,
+            None,
+            None,
             None,
             None,
             None,
@@ -64,44 +79,52 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
             let monthly = burn.checked_div(MONTHS_PER_QUARTER).map(|v| v.round_dp(2));
             match total_cash {
                 Some(cash) => {
-                    let anchor_date = if cash_is_override {
-                        fin.override_updated_at
-                            .map(|ts| ts.date_naive())
-                            .unwrap_or(today)
+                    let effective_anchor = anchor_date.unwrap_or(today);
+                    let elapsed_days = (today - effective_anchor).num_days().max(0);
+                    let raw_elapsed_months = Decimal::from(elapsed_days)
+                        .checked_div(AVG_DAYS_PER_MONTH)
+                        .unwrap_or(Decimal::ZERO);
+                    let elapsed_opt = if elapsed_days > 0 {
+                        let mut em = raw_elapsed_months.round_dp(1);
+                        em.rescale(1);
+                        Some(em)
                     } else {
-                        fin.period_end_date.unwrap_or(today)
+                        None
                     };
 
-                    let months_opt = if cash <= Decimal::ZERO {
-                        let mut z = Decimal::ZERO;
-                        z.rescale(1);
-                        Some(z)
+                    let raw_reported_opt = if cash <= Decimal::ZERO {
+                        Some(Decimal::ZERO)
                     } else {
                         cash.checked_mul(MONTHS_PER_QUARTER)
                             .and_then(|num| num.checked_div(burn))
-                            .map(|raw| {
-                                let mut m = raw.round_dp(1);
-                                m.rescale(1);
-                                m
-                            })
                     };
 
-                    match months_opt {
-                        Some(months) => {
-                            let tier = if months < CRITICAL_RUNWAY_MONTHS {
+                    match raw_reported_opt {
+                        Some(raw_reported) => {
+                            let mut reported = raw_reported.round_dp(1);
+                            reported.rescale(1);
+
+                            let raw_remaining = raw_reported
+                                .checked_sub(raw_elapsed_months)
+                                .unwrap_or(Decimal::ZERO)
+                                .max(Decimal::ZERO);
+                            let mut remaining = raw_remaining.round_dp(1);
+                            remaining.rescale(1);
+
+                            let tier = if remaining < CRITICAL_RUNWAY_MONTHS {
                                 RunwayTier::Critical
-                            } else if months < WATCH_RUNWAY_MONTHS {
+                            } else if remaining < WATCH_RUNWAY_MONTHS {
                                 RunwayTier::Watch
                             } else {
                                 RunwayTier::Healthy
                             };
 
-                            let cash_out_date = if months <= MAX_PROJECTED_MONTHS {
-                                months
+                            let cash_out_date = if reported <= MAX_PROJECTED_MONTHS {
+                                reported
                                     .checked_mul(AVG_DAYS_PER_MONTH)
                                     .and_then(|d| d.round().to_i64())
                                     .and_then(|days| {
-                                        anchor_date.checked_add_signed(Duration::days(days))
+                                        effective_anchor.checked_add_signed(Duration::days(days))
                                     })
                             } else {
                                 None
@@ -111,7 +134,9 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
                                 RunwayStatus::Burning,
                                 tier,
                                 monthly,
-                                Some(months),
+                                Some(remaining),
+                                Some(reported),
+                                elapsed_opt,
                                 cash_out_date,
                             )
                         }
@@ -120,6 +145,8 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
                             RunwayTier::Healthy,
                             monthly,
                             None,
+                            None,
+                            elapsed_opt,
                             None,
                         ),
                     }
@@ -130,10 +157,20 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
                     monthly,
                     None,
                     None,
+                    None,
+                    None,
                 ),
             }
         }
-        None => (RunwayStatus::Unknown, RunwayTier::Unknown, None, None, None),
+        None => (
+            RunwayStatus::Unknown,
+            RunwayTier::Unknown,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
     };
 
     let dilution_1y_pct = compute_dilution_pct(fin.shares_outstanding, fin.shares_1y_ago);
@@ -145,10 +182,14 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
         cash_is_override,
         total_debt,
         debt_is_override,
+        net_cash,
         effective_quarterly_burn,
         burn_is_override,
         monthly_burn,
         runway_months,
+        reported_runway_months,
+        anchor_date,
+        elapsed_months,
         cash_out_date,
         status,
         tier,
@@ -184,6 +225,15 @@ fn to_usd(amount: Decimal, from: Currency, fx: &FxRates) -> Option<Decimal> {
     amount.checked_mul(rate)
 }
 
+/// Converts a value in any 3-letter ISO currency code into USD using cached FX rates.
+fn to_usd_code(amount: Decimal, from_code: &str, fx: &FxRates) -> Option<Decimal> {
+    let rate = fx.rate_code(from_code, "USD")?;
+    if rate <= Decimal::ZERO {
+        return None;
+    }
+    amount.checked_mul(rate)
+}
+
 /// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd + total_debt_usd`) after
 /// aligning currencies via cached FX rates. Returns `None` if market cap, reporting currency
 /// support, or a needed FX rate is missing.
@@ -201,21 +251,17 @@ pub fn compute_enterprise_value_usd(
     }
     let mc_usd = to_usd(mc, market_cap_currency, fx)?;
 
-    let resolve_reporting_ccy = || match reporting_currency_code
+    let reporting_code = reporting_currency_code
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        None => Some(Currency::Usd),
-        Some(code) => Currency::from_str(code).ok(),
-    };
+        .unwrap_or("USD");
 
     let cash_usd = match total_cash {
         Some(cash) => {
             if cash < Decimal::ZERO {
                 return None;
             }
-            let ccy = resolve_reporting_ccy()?;
-            to_usd(cash, ccy, fx)?
+            to_usd_code(cash, reporting_code, fx)?
         }
         None => Decimal::ZERO,
     };
@@ -225,8 +271,7 @@ pub fn compute_enterprise_value_usd(
             if debt < Decimal::ZERO {
                 return None;
             }
-            let ccy = resolve_reporting_ccy()?;
-            to_usd(debt, ccy, fx)?
+            to_usd_code(debt, reporting_code, fx)?
         }
         None => Decimal::ZERO,
     };
@@ -409,6 +454,7 @@ mod tests {
         let mut fin = base_fin();
         fin.cash_and_equivalents = Some(dec!(120_000_000));
         fin.marketable_securities = Some(dec!(240_000_000));
+        fin.total_debt = Some(dec!(40_000_000));
         fin.quarterly_operating_burn = Some(dec!(60_000_000));
         fin.shares_outstanding = Some(dec!(110_000_000));
         fin.shares_1y_ago = Some(dec!(100_000_000));
@@ -419,16 +465,52 @@ mod tests {
         let summary = compute_runway(&fin, today);
 
         assert_eq!(summary.total_cash, Some(dec!(360_000_000)));
+        assert_eq!(summary.net_cash, Some(dec!(320_000_000)));
         assert!(!summary.cash_is_override);
         assert_eq!(summary.effective_quarterly_burn, Some(dec!(60_000_000)));
         assert_eq!(summary.monthly_burn, Some(dec!(20_000_000)));
-        assert_eq!(summary.runway_months, Some(dec!(18.0)));
+        // 18.0m as of 2026-03-31 minus 45 days (~1.5m elapsed) => 16.5m remaining as of 2026-05-15
+        assert_eq!(summary.reported_runway_months, Some(dec!(18.0)));
+        assert_eq!(summary.runway_months, Some(dec!(16.5)));
+        assert_eq!(summary.elapsed_months, Some(dec!(1.5)));
+        assert_eq!(summary.anchor_date, NaiveDate::from_ymd_opt(2026, 3, 31));
         assert_eq!(summary.status, RunwayStatus::Burning);
-        assert_eq!(summary.tier, RunwayTier::Healthy);
+        assert_eq!(summary.tier, RunwayTier::Watch);
         assert_eq!(summary.dilution_1y_pct, Some(dec!(10.00)));
         assert_eq!(summary.dilution_3y_pct, Some(dec!(37.50)));
         // Projected from period_end_date (2026-03-31 + ~548 days -> 2027-09-30)
         assert_eq!(summary.cash_out_date, NaiveDate::from_ymd_opt(2027, 9, 30));
+    }
+
+    #[test]
+    fn stale_filing_rolls_runway_into_critical_tier_as_of_today() {
+        let mut fin = base_fin();
+        fin.cash_and_equivalents = Some(dec!(130_000_000));
+        fin.quarterly_operating_burn = Some(dec!(30_000_000)); // 13.0m as of period end (Watch)
+        fin.period_end_date = NaiveDate::from_ymd_opt(2026, 1, 1);
+
+        let today = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(); // 120 days (~3.9m) later
+        let summary = compute_runway(&fin, today);
+        assert_eq!(summary.reported_runway_months, Some(dec!(13.0)));
+        assert_eq!(summary.runway_months, Some(dec!(9.1)));
+        assert_eq!(summary.tier, RunwayTier::Critical);
+    }
+
+    #[test]
+    fn enterprise_value_supports_non_core_reporting_currencies_via_dynamic_fx() {
+        let mut fx = FxRates::new();
+        fx.insert_code("DKK", "USD", dec!(0.145));
+
+        let ev = compute_enterprise_value_usd(
+            Some(dec!(1_000_000_000)),
+            Currency::Usd,
+            Some(dec!(1_000_000_000)), // 1B DKK = $145M USD
+            Some(dec!(200_000_000)),   // 200M DKK = $29M USD
+            Some("DKK"),
+            &fx,
+        );
+        // 1_000M - 145M + 29M = 884M USD
+        assert_eq!(ev, Some(dec!(884_000_000.00)));
     }
 
     #[test]

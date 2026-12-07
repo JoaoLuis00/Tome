@@ -1106,7 +1106,7 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
                     shares_outstanding: Some(dec!(110_000_000)),
                     shares_1y_ago: Some(dec!(100_000_000)),
                     shares_3y_ago: Some(dec!(80_000_000)),
-                    period_end_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+                    period_end_date: Some(Utc::now().date_naive()),
                 },
             ),
     );
@@ -1191,7 +1191,9 @@ async fn sec_filings_runway_overrides_and_biotech_matrix_end_to_end() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(runway["summary"]["total_cash"], "300000000");
+    assert_eq!(runway["summary"]["net_cash"], "250000000");
     assert_eq!(runway["summary"]["runway_months"], "15.0");
+    assert_eq!(runway["summary"]["reported_runway_months"], "15.0");
     assert_eq!(runway["summary"]["tier"], "watch");
     assert_eq!(runway["summary"]["dilution_1y_pct"], "10.00");
 

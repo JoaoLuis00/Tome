@@ -11,7 +11,10 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    USER_AGENT,
+};
 use rust_decimal::{Decimal, dec};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
@@ -34,12 +37,20 @@ const MAX_RECENT_FILINGS: usize = 250;
 
 type TickerCikMap = HashMap<String, (String, String)>;
 
+#[derive(Clone)]
+struct ConditionalCacheEntry {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    payload: Value,
+}
+
 /// Rate-limited SEC EDGAR client implementing both `FilingsProvider` and
 /// `XbrlFinancialsProvider`.
 pub struct SecEdgarProvider {
     client: reqwest::Client,
     last_request: Mutex<Option<Instant>>,
     ticker_cache: RwLock<Option<(Instant, TickerCikMap)>>,
+    submissions_cache: RwLock<HashMap<String, ConditionalCacheEntry>>,
 }
 
 impl Default for SecEdgarProvider {
@@ -58,6 +69,7 @@ impl SecEdgarProvider {
             client,
             last_request: Mutex::new(None),
             ticker_cache: RwLock::new(None),
+            submissions_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -86,6 +98,121 @@ impl SecEdgarProvider {
             provider: "sec_edgar".into(),
             reason: format!("failed to decode SEC EDGAR JSON: {e}"),
         })
+    }
+
+    /// Fetches JSON with `If-None-Match` / `If-Modified-Since` conditional headers when a prior
+    /// response for `url` is cached in memory, returning the cached payload on `304 Not Modified`.
+    async fn fetch_json_conditional(
+        &self,
+        url: &str,
+        user_agent: &str,
+    ) -> Result<Value, ResearchDataError> {
+        let ua = validate_user_agent(user_agent)?;
+        let cached = {
+            let guard = self.submissions_cache.read().await;
+            guard.get(url).cloned()
+        };
+
+        self.wait_rate_limit().await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_str(ua).map_err(|e| {
+                ResearchDataError::NotConfigured(format!("invalid SEC User-Agent header: {e}"))
+            })?,
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        if let Some(ref entry) = cached {
+            if let Some(ref etag) = entry.etag
+                && let Ok(val) = HeaderValue::from_str(etag)
+            {
+                headers.insert(IF_NONE_MATCH, val);
+            }
+            if let Some(ref lm) = entry.last_modified
+                && let Ok(val) = HeaderValue::from_str(lm)
+            {
+                headers.insert(IF_MODIFIED_SINCE, val);
+            }
+        }
+
+        let resp = self
+            .client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("HTTP request failed: {e}"),
+            })?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED
+            && let Some(entry) = cached
+        {
+            return Ok(entry.payload);
+        }
+        if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!(
+                    "SEC EDGAR returned HTTP {} — verify your SEC User-Agent includes a valid contact email and retry shortly",
+                    status.as_u16()
+                ),
+            });
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(ResearchDataError::NotFound {
+                provider: "sec_edgar".into(),
+                resource: url.to_string(),
+            });
+        }
+        if !status.is_success() {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("SEC EDGAR returned HTTP {}", status.as_u16()),
+            });
+        }
+
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let last_modified = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("failed to read SEC EDGAR response body: {e}"),
+            })?;
+        let payload =
+            serde_json::from_str::<Value>(&body).map_err(|e| ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!("failed to decode SEC EDGAR JSON: {e}"),
+            })?;
+
+        if etag.is_some() || last_modified.is_some() {
+            let mut guard = self.submissions_cache.write().await;
+            guard.insert(
+                url.to_string(),
+                ConditionalCacheEntry {
+                    etag,
+                    last_modified,
+                    payload: payload.clone(),
+                },
+            );
+        }
+        Ok(payload)
     }
 
     pub(crate) async fn fetch_text(
@@ -205,7 +332,7 @@ impl FilingsProvider for SecEdgarProvider {
         Box::pin(async move {
             let (cik, fallback_name) = self.resolve_cik(asset, cik_override, user_agent).await?;
             let url = format!("{SUBMISSIONS_URL_PREFIX}{cik}.json");
-            let json = self.fetch_json(&url, user_agent).await?;
+            let json = self.fetch_json_conditional(&url, user_agent).await?;
             let mut res = parse_submissions_json(asset.id(), &cik, &json)?;
             if res.entity_name.is_none() {
                 res.entity_name = fallback_name;
@@ -711,27 +838,59 @@ fn compute_quarterly_burn_from_ocf(points: &[XbrlPoint]) -> (Option<Decimal>, Op
 
     let max_end = pool.iter().map(|p| p.end).max().unwrap();
 
-    // Among facts ending on the latest reporting date, prefer the shortest
-    // duration >= 75 days (true single-quarter beats YTD/annual when both exist),
-    // breaking ties by latest filing date.
+    // Prefer the longest periodic YTD/FY window (6m/9m/12m) ending on `max_end` so
+    // one-off quarterly working-capital or milestone swings are naturally smoothed.
+    // Tie-break by latest filing date.
     let best = pool
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|p| p.end == max_end)
-        .min_by(|a, b| {
-            let da = a.duration_days().unwrap_or(999);
-            let db = b.duration_days().unwrap_or(999);
-            let a_is_q = (75..=105).contains(&da);
-            let b_is_q = (75..=105).contains(&db);
-            b_is_q
-                .cmp(&a_is_q)
-                .then_with(|| da.cmp(&db))
-                .then_with(|| b.filed.cmp(&a.filed))
+        .max_by(|a, b| {
+            let da = a.duration_days().unwrap_or(0);
+            let db = b.duration_days().unwrap_or(0);
+            da.cmp(&db).then_with(|| a.filed.cmp(&b.filed))
         });
 
     let Some(pt) = best else {
         return (None, None);
     };
     let days = pt.duration_days().unwrap_or(91);
+
+    // If the latest filing is Q1 (~3 months), compute a true TTM average when we also have
+    // the prior fiscal year (330..=400d) and prior-year Q1 (~90d): TTM = FY - prior_Q1 + cur_Q1.
+    if (75..=105).contains(&days)
+        && let Some(prior_fy) = pool
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.duration_days().is_some_and(|d| (330..=400).contains(&d))
+                    && (pt.end - p.end).num_days() > 60
+                    && (pt.end - p.end).num_days() <= 125
+            })
+            .max_by(|a, b| a.end.cmp(&b.end).then_with(|| a.filed.cmp(&b.filed)))
+    {
+        let prior_q1 = pool
+            .iter()
+            .copied()
+            .filter(|p| {
+                p.duration_days().is_some_and(|d| (75..=105).contains(&d))
+                    && (pt.end - p.end).num_days() >= 350
+                    && (pt.end - p.end).num_days() <= 380
+            })
+            .max_by(|a, b| a.filed.cmp(&b.filed));
+
+        let quarterly_ocf = if let Some(pq1) = prior_q1 {
+            // Exact TTM OCF / 4
+            (prior_fy.val - pq1.val + pt.val) / dec!(4)
+        } else {
+            // 5-quarter weighted smooth (FY + Q1)
+            let total_days = days + prior_fy.duration_days().unwrap_or(365);
+            ((prior_fy.val + pt.val) * dec!(91.25)) / Decimal::from(total_days)
+        };
+        let burn = (-quarterly_ocf).round_dp(0);
+        return (Some(burn), Some(pt.end));
+    }
+
     let quarterly_ocf = if (80..=100).contains(&days) {
         pt.val
     } else {
@@ -1495,5 +1654,37 @@ mod tests {
         });
         let snap_split = parse_company_facts_json("0002223337", &split_beats_narrow).unwrap();
         assert_eq!(snap_split.total_debt, Some(dec!(120000000)));
+    }
+
+    #[test]
+    fn xbrl_burn_smooths_q1_with_prior_fy_and_q1_for_ttm_average() {
+        // FY2025 OCF = -160M, Q1 2025 OCF = -30M, Q1 2026 OCF = -70M (lumpy Q1 bonus/milestone).
+        // Exact TTM OCF = -160M - (-30M) + (-70M) = -200M -> smoothed quarterly burn = 50M (not 70M).
+        let payload = serde_json::json!({
+            "entityName": "Smoothed Burn Bio Inc.",
+            "facts": {
+                "us-gaap": {
+                    "CashAndCashEquivalentsAtCarryingValue": {
+                        "units": {
+                            "USD": [
+                                { "end": "2026-03-31", "val": 300000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    },
+                    "NetCashProvidedByUsedInOperatingActivities": {
+                        "units": {
+                            "USD": [
+                                { "start": "2025-01-01", "end": "2025-03-31", "val": -30000000, "form": "10-Q", "filed": "2025-05-05" },
+                                { "start": "2025-01-01", "end": "2025-12-31", "val": -160000000, "form": "10-K", "filed": "2026-02-28" },
+                                { "start": "2026-01-01", "end": "2026-03-31", "val": -70000000, "form": "10-Q", "filed": "2026-05-05" }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let snap = parse_company_facts_json("0002223338", &payload).unwrap();
+        assert_eq!(snap.quarterly_operating_burn, Some(dec!(50000000)));
+        assert_eq!(snap.period_end_date, NaiveDate::from_ymd_opt(2026, 3, 31));
     }
 }

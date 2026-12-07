@@ -482,6 +482,9 @@
             {#if summary.debt_is_override}
               <span class="pf-tag mono" style="margin-left:3px">PF</span>
             {/if}
+            {#if summary.net_cash}
+              · Net: <span class="mono">{fmtCompactMoney(summary.net_cash, ccy)}</span>
+            {/if}
           {/if}
         </div>
       </div>
@@ -530,6 +533,9 @@
         <div class="runway-kpi-sub mono">
           {#if summary.cash_out_date}
             Est. cash-out {summary.cash_out_date}
+            {#if summary.reported_runway_months && summary.reported_runway_months !== summary.runway_months && summary.anchor_date}
+              · {summary.reported_runway_months}m as of {summary.anchor_date}
+            {/if}
           {:else if summary.period_end_date}
             Period ended {summary.period_end_date}
           {:else}

@@ -9,16 +9,19 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::app::poller::{
-    ENV_CATALYST_LEAD_DAYS, ENV_INTRADAY_INTERVAL_MINUTES, ENV_POLLER_ENABLED, ENV_PR_KEYWORDS,
-    ENV_PRICE_SPIKE_HELD_PCT, ENV_PRICE_SPIKE_WATCH_PCT, ENV_RUNWAY_WARNING_MONTHS,
-    ENV_TRIALS_INTERVAL_HOURS, ENV_WEEKLY_DIGEST_DAY, ENV_WEEKLY_DIGEST_HORIZON_DAYS,
-    ENV_WEEKLY_DIGEST_TIME, ENV_WEEKLY_DIGEST_TIMEZONE, ResolvedAlertSettings,
+    ENV_CATALYST_LEAD_DAYS, ENV_FUNDS_AUTO_SYNC_ENABLED, ENV_INTRADAY_INTERVAL_MINUTES,
+    ENV_POLLER_ENABLED, ENV_PR_KEYWORDS, ENV_PRICE_SPIKE_HELD_PCT, ENV_PRICE_SPIKE_WATCH_PCT,
+    ENV_RUNWAY_WARNING_MONTHS, ENV_SEC_AUTO_SYNC_ENABLED, ENV_SEC_HELD_INTERVAL_HOURS,
+    ENV_SEC_WATCH_INTERVAL_HOURS, ENV_TRIALS_INTERVAL_HOURS, ENV_WEEKLY_DIGEST_DAY,
+    ENV_WEEKLY_DIGEST_HORIZON_DAYS, ENV_WEEKLY_DIGEST_TIME, ENV_WEEKLY_DIGEST_TIMEZONE,
+    ResolvedAlertSettings,
 };
 use crate::domain::alerts::{
-    KEY_CATALYST_LEAD_DAYS, KEY_INTRADAY_INTERVAL_MINUTES, KEY_POLLER_ENABLED, KEY_PR_KEYWORDS,
-    KEY_PRICE_SPIKE_HELD_PCT, KEY_PRICE_SPIKE_WATCH_PCT, KEY_RUNWAY_WARNING_MONTHS,
-    KEY_TRIALS_INTERVAL_HOURS, KEY_WEEKLY_DIGEST_DAY, KEY_WEEKLY_DIGEST_HORIZON_DAYS,
-    KEY_WEEKLY_DIGEST_TIME, KEY_WEEKLY_DIGEST_TIMEZONE,
+    KEY_CATALYST_LEAD_DAYS, KEY_FUNDS_AUTO_SYNC_ENABLED, KEY_INTRADAY_INTERVAL_MINUTES,
+    KEY_POLLER_ENABLED, KEY_PR_KEYWORDS, KEY_PRICE_SPIKE_HELD_PCT, KEY_PRICE_SPIKE_WATCH_PCT,
+    KEY_RUNWAY_WARNING_MONTHS, KEY_SEC_AUTO_SYNC_ENABLED, KEY_SEC_HELD_INTERVAL_HOURS,
+    KEY_SEC_WATCH_INTERVAL_HOURS, KEY_TRIALS_INTERVAL_HOURS, KEY_WEEKLY_DIGEST_DAY,
+    KEY_WEEKLY_DIGEST_HORIZON_DAYS, KEY_WEEKLY_DIGEST_TIME, KEY_WEEKLY_DIGEST_TIMEZONE,
 };
 use crate::domain::asset::Asset;
 use crate::domain::research::{
@@ -106,6 +109,9 @@ pub(super) struct UpdateNoteRequest {
     category: Option<NoteCategory>,
     title: Option<String>,
     body_md: Option<String>,
+    filing_accession: Option<String>,
+    program_id: Option<String>,
+    catalyst_id: Option<String>,
 }
 
 pub(super) async fn list_notes<P: MarketDataProvider>(
@@ -180,6 +186,15 @@ pub(super) async fn update_note<P: MarketDataProvider>(
     }
     if let Some(body) = req.body_md {
         note.body_md = body;
+    }
+    if let Some(acc) = req.filing_accession {
+        note.filing_accession = clean_optional(Some(acc));
+    }
+    if let Some(pid) = req.program_id {
+        note.program_id = clean_optional(Some(pid));
+    }
+    if let Some(cid) = req.catalyst_id {
+        note.catalyst_id = clean_optional(Some(cid));
     }
     note.updated_at = Utc::now();
     store.upsert_research_note(&note)?;
@@ -373,6 +388,10 @@ pub(super) struct AppSettingsResponse {
     poller_enabled: SettingFieldResponse,
     intraday_interval_minutes: SettingFieldResponse,
     trials_interval_hours: SettingFieldResponse,
+    sec_auto_sync_enabled: SettingFieldResponse,
+    sec_held_interval_hours: SettingFieldResponse,
+    sec_watch_interval_hours: SettingFieldResponse,
+    funds_auto_sync_enabled: SettingFieldResponse,
     weekly_digest_day: SettingFieldResponse,
     weekly_digest_time: SettingFieldResponse,
     weekly_digest_timezone: SettingFieldResponse,
@@ -391,6 +410,10 @@ pub(super) struct UpdateSettingsRequest {
     poller_enabled: Option<String>,
     intraday_interval_minutes: Option<String>,
     trials_interval_hours: Option<String>,
+    sec_auto_sync_enabled: Option<String>,
+    sec_held_interval_hours: Option<String>,
+    sec_watch_interval_hours: Option<String>,
+    funds_auto_sync_enabled: Option<String>,
     weekly_digest_day: Option<String>,
     weekly_digest_time: Option<String>,
     weekly_digest_timezone: Option<String>,
@@ -487,6 +510,50 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
             ));
         }
         updates.push((KEY_TRIALS_INTERVAL_HOURS, Some(hrs.to_string())));
+    }
+
+    if let Some(val) = req.sec_auto_sync_enabled {
+        let lower = val.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "true" | "false") {
+            return Err(ApiError::BadRequest(
+                "sec_auto_sync_enabled must be 'true' or 'false'".into(),
+            ));
+        }
+        updates.push((KEY_SEC_AUTO_SYNC_ENABLED, Some(lower)));
+    }
+
+    if let Some(val) = req.sec_held_interval_hours {
+        let hrs: u64 = val.trim().parse().map_err(|_| {
+            ApiError::BadRequest("sec_held_interval_hours must be an integer".into())
+        })?;
+        if !(1..=24).contains(&hrs) {
+            return Err(ApiError::BadRequest(
+                "sec_held_interval_hours must be between 1 and 24".into(),
+            ));
+        }
+        updates.push((KEY_SEC_HELD_INTERVAL_HOURS, Some(hrs.to_string())));
+    }
+
+    if let Some(val) = req.sec_watch_interval_hours {
+        let hrs: u64 = val.trim().parse().map_err(|_| {
+            ApiError::BadRequest("sec_watch_interval_hours must be an integer".into())
+        })?;
+        if !(4..=168).contains(&hrs) {
+            return Err(ApiError::BadRequest(
+                "sec_watch_interval_hours must be between 4 and 168".into(),
+            ));
+        }
+        updates.push((KEY_SEC_WATCH_INTERVAL_HOURS, Some(hrs.to_string())));
+    }
+
+    if let Some(val) = req.funds_auto_sync_enabled {
+        let lower = val.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "true" | "false") {
+            return Err(ApiError::BadRequest(
+                "funds_auto_sync_enabled must be 'true' or 'false'".into(),
+            ));
+        }
+        updates.push((KEY_FUNDS_AUTO_SYNC_ENABLED, Some(lower)));
     }
 
     if let Some(val) = req.weekly_digest_day {
@@ -689,6 +756,30 @@ fn build_settings_response(db: &HashMap<String, String>) -> AppSettingsResponse 
             KEY_TRIALS_INTERVAL_HOURS,
             ENV_TRIALS_INTERVAL_HOURS,
             resolved.trials_interval_hours.to_string(),
+        ),
+        sec_auto_sync_enabled: resolved_setting_field(
+            db,
+            KEY_SEC_AUTO_SYNC_ENABLED,
+            ENV_SEC_AUTO_SYNC_ENABLED,
+            resolved.sec_auto_sync_enabled.to_string(),
+        ),
+        sec_held_interval_hours: resolved_setting_field(
+            db,
+            KEY_SEC_HELD_INTERVAL_HOURS,
+            ENV_SEC_HELD_INTERVAL_HOURS,
+            resolved.sec_held_interval_hours.to_string(),
+        ),
+        sec_watch_interval_hours: resolved_setting_field(
+            db,
+            KEY_SEC_WATCH_INTERVAL_HOURS,
+            ENV_SEC_WATCH_INTERVAL_HOURS,
+            resolved.sec_watch_interval_hours.to_string(),
+        ),
+        funds_auto_sync_enabled: resolved_setting_field(
+            db,
+            KEY_FUNDS_AUTO_SYNC_ENABLED,
+            ENV_FUNDS_AUTO_SYNC_ENABLED,
+            resolved.funds_auto_sync_enabled.to_string(),
         ),
         weekly_digest_day: resolved_setting_field(
             db,

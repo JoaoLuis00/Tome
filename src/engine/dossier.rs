@@ -164,10 +164,18 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             .unwrap_or_else(|| "—".into());
         let months = match runway.status {
             RunwayStatus::CashFlowPositive => "Cash-flow positive".into(),
-            RunwayStatus::Burning => runway
-                .runway_months
-                .map(|m| format!("{:.1} months", m))
-                .unwrap_or_else(|| "—".into()),
+            RunwayStatus::Burning => match (
+                runway.runway_months,
+                runway.reported_runway_months,
+                runway.anchor_date,
+                runway.elapsed_months,
+            ) {
+                (Some(rem), Some(rep), Some(anchor), Some(_)) if rem != rep => {
+                    format!("{rem:.1} months est. ({rep:.1}m as of {anchor})")
+                }
+                (Some(rem), _, _, _) => format!("{rem:.1} months"),
+                (None, _, _, _) => "—".into(),
+            },
             RunwayStatus::Unknown => "Unknown".into(),
         };
         let _ = writeln!(out, "- **Total Cash:** {cash}");
@@ -183,6 +191,13 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
                 }
             );
             let _ = writeln!(out, "- **Total Debt:** {debt_str}");
+        }
+        if let Some(net) = runway.net_cash {
+            let _ = writeln!(
+                out,
+                "- **Net Cash:** {}",
+                fmt_compact_amount(net, &runway.reporting_currency)
+            );
         }
         let _ = writeln!(out, "- **Operating Burn:** {burn}");
         let _ = writeln!(out, "- **Runway:** {months} (`{:?}`)", runway.tier);
@@ -555,10 +570,14 @@ mod tests {
                 cash_is_override: false,
                 total_debt: None,
                 debt_is_override: false,
+                net_cash: Some(dec!(3_200_000_000)),
                 effective_quarterly_burn: Some(dec!(180_000_000)),
                 burn_is_override: false,
                 monthly_burn: Some(dec!(60_000_000)),
                 runway_months: Some(dec!(53.3)),
+                reported_runway_months: Some(dec!(53.3)),
+                anchor_date: Some(d),
+                elapsed_months: None,
                 cash_out_date: None,
                 status: RunwayStatus::Burning,
                 tier: RunwayTier::Healthy,

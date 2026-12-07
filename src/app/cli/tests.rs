@@ -517,7 +517,7 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
                     shares_outstanding: Some(dec!(110_000_000)),
                     shares_1y_ago: Some(dec!(100_000_000)),
                     shares_3y_ago: None,
-                    period_end_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+                    period_end_date: Some(Utc::now().date_naive()),
                 },
             ),
     );

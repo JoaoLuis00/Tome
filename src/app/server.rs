@@ -21,6 +21,9 @@ mod tests;
 mod transactions;
 mod watchlist;
 
+pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
+pub(crate) use funds::sync_fund_inner;
+
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

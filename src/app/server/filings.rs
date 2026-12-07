@@ -18,7 +18,7 @@ use crate::domain::research::{
     AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, FilingCategory, PROVIDER_SEC_CIK,
     ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
 };
-use crate::engine::alerts::{evaluate_sec_filing_alerts, policy_map};
+use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alerts, policy_map};
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
@@ -55,13 +55,13 @@ pub(super) struct SyncSecRequest {
 }
 
 #[derive(Serialize)]
-pub(super) struct FilingsSyncResponse {
-    asset_id: AssetId,
-    cik: String,
-    entity_name: Option<String>,
-    total_filings: usize,
-    new_filings: usize,
-    filings: Vec<SecFiling>,
+pub(crate) struct FilingsSyncResponse {
+    pub(crate) asset_id: AssetId,
+    pub(crate) cik: String,
+    pub(crate) entity_name: Option<String>,
+    pub(crate) total_filings: usize,
+    pub(crate) new_filings: usize,
+    pub(crate) filings: Vec<SecFiling>,
 }
 
 pub(super) async fn list_filings<P: MarketDataProvider>(
@@ -94,12 +94,26 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     body: Option<Json<SyncSecRequest>>,
 ) -> Result<Json<FilingsSyncResponse>, ApiError> {
-    let _guard = state.try_begin_sync(asset_id, "sec_filings")?;
-
     let req_cik = body
         .and_then(|Json(r)| r.cik)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let resp = sync_asset_filings_inner(&state, asset_id, req_cik, false).await?;
+    Ok(Json(resp))
+}
+
+/// Core SEC submissions sync shared by `POST /api/assets/{id}/filings/sync` and the
+/// event-driven background poller. When `trigger_xbrl_on_new_financial` is `true`,
+/// detecting a newly filed `10-Q`/`10-K`/`20-F`/`40-F` (after baseline sync)
+/// immediately triggers an event-driven XBRL runway sync and `LowRunway` alert check.
+pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
+    state: &AppState<P>,
+    asset_id: AssetId,
+    req_cik: Option<String>,
+    trigger_xbrl_on_new_financial: bool,
+) -> Result<FilingsSyncResponse, ApiError> {
+    let _guard = state.try_begin_sync(asset_id, "sec_filings")?;
+
     let normalized_req_cik = req_cik
         .as_deref()
         .map(normalize_sec_cik)
@@ -125,7 +139,14 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
 
     let now = Utc::now();
 
-    let (new_filings, filings, resolved_entity_name, new_alerts, enabled_channels) = {
+    let (
+        new_filings,
+        filings,
+        resolved_entity_name,
+        new_alerts,
+        enabled_channels,
+        has_new_financial,
+    ) = {
         let store = state.lock_store()?;
         let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
         let cik_changed = existing_ext
@@ -177,40 +198,47 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
 
-        // Silent first-sync baseline: only emit SEC alerts for newly inserted filings
-        // after the initial baseline sync.
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
-        if !was_first_sync
-            && !cik_changed
-            && new_count > 0
-            && let Some(scope) = resolve_asset_scope(&store, asset_id)?
-        {
+        let mut has_new_financial = false;
+        if !was_first_sync && !cik_changed && new_count > 0 {
             let newly_inserted: Vec<_> = cached
                 .iter()
                 .filter(|f| !existing_accessions.contains(&f.accession_number))
                 .cloned()
                 .collect();
-            let policies = policy_map(&store.list_alert_policies()?);
-            let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
-            let cands = evaluate_sec_filing_alerts(
-                &asset,
-                scope,
-                &newly_inserted,
-                &policies,
-                &settings.eval_config(),
-                now,
-            );
-            new_alerts = store.insert_alerts_deduped(&cands)?;
-            if !new_alerts.is_empty() {
-                channels = store
-                    .list_notification_channels()?
-                    .into_iter()
-                    .filter(|c| c.enabled)
-                    .collect();
+            has_new_financial = newly_inserted
+                .iter()
+                .any(|f| f.category == FilingCategory::Financial);
+            if let Some(scope) = resolve_asset_scope(&store, asset_id)? {
+                let policies = policy_map(&store.list_alert_policies()?);
+                let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+                let cands = evaluate_sec_filing_alerts(
+                    &asset,
+                    scope,
+                    &newly_inserted,
+                    &policies,
+                    &settings.eval_config(),
+                    now,
+                );
+                new_alerts = store.insert_alerts_deduped(&cands)?;
+                if !new_alerts.is_empty() {
+                    channels = store
+                        .list_notification_channels()?
+                        .into_iter()
+                        .filter(|c| c.enabled)
+                        .collect();
+                }
             }
         }
-        (new_count, cached, entity_name, new_alerts, channels)
+        (
+            new_count,
+            cached,
+            entity_name,
+            new_alerts,
+            channels,
+            has_new_financial,
+        )
     };
 
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
@@ -223,14 +251,21 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
         .await;
     }
 
-    Ok(Json(FilingsSyncResponse {
+    // Event-driven XBRL refresh: only fetch multi-MB companyfacts when a brand-new
+    // 10-Q/10-K/20-F financial filing lands.
+    if trigger_xbrl_on_new_financial && has_new_financial {
+        drop(_guard);
+        let _ = sync_asset_runway_inner(state, asset_id, Some(result.cik.clone()), true).await;
+    }
+
+    Ok(FilingsSyncResponse {
         asset_id,
         cik: result.cik,
         entity_name: resolved_entity_name,
         total_filings: filings.len(),
         new_filings,
         filings,
-    }))
+    })
 }
 
 // ---- SEC CIK Manual Override ----
@@ -310,7 +345,7 @@ pub(super) async fn put_sec_cik<P: MarketDataProvider>(
 // ---- Biotech Cash Runway & Pro-Forma Overrides ----
 
 #[derive(Serialize)]
-pub(super) struct AssetRunwayResponse {
+pub(crate) struct AssetRunwayResponse {
     asset_id: AssetId,
     cik: Option<String>,
     entity_name: Option<String>,
@@ -443,12 +478,22 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     body: Option<Json<SyncSecRequest>>,
 ) -> Result<Json<AssetRunwayResponse>, ApiError> {
-    let _guard = state.try_begin_sync(asset_id, "xbrl_runway")?;
-
     let req_cik = body
         .and_then(|Json(r)| r.cik)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let resp = sync_asset_runway_inner(&state, asset_id, req_cik, false).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
+    state: &AppState<P>,
+    asset_id: AssetId,
+    req_cik: Option<String>,
+    evaluate_low_runway: bool,
+) -> Result<AssetRunwayResponse, ApiError> {
+    let _guard = state.try_begin_sync(asset_id, "xbrl_runway")?;
+
     let normalized_req_cik = req_cik
         .as_deref()
         .map(normalize_sec_cik)
@@ -475,7 +520,7 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
     let now = Utc::now();
     let today = now.date_naive();
 
-    let (financials, resolved_entity_name) = {
+    let (financials, resolved_entity_name, summary, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
         let cik_changed = existing_ext
@@ -506,17 +551,51 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
             synced_at: now,
         })?;
         let fin = store.merge_xbrl_financials(asset_id, &snap, now)?;
-        (fin, entity_name)
+        let summary = compute_runway(&fin, today);
+
+        let mut new_alerts = Vec::new();
+        let mut channels = Vec::new();
+        if evaluate_low_runway && let Some(scope) = resolve_asset_scope(&store, asset_id)? {
+            let policies = policy_map(&store.list_alert_policies()?);
+            let settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
+            if let Some(cand) = evaluate_low_runway_alert(
+                &asset,
+                scope,
+                &summary,
+                &policies,
+                &settings.eval_config(),
+                now,
+            ) {
+                new_alerts = store.insert_alerts_deduped(&[cand])?;
+                if !new_alerts.is_empty() {
+                    channels = store
+                        .list_notification_channels()?
+                        .into_iter()
+                        .filter(|c| c.enabled)
+                        .collect();
+                }
+            }
+        }
+        (fin, entity_name, summary, new_alerts, channels)
     };
 
-    let summary = compute_runway(&financials, today);
-    Ok(Json(AssetRunwayResponse {
+    if !new_alerts.is_empty() && !enabled_channels.is_empty() {
+        let _ = dispatch_instant_alerts(
+            state.store_arc(),
+            state.notifier(),
+            &new_alerts,
+            &enabled_channels,
+        )
+        .await;
+    }
+
+    Ok(AssetRunwayResponse {
         asset_id,
         cik: Some(snap.cik),
         entity_name: resolved_entity_name,
         financials: Some(financials),
         summary: Some(summary),
-    }))
+    })
 }
 
 // ---- Cross-Portfolio Biotech Matrix (Cached-First Bulk Rollup) ----
@@ -547,6 +626,7 @@ pub(super) struct BiotechMatrixRow {
     pipeline_to_ev_ratio: Option<Decimal>,
     next_catalyst: Option<Catalyst>,
     next_catalyst_days: Option<i64>,
+    overdue_catalyst_count: usize,
     tracked_funds_count: usize,
     tracked_funds_added_count: usize,
 }
@@ -570,7 +650,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let cik_map = store.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK)?;
     let mut programs_map = store.list_all_drug_programs_grouped()?;
     let trial_counts = store.count_clinical_trials_by_asset()?;
-    let mut next_catalysts = store.list_next_upcoming_catalysts_by_asset()?;
+    let (mut next_catalysts, overdue_catalyst_counts) =
+        store.list_next_upcoming_catalysts_by_asset(today)?;
     let fx = load_cached_usd_fx_rates(&store)?;
 
     let mut thesis_map: HashMap<AssetId, AssetThesis> = HashMap::with_capacity(theses.len());
@@ -682,6 +763,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             pipeline_to_ev_ratio: pipe_val.pipeline_to_ev_ratio,
             next_catalyst,
             next_catalyst_days,
+            overdue_catalyst_count: overdue_catalyst_counts.get(&id).copied().unwrap_or(0),
             tracked_funds_count: fund_counts.get(&id).map_or(0, |(c, _)| *c),
             tracked_funds_added_count: fund_counts.get(&id).map_or(0, |(_, a)| *a),
         });
@@ -765,7 +847,7 @@ fn build_cik_metadata_with_baseline(
     }
 }
 
-fn extract_cik_info(
+pub(crate) fn extract_cik_info(
     ext: Option<&AssetExternalId>,
 ) -> (Option<String>, Option<String>, Option<DateTime<Utc>>) {
     let (cik, entity, synced, _) = extract_cik_info_full(ext);

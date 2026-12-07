@@ -6,17 +6,20 @@
     type AlertKind,
     type AlertScope,
     type ResearchAlert,
+    type ResearchSubTab,
+    type TickerNavTarget,
     type WeeklyDigestReport,
   } from '../../lib/researchTypes';
 
   interface Props {
     refreshTick: number;
-    onOpenAssetById: (assetId: string) => void;
+    onOpenAssetById: (assetId: string, target?: TickerNavTarget) => void;
+    onOpenFund?: (fundId: string) => void;
     onUnreadChange?: (count: number) => void;
     onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAssetById, onUnreadChange, onToast }: Props = $props();
+  let { refreshTick, onOpenAssetById, onOpenFund, onUnreadChange, onToast }: Props = $props();
 
   let alerts = $state<ResearchAlert[]>([]);
   let unreadCount = $state(0);
@@ -114,12 +117,50 @@
     }
   }
 
+  const VALID_SUBTABS = new Set<ResearchSubTab>(['thesis', 'pipeline', 'catalysts', 'filings']);
+
+  function canOpenAlert(alert: ResearchAlert): boolean {
+    if (alert.asset_id || alert.fund_id) return true;
+    return Boolean(alert.link_target && alert.link_target.trim().length > 0);
+  }
+
   function handleOpenAlert(alert: ResearchAlert) {
-    if (!alert.asset_id) return;
+    if (!canOpenAlert(alert)) return;
     if (!alert.read_at) {
       void handleMarkRead(alert);
     }
-    onOpenAssetById(alert.asset_id);
+
+    const link = alert.link_target?.trim() ?? '';
+    if (link.startsWith('ticker:')) {
+      const parts = link.split(':');
+      const aid = parts[1] || alert.asset_id;
+      const rawTab = parts[2] as ResearchSubTab | undefined;
+      if (aid) {
+        if (rawTab && VALID_SUBTABS.has(rawTab)) {
+          onOpenAssetById(aid, { viewMode: 'research', researchSubTab: rawTab });
+        } else {
+          onOpenAssetById(aid);
+        }
+        return;
+      }
+    }
+
+    if (link.startsWith('hub:funds:')) {
+      const fid = link.slice('hub:funds:'.length) || alert.fund_id;
+      if (fid && onOpenFund) {
+        onOpenFund(fid);
+        return;
+      }
+    }
+
+    if (alert.fund_id && onOpenFund) {
+      onOpenFund(alert.fund_id);
+      return;
+    }
+
+    if (alert.asset_id) {
+      onOpenAssetById(alert.asset_id);
+    }
   }
 
   async function handleMarkAllRead() {
@@ -406,14 +447,14 @@
           <div
             class="alert-item"
             class:unread={!alert.read_at}
-            class:clickable={Boolean(alert.asset_id)}
+            class:clickable={canOpenAlert(alert)}
             class:just-read={recentlyReadIds.has(alert.id)}
-            role={alert.asset_id ? 'button' : undefined}
-            tabindex={alert.asset_id ? 0 : undefined}
-            onclick={() => alert.asset_id && handleOpenAlert(alert)}
+            role={canOpenAlert(alert) ? 'button' : undefined}
+            tabindex={canOpenAlert(alert) ? 0 : undefined}
+            onclick={() => canOpenAlert(alert) && handleOpenAlert(alert)}
             onkeydown={(e) => {
               if (e.target !== e.currentTarget) return;
-              if (alert.asset_id && (e.key === 'Enter' || e.key === ' ')) {
+              if (canOpenAlert(alert) && (e.key === 'Enter' || e.key === ' ')) {
                 e.preventDefault();
                 handleOpenAlert(alert);
               }
@@ -436,7 +477,16 @@
                     {alert.ticker}
                   </button>
                 {:else if alert.fund_name}
-                  <span class="mono" style="font-size:12px;font-weight:600">{alert.fund_name}</span>
+                  <button
+                    type="button"
+                    class="ticker-link mono"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      handleOpenAlert(alert);
+                    }}
+                  >
+                    {alert.fund_name}
+                  </button>
                 {/if}
               </div>
               <div class="alert-item-meta">

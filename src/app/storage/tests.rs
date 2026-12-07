@@ -728,15 +728,39 @@ fn pipeline_trials_and_catalysts_crud_and_foreign_key_semantics() {
         updated_at: now,
     };
     store.create_catalyst(&cat).unwrap();
-    assert_eq!(
-        store
-            .list_next_upcoming_catalysts_by_asset()
-            .unwrap()
-            .get(&vktx.id())
-            .unwrap()
-            .id,
-        cat.id
-    );
+    let (next_map, overdue_map) = store
+        .list_next_upcoming_catalysts_by_asset(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap())
+        .unwrap();
+    assert_eq!(next_map.get(&vktx.id()).unwrap().id, cat.id);
+    assert_eq!(overdue_map.get(&vktx.id()).copied().unwrap_or(0), 0);
+
+    // Past overdue catalyst does not shadow a future upcoming catalyst, and counts as overdue.
+    let overdue_cat = Catalyst {
+        id: CatalystId::new(),
+        asset_id: vktx.id(),
+        program_id: Some(prog.id),
+        trial_id: Some(trial.id),
+        title: "Past Q1 Readout".into(),
+        catalyst_type: CatalystType::Phase1Readout,
+        date_precision: DatePrecision::Exact,
+        target_date: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+        date_label: "2026-03-15".into(),
+        impact: CatalystImpact::High,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_catalyst(&overdue_cat).unwrap();
+    let (next_map2, overdue_map2) = store
+        .list_next_upcoming_catalysts_by_asset(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap())
+        .unwrap();
+    assert_eq!(next_map2.get(&vktx.id()).unwrap().id, cat.id);
+    assert_eq!(overdue_map2.get(&vktx.id()).copied(), Some(1));
+    assert!(store.delete_catalyst(overdue_cat.id).unwrap());
 
     // Deleting a DrugProgram sets program_id = NULL on trials and catalysts without deleting them!
     assert!(store.delete_drug_program(prog.id).unwrap());

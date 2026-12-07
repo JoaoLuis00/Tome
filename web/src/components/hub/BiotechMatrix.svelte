@@ -732,7 +732,11 @@
                     <button
                       type="button"
                       class="cell-jump"
-                      title="Open {assetSymbol(row.asset)} Filings & Runway"
+                      title={runway.reported_runway_months &&
+                      runway.reported_runway_months !== runway.runway_months &&
+                      runway.anchor_date
+                        ? `${runway.runway_months}m est. remaining today (${runway.reported_runway_months}m as of ${runway.anchor_date}) — open Filings & Runway`
+                        : `Open ${assetSymbol(row.asset)} Filings & Runway`}
                       onclick={(e) => {
                         e.stopPropagation();
                         onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' });
@@ -838,6 +842,14 @@
                             : row.next_catalyst_days > 0
                               ? `${row.next_catalyst_days}d`
                               : `${Math.abs(row.next_catalyst_days)}d late`}
+                        </span>
+                      {/if}
+                      {#if (row.overdue_catalyst_count ?? 0) > 0 && (row.next_catalyst_days ?? 0) >= 0}
+                        <span
+                          class="countdown-pill overdue"
+                          title="{row.overdue_catalyst_count} past catalyst(s) still marked upcoming"
+                        >
+                          +{row.overdue_catalyst_count} late
                         </span>
                       {/if}
                     </div>

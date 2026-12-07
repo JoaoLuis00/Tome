@@ -35,7 +35,11 @@
   // Poller & Schedule drafts
   let pollerEnabled = $state('true');
   let intradayMins = $state('20');
-  let trialsHours = $state('6');
+  let trialsHours = $state('12');
+  let secAutoSyncEnabled = $state('true');
+  let secHeldHours = $state('3');
+  let secWatchHours = $state('24');
+  let fundsAutoSyncEnabled = $state('true');
   let digestDay = $state('monday');
   let digestTime = $state('08:00');
   let digestTz = $state('UTC');
@@ -98,6 +102,10 @@
     pollerEnabled = loaded.poller_enabled.value;
     intradayMins = loaded.intraday_interval_minutes.value;
     trialsHours = loaded.trials_interval_hours.value;
+    secAutoSyncEnabled = loaded.sec_auto_sync_enabled.value;
+    secHeldHours = loaded.sec_held_interval_hours.value;
+    secWatchHours = loaded.sec_watch_interval_hours.value;
+    fundsAutoSyncEnabled = loaded.funds_auto_sync_enabled.value;
     digestDay = loaded.weekly_digest_day.value;
     digestTime = loaded.weekly_digest_time.value;
     digestTz = loaded.weekly_digest_timezone.value;
@@ -163,6 +171,14 @@
         payload.intraday_interval_minutes = asSettingStr(intradayMins);
       if (!settings.trials_interval_hours.env_override)
         payload.trials_interval_hours = asSettingStr(trialsHours);
+      if (!settings.sec_auto_sync_enabled.env_override)
+        payload.sec_auto_sync_enabled = asSettingStr(secAutoSyncEnabled);
+      if (!settings.sec_held_interval_hours.env_override)
+        payload.sec_held_interval_hours = asSettingStr(secHeldHours);
+      if (!settings.sec_watch_interval_hours.env_override)
+        payload.sec_watch_interval_hours = asSettingStr(secWatchHours);
+      if (!settings.funds_auto_sync_enabled.env_override)
+        payload.funds_auto_sync_enabled = asSettingStr(fundsAutoSyncEnabled);
       if (!settings.weekly_digest_day.env_override)
         payload.weekly_digest_day = asSettingStr(digestDay);
       if (!settings.weekly_digest_time.env_override)
@@ -709,6 +725,79 @@
                   bind:value={trialsHours}
                   disabled={settings?.trials_interval_hours.env_override || saving}
                 />
+              </div>
+
+              <div class="res-field">
+                <div class="setting-label-row">
+                  <label for="sec-auto-on" title="Checks EDGAR submissions during Mon–Fri 06:00–22:00 ET and triggers XBRL runway refresh only when a new 10-Q/10-K/20-F lands">
+                    SEC Event-Driven Sync
+                  </label>
+                  {#if settings?.sec_auto_sync_enabled.env_override}
+                    <span class="env-badge" title="Overridden by TOME_SEC_AUTO_SYNC_ENABLED">Env</span>
+                  {/if}
+                </div>
+                <select
+                  id="sec-auto-on"
+                  class="input"
+                  bind:value={secAutoSyncEnabled}
+                  disabled={settings?.sec_auto_sync_enabled.env_override || saving}
+                >
+                  <option value="true">Enabled (Filing Hours)</option>
+                  <option value="false">Manual Only</option>
+                </select>
+              </div>
+              <div class="res-field">
+                <div class="setting-label-row">
+                  <label for="sec-held-hrs">SEC Held Interval (hrs)</label>
+                  {#if settings?.sec_held_interval_hours.env_override}
+                    <span class="env-badge" title="Overridden by TOME_SEC_HELD_INTERVAL_HOURS">Env</span>
+                  {/if}
+                </div>
+                <input
+                  id="sec-held-hrs"
+                  class="input mono"
+                  type="number"
+                  min="1"
+                  max="24"
+                  bind:value={secHeldHours}
+                  disabled={settings?.sec_held_interval_hours.env_override || saving}
+                />
+              </div>
+              <div class="res-field">
+                <div class="setting-label-row">
+                  <label for="sec-watch-hrs">SEC Watch Interval (hrs)</label>
+                  {#if settings?.sec_watch_interval_hours.env_override}
+                    <span class="env-badge" title="Overridden by TOME_SEC_WATCH_INTERVAL_HOURS">Env</span>
+                  {/if}
+                </div>
+                <input
+                  id="sec-watch-hrs"
+                  class="input mono"
+                  type="number"
+                  min="4"
+                  max="168"
+                  bind:value={secWatchHours}
+                  disabled={settings?.sec_watch_interval_hours.env_override || saving}
+                />
+              </div>
+              <div class="res-field">
+                <div class="setting-label-row">
+                  <label for="funds-auto-on" title="Checks once/day only for enabled funds missing the latest completed calendar quarter">
+                    13F Quarter-Aware Sync
+                  </label>
+                  {#if settings?.funds_auto_sync_enabled.env_override}
+                    <span class="env-badge" title="Overridden by TOME_FUNDS_AUTO_SYNC_ENABLED">Env</span>
+                  {/if}
+                </div>
+                <select
+                  id="funds-auto-on"
+                  class="input"
+                  bind:value={fundsAutoSyncEnabled}
+                  disabled={settings?.funds_auto_sync_enabled.env_override || saving}
+                >
+                  <option value="true">Enabled (Missing Quarter)</option>
+                  <option value="false">Manual Only</option>
+                </select>
               </div>
 
               <div class="res-field">

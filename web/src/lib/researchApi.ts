@@ -130,6 +130,8 @@ export const researchApi = {
       title: string;
       body_md: string;
       filing_accession?: string;
+      program_id?: string;
+      catalyst_id?: string;
     },
   ) =>
     request<ResearchNote>(`/api/assets/${assetId}/notes`, {
@@ -144,6 +146,9 @@ export const researchApi = {
       category?: NoteCategory;
       title?: string;
       body_md?: string;
+      filing_accession?: string;
+      program_id?: string;
+      catalyst_id?: string;
     },
   ) =>
     request<ResearchNote>(`/api/notes/${noteId}`, {
