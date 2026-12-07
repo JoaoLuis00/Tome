@@ -24,6 +24,7 @@
   let data = $state<ProgramLandscapeResponse | null>(null);
   let trackingNct = $state<string | null>(null);
   let initializedForId = $state<string | null>(null);
+  let searchSeq = 0;
 
   async function runSearch(e?: SubmitEvent) {
     e?.preventDefault();
@@ -31,6 +32,7 @@
       error = 'Enter an indication or MoA / target term to search.';
       return;
     }
+    const seq = ++searchSeq;
     loading = true;
     error = null;
     try {
@@ -40,25 +42,36 @@
           : phaseFilter === 'p23'
             ? ['Phase 2', 'Phase 3']
             : undefined;
-      data = await researchApi.getProgramLandscape(program.id, {
-        condition: condition.trim() || undefined,
+      const result = await researchApi.getProgramLandscape(program.id, {
+        condition: condition.trim(),
         terms: terms.trim(),
         phases,
         limit: 45,
       });
+      if (seq !== searchSeq) return;
+      data = result;
     } catch (err) {
+      if (seq !== searchSeq) return;
       error = err instanceof Error ? err.message : 'Landscape lookup failed';
       data = null;
     } finally {
-      loading = false;
+      if (seq === searchSeq) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     if (initializedForId !== program.id) {
       initializedForId = program.id;
+      searchSeq += 1;
       condition = program.indication || '';
       terms = program.mechanism_of_action || '';
+      phaseFilter = 'all';
+      activeTab = 'active';
+      data = null;
+      error = null;
+      loading = false;
       if (condition.trim() || terms.trim()) {
         void runSearch();
       }
@@ -68,8 +81,11 @@
   async function handleTrack(hit: ClinicalTrialSearchHit) {
     if (!onTrackHit || trackingNct) return;
     trackingNct = hit.nct_id;
+    error = null;
     try {
       await onTrackHit(hit, program.id);
+    } catch (err) {
+      error = err instanceof Error ? err.message : `Failed to track ${hit.nct_id}`;
     } finally {
       trackingNct = null;
     }

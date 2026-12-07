@@ -245,11 +245,12 @@ pub(crate) fn build_landscape_query_params(query: &LandscapeQuery) -> Vec<(&'sta
             .phases
             .iter()
             .filter_map(|p| match p.trim().to_ascii_uppercase().as_str() {
-                "EARLY_PHASE1" | "EARLY PHASE 1" => Some("EARLY_PHASE1"),
+                "EARLY_PHASE1" | "EARLY_PHASE_1" | "EARLY PHASE 1" => Some("EARLY_PHASE1"),
                 "PHASE1" | "PHASE 1" | "1" => Some("PHASE1"),
                 "PHASE2" | "PHASE 2" | "2" => Some("PHASE2"),
                 "PHASE3" | "PHASE 3" | "3" => Some("PHASE3"),
                 "PHASE4" | "PHASE 4" | "4" => Some("PHASE4"),
+                "NA" | "N/A" => Some("NA"),
                 _ => None,
             })
             .collect();

@@ -352,16 +352,19 @@ pub fn evaluate_trial_shift_alert(
     }
 
     let mut changes = Vec::new();
-    let mut amend_tags = Vec::new();
+    let mut amend_sigs = Vec::new();
     if !diff.amendments.is_empty() {
         for amend in &diff.amendments {
             changes.push(amend.summary.clone());
-            amend_tags.push(format!(
-                "{}:{}",
+            amend_sigs.push(format!(
+                "{}|{}|{}|{}",
                 amend.field,
-                amend.new_value.as_deref().unwrap_or("none")
+                amend.old_value.as_deref().unwrap_or(""),
+                amend.new_value.as_deref().unwrap_or(""),
+                amend.summary
             ));
         }
+        amend_sigs.sort();
     } else {
         if diff.status_changed {
             changes.push(format!(
@@ -393,16 +396,24 @@ pub fn evaluate_trial_shift_alert(
         AlertSeverity::Warning
     };
 
+    let amend_hash = fnv1a64_hex(&amend_sigs.join("\n"));
     let dedupe_suffix = if !diff.status_changed && !diff.primary_completion_changed {
-        format!("amend:{}", amend_tags.join("|"))
-    } else {
+        format!("amend:{amend_hash}")
+    } else if amend_sigs.is_empty() {
         format!(
-            "{}:{}:{}",
+            "{}:{}",
             diff.new_status,
             diff.new_primary_completion_date
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "none".into()),
-            amend_tags.len()
+        )
+    } else {
+        format!(
+            "{}:{}:{amend_hash}",
+            diff.new_status,
+            diff.new_primary_completion_date
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "none".into()),
         )
     };
 
@@ -436,6 +447,15 @@ pub fn evaluate_trial_shift_alert(
         link_target: Some(format!("ticker:{}:pipeline", asset.id())),
         triggered_at: now,
     })
+}
+
+fn fnv1a64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x00000100000001B3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Evaluate an intraday price spike safety-net alert (`±X%` move).
@@ -1567,5 +1587,88 @@ mod tests {
             now,
             &all_off
         ));
+    }
+
+    #[test]
+    fn trial_shift_amendment_dedupe_key_is_bounded_and_distinct() {
+        use crate::domain::research::{TrialAmendment, TrialAmendmentKind};
+        use crate::ids::ClinicalTrialId;
+
+        let now = Utc::now();
+        let asset = sample_asset("VKTX");
+        let policies = policy_map(&default_alert_policies());
+        let trial_id = ClinicalTrialId::new();
+        let trial = ClinicalTrial {
+            id: trial_id,
+            asset_id: asset.id(),
+            program_id: None,
+            nct_id: "NCT05551234".into(),
+            brief_title: "Pivotal Phase 3".into(),
+            phase: "Phase 3".into(),
+            overall_status: "RECRUITING".into(),
+            conditions: vec![],
+            interventions: vec![],
+            enrollment: Some(300),
+            primary_completion_date: None,
+            primary_completion_precision: None,
+            completion_date: None,
+            prev_status: None,
+            prev_primary_completion_date: None,
+            protocol: None,
+            endpoint_hardness_override: None,
+            source: "clinicaltrials_gov".into(),
+            external_id: None,
+            last_synced_at: Some(now),
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let long_ep_a = "A".repeat(600);
+        let long_ep_b = "B".repeat(600);
+        let diff_a = TrialDiff {
+            trial_id,
+            nct_id: trial.nct_id.clone(),
+            status_changed: false,
+            old_status: None,
+            new_status: "RECRUITING".into(),
+            primary_completion_changed: false,
+            old_primary_completion_date: None,
+            new_primary_completion_date: None,
+            amendments: vec![TrialAmendment {
+                kind: TrialAmendmentKind::PrimaryEndpointChanged,
+                field: "primary_outcomes".into(),
+                old_value: Some("Overall Survival".into()),
+                new_value: Some(long_ep_a),
+                severity: TrialAmendmentSeverity::Critical,
+                summary: "Primary endpoint(s) amended (1 -> 1 measures)".into(),
+            }],
+        };
+        let diff_b = TrialDiff {
+            amendments: vec![TrialAmendment {
+                kind: TrialAmendmentKind::PrimaryEndpointChanged,
+                field: "primary_outcomes".into(),
+                old_value: Some("Overall Survival".into()),
+                new_value: Some(long_ep_b),
+                severity: TrialAmendmentSeverity::Critical,
+                summary: "Primary endpoint(s) amended (1 -> 1 measures)".into(),
+            }],
+            ..diff_a.clone()
+        };
+
+        let alert_a1 =
+            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_a, &policies, now)
+                .expect("alert a1");
+        let alert_a2 =
+            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_a, &policies, now)
+                .expect("alert a2");
+        let alert_b =
+            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_b, &policies, now)
+                .expect("alert b");
+
+        assert!(alert_a1.dedupe_key.len() < 128);
+        assert_eq!(alert_a1.dedupe_key, alert_a2.dedupe_key);
+        assert_ne!(alert_a1.dedupe_key, alert_b.dedupe_key);
+        assert_eq!(alert_a1.severity, AlertSeverity::Critical);
     }
 }

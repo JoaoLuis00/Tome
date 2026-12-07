@@ -3644,4 +3644,35 @@ async fn phase_7a_trial_rigor_revisions_alerts_landscape_and_matrix_flow() {
         landscape["summary"]["stop_reasons"][0]["category"],
         "efficacy_futility"
     );
+
+    // 9. Explicit empty ?condition= clears program.indication default; invalid filters return 400
+    let (status, cleared) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/programs/{prog_id}/landscape?condition=&terms=GLP-1&phases=Phase%203"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["query"]["condition"], "");
+    assert_eq!(cleared["query"]["terms"], "GLP-1");
+    assert_eq!(cleared["query"]["phases"], json!(["PHASE3"]));
+
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/programs/{prog_id}/landscape?statuses=NOT_A_REAL_STATUS"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/clinicaltrials/landscape?condition=Obesity&phases=Phase99",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

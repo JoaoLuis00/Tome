@@ -678,6 +678,57 @@ fn split_csv(raw: Option<String>) -> Vec<String> {
         .collect()
 }
 
+fn validate_landscape_statuses(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    const VALID_STATUSES: &[&str] = &[
+        "ACTIVE_NOT_RECRUITING",
+        "COMPLETED",
+        "ENROLLING_BY_INVITATION",
+        "NOT_YET_RECRUITING",
+        "RECRUITING",
+        "SUSPENDED",
+        "TERMINATED",
+        "WITHDRAWN",
+        "AVAILABLE",
+        "NO_LONGER_AVAILABLE",
+        "TEMPORARILY_NOT_AVAILABLE",
+        "APPROVED_FOR_MARKETING",
+        "WITHHELD",
+        "UNKNOWN",
+    ];
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        let upper = s.trim().to_ascii_uppercase();
+        if !VALID_STATUSES.contains(&upper.as_str()) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid clinical trial status filter '{s}'"
+            )));
+        }
+        out.push(upper);
+    }
+    Ok(out)
+}
+
+fn validate_landscape_phases(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for p in raw {
+        let canonical = match p.trim().to_ascii_uppercase().as_str() {
+            "EARLY_PHASE1" | "EARLY_PHASE_1" | "EARLY PHASE 1" => "EARLY_PHASE1",
+            "PHASE1" | "PHASE 1" | "1" => "PHASE1",
+            "PHASE2" | "PHASE 2" | "2" => "PHASE2",
+            "PHASE3" | "PHASE 3" | "3" => "PHASE3",
+            "PHASE4" | "PHASE 4" | "4" => "PHASE4",
+            "NA" | "N/A" => "NA",
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid clinical trial phase filter '{p}'"
+                )));
+            }
+        };
+        out.push(canonical.to_string());
+    }
+    Ok(out)
+}
+
 pub(super) async fn search_clinical_landscape<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(params): Query<LandscapeQueryParams>,
@@ -685,8 +736,8 @@ pub(super) async fn search_clinical_landscape<P: MarketDataProvider>(
     let query = LandscapeQuery {
         condition: params.condition.unwrap_or_default().trim().to_string(),
         terms: params.terms.unwrap_or_default().trim().to_string(),
-        statuses: split_csv(params.statuses),
-        phases: split_csv(params.phases),
+        statuses: validate_landscape_statuses(split_csv(params.statuses))?,
+        phases: validate_landscape_phases(split_csv(params.phases))?,
         limit: params.limit.unwrap_or(40).clamp(1, 50),
     };
     if query.condition.is_empty() && query.terms.is_empty() {
@@ -714,13 +765,10 @@ pub(super) async fn get_program_landscape<P: MarketDataProvider>(
             .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?
     };
 
-    let condition = params
-        .condition
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(program.indication.trim())
-        .to_string();
+    let condition = match params.condition {
+        Some(c) => c.trim().to_string(),
+        None => program.indication.trim().to_string(),
+    };
     let terms = match params.terms {
         Some(t) => t.trim().to_string(),
         None => program.mechanism_of_action.trim().to_string(),
@@ -735,8 +783,8 @@ pub(super) async fn get_program_landscape<P: MarketDataProvider>(
     let query = LandscapeQuery {
         condition,
         terms,
-        statuses: split_csv(params.statuses),
-        phases: split_csv(params.phases),
+        statuses: validate_landscape_statuses(split_csv(params.statuses))?,
+        phases: validate_landscape_phases(split_csv(params.phases))?,
         limit: params.limit.unwrap_or(40).clamp(1, 50),
     };
     let hits = state

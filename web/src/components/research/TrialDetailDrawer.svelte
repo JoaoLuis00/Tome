@@ -8,12 +8,13 @@
 
   interface Props {
     trial: ClinicalTrial;
+    initialTab?: 'protocol' | 'outcomes' | 'revisions';
     onClose: () => void;
     onTrialUpdated?: (updated: ClinicalTrial) => void;
     onToast?: (msg: string) => void;
   }
 
-  let { trial, onClose, onTrialUpdated, onToast }: Props = $props();
+  let { trial, initialTab = 'protocol', onClose, onTrialUpdated, onToast }: Props = $props();
 
   const ENDPOINT_OPTIONS: { value: '' | EndpointHardness; label: string }[] = [
     { value: '', label: 'Auto-classified' },
@@ -25,9 +26,10 @@
   ];
 
   let activeTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
+  let lastTrialId = $state<string | null>(null);
   let revisions = $state<TrialRevision[]>([]);
   let loadingRevs = $state(false);
-  let revsLoadedForId = $state<string | null>(null);
+  let revsLoadedKey = $state<string | null>(null);
   let savingOverride = $state(false);
   let showCriteria = $state(false);
 
@@ -65,24 +67,49 @@
       .join(' ');
   }
 
-  async function loadRevisions() {
-    if (revsLoadedForId === trial.id) return;
-    loadingRevs = true;
-    try {
-      revisions = await researchApi.listTrialRevisions(trial.id, 50);
-      revsLoadedForId = trial.id;
-    } catch (err) {
-      onToast?.(err instanceof Error ? err.message : 'Failed to load protocol history');
-    } finally {
-      loadingRevs = false;
+  $effect(() => {
+    const id = trial.id;
+    const initTab = initialTab;
+    if (lastTrialId !== id) {
+      lastTrialId = id;
+      activeTab = initTab;
+      revisions = [];
+      revsLoadedKey = null;
+      showCriteria = false;
     }
-  }
+  });
 
   $effect(() => {
-    const _id = trial.id;
-    if (activeTab === 'revisions') {
-      void loadRevisions();
-    }
+    const id = trial.id;
+    const revCount = trial.revision_count ?? 0;
+    const tab = activeTab;
+    const key = `${id}:${revCount}`;
+    if (tab !== 'revisions' || revsLoadedKey === key) return;
+
+    let cancelled = false;
+    loadingRevs = true;
+    researchApi
+      .listTrialRevisions(id, 50)
+      .then((rows) => {
+        if (!cancelled) {
+          revisions = rows;
+          revsLoadedKey = key;
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onToast?.(err instanceof Error ? err.message : 'Failed to load protocol history');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          loadingRevs = false;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   });
 
   async function handleEndpointOverrideChange(val: string) {
@@ -278,7 +305,9 @@
             <div>
               <div class="ti-kv-label">Sites &amp; Countries</div>
               <div class="ti-kv-val">
-                {proto.site_count !== null && proto.site_count !== undefined ? `${proto.site_count} sites` : '—'}
+                {proto.site_count != null && proto.site_count > 0
+                  ? `${proto.site_count} ${proto.site_count === 1 ? 'site' : 'sites'}`
+                  : '—'}
                 {#if proto.countries.length > 0}
                   <span class="field-hint">
                     · {proto.countries.slice(0, 4).join(', ')}{proto.countries.length > 4 ? ` +${proto.countries.length - 4}` : ''}
@@ -327,6 +356,10 @@
               {/if}
             </div>
           {/if}
+        {:else}
+          <div class="field-hint">
+            No protocol metadata synced yet. Run Sync Trials to populate study design and eligibility.
+          </div>
         {/if}
       {:else if activeTab === 'outcomes'}
         <div>

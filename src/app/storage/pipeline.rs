@@ -643,7 +643,7 @@ impl Store {
             "SELECT id, trial_id, nct_id, detected_at, summary, amendments_json
              FROM clinical_trial_revisions
              WHERE trial_id = ?1
-             ORDER BY detected_at DESC
+             ORDER BY detected_at DESC, id DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![trial_id.to_string(), lim], |row| {

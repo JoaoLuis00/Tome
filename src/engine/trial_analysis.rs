@@ -9,10 +9,32 @@ use rust_decimal::{Decimal, dec};
 use crate::domain::research::{
     ClinicalTrial, ClinicalTrialSearchHit, EndpointHardness, LandscapeQuery, LandscapeSummary,
     PhaseCount, ProgramLandscapeResponse, StopReasonCategory, StopReasonCount, TrialAmendment,
-    TrialAmendmentKind, TrialAmendmentSeverity, TrialDiff, TrialOutcome, TrialProtocolDetails,
-    TrialRevision, TrialRigorDimension, TrialRigorScore,
+    TrialAmendmentKind, TrialAmendmentSeverity, TrialDiff, TrialOutcome, TrialRevision,
+    TrialRigorDimension, TrialRigorScore,
 };
 use crate::ids::TrialRevisionId;
+
+/// Checks whether `needle` appears in `haystack` bounded by non-alphanumeric characters
+/// (or string edges), preventing short acronyms like "orr" or "mace" from matching inside
+/// unrelated words such as "corrected" or "pharmaceutical".
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
 
 /// Deterministic keyword heuristic classifying a trial's primary outcomes into endpoint hardness.
 pub fn classify_endpoint_hardness(
@@ -23,23 +45,17 @@ pub fn classify_endpoint_hardness(
         return EndpointHardness::Unknown;
     }
 
-    let combined = primary_outcomes
+    let combined_raw = primary_outcomes
         .iter()
-        .map(|o| {
-            format!(
-                "{} {}",
-                o.measure.to_ascii_lowercase(),
-                o.description.as_deref().unwrap_or("").to_ascii_lowercase()
-            )
-        })
+        .map(|o| format!("{} {}", o.measure, o.description.as_deref().unwrap_or("")))
         .collect::<Vec<_>>()
         .join(" | ");
+    let combined = combined_raw.to_ascii_lowercase();
 
-    let hard_keywords = [
+    let hard_phrases = [
         "overall survival",
         "all-cause mortality",
         "cardiovascular death",
-        "mace",
         "major adverse cardiovascular",
         "hospitalization",
         "clinical remission",
@@ -54,45 +70,30 @@ pub fn classify_endpoint_hardness(
         "annualized relapse rate",
         "seizure frequency",
         "pain score",
-        "nyha",
         "six-minute walk",
         "6-minute walk",
-        "6mwd",
-        "edss",
-        "cdr-sb",
-        "adas-cog",
-        "updrs",
-        "alsfrs",
     ];
-    if hard_keywords.iter().any(|k| combined.contains(k)) {
+    let hard_words = [
+        "mace", "nyha", "6mwd", "edss", "cdr-sb", "adas-cog", "updrs", "alsfrs",
+    ];
+    if hard_phrases.iter().any(|k| combined.contains(k))
+        || hard_words.iter().any(|w| contains_word(&combined, w))
+    {
         return EndpointHardness::HardClinical;
     }
 
-    let surrogate_keywords = [
+    let surrogate_phrases = [
         "progression-free survival",
         "progression free survival",
         "objective response rate",
         "overall response rate",
         "complete response",
         "pathological complete response",
-        "pcr",
-        "orr",
-        "pfs",
-        "hba1c",
-        "ldl-c",
+        "pathologic complete response",
         "ldl cholesterol",
         "systolic blood pressure",
-        "fev1",
-        "fvc",
-        "acr20",
-        "acr50",
         "pasi 75",
         "pasi 90",
-        "pasi75",
-        "pasi90",
-        "easi-75",
-        "easi75",
-        "iga ",
         "mayo score",
         "nash resolution",
         "mash resolution",
@@ -100,41 +101,42 @@ pub fn classify_endpoint_hardness(
         "body weight",
         "weight loss",
         "viral load",
-        "svr12",
         "sustained virologic",
-        "mrd",
         "minimal residual disease",
         "proteinuria",
-        "egfr",
     ];
-    if surrogate_keywords.iter().any(|k| combined.contains(k)) {
+    let surrogate_words = [
+        "orr", "pfs", "hba1c", "ldl-c", "fev1", "fvc", "acr20", "acr50", "pasi75", "pasi90",
+        "easi-75", "easi75", "iga", "svr12", "mrd", "egfr",
+    ];
+    if surrogate_phrases.iter().any(|k| combined.contains(k))
+        || surrogate_words.iter().any(|w| contains_word(&combined, w))
+        || contains_word(&combined_raw, "pCR")
+    {
         return EndpointHardness::ValidatedSurrogate;
     }
 
-    let safety_keywords = [
+    let safety_phrases = [
         "adverse event",
         "dose-limiting toxicit",
         "dose limiting toxicit",
-        "dlt",
         "maximum tolerated dose",
-        "mtd",
         "recommended phase 2 dose",
-        "rp2d",
         "safety",
         "tolerability",
         "pharmacokinetic",
-        "cmax",
-        "auc",
-        "t1/2",
         "half-life",
-        "teae",
-        "sae",
     ];
-    if safety_keywords.iter().any(|k| combined.contains(k)) {
+    let safety_words = [
+        "dlt", "dlts", "mtd", "rp2d", "cmax", "auc", "t1/2", "teae", "teaes", "sae", "saes",
+    ];
+    if safety_phrases.iter().any(|k| combined.contains(k))
+        || safety_words.iter().any(|w| contains_word(&combined, w))
+    {
         return EndpointHardness::SafetyPk;
     }
 
-    let biomarker_keywords = [
+    let biomarker_phrases = [
         "biomarker",
         "pharmacodynamic",
         "target engagement",
@@ -145,10 +147,11 @@ pub fn classify_endpoint_hardness(
         "antibody titer",
         "exploratory",
         "imaging",
-        "pet ",
-        "mri ",
     ];
-    if biomarker_keywords.iter().any(|k| combined.contains(k)) {
+    let biomarker_words = ["pet", "mri", "rt-pcr", "qpcr", "pcr"];
+    if biomarker_phrases.iter().any(|k| combined.contains(k))
+        || biomarker_words.iter().any(|w| contains_word(&combined, w))
+    {
         return EndpointHardness::ExploratoryBiomarker;
     }
 
@@ -357,22 +360,11 @@ pub fn score_trial_design(trial: &ClinicalTrial) -> Option<TrialRigorScore> {
     });
 
     // 5. Multi-Center Breadth (10 pts)
+    let country_count = proto.countries.len();
     let (site_score, site_detail) = match proto.site_count {
-        Some(sites) if sites >= 20 => (
-            dec!(10),
-            format!(
-                "{sites} sites across {} countries",
-                proto.countries.len().max(1)
-            ),
-        ),
-        Some(sites) if sites >= 5 => (
-            dec!(7),
-            format!(
-                "{sites} sites across {} countries",
-                proto.countries.len().max(1)
-            ),
-        ),
-        Some(sites) if sites >= 2 => (dec!(4), format!("{sites} sites")),
+        Some(sites) if sites >= 20 => (dec!(10), format_site_breadth(sites, country_count)),
+        Some(sites) if sites >= 5 => (dec!(7), format_site_breadth(sites, country_count)),
+        Some(sites) if sites >= 2 => (dec!(4), format_site_breadth(sites, country_count)),
         Some(1) => {
             if tier >= 2 {
                 flags.push("Single-center trial".into());
@@ -389,16 +381,13 @@ pub fn score_trial_design(trial: &ClinicalTrial) -> Option<TrialRigorScore> {
         detail: site_detail,
     });
 
-    // Status / results flags
+    // Status risk flags (positive signals like results posting are rendered as separate badges)
     let status_upper = trial.overall_status.trim().to_ascii_uppercase();
     if matches!(
         status_upper.as_str(),
         "TERMINATED" | "SUSPENDED" | "WITHDRAWN"
     ) {
         flags.push(format!("Trial status: {}", trial.overall_status));
-    }
-    if proto.has_results {
-        flags.push("Results posted on ClinicalTrials.gov".into());
     }
 
     let total: Decimal = dimensions.iter().map(|d| d.score).sum();
@@ -423,6 +412,15 @@ pub fn score_trial_design(trial: &ClinicalTrial) -> Option<TrialRigorScore> {
         flags,
         dimensions,
     })
+}
+
+fn format_site_breadth(sites: i64, country_count: usize) -> String {
+    let site_word = if sites == 1 { "site" } else { "sites" };
+    match country_count {
+        0 => format!("{sites} {site_word}"),
+        1 => format!("{sites} {site_word} in 1 country"),
+        n => format!("{sites} {site_word} across {n} countries"),
+    }
 }
 
 fn title_case_enum(raw: &str) -> String {
@@ -486,12 +484,12 @@ pub fn diff_trial_protocol(existing: &ClinicalTrial, fresh: &ClinicalTrialSearch
         && old_n > 0
         && new_n != old_n
     {
-        let delta = new_n - old_n;
+        let delta = i128::from(new_n) - i128::from(old_n);
         let abs_delta = delta.abs();
-        let pct_x100 = (abs_delta * 100) / old_n;
+        let pct_x100 = (abs_delta * 100) / i128::from(old_n);
         let material = pct_x100 >= 15 || (old_n < 60 && abs_delta >= 10);
         if material {
-            let signed_pct = (delta * 100) / old_n;
+            let signed_pct = (delta * 100) / i128::from(old_n);
             let severity = if delta < 0 && pct_x100 >= 15 {
                 TrialAmendmentSeverity::Critical
             } else {
@@ -695,11 +693,6 @@ pub fn apply_trial_hit(
     next.completion_date = hit.completion_date;
     if let Some(proto) = &hit.protocol {
         next.protocol = Some(proto.clone());
-    } else if !hit.sponsor.trim().is_empty() && next.protocol.is_none() {
-        next.protocol = Some(TrialProtocolDetails {
-            sponsor: Some(hit.sponsor.trim().to_string()),
-            ..Default::default()
-        });
     }
     next.last_synced_at = Some(now);
     next.updated_at = now;
@@ -731,9 +724,44 @@ pub fn classify_stop_reason(why_stopped: Option<&str>) -> StopReasonCategory {
     let Some(raw) = why_stopped else {
         return StopReasonCategory::Other;
     };
-    let lower = raw.to_ascii_lowercase();
-    if lower.trim().is_empty() {
+    let lower = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if lower.is_empty() {
         return StopReasonCategory::Other;
+    }
+
+    // Strip common negated safety/efficacy disclaimers (e.g. "no safety concerns",
+    // "business decision; not related to safety or efficacy") before keyword matching.
+    let mut cleaned = lower;
+    for negated in [
+        "not related to safety or efficacy",
+        "not due to safety or efficacy",
+        "unrelated to safety or efficacy",
+        "no safety or efficacy",
+        "not related to efficacy or safety",
+        "not due to efficacy or safety",
+        "unrelated to efficacy or safety",
+        "no efficacy or safety",
+        "not related to safety",
+        "unrelated to safety",
+        "not due to safety",
+        "not for safety",
+        "not safety-related",
+        "not safety related",
+        "not a safety",
+        "non-safety",
+        "without safety",
+        "no safety",
+        "no toxicity",
+        "not related to efficacy",
+        "unrelated to efficacy",
+        "not due to efficacy",
+        "not for efficacy",
+    ] {
+        cleaned = cleaned.replace(negated, " ");
     }
 
     let safety_kw = [
@@ -753,7 +781,7 @@ pub fn classify_stop_reason(why_stopped: Option<&str>) -> StopReasonCategory {
         "benefit-risk",
         "risk-benefit",
     ];
-    if safety_kw.iter().any(|k| lower.contains(k)) {
+    if safety_kw.iter().any(|k| cleaned.contains(k)) {
         return StopReasonCategory::SafetyToxicity;
     }
 
@@ -769,11 +797,11 @@ pub fn classify_stop_reason(why_stopped: Option<&str>) -> StopReasonCategory {
         "insufficient activity",
         "not effective",
     ];
-    if efficacy_kw.iter().any(|k| lower.contains(k)) {
+    if efficacy_kw.iter().any(|k| cleaned.contains(k)) {
         return StopReasonCategory::EfficacyFutility;
     }
 
-    let enroll_kw = [
+    let enroll_phrases = [
         "enrollment",
         "accrual",
         "recruitment",
@@ -781,12 +809,14 @@ pub fn classify_stop_reason(why_stopped: Option<&str>) -> StopReasonCategory {
         "covid",
         "pandemic",
         "feasibility",
-        "site",
         "investigator",
         "supply",
         "manufacturing",
     ];
-    if enroll_kw.iter().any(|k| lower.contains(k)) {
+    let enroll_words = ["site", "sites"];
+    if enroll_phrases.iter().any(|k| cleaned.contains(k))
+        || enroll_words.iter().any(|w| contains_word(&cleaned, w))
+    {
         return StopReasonCategory::EnrollmentOperational;
     }
 
@@ -803,7 +833,7 @@ pub fn classify_stop_reason(why_stopped: Option<&str>) -> StopReasonCategory {
         "terminated by sponsor",
         "administrative",
     ];
-    if business_kw.iter().any(|k| lower.contains(k)) {
+    if business_kw.iter().any(|k| cleaned.contains(k)) {
         return StopReasonCategory::BusinessStrategic;
     }
 
@@ -925,27 +955,32 @@ pub fn summarize_landscape(
 }
 
 /// Computes the best (lead) trial rigor score across an asset's tracked trials for BiotechMatrix.
+/// Prefers active/completed trials over terminated or suspended studies (and always skips withdrawn).
 pub fn compute_lead_trial_rigor(trials: &[ClinicalTrial]) -> Option<TrialRigorScore> {
-    trials
-        .iter()
-        .filter(|t| {
-            !matches!(
-                t.overall_status.trim().to_ascii_uppercase().as_str(),
-                "WITHDRAWN"
-            )
-        })
-        .filter_map(|t| {
-            let score = score_trial_design(t)?;
-            Some((phase_tier(&t.phase), score))
-        })
-        .max_by(|(p_a, s_a), (p_b, s_b)| p_a.cmp(p_b).then_with(|| s_a.total.cmp(&s_b.total)))
-        .map(|(_, score)| score)
+    let pick_best = |include_stopped: bool| {
+        trials
+            .iter()
+            .filter(|t| {
+                let st = t.overall_status.trim().to_ascii_uppercase();
+                if st == "WITHDRAWN" {
+                    return false;
+                }
+                include_stopped || !matches!(st.as_str(), "TERMINATED" | "SUSPENDED")
+            })
+            .filter_map(|t| {
+                let score = score_trial_design(t)?;
+                Some((phase_tier(&t.phase), score))
+            })
+            .max_by(|(p_a, s_a), (p_b, s_b)| p_a.cmp(p_b).then_with(|| s_a.total.cmp(&s_b.total)))
+            .map(|(_, score)| score)
+    };
+    pick_best(false).or_else(|| pick_best(true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::research::{DatePrecision, TrialArmGroup};
+    use crate::domain::research::{DatePrecision, TrialArmGroup, TrialProtocolDetails};
     use crate::ids::{AssetId, ClinicalTrialId};
 
     fn sample_trial(
@@ -1287,5 +1322,190 @@ mod tests {
                 .iter()
                 .any(|s| s.category == StopReasonCategory::SafetyToxicity && s.count == 1)
         );
+    }
+
+    #[test]
+    fn endpoint_hardness_uses_word_boundaries_and_avoids_substring_false_positives() {
+        let qtc = vec![TrialOutcome {
+            measure: "Change from baseline in QTcF corrected interval".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&qtc, "Phase 1"),
+            EndpointHardness::SafetyPk
+        );
+        assert_eq!(
+            classify_endpoint_hardness(&qtc, "Phase 2"),
+            EndpointHardness::Unknown
+        );
+
+        let pharma = vec![TrialOutcome {
+            measure: "Pharmaceutical acceptability questionnaire".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&pharma, "Phase 2"),
+            EndpointHardness::Unknown
+        );
+
+        let rt_pcr = vec![TrialOutcome {
+            measure: "Viral RNA positivity by RT-PCR assay".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&rt_pcr, "Phase 2"),
+            EndpointHardness::ExploratoryBiomarker
+        );
+
+        let pcr_oncology = vec![TrialOutcome {
+            measure: "Rate of pCR at surgery".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&pcr_oncology, "Phase 3"),
+            EndpointHardness::ValidatedSurrogate
+        );
+
+        let pet_imaging = vec![TrialOutcome {
+            measure: "Change in amyloid plaque burden via (PET) scan".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&pet_imaging, "Phase 2"),
+            EndpointHardness::ExploratoryBiomarker
+        );
+
+        let teaes = vec![TrialOutcome {
+            measure: "Incidence of TEAEs and DLTs".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            classify_endpoint_hardness(&teaes, "Phase 1"),
+            EndpointHardness::SafetyPk
+        );
+    }
+
+    #[test]
+    fn stop_reason_handles_negated_safety_and_word_boundaries() {
+        assert_eq!(
+            classify_stop_reason(Some("Terminated for futility; no safety concerns")),
+            StopReasonCategory::EfficacyFutility
+        );
+        assert_eq!(
+            classify_stop_reason(Some("Business decision; not related to safety or efficacy")),
+            StopReasonCategory::BusinessStrategic
+        );
+        assert_eq!(
+            classify_stop_reason(Some(
+                "Strategic portfolio decision regarding composite endpoint"
+            )),
+            StopReasonCategory::BusinessStrategic
+        );
+        assert_eq!(
+            classify_stop_reason(Some("Slow enrollment at clinical sites")),
+            StopReasonCategory::EnrollmentOperational
+        );
+    }
+
+    #[test]
+    fn apply_trial_hit_without_protocol_does_not_synthesize_stub_protocol() {
+        let existing = sample_trial("Phase 2", Some(100), None);
+        let hit = ClinicalTrialSearchHit {
+            nct_id: existing.nct_id.clone(),
+            brief_title: existing.brief_title.clone(),
+            sponsor: "BioCo".into(),
+            phase: existing.phase.clone(),
+            overall_status: existing.overall_status.clone(),
+            conditions: existing.conditions.clone(),
+            interventions: existing.interventions.clone(),
+            enrollment: existing.enrollment,
+            primary_completion_date: existing.primary_completion_date,
+            primary_completion_precision: existing.primary_completion_precision,
+            completion_date: existing.completion_date,
+            protocol: None,
+        };
+        let (next, diff, rev) = apply_trial_hit(&existing, &hit, Utc::now());
+        assert!(next.protocol.is_none());
+        assert!(score_trial_design(&next).is_none());
+        assert!(!diff.has_changes());
+        assert!(rev.is_none());
+    }
+
+    #[test]
+    fn results_posted_is_not_a_red_flag_and_lead_rigor_prefers_active_trials() {
+        let strong_proto = TrialProtocolDetails {
+            allocation: Some("RANDOMIZED".into()),
+            intervention_model: Some("PARALLEL".into()),
+            masking: Some("DOUBLE".into()),
+            site_count: Some(25),
+            countries: vec!["United States".into()],
+            has_results: true,
+            arm_groups: vec![
+                TrialArmGroup {
+                    label: "Drug".into(),
+                    arm_type: Some("EXPERIMENTAL".into()),
+                    ..Default::default()
+                },
+                TrialArmGroup {
+                    label: "Placebo".into(),
+                    arm_type: Some("PLACEBO_COMPARATOR".into()),
+                    ..Default::default()
+                },
+            ],
+            primary_outcomes: vec![TrialOutcome {
+                measure: "Overall Survival".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut terminated_p3 = sample_trial("Phase 3", Some(400), Some(strong_proto.clone()));
+        terminated_p3.overall_status = "TERMINATED".into();
+
+        let active_score_check = sample_trial("Phase 3", Some(400), Some(strong_proto));
+        let score = score_trial_design(&active_score_check).unwrap();
+        assert!(
+            !score.flags.iter().any(|f| f.contains("Results posted")),
+            "results posted should not be a red flag: {:?}",
+            score.flags
+        );
+        assert!(
+            score
+                .dimensions
+                .iter()
+                .any(|d| d.key == "site_breadth" && d.detail == "25 sites in 1 country")
+        );
+
+        let active_p2_proto = TrialProtocolDetails {
+            allocation: Some("RANDOMIZED".into()),
+            masking: Some("DOUBLE".into()),
+            site_count: Some(10),
+            arm_groups: vec![
+                TrialArmGroup {
+                    label: "Drug".into(),
+                    arm_type: Some("EXPERIMENTAL".into()),
+                    ..Default::default()
+                },
+                TrialArmGroup {
+                    label: "Placebo".into(),
+                    arm_type: Some("PLACEBO_COMPARATOR".into()),
+                    ..Default::default()
+                },
+            ],
+            primary_outcomes: vec![TrialOutcome {
+                measure: "Progression-Free Survival".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let active_p2 = sample_trial("Phase 2", Some(120), Some(active_p2_proto));
+        let active_p2_score = score_trial_design(&active_p2).unwrap();
+
+        // Active Phase 2 should win over a TERMINATED Phase 3 trial.
+        let lead = compute_lead_trial_rigor(&[terminated_p3.clone(), active_p2]).unwrap();
+        assert_eq!(lead.total, active_p2_score.total);
+
+        // Falls back to TERMINATED if no active/completed trials exist.
+        let fallback = compute_lead_trial_rigor(&[terminated_p3]).unwrap();
+        assert_eq!(fallback.grade, "A");
     }
 }

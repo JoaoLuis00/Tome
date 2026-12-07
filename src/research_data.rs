@@ -630,7 +630,7 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         let phases: Vec<String> = query
             .phases
             .iter()
-            .map(|p| p.trim().to_ascii_lowercase())
+            .map(|p| p.trim().to_ascii_lowercase().replace([' ', '_'], ""))
             .filter(|p| !p.is_empty())
             .collect();
         let limit = if query.limit == 0 { 40 } else { query.limit };
@@ -660,10 +660,9 @@ impl ClinicalTrialsProvider for MockResearchProvider {
                     || statuses
                         .iter()
                         .any(|s| s.eq_ignore_ascii_case(hit.overall_status.trim()));
-                let phase_ok = phases.is_empty()
-                    || phases
-                        .iter()
-                        .any(|p| hit.phase.to_ascii_lowercase().contains(p));
+                let normalized_phase = hit.phase.to_ascii_lowercase().replace([' ', '_'], "");
+                let phase_ok =
+                    phases.is_empty() || phases.iter().any(|p| normalized_phase.contains(p));
                 cond_ok && terms_ok && status_ok && phase_ok
             })
             .cloned()

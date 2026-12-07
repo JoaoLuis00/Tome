@@ -358,7 +358,7 @@ export const researchApi = {
     } = {},
   ) => {
     const qs = new URLSearchParams();
-    if (opts.condition?.trim()) qs.set('condition', opts.condition.trim());
+    if (opts.condition !== undefined) qs.set('condition', opts.condition.trim());
     if (opts.terms !== undefined) qs.set('terms', opts.terms.trim());
     if (opts.statuses && opts.statuses.length > 0) qs.set('statuses', opts.statuses.join(','));
     if (opts.phases && opts.phases.length > 0) qs.set('phases', opts.phases.join(','));

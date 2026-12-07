@@ -62,7 +62,13 @@
 
   // Phase 7A: Protocol Detail Drawer & Competitive Landscape Modal
   let inspectedTrialId = $state<string | null>(null);
+  let inspectedTrialInitialTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
   let landscapeProgram = $state<DrugProgram | null>(null);
+
+  function openTrialDrawer(trialId: string, tab: 'protocol' | 'outcomes' | 'revisions' = 'protocol') {
+    inspectedTrialInitialTab = tab;
+    inspectedTrialId = trialId;
+  }
 
   function rigorGradeClass(grade: string | undefined): string {
     switch ((grade ?? '').toUpperCase()) {
@@ -687,12 +693,15 @@
                   </span>
                 {/if}
                 {#if (t.revision_count ?? 0) > 0}
-                  <span
+                  <button
+                    type="button"
                     class="trial-meta-chip amended"
-                    title={`${t.revision_count} protocol amendment(s) recorded`}
+                    style="border:none;cursor:pointer"
+                    title={`${t.revision_count} protocol amendment(s) recorded — click to view changelog`}
+                    onclick={() => openTrialDrawer(t.id, 'revisions')}
                   >
                     {t.revision_count} rev
-                  </span>
+                  </button>
                 {/if}
               </div>
               <div style="font-size:12.5px;margin-top:2px">{t.brief_title || '—'}</div>
@@ -729,7 +738,7 @@
                   type="button"
                   class="rigor-pill {rigorGradeClass(t.rigor.grade)}"
                   title={`Design Rigor ${Number(t.rigor.total).toFixed(0)}/100 — click to inspect protocol & endpoints`}
-                  onclick={() => (inspectedTrialId = t.id)}
+                  onclick={() => openTrialDrawer(t.id, 'protocol')}
                 >
                   {t.rigor.grade}
                   <span class="mono" style="font-weight:500">{Number(t.rigor.total).toFixed(0)}</span>
@@ -739,7 +748,7 @@
                   type="button"
                   class="btn sm"
                   title="Sync trials to score protocol rigor"
-                  onclick={() => (inspectedTrialId = t.id)}
+                  onclick={() => openTrialDrawer(t.id, 'protocol')}
                 >
                   Inspect
                 </button>
@@ -1243,6 +1252,7 @@
 {#if inspectedTrial}
   <TrialDetailDrawer
     trial={inspectedTrial}
+    initialTab={inspectedTrialInitialTab}
     onClose={() => (inspectedTrialId = null)}
     onTrialUpdated={(updated) => {
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
