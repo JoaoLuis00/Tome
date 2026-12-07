@@ -89,7 +89,10 @@ impl Sec13fProvider {
         })?;
         let target_quarters = max_quarters.max(1);
         let submissions_url = format!("{SUBMISSIONS_URL_PREFIX}{cik10}.json");
-        let submissions = self.sec.fetch_json(&submissions_url, user_agent).await?;
+        let submissions = self
+            .sec
+            .fetch_json_conditional(&submissions_url, user_agent)
+            .await?;
         let mut all_candidates = submissions
             .pointer("/filings/recent")
             .map(extract_13f_rows)

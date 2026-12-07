@@ -14,8 +14,8 @@ use serde::Serialize;
 
 use crate::app::notifier::Notifier;
 use crate::app::server::{
-    AppState, ResearchServices, extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner,
-    sync_fund_inner,
+    AppState, ResearchServices, extract_cik_info, load_cached_usd_fx_rates, resolve_sec_user_agent,
+    sync_asset_filings_inner, sync_fund_inner,
 };
 use crate::app::storage::{CatalystFilter, StorageError, Store};
 use crate::domain::alerts::{
@@ -51,7 +51,7 @@ use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
 };
 use crate::ids::{AssetId, TrackedFundId};
-use crate::market_data::{FxRates, MarketDataProvider};
+use crate::market_data::MarketDataProvider;
 
 // ---------------------------------------------------------------------------
 // Settings Resolution (DB + TOME_* Env Overrides)
@@ -856,7 +856,7 @@ pub fn build_asset_dossier(
 
     let programs = store.list_drug_programs(asset_id)?;
     let pipeline_valuation = if !programs.is_empty() {
-        let fx = load_cached_usd_fx(store)?;
+        let fx = load_cached_usd_fx_rates(store)?;
         let total_cash = runway.as_ref().and_then(|r| r.total_cash);
         let total_debt = runway.as_ref().and_then(|r| r.total_debt);
         let cash_ccy = runway.as_ref().map(|r| r.reporting_currency.as_str());
@@ -902,32 +902,6 @@ pub fn build_asset_dossier(
         filings,
         press_releases,
     }))
-}
-
-fn load_cached_usd_fx(store: &Store) -> Result<FxRates, StorageError> {
-    let mut fx = FxRates::new();
-    let mut codes: HashSet<String> = ["EUR", "GBP", "CHF", "JPY"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    for fin in store.list_biotech_financials()? {
-        let code = fin.reporting_currency.trim().to_ascii_uppercase();
-        if code.len() == 3 && code != "USD" {
-            codes.insert(code);
-        }
-    }
-    for code in codes {
-        let direct = FxRates::yahoo_symbol_code(&code, "USD");
-        if let Some(cached) = store.get_cached_price(&direct)? {
-            fx.insert_code(&code, "USD", cached.price);
-            continue;
-        }
-        let inverse = FxRates::yahoo_symbol_code("USD", &code);
-        if let Some(cached) = store.get_cached_price(&inverse)? {
-            fx.insert_code("USD", &code, cached.price);
-        }
-    }
-    Ok(fx)
 }
 
 fn compute_cached_fund_ownership(
@@ -1123,6 +1097,7 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
         let mut last_trials = tokio::time::Instant::now();
         let mut last_sec_sweep: Option<tokio::time::Instant> = None;
         let mut last_funds_sweep: Option<tokio::time::Instant> = None;
+        let mut sec_last_attempted: HashMap<AssetId, DateTime<Utc>> = HashMap::new();
         let mut fund_last_checked: HashMap<TrackedFundId, DateTime<Utc>> = HashMap::new();
         let mut digest_backoff_week: Option<String> = None;
         let mut digest_fail_count: u32 = 0;
@@ -1174,13 +1149,14 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
                         && is_sec_filing_window(Utc::now())
                     {
                         last_sec_sweep = Some(tokio::time::Instant::now());
-                        run_background_sec_sync(&state, &settings).await;
+                        run_background_sec_sync(&state, &settings, &mut sec_last_attempted).await;
                     }
 
-                    // 4. Quarter-aware 13F fund sync (checks at most once/24h only for enabled
-                    //    funds missing the most recently ended calendar quarter)
+                    // 4. Quarter-aware 13F fund sync (Mon-Fri filing hours, checks at most
+                    //    once/24h only for enabled funds missing the latest completed quarter)
                     if settings.funds_auto_sync_enabled
                         && last_funds_sweep.is_none_or(|t| t.elapsed() >= Duration::from_secs(60 * 60))
+                        && is_sec_filing_window(Utc::now())
                     {
                         last_funds_sweep = Some(tokio::time::Instant::now());
                         run_background_funds_sync(&state, &mut fund_last_checked).await;
@@ -1348,6 +1324,7 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
 async fn run_background_sec_sync<P: MarketDataProvider>(
     state: &AppState<P>,
     settings: &ResolvedAlertSettings,
+    sec_last_attempted: &mut HashMap<AssetId, DateTime<Utc>>,
 ) {
     let now = Utc::now();
     let due_assets: Vec<AssetId> = {
@@ -1375,9 +1352,16 @@ async fn run_background_sec_sync<P: MarketDataProvider>(
                 continue;
             };
             let (_, _, last_filings_synced_at) = extract_cik_info(Some(ext));
+            let effective_last = match (
+                last_filings_synced_at,
+                sec_last_attempted.get(&asset.id()).copied(),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             if should_poll_asset_sec(
                 scope,
-                last_filings_synced_at,
+                effective_last,
                 settings.sec_held_interval_hours,
                 settings.sec_watch_interval_hours,
                 now,
@@ -1390,6 +1374,7 @@ async fn run_background_sec_sync<P: MarketDataProvider>(
     };
 
     for asset_id in due_assets {
+        sec_last_attempted.insert(asset_id, now);
         let _ = sync_asset_filings_inner(state, asset_id, None, true).await;
     }
 }

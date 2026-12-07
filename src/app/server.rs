@@ -23,6 +23,7 @@ mod watchlist;
 
 pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
 pub(crate) use funds::sync_fund_inner;
+pub(crate) use pipeline::load_cached_usd_fx_rates;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;

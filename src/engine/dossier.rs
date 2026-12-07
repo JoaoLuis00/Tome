@@ -181,9 +181,8 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out, "- **Total Cash:** {cash}");
         if let Some(debt) = runway.total_debt {
             let debt_str = format!(
-                "{} {}{}",
-                runway.reporting_currency,
-                fmt_compact_money(debt),
+                "{}{}",
+                fmt_compact_amount(debt, &runway.reporting_currency),
                 if runway.debt_is_override {
                     " (override)"
                 } else {
@@ -191,13 +190,13 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
                 }
             );
             let _ = writeln!(out, "- **Total Debt:** {debt_str}");
-        }
-        if let Some(net) = runway.net_cash {
-            let _ = writeln!(
-                out,
-                "- **Net Cash:** {}",
-                fmt_compact_amount(net, &runway.reporting_currency)
-            );
+            if let Some(net) = runway.net_cash {
+                let _ = writeln!(
+                    out,
+                    "- **Net Cash:** {}",
+                    fmt_compact_amount(net, &runway.reporting_currency)
+                );
+            }
         }
         let _ = writeln!(out, "- **Operating Burn:** {burn}");
         let _ = writeln!(out, "- **Runway:** {months} (`{:?}`)", runway.tier);
@@ -675,9 +674,21 @@ mod tests {
         // Pipe and newline characters inside Markdown table cells are escaped
         assert!(md.contains("Phase 3 \\| CIDP Readout"));
         assert!(md.contains("Baker \\| Bros"));
+        // Net Cash is omitted when total_debt is None to avoid duplicating Total Cash
+        assert!(!md.contains("- **Net Cash:**"));
         // 13F options Type column renders CALL and PUT
         assert!(md.contains("| Fund | Type | Period |"));
         assert!(md.contains("| Baker \\| Bros | CALL |"));
         assert!(md.contains("| RA Cap | PUT |"));
+
+        // When total_debt is present, Net Cash is rendered right beneath Total Debt
+        let mut with_debt = dossier;
+        if let Some(ref mut r) = with_debt.runway {
+            r.total_debt = Some(dec!(200_000_000));
+            r.net_cash = Some(dec!(3_000_000_000));
+        }
+        let md_with_debt = render_dossier_markdown(&with_debt);
+        assert!(md_with_debt.contains("- **Total Debt:** 200.0M EUR"));
+        assert!(md_with_debt.contains("- **Net Cash:** 3.00B EUR"));
     }
 }

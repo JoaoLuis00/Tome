@@ -152,6 +152,31 @@
     }
   }
 
+  let linkFetchSeq = 0;
+
+  function refreshNoteLinkOptions(aid: string) {
+    const seq = ++linkFetchSeq;
+    void Promise.all([
+      researchApi.listPrograms(aid).catch(() => null),
+      researchApi.listAssetCatalysts(aid).catch(() => null),
+      researchApi.getFilings(aid, { limit: 40 }).catch(() => null),
+    ]).then(([progRes, catRows, filingRes]) => {
+      if (seq !== linkFetchSeq || asset.id !== aid) return;
+      if (progRes) linkPrograms = progRes.programs;
+      if (catRows) linkCatalysts = catRows;
+      if (filingRes) linkFilings = filingRes.filings;
+    });
+  }
+
+  // Refresh link dropdown options whenever returning to Thesis & Journal after editing
+  // programs, catalysts, or filings in sibling sub-tabs.
+  $effect(() => {
+    const aid = asset.id;
+    if (subTab === 'thesis') {
+      refreshNoteLinkOptions(aid);
+    }
+  });
+
   // Load thesis, notes, and bank ratings when asset changes
   $effect(() => {
     const aid = asset.id;
@@ -162,16 +187,16 @@
     thesisSaveState = 'idle';
     confirmDeleteNoteId = null;
     confirmDeleteRatingId = null;
+    linkPrograms = [];
+    linkCatalysts = [];
+    linkFilings = [];
 
     Promise.all([
       researchApi.getThesis(aid),
       researchApi.listNotes(aid),
       researchApi.listAnalystRatings(aid),
-      researchApi.listPrograms(aid).catch(() => null),
-      researchApi.listAssetCatalysts(aid).catch(() => []),
-      researchApi.getFilings(aid, { limit: 40 }).catch(() => null),
     ])
-      .then(([thesisRes, loadedNotes, loadedRatings, progRes, catRows, filingRes]) => {
+      .then(([thesisRes, loadedNotes, loadedRatings]) => {
         if (cancelled) return;
         const t: AssetThesis | null = thesisRes.thesis;
         if (t) {
@@ -189,9 +214,6 @@
         }
         notes = loadedNotes;
         ratings = loadedRatings;
-        linkPrograms = progRes?.programs ?? [];
-        linkCatalysts = catRows;
-        linkFilings = filingRes?.filings ?? [];
       })
       .catch((err) => {
         if (!cancelled) {
@@ -279,6 +301,7 @@
     noteCatalystId = '';
     noteFilingAcc = '';
     showNoteForm = true;
+    refreshNoteLinkOptions(asset.id);
   }
 
   function startEditNote(note: ResearchNote) {
@@ -291,6 +314,7 @@
     noteCatalystId = note.catalyst_id ?? '';
     noteFilingAcc = note.filing_accession ?? '';
     showNoteForm = true;
+    refreshNoteLinkOptions(asset.id);
   }
 
   function programNameById(id?: string | null): string | null {
@@ -891,35 +915,44 @@
               bind:value={noteBody}
               placeholder="Markdown details, quotes from call, key figures…"
             ></textarea>
-            {#if linkPrograms.length > 0 || linkCatalysts.length > 0 || linkFilings.length > 0}
+            {#if linkPrograms.length > 0 || linkCatalysts.length > 0 || linkFilings.length > 0 || noteProgramId || noteCatalystId || noteFilingAcc}
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px">
-                {#if linkPrograms.length > 0}
+                {#if linkPrograms.length > 0 || noteProgramId}
                   <div class="res-field">
                     <label for="jn-prog">Linked Program</label>
                     <select id="jn-prog" class="input" bind:value={noteProgramId}>
                       <option value="">None</option>
+                      {#if noteProgramId && !linkPrograms.some((p) => p.id === noteProgramId)}
+                        <option value={noteProgramId}>Current linked program</option>
+                      {/if}
                       {#each linkPrograms as p (p.id)}
                         <option value={p.id}>{p.name} ({p.stage})</option>
                       {/each}
                     </select>
                   </div>
                 {/if}
-                {#if linkCatalysts.length > 0}
+                {#if linkCatalysts.length > 0 || noteCatalystId}
                   <div class="res-field">
                     <label for="jn-cat-link">Linked Catalyst</label>
                     <select id="jn-cat-link" class="input" bind:value={noteCatalystId}>
                       <option value="">None</option>
+                      {#if noteCatalystId && !linkCatalysts.some((c) => c.id === noteCatalystId)}
+                        <option value={noteCatalystId}>Current linked catalyst</option>
+                      {/if}
                       {#each linkCatalysts as c (c.id)}
                         <option value={c.id}>{c.date_label} · {c.title}</option>
                       {/each}
                     </select>
                   </div>
                 {/if}
-                {#if linkFilings.length > 0}
+                {#if linkFilings.length > 0 || noteFilingAcc}
                   <div class="res-field">
                     <label for="jn-filing">Linked SEC Filing</label>
                     <select id="jn-filing" class="input" bind:value={noteFilingAcc}>
                       <option value="">None</option>
+                      {#if noteFilingAcc && !linkFilings.some((f) => f.accession_number === noteFilingAcc)}
+                        <option value={noteFilingAcc}>{noteFilingAcc} (older filing)</option>
+                      {/if}
                       {#each linkFilings as f (f.accession_number)}
                         <option value={f.accession_number}>{f.form_type} · {f.filing_date}</option>
                       {/each}

@@ -130,7 +130,9 @@ pub(super) struct CreateProgramRequest {
 
 /// Deserializes an explicit JSON `null` as `Some(None)` and a present value as `Some(Some(v))`,
 /// while `#[serde(default)]` handles an omitted key as `None` (no change).
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,

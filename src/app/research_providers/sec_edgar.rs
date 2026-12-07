@@ -34,6 +34,7 @@ const COMPANY_FACTS_URL_PREFIX: &str = "https://data.sec.gov/api/xbrl/companyfac
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RECENT_FILINGS: usize = 250;
+const MAX_SUBMISSIONS_CACHE_ENTRIES: usize = 128;
 
 type TickerCikMap = HashMap<String, (String, String)>;
 
@@ -42,6 +43,7 @@ struct ConditionalCacheEntry {
     etag: Option<String>,
     last_modified: Option<String>,
     payload: Value,
+    last_used: Instant,
 }
 
 /// Rate-limited SEC EDGAR client implementing both `FilingsProvider` and
@@ -102,7 +104,7 @@ impl SecEdgarProvider {
 
     /// Fetches JSON with `If-None-Match` / `If-Modified-Since` conditional headers when a prior
     /// response for `url` is cached in memory, returning the cached payload on `304 Not Modified`.
-    async fn fetch_json_conditional(
+    pub(crate) async fn fetch_json_conditional(
         &self,
         url: &str,
         user_agent: &str,
@@ -148,9 +150,30 @@ impl SecEdgarProvider {
             })?;
 
         let status = resp.status();
+        let resp_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let resp_last_modified = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
         if status == reqwest::StatusCode::NOT_MODIFIED
             && let Some(entry) = cached
         {
+            let mut guard = self.submissions_cache.write().await;
+            if let Some(slot) = guard.get_mut(url) {
+                slot.last_used = Instant::now();
+                if resp_etag.is_some() {
+                    slot.etag = resp_etag;
+                }
+                if resp_last_modified.is_some() {
+                    slot.last_modified = resp_last_modified;
+                }
+            }
             return Ok(entry.payload);
         }
         if status == reqwest::StatusCode::FORBIDDEN
@@ -177,17 +200,6 @@ impl SecEdgarProvider {
             });
         }
 
-        let etag = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let last_modified = resp
-            .headers()
-            .get(LAST_MODIFIED)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-
         let body = resp
             .text()
             .await
@@ -201,16 +213,29 @@ impl SecEdgarProvider {
                 reason: format!("failed to decode SEC EDGAR JSON: {e}"),
             })?;
 
-        if etag.is_some() || last_modified.is_some() {
-            let mut guard = self.submissions_cache.write().await;
+        let mut guard = self.submissions_cache.write().await;
+        if resp_etag.is_some() || resp_last_modified.is_some() {
+            if !guard.contains_key(url)
+                && guard.len() >= MAX_SUBMISSIONS_CACHE_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
             guard.insert(
                 url.to_string(),
                 ConditionalCacheEntry {
-                    etag,
-                    last_modified,
+                    etag: resp_etag,
+                    last_modified: resp_last_modified,
                     payload: payload.clone(),
+                    last_used: Instant::now(),
                 },
             );
+        } else {
+            // Avoid retaining stale validators when a 200 OK omits caching headers.
+            guard.remove(url);
         }
         Ok(payload)
     }

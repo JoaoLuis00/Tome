@@ -463,6 +463,8 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         (cik, entity_name, fin)
     };
 
+    ensure_reporting_currency_fx_cached(&state, &financials.reporting_currency).await;
+
     let summary = compute_runway(&financials, today);
     Ok(Json(AssetRunwayResponse {
         asset_id,
@@ -589,6 +591,8 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
         .await;
     }
 
+    ensure_reporting_currency_fx_cached(state, &financials.reporting_currency).await;
+
     Ok(AssetRunwayResponse {
         asset_id,
         cik: Some(snap.cik),
@@ -596,6 +600,52 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
         financials: Some(financials),
         summary: Some(summary),
     })
+}
+
+/// Best-effort fetch & cache of `{CODE}USD=X` into `price_cache` whenever an asset's
+/// reporting currency is non-USD and no fresh (<24h) cached rate exists.
+/// Keeps Biotech Matrix / pipeline EV valuation zero-network while supporting non-core
+/// reporting currencies like `DKK`, `SEK`, `CAD`, `AUD`, and `HKD`.
+async fn ensure_reporting_currency_fx_cached<P: MarketDataProvider>(
+    state: &AppState<P>,
+    reporting_currency: &str,
+) {
+    let code = reporting_currency.trim().to_ascii_uppercase();
+    if code.len() != 3 || code == "USD" {
+        return;
+    }
+    let direct_sym = crate::market_data::FxRates::yahoo_symbol_code(&code, "USD");
+    let inverse_sym = crate::market_data::FxRates::yahoo_symbol_code("USD", &code);
+    let now = Utc::now();
+    let max_age = chrono::Duration::hours(24);
+
+    let needs_fetch = {
+        let Ok(store) = state.lock_store() else {
+            return;
+        };
+        let direct_fresh = store
+            .get_cached_price(&direct_sym)
+            .ok()
+            .flatten()
+            .is_some_and(|p| now.signed_duration_since(p.as_of) < max_age);
+        let inverse_fresh = store
+            .get_cached_price(&inverse_sym)
+            .ok()
+            .flatten()
+            .is_some_and(|p| now.signed_duration_since(p.as_of) < max_age);
+        !direct_fresh && !inverse_fresh
+    };
+
+    if !needs_fetch {
+        return;
+    }
+
+    if let Ok(rate) = state.provider.fx_rate_code(&code, "USD").await
+        && rate > Decimal::ZERO
+        && let Ok(store) = state.lock_store()
+    {
+        let _ = store.upsert_cached_price(&direct_sym, rate, Utc::now());
+    }
 }
 
 // ---- Cross-Portfolio Biotech Matrix (Cached-First Bulk Rollup) ----

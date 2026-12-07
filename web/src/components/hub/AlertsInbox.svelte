@@ -119,47 +119,63 @@
 
   const VALID_SUBTABS = new Set<ResearchSubTab>(['thesis', 'pipeline', 'catalysts', 'filings']);
 
-  function canOpenAlert(alert: ResearchAlert): boolean {
-    if (alert.asset_id || alert.fund_id) return true;
-    return Boolean(alert.link_target && alert.link_target.trim().length > 0);
-  }
+  type AlertAction =
+    | { kind: 'asset'; assetId: string; target?: TickerNavTarget }
+    | { kind: 'fund'; fundId: string };
 
-  function handleOpenAlert(alert: ResearchAlert) {
-    if (!canOpenAlert(alert)) return;
-    if (!alert.read_at) {
-      void handleMarkRead(alert);
-    }
-
+  function resolveAlertAction(alert: ResearchAlert): AlertAction | null {
     const link = alert.link_target?.trim() ?? '';
     if (link.startsWith('ticker:')) {
       const parts = link.split(':');
       const aid = parts[1] || alert.asset_id;
-      const rawTab = parts[2] as ResearchSubTab | undefined;
+      const rawTab = parts[2];
       if (aid) {
-        if (rawTab && VALID_SUBTABS.has(rawTab)) {
-          onOpenAssetById(aid, { viewMode: 'research', researchSubTab: rawTab });
-        } else {
-          onOpenAssetById(aid);
+        if (rawTab === 'chart') {
+          return { kind: 'asset', assetId: aid, target: { viewMode: 'chart' } };
         }
-        return;
+        if (rawTab && VALID_SUBTABS.has(rawTab as ResearchSubTab)) {
+          return {
+            kind: 'asset',
+            assetId: aid,
+            target: { viewMode: 'research', researchSubTab: rawTab as ResearchSubTab },
+          };
+        }
+        return { kind: 'asset', assetId: aid };
       }
     }
 
     if (link.startsWith('hub:funds:')) {
       const fid = link.slice('hub:funds:'.length) || alert.fund_id;
       if (fid && onOpenFund) {
-        onOpenFund(fid);
-        return;
+        return { kind: 'fund', fundId: fid };
       }
     }
 
     if (alert.fund_id && onOpenFund) {
-      onOpenFund(alert.fund_id);
-      return;
+      return { kind: 'fund', fundId: alert.fund_id };
     }
 
     if (alert.asset_id) {
-      onOpenAssetById(alert.asset_id);
+      return { kind: 'asset', assetId: alert.asset_id };
+    }
+
+    return null;
+  }
+
+  function canOpenAlert(alert: ResearchAlert): boolean {
+    return resolveAlertAction(alert) !== null;
+  }
+
+  function handleOpenAlert(alert: ResearchAlert) {
+    const action = resolveAlertAction(alert);
+    if (!action) return;
+    if (!alert.read_at) {
+      void handleMarkRead(alert);
+    }
+    if (action.kind === 'fund') {
+      onOpenFund?.(action.fundId);
+    } else {
+      onOpenAssetById(action.assetId, action.target);
     }
   }
 
@@ -476,7 +492,7 @@
                   >
                     {alert.ticker}
                   </button>
-                {:else if alert.fund_name}
+                {:else if alert.fund_name && canOpenAlert(alert)}
                   <button
                     type="button"
                     class="ticker-link mono"
@@ -487,6 +503,8 @@
                   >
                     {alert.fund_name}
                   </button>
+                {:else if alert.fund_name}
+                  <span class="mono" style="font-size:12px;font-weight:600">{alert.fund_name}</span>
                 {/if}
               </div>
               <div class="alert-item-meta">

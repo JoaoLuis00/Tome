@@ -28,9 +28,10 @@ use crate::domain::research::{
     AnalystAction, AnalystRating, AssetThesis, Conviction, NoteCategory, ResearchNote, ThesisStance,
 };
 use crate::engine::alerts::{parse_hh_mm, parse_timezone, parse_weekday};
-use crate::ids::{AnalystRatingId, AssetId, ResearchNoteId};
+use crate::ids::{AnalystRatingId, AssetId, CatalystId, DrugProgramId, ResearchNoteId};
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
+use super::pipeline::deserialize_double_option;
 use super::{ApiError, AppState};
 
 // ---- Living Thesis ----
@@ -109,9 +110,45 @@ pub(super) struct UpdateNoteRequest {
     category: Option<NoteCategory>,
     title: Option<String>,
     body_md: Option<String>,
-    filing_accession: Option<String>,
-    program_id: Option<String>,
-    catalyst_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    filing_accession: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    program_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    catalyst_id: Option<Option<String>>,
+}
+
+fn validate_note_links(
+    store: &crate::app::storage::Store,
+    asset_id: AssetId,
+    program_id: Option<&str>,
+    catalyst_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(pid_raw) = program_id {
+        let pid = DrugProgramId::from_str(pid_raw)
+            .map_err(|_| ApiError::BadRequest(format!("invalid program_id '{pid_raw}'")))?;
+        let prog = store
+            .get_drug_program(pid)?
+            .ok_or_else(|| ApiError::BadRequest(format!("program {pid} not found")))?;
+        if prog.asset_id != asset_id {
+            return Err(ApiError::BadRequest(
+                "program_id belongs to a different asset".into(),
+            ));
+        }
+    }
+    if let Some(cid_raw) = catalyst_id {
+        let cid = CatalystId::from_str(cid_raw)
+            .map_err(|_| ApiError::BadRequest(format!("invalid catalyst_id '{cid_raw}'")))?;
+        let cat = store
+            .get_catalyst(cid)?
+            .ok_or_else(|| ApiError::BadRequest(format!("catalyst {cid} not found")))?;
+        if cat.asset_id != asset_id {
+            return Err(ApiError::BadRequest(
+                "catalyst_id belongs to a different asset".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn list_notes<P: MarketDataProvider>(
@@ -143,6 +180,16 @@ pub(super) async fn create_note<P: MarketDataProvider>(
     let store = state.lock_store()?;
     ensure_asset_exists(&store, asset_id)?;
 
+    let filing_accession = clean_optional(req.filing_accession);
+    let program_id = clean_optional(req.program_id);
+    let catalyst_id = clean_optional(req.catalyst_id);
+    validate_note_links(
+        &store,
+        asset_id,
+        program_id.as_deref(),
+        catalyst_id.as_deref(),
+    )?;
+
     let now = Utc::now();
     let note = ResearchNote {
         id: ResearchNoteId::new(),
@@ -151,9 +198,9 @@ pub(super) async fn create_note<P: MarketDataProvider>(
         category: req.category,
         title: title.to_string(),
         body_md: req.body_md,
-        filing_accession: clean_optional(req.filing_accession),
-        program_id: clean_optional(req.program_id),
-        catalyst_id: clean_optional(req.catalyst_id),
+        filing_accession,
+        program_id,
+        catalyst_id,
         created_at: now,
         updated_at: now,
     };
@@ -188,14 +235,24 @@ pub(super) async fn update_note<P: MarketDataProvider>(
         note.body_md = body;
     }
     if let Some(acc) = req.filing_accession {
-        note.filing_accession = clean_optional(Some(acc));
+        note.filing_accession = clean_optional(acc);
     }
-    if let Some(pid) = req.program_id {
-        note.program_id = clean_optional(Some(pid));
-    }
-    if let Some(cid) = req.catalyst_id {
-        note.catalyst_id = clean_optional(Some(cid));
-    }
+    let next_program_id = match req.program_id {
+        Some(pid) => clean_optional(pid),
+        None => note.program_id.clone(),
+    };
+    let next_catalyst_id = match req.catalyst_id {
+        Some(cid) => clean_optional(cid),
+        None => note.catalyst_id.clone(),
+    };
+    validate_note_links(
+        &store,
+        note.asset_id,
+        next_program_id.as_deref(),
+        next_catalyst_id.as_deref(),
+    )?;
+    note.program_id = next_program_id;
+    note.catalyst_id = next_catalyst_id;
     note.updated_at = Utc::now();
     store.upsert_research_note(&note)?;
     Ok(Json(note))

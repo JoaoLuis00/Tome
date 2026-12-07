@@ -507,6 +507,35 @@ pub trait MarketDataProvider: Sync {
         }
     }
 
+    /// Fetches a spot FX rate by 3-letter ISO currency code (e.g. `"DKK"` -> `"USD"`),
+    /// enabling research valuation math to handle reporting currencies outside `Currency`.
+    fn fx_rate_code(
+        &self,
+        from_code: &str,
+        to_code: &str,
+    ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send {
+        let from_norm = from_code.trim().to_ascii_uppercase();
+        let to_norm = to_code.trim().to_ascii_uppercase();
+        async move {
+            if from_norm.is_empty() || to_norm.is_empty() {
+                return Err(MarketDataError::FetchFailed {
+                    symbol: format!("{from_norm}{to_norm}=X"),
+                    reason: "currency code cannot be empty".into(),
+                });
+            }
+            if from_norm == to_norm {
+                return Ok(Decimal::ONE);
+            }
+            if let (Ok(fc), Ok(tc)) = (from_norm.parse::<Currency>(), to_norm.parse::<Currency>()) {
+                return self.fx_rate(fc, tc).await;
+            }
+            Err(MarketDataError::FetchFailed {
+                symbol: FxRates::yahoo_symbol_code(&from_norm, &to_norm),
+                reason: "non-core FX code lookup is not supported by this provider".into(),
+            })
+        }
+    }
+
     fn search(
         &self,
         _query: &str,
@@ -659,6 +688,11 @@ impl MockProvider {
         self
     }
 
+    pub fn with_fx_rate_code(mut self, from: &str, to: &str, rate: Decimal) -> Self {
+        self.fx.insert_code(from, to, rate);
+        self
+    }
+
     pub fn with_search_results(mut self, results: Vec<SearchResult>) -> Self {
         self.search_results = results;
         self
@@ -704,6 +738,15 @@ impl MarketDataProvider for MockProvider {
         self.fx
             .rate(from, to)
             .ok_or(MarketDataError::FxNotFound { from, to })
+    }
+
+    async fn fx_rate_code(&self, from: &str, to: &str) -> Result<Decimal, MarketDataError> {
+        self.fx
+            .rate_code(from, to)
+            .ok_or_else(|| MarketDataError::FetchFailed {
+                symbol: FxRates::yahoo_symbol_code(from, to),
+                reason: "FX rate not configured in MockProvider".into(),
+            })
     }
 
     async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {
