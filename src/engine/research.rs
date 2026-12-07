@@ -410,32 +410,7 @@ pub fn compute_pipeline_valuation(
 
 /// Pure diff comparing a tracked `ClinicalTrial` against a fresh ClinicalTrials.gov hit.
 pub fn diff_clinical_trial(existing: &ClinicalTrial, fresh: &ClinicalTrialSearchHit) -> TrialDiff {
-    let old_status_trim = existing.overall_status.trim();
-    let new_status_trim = fresh.overall_status.trim();
-    let status_changed = !old_status_trim.is_empty()
-        && !new_status_trim.is_empty()
-        && !old_status_trim.eq_ignore_ascii_case(new_status_trim);
-    let primary_completion_changed = existing.primary_completion_date.is_some()
-        && existing.primary_completion_date != fresh.primary_completion_date;
-
-    TrialDiff {
-        trial_id: existing.id,
-        nct_id: existing.nct_id.clone(),
-        status_changed,
-        old_status: if status_changed {
-            Some(old_status_trim.to_string())
-        } else {
-            None
-        },
-        new_status: new_status_trim.to_string(),
-        primary_completion_changed,
-        old_primary_completion_date: if primary_completion_changed {
-            existing.primary_completion_date
-        } else {
-            None
-        },
-        new_primary_completion_date: fresh.primary_completion_date,
-    }
+    crate::engine::trial_analysis::diff_trial_protocol(existing, fresh)
 }
 
 #[cfg(test)]
@@ -743,6 +718,8 @@ mod tests {
             completion_date: NaiveDate::from_ymd_opt(2026, 12, 31),
             prev_status: None,
             prev_primary_completion_date: None,
+            protocol: None,
+            endpoint_hardness_override: None,
             source: "clinicaltrials_gov".into(),
             external_id: Some("NCT06068946".into()),
             last_synced_at: Some(now),
@@ -763,6 +740,7 @@ mod tests {
             primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
             primary_completion_precision: Some(DatePrecision::Month),
             completion_date: NaiveDate::from_ymd_opt(2027, 3, 31),
+            protocol: None,
         };
 
         let diff = diff_clinical_trial(&existing, &fresh);
@@ -911,6 +889,8 @@ mod tests {
             completion_date: None,
             prev_status: Some("NOT_YET_RECRUITING".into()),
             prev_primary_completion_date: NaiveDate::from_ymd_opt(2026, 3, 31),
+            protocol: None,
+            endpoint_hardness_override: None,
             source: "clinicaltrials_gov".into(),
             external_id: Some("NCT06068946".into()),
             last_synced_at: Some(now),
@@ -931,6 +911,7 @@ mod tests {
             primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
             primary_completion_precision: Some(DatePrecision::Month),
             completion_date: None,
+            protocol: None,
         };
 
         let diff = diff_clinical_trial(&existing, &fresh);

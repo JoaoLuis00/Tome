@@ -11,14 +11,18 @@ use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::domain::research::{ClinicalTrialSearchHit, DatePrecision, month_end, normalize_nct_id};
+use crate::domain::research::{
+    ClinicalTrialSearchHit, DatePrecision, LandscapeQuery, TrialArmGroup, TrialOutcome,
+    TrialProtocolDetails, month_end, normalize_nct_id,
+};
 use crate::research_data::{BoxFuture, ClinicalTrialsProvider, ResearchDataError};
 
 const STUDIES_API_BASE: &str = "https://clinicaltrials.gov/api/v2/studies";
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_PAGE_SIZE: usize = 50;
-const STUDY_FIELDS: &str = "protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.identificationModule.officialTitle,protocolSection.sponsorCollaboratorsModule.leadSponsor.name,protocolSection.statusModule.overallStatus,protocolSection.statusModule.primaryCompletionDateStruct,protocolSection.statusModule.completionDateStruct,protocolSection.designModule.phases,protocolSection.designModule.enrollmentInfo,protocolSection.conditionsModule.conditions,protocolSection.armsInterventionsModule.interventions";
+const STUDY_FIELDS: &str = "protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.identificationModule.officialTitle,protocolSection.identificationModule.acronym,protocolSection.sponsorCollaboratorsModule.leadSponsor,protocolSection.sponsorCollaboratorsModule.collaborators,protocolSection.statusModule.overallStatus,protocolSection.statusModule.startDateStruct,protocolSection.statusModule.primaryCompletionDateStruct,protocolSection.statusModule.completionDateStruct,protocolSection.statusModule.lastUpdatePostDateStruct,protocolSection.statusModule.whyStopped,protocolSection.designModule,protocolSection.conditionsModule.conditions,protocolSection.armsInterventionsModule,protocolSection.outcomesModule,protocolSection.eligibilityModule,protocolSection.contactsLocationsModule.locations,hasResults";
+const MAX_ELIGIBILITY_CRITERIA_CHARS: usize = 4_000;
 
 /// Rate-limited ClinicalTrials.gov v2 HTTP client implementing `ClinicalTrialsProvider`.
 pub struct ClinicalTrialsGovProvider {
@@ -185,6 +189,78 @@ impl ClinicalTrialsProvider for ClinicalTrialsGovProvider {
             parse_study_json(&json)
         })
     }
+
+    fn search_landscape<'a>(
+        &'a self,
+        query: &'a LandscapeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        let q = query.clone();
+        Box::pin(async move {
+            let params = build_landscape_query_params(&q);
+            if params.is_empty() {
+                return Ok(Vec::new());
+            }
+            let json = self.fetch_json(STUDIES_API_BASE, &params).await?;
+            parse_search_response_json(&json)
+        })
+    }
+}
+
+pub(crate) fn build_landscape_query_params(query: &LandscapeQuery) -> Vec<(&'static str, String)> {
+    let cond = query.condition.trim();
+    let terms = query.terms.trim();
+    if cond.is_empty() && terms.is_empty() {
+        return Vec::new();
+    }
+    let page_size = if query.limit == 0 {
+        40
+    } else {
+        query.limit.min(MAX_PAGE_SIZE)
+    };
+    let mut params: Vec<(&'static str, String)> = vec![
+        ("pageSize", page_size.to_string()),
+        ("sort", "LastUpdatePostDate:desc".to_string()),
+        ("fields", STUDY_FIELDS.to_string()),
+    ];
+    if !cond.is_empty() {
+        params.push(("query.cond", cond.to_string()));
+    }
+    if !terms.is_empty() {
+        params.push(("query.term", terms.to_string()));
+    }
+    if !query.statuses.is_empty() {
+        let joined = query
+            .statuses
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            params.push(("filter.overallStatus", joined));
+        }
+    }
+    if !query.phases.is_empty() {
+        let mapped: Vec<&str> = query
+            .phases
+            .iter()
+            .filter_map(|p| match p.trim().to_ascii_uppercase().as_str() {
+                "EARLY_PHASE1" | "EARLY PHASE 1" => Some("EARLY_PHASE1"),
+                "PHASE1" | "PHASE 1" | "1" => Some("PHASE1"),
+                "PHASE2" | "PHASE 2" | "2" => Some("PHASE2"),
+                "PHASE3" | "PHASE 3" | "3" => Some("PHASE3"),
+                "PHASE4" | "PHASE 4" | "4" => Some("PHASE4"),
+                _ => None,
+            })
+            .collect();
+        if !mapped.is_empty() {
+            params.push((
+                "filter.advanced",
+                format!("AREA[Phase]({})", mapped.join(" OR ")),
+            ));
+        }
+    }
+    params
 }
 
 /// Builds a URL with RFC-3986 percent-encoded query parameters without requiring
@@ -320,14 +396,26 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         .unwrap_or("")
         .to_string();
 
-    let sponsor = protocol
-        .get("sponsorCollaboratorsModule")
-        .and_then(|m| m.get("leadSponsor"))
+    let acronym = opt_trimmed_str(ident.and_then(|m| m.get("acronym")));
+
+    let sponsor_mod = protocol.get("sponsorCollaboratorsModule");
+    let lead_sponsor = sponsor_mod.and_then(|m| m.get("leadSponsor"));
+    let sponsor = lead_sponsor
         .and_then(|s| s.get("name"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
+    let sponsor_class = opt_trimmed_str(lead_sponsor.and_then(|s| s.get("class")));
+    let collaborators: Vec<String> = sponsor_mod
+        .and_then(|m| m.get("collaborators"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| opt_trimmed_str(c.get("name")))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let status_mod = protocol.get("statusModule");
     let overall_status = status_mod
@@ -336,6 +424,13 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         .unwrap_or("")
         .trim()
         .to_string();
+
+    let start_date = status_mod
+        .and_then(|m| m.get("startDateStruct"))
+        .and_then(|d| d.get("date"))
+        .and_then(Value::as_str)
+        .and_then(parse_ctgov_date)
+        .map(|(d, _)| d);
 
     let primary_completion = status_mod
         .and_then(|m| m.get("primaryCompletionDateStruct"))
@@ -350,7 +445,37 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         .and_then(parse_ctgov_date)
         .map(|(d, _)| d);
 
+    let last_update_post_date = status_mod
+        .and_then(|m| m.get("lastUpdatePostDateStruct"))
+        .and_then(|d| d.get("date"))
+        .and_then(Value::as_str)
+        .and_then(parse_ctgov_date)
+        .map(|(d, _)| d);
+
+    let why_stopped = opt_trimmed_str(status_mod.and_then(|m| m.get("whyStopped")));
+    let has_results = study
+        .get("hasResults")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let design_mod = protocol.get("designModule");
+    let study_type = opt_trimmed_str(design_mod.and_then(|m| m.get("studyType")));
+    let design_info = design_mod.and_then(|m| m.get("designInfo"));
+    let allocation = opt_trimmed_str(design_info.and_then(|d| d.get("allocation")));
+    let intervention_model = opt_trimmed_str(design_info.and_then(|d| d.get("interventionModel")));
+    let primary_purpose = opt_trimmed_str(design_info.and_then(|d| d.get("primaryPurpose")));
+    let masking_info = design_info.and_then(|d| d.get("maskingInfo"));
+    let masking = opt_trimmed_str(masking_info.and_then(|m| m.get("masking")));
+    let masked_roles: Vec<String> = masking_info
+        .and_then(|m| m.get("whoMasked"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| opt_trimmed_str(Some(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let raw_phases: Vec<String> = design_mod
         .and_then(|m| m.get("phases"))
         .and_then(Value::as_array)
@@ -363,10 +488,11 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         .unwrap_or_default();
     let phase = format_ctgov_phases(&raw_phases);
 
-    let enrollment = design_mod
-        .and_then(|m| m.get("enrollmentInfo"))
+    let enrollment_info = design_mod.and_then(|m| m.get("enrollmentInfo"));
+    let enrollment = enrollment_info
         .and_then(|e| e.get("count"))
         .and_then(Value::as_i64);
+    let enrollment_type = opt_trimmed_str(enrollment_info.and_then(|e| e.get("type")));
 
     let conditions: Vec<String> = protocol
         .get("conditionsModule")
@@ -381,9 +507,9 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         })
         .unwrap_or_default();
 
+    let arms_mod = protocol.get("armsInterventionsModule");
     let mut interventions: Vec<String> = Vec::new();
-    if let Some(arr) = protocol
-        .get("armsInterventionsModule")
+    if let Some(arr) = arms_mod
         .and_then(|m| m.get("interventions"))
         .and_then(Value::as_array)
     {
@@ -401,6 +527,99 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         }
     }
 
+    let arm_groups: Vec<TrialArmGroup> = arms_mod
+        .and_then(|m| m.get("armGroups"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let label = opt_trimmed_str(item.get("label"))?;
+                    let arm_type = opt_trimmed_str(item.get("type"));
+                    let description = opt_trimmed_str(item.get("description"));
+                    let intervention_names = item
+                        .get("interventionNames")
+                        .and_then(Value::as_array)
+                        .map(|names| {
+                            names
+                                .iter()
+                                .filter_map(|v| opt_trimmed_str(Some(v)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(TrialArmGroup {
+                        label,
+                        arm_type,
+                        description,
+                        intervention_names,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let outcomes_mod = protocol.get("outcomesModule");
+    let primary_outcomes = parse_outcomes(outcomes_mod.and_then(|m| m.get("primaryOutcomes")));
+    let secondary_outcomes = parse_outcomes(outcomes_mod.and_then(|m| m.get("secondaryOutcomes")));
+
+    let elig_mod = protocol.get("eligibilityModule");
+    let eligibility_sex = opt_trimmed_str(elig_mod.and_then(|m| m.get("sex")));
+    let eligibility_min_age = opt_trimmed_str(elig_mod.and_then(|m| m.get("minimumAge")));
+    let eligibility_max_age = opt_trimmed_str(elig_mod.and_then(|m| m.get("maximumAge")));
+    let healthy_volunteers = elig_mod
+        .and_then(|m| m.get("healthyVolunteers"))
+        .and_then(Value::as_bool);
+    let eligibility_criteria = opt_trimmed_str(elig_mod.and_then(|m| m.get("eligibilityCriteria")))
+        .map(|s| truncate_chars(&s, MAX_ELIGIBILITY_CRITERIA_CHARS));
+
+    let locations = protocol
+        .get("contactsLocationsModule")
+        .and_then(|m| m.get("locations"))
+        .and_then(Value::as_array);
+    let site_count = locations.map(|arr| arr.len() as i64);
+    let mut countries: Vec<String> = Vec::new();
+    if let Some(arr) = locations {
+        for loc in arr {
+            if let Some(country) = opt_trimmed_str(loc.get("country"))
+                && !countries.iter().any(|c| c.eq_ignore_ascii_case(&country))
+            {
+                countries.push(country);
+            }
+        }
+        countries.sort();
+    }
+
+    let protocol_details = TrialProtocolDetails {
+        acronym,
+        sponsor: if sponsor.is_empty() {
+            None
+        } else {
+            Some(sponsor.clone())
+        },
+        sponsor_class,
+        collaborators,
+        study_type,
+        allocation,
+        intervention_model,
+        masking,
+        masked_roles,
+        primary_purpose,
+        enrollment_type,
+        start_date,
+        last_update_post_date,
+        why_stopped,
+        has_results,
+        site_count,
+        countries,
+        arm_groups,
+        primary_outcomes,
+        secondary_outcomes,
+        eligibility_sex,
+        eligibility_min_age,
+        eligibility_max_age,
+        healthy_volunteers,
+        eligibility_criteria,
+    };
+
     Ok(ClinicalTrialSearchHit {
         nct_id,
         brief_title,
@@ -413,7 +632,42 @@ pub(crate) fn parse_study_json(study: &Value) -> Result<ClinicalTrialSearchHit, 
         primary_completion_date: primary_completion.map(|(d, _)| d),
         primary_completion_precision: primary_completion.map(|(_, p)| p),
         completion_date,
+        protocol: Some(protocol_details),
     })
+}
+
+fn opt_trimmed_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_outcomes(val: Option<&Value>) -> Vec<TrialOutcome> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let measure = opt_trimmed_str(item.get("measure"))?;
+                    Some(TrialOutcome {
+                        measure,
+                        time_frame: opt_trimmed_str(item.get("timeFrame")),
+                        description: opt_trimmed_str(item.get("description")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
 }
 
 pub(crate) fn parse_search_response_json(
@@ -559,5 +813,140 @@ mod tests {
 
         // Missing "studies" array returns an error instead of silently returning empty
         assert!(parse_search_response_json(&json!({ "error": "bad" })).is_err());
+    }
+
+    #[test]
+    fn parses_deep_protocol_details_and_builds_landscape_params() {
+        let payload = json!({
+            "hasResults": true,
+            "protocolSection": {
+                "identificationModule": {
+                    "nctId": "NCT05551234",
+                    "briefTitle": "VENTURE Phase 3",
+                    "acronym": "VENTURE"
+                },
+                "sponsorCollaboratorsModule": {
+                    "leadSponsor": { "name": "Viking Therapeutics", "class": "INDUSTRY" },
+                    "collaborators": [{ "name": "Partner Pharma" }]
+                },
+                "statusModule": {
+                    "overallStatus": "TERMINATED",
+                    "startDateStruct": { "date": "2024-01-15" },
+                    "lastUpdatePostDateStruct": { "date": "2026-04-02" },
+                    "whyStopped": "Terminated due to futility at interim analysis"
+                },
+                "designModule": {
+                    "studyType": "INTERVENTIONAL",
+                    "phases": ["PHASE3"],
+                    "enrollmentInfo": { "count": 320, "type": "ACTUAL" },
+                    "designInfo": {
+                        "allocation": "RANDOMIZED",
+                        "interventionModel": "PARALLEL",
+                        "primaryPurpose": "TREATMENT",
+                        "maskingInfo": {
+                            "masking": "DOUBLE",
+                            "whoMasked": ["PARTICIPANT", "INVESTIGATOR"]
+                        }
+                    }
+                },
+                "armsInterventionsModule": {
+                    "armGroups": [
+                        {
+                            "label": "Drug A",
+                            "type": "EXPERIMENTAL",
+                            "description": "Once weekly",
+                            "interventionNames": ["Drug: Drug A"]
+                        },
+                        {
+                            "label": "Placebo",
+                            "type": "PLACEBO_COMPARATOR"
+                        }
+                    ],
+                    "interventions": [{ "name": "Drug A" }, { "name": "Placebo" }]
+                },
+                "outcomesModule": {
+                    "primaryOutcomes": [
+                        { "measure": "Percent Change in Body Weight", "timeFrame": "52 weeks" }
+                    ],
+                    "secondaryOutcomes": [
+                        { "measure": "Incidence of TEAEs", "timeFrame": "56 weeks" }
+                    ]
+                },
+                "eligibilityModule": {
+                    "sex": "ALL",
+                    "minimumAge": "18 Years",
+                    "maximumAge": "75 Years",
+                    "healthyVolunteers": false,
+                    "eligibilityCriteria": "Inclusion: BMI >= 30"
+                },
+                "contactsLocationsModule": {
+                    "locations": [
+                        { "country": "United States" },
+                        { "country": "United States" },
+                        { "country": "Germany" }
+                    ]
+                }
+            }
+        });
+
+        let hit = parse_study_json(&payload).unwrap();
+        let proto = hit.protocol.expect("protocol parsed");
+        assert_eq!(proto.acronym.as_deref(), Some("VENTURE"));
+        assert_eq!(proto.sponsor_class.as_deref(), Some("INDUSTRY"));
+        assert_eq!(proto.collaborators, vec!["Partner Pharma"]);
+        assert_eq!(proto.allocation.as_deref(), Some("RANDOMIZED"));
+        assert_eq!(proto.masking.as_deref(), Some("DOUBLE"));
+        assert_eq!(proto.masked_roles, vec!["PARTICIPANT", "INVESTIGATOR"]);
+        assert_eq!(proto.enrollment_type.as_deref(), Some("ACTUAL"));
+        assert!(proto.has_results);
+        assert_eq!(
+            proto.why_stopped.as_deref(),
+            Some("Terminated due to futility at interim analysis")
+        );
+        assert_eq!(proto.site_count, Some(3));
+        assert_eq!(proto.countries, vec!["Germany", "United States"]);
+        assert_eq!(proto.arm_groups.len(), 2);
+        assert_eq!(proto.primary_outcomes.len(), 1);
+        assert_eq!(proto.secondary_outcomes.len(), 1);
+        assert_eq!(proto.eligibility_sex.as_deref(), Some("ALL"));
+        assert_eq!(proto.healthy_volunteers, Some(false));
+
+        let params = build_landscape_query_params(&LandscapeQuery {
+            condition: "Obesity".into(),
+            terms: "GLP-1".into(),
+            statuses: vec!["RECRUITING".into(), "TERMINATED".into()],
+            phases: vec!["Phase 2".into(), "Phase 3".into()],
+            limit: 30,
+        });
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "query.cond" && v == "Obesity")
+        );
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "query.term" && v == "GLP-1")
+        );
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "filter.overallStatus" && v == "RECRUITING,TERMINATED")
+        );
+        assert!(
+            params
+                .iter()
+                .any(|(k, v)| *k == "filter.advanced" && v == "AREA[Phase](PHASE2 OR PHASE3)")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_clinicaltrials_v2_deep_protocol_fetch() {
+        let provider = ClinicalTrialsGovProvider::new();
+        let hit = provider.fetch_study("NCT06068946").await.unwrap();
+        let proto = hit.protocol.expect("live protocol should populate");
+        assert!(!proto.primary_outcomes.is_empty());
+        assert!(proto.study_type.is_some());
     }
 }

@@ -48,8 +48,9 @@ use crate::engine::funds::{
     resolve_effective_quarter_holdings,
 };
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
+    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
+use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::{AssetId, TrackedFundId};
 use crate::market_data::MarketDataProvider;
 
@@ -1241,9 +1242,10 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
 
         let now = Utc::now();
         let mut updated_trials = Vec::new();
+        let mut revisions = Vec::new();
         let mut alert_candidates = Vec::new();
 
-        for mut existing in trials {
+        for existing in trials {
             let Ok(hit) = state
                 .research_services()
                 .clinical_trials
@@ -1252,33 +1254,16 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             else {
                 continue;
             };
-            let diff = diff_clinical_trial(&existing, &hit);
-            if diff.status_changed {
-                existing.prev_status = Some(existing.overall_status.clone());
-            }
-            if diff.primary_completion_changed {
-                existing.prev_primary_completion_date = existing.primary_completion_date;
-            }
-            existing.brief_title = hit.brief_title;
-            existing.phase = hit.phase;
-            if !hit.overall_status.trim().is_empty() {
-                existing.overall_status = hit.overall_status.trim().to_string();
-            }
-            existing.conditions = hit.conditions;
-            existing.interventions = hit.interventions;
-            existing.enrollment = hit.enrollment;
-            existing.primary_completion_date = hit.primary_completion_date;
-            existing.primary_completion_precision = hit.primary_completion_precision;
-            existing.completion_date = hit.completion_date;
-            existing.last_synced_at = Some(now);
-            existing.updated_at = now;
-
+            let (next, diff, rev) = apply_trial_hit(&existing, &hit, now);
             if let Some(alert) =
-                evaluate_trial_shift_alert(&asset, scope, &existing, &diff, &policies, now)
+                evaluate_trial_shift_alert(&asset, scope, &next, &diff, &policies, now)
             {
-                alert_candidates.push((existing.id, alert));
+                alert_candidates.push((next.id, alert));
             }
-            updated_trials.push(existing);
+            if let Some(r) = rev {
+                revisions.push(r);
+            }
+            updated_trials.push(next);
         }
 
         let (new_alerts, channels) = {
@@ -1288,6 +1273,13 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             let Ok(updated_ids) = guard.update_clinical_trials_batch(&updated_trials) else {
                 continue;
             };
+            let persisted_revs: Vec<_> = revisions
+                .into_iter()
+                .filter(|r| updated_ids.contains(&r.trial_id))
+                .collect();
+            if !persisted_revs.is_empty() {
+                let _ = guard.insert_trial_revisions(&persisted_revs);
+            }
             let persisted_candidates: Vec<_> = alert_candidates
                 .into_iter()
                 .filter(|(tid, _)| updated_ids.contains(tid))

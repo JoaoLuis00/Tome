@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{
     AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, ResearchNoteId,
-    WatchlistId,
+    TrialRevisionId, WatchlistId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,6 +709,197 @@ impl FromStr for DatePrecision {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrialArmGroup {
+    pub label: String,
+    #[serde(default)]
+    pub arm_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub intervention_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrialOutcome {
+    pub measure: String,
+    #[serde(default)]
+    pub time_frame: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointHardness {
+    HardClinical,
+    ValidatedSurrogate,
+    ExploratoryBiomarker,
+    SafetyPk,
+    #[default]
+    Unknown,
+}
+
+impl EndpointHardness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HardClinical => "hard_clinical",
+            Self::ValidatedSurrogate => "validated_surrogate",
+            Self::ExploratoryBiomarker => "exploratory_biomarker",
+            Self::SafetyPk => "safety_pk",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HardClinical => "Hard Clinical",
+            Self::ValidatedSurrogate => "Validated Surrogate",
+            Self::ExploratoryBiomarker => "Exploratory / Biomarker",
+            Self::SafetyPk => "Safety / PK",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+impl fmt::Display for EndpointHardness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EndpointHardness {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hard_clinical" => Ok(Self::HardClinical),
+            "validated_surrogate" => Ok(Self::ValidatedSurrogate),
+            "exploratory_biomarker" => Ok(Self::ExploratoryBiomarker),
+            "safety_pk" => Ok(Self::SafetyPk),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(format!("unknown endpoint hardness '{other}'")),
+        }
+    }
+}
+
+/// Deep ClinicalTrials.gov v2 protocol metadata captured during search and sync.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrialProtocolDetails {
+    #[serde(default)]
+    pub acronym: Option<String>,
+    #[serde(default)]
+    pub sponsor: Option<String>,
+    #[serde(default)]
+    pub sponsor_class: Option<String>,
+    #[serde(default)]
+    pub collaborators: Vec<String>,
+    #[serde(default)]
+    pub study_type: Option<String>,
+    #[serde(default)]
+    pub allocation: Option<String>,
+    #[serde(default)]
+    pub intervention_model: Option<String>,
+    #[serde(default)]
+    pub masking: Option<String>,
+    #[serde(default)]
+    pub masked_roles: Vec<String>,
+    #[serde(default)]
+    pub primary_purpose: Option<String>,
+    #[serde(default)]
+    pub enrollment_type: Option<String>,
+    #[serde(default)]
+    pub start_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub last_update_post_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub why_stopped: Option<String>,
+    #[serde(default)]
+    pub has_results: bool,
+    #[serde(default)]
+    pub site_count: Option<i64>,
+    #[serde(default)]
+    pub countries: Vec<String>,
+    #[serde(default)]
+    pub arm_groups: Vec<TrialArmGroup>,
+    #[serde(default)]
+    pub primary_outcomes: Vec<TrialOutcome>,
+    #[serde(default)]
+    pub secondary_outcomes: Vec<TrialOutcome>,
+    #[serde(default)]
+    pub eligibility_sex: Option<String>,
+    #[serde(default)]
+    pub eligibility_min_age: Option<String>,
+    #[serde(default)]
+    pub eligibility_max_age: Option<String>,
+    #[serde(default)]
+    pub healthy_volunteers: Option<bool>,
+    #[serde(default)]
+    pub eligibility_criteria: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialRigorDimension {
+    pub key: String,
+    pub label: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub score: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_score: Decimal,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialRigorScore {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total: Decimal,
+    pub grade: String,
+    pub endpoint_hardness: EndpointHardness,
+    pub endpoint_hardness_is_override: bool,
+    pub flags: Vec<String>,
+    pub dimensions: Vec<TrialRigorDimension>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialAmendmentKind {
+    StatusChanged,
+    PrimaryCompletionChanged,
+    EnrollmentChanged,
+    PrimaryEndpointChanged,
+    ArmsChanged,
+    ResultsPosted,
+    WhyStoppedAdded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialAmendmentSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialAmendment {
+    pub kind: TrialAmendmentKind,
+    pub field: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub severity: TrialAmendmentSeverity,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialRevision {
+    pub id: TrialRevisionId,
+    pub trial_id: ClinicalTrialId,
+    pub nct_id: String,
+    pub detected_at: DateTime<Utc>,
+    pub summary: String,
+    pub amendments: Vec<TrialAmendment>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClinicalTrial {
     pub id: ClinicalTrialId,
@@ -726,6 +917,10 @@ pub struct ClinicalTrial {
     pub completion_date: Option<NaiveDate>,
     pub prev_status: Option<String>,
     pub prev_primary_completion_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub protocol: Option<TrialProtocolDetails>,
+    #[serde(default)]
+    pub endpoint_hardness_override: Option<EndpointHardness>,
     pub source: String,
     pub external_id: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
@@ -748,9 +943,11 @@ pub struct ClinicalTrialSearchHit {
     pub primary_completion_date: Option<NaiveDate>,
     pub primary_completion_precision: Option<DatePrecision>,
     pub completion_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub protocol: Option<TrialProtocolDetails>,
 }
 
-/// Captures status or primary completion date changes detected during a trial sync.
+/// Captures status, date, and protocol changes detected during a trial sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialDiff {
     pub trial_id: ClinicalTrialId,
@@ -761,12 +958,86 @@ pub struct TrialDiff {
     pub primary_completion_changed: bool,
     pub old_primary_completion_date: Option<NaiveDate>,
     pub new_primary_completion_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub amendments: Vec<TrialAmendment>,
 }
 
 impl TrialDiff {
     pub fn has_changes(&self) -> bool {
-        self.status_changed || self.primary_completion_changed
+        self.status_changed || self.primary_completion_changed || !self.amendments.is_empty()
     }
+}
+
+/// Query parameters for indication/MoA competitive landscape & trial graveyard lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LandscapeQuery {
+    #[serde(default)]
+    pub condition: String,
+    #[serde(default)]
+    pub terms: String,
+    #[serde(default)]
+    pub statuses: Vec<String>,
+    #[serde(default)]
+    pub phases: Vec<String>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReasonCategory {
+    EfficacyFutility,
+    SafetyToxicity,
+    EnrollmentOperational,
+    BusinessStrategic,
+    Other,
+}
+
+impl StopReasonCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EfficacyFutility => "Efficacy / Futility",
+            Self::SafetyToxicity => "Safety / Toxicity",
+            Self::EnrollmentOperational => "Enrollment / Operational",
+            Self::BusinessStrategic => "Business / Strategic",
+            Self::Other => "Other / Unspecified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopReasonCount {
+    pub category: StopReasonCategory,
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseCount {
+    pub phase: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandscapeSummary {
+    pub total_hits: usize,
+    pub active_count: usize,
+    pub completed_count: usize,
+    pub graveyard_count: usize,
+    pub industry_count: usize,
+    pub with_results_count: usize,
+    pub earliest_active_completion: Option<NaiveDate>,
+    pub by_phase: Vec<PhaseCount>,
+    pub stop_reasons: Vec<StopReasonCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramLandscapeResponse {
+    pub query: LandscapeQuery,
+    pub summary: LandscapeSummary,
+    pub active_rivals: Vec<ClinicalTrialSearchHit>,
+    pub graveyard: Vec<ClinicalTrialSearchHit>,
+    pub completed: Vec<ClinicalTrialSearchHit>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

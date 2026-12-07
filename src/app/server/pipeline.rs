@@ -18,13 +18,15 @@ use crate::domain::alerts::NewResearchAlert;
 use crate::domain::asset::Asset;
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, ClinicalTrialSearchHit,
-    DatePrecision, DrugModality, DrugProgram, PipelineValuationSummary, ProgramStage, TrialDiff,
-    normalize_nct_id, resolve_catalyst_date,
+    DatePrecision, DrugModality, DrugProgram, EndpointHardness, LandscapeQuery,
+    PipelineValuationSummary, ProgramLandscapeResponse, ProgramStage, TrialDiff,
+    TrialProtocolDetails, TrialRevision, TrialRigorScore, normalize_nct_id, resolve_catalyst_date,
 };
 use crate::engine::alerts::{evaluate_trial_shift_alert, policy_map};
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
+    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
+use crate::engine::trial_analysis::{apply_trial_hit, score_trial_design, summarize_landscape};
 use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
 use crate::market_data::{FxRates, MarketDataProvider};
 
@@ -413,16 +415,41 @@ pub(super) async fn search_clinical_trials<P: MarketDataProvider>(
     Ok(Json(hits))
 }
 
+#[derive(Serialize)]
+pub(super) struct ClinicalTrialView {
+    #[serde(flatten)]
+    trial: ClinicalTrial,
+    rigor: Option<TrialRigorScore>,
+    revision_count: usize,
+}
+
+fn to_trial_view(trial: ClinicalTrial, revision_count: usize) -> ClinicalTrialView {
+    let rigor = score_trial_design(&trial);
+    ClinicalTrialView {
+        trial,
+        rigor,
+        revision_count,
+    }
+}
+
 pub(super) async fn list_trials<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
-) -> Result<Json<Vec<ClinicalTrial>>, ApiError> {
+) -> Result<Json<Vec<ClinicalTrialView>>, ApiError> {
     let store = state.lock_store()?;
     if store.get_asset(asset_id)?.is_none() {
         return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
     }
     let trials = store.list_clinical_trials(asset_id)?;
-    Ok(Json(trials))
+    let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
+    let views = trials
+        .into_iter()
+        .map(|t| {
+            let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
+            to_trial_view(t, cnt)
+        })
+        .collect();
+    Ok(Json(views))
 }
 
 #[derive(Deserialize)]
@@ -449,6 +476,8 @@ pub(super) struct TrackTrialRequest {
     #[serde(default)]
     completion_date: Option<NaiveDate>,
     #[serde(default)]
+    protocol: Option<TrialProtocolDetails>,
+    #[serde(default)]
     notes: String,
 }
 
@@ -456,6 +485,8 @@ pub(super) struct TrackTrialRequest {
 pub(super) struct UpdateTrialRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     program_id: Option<Option<DrugProgramId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    endpoint_hardness_override: Option<Option<EndpointHardness>>,
     notes: Option<String>,
 }
 
@@ -463,7 +494,7 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
     Json(req): Json<TrackTrialRequest>,
-) -> Result<(StatusCode, Json<ClinicalTrial>), ApiError> {
+) -> Result<(StatusCode, Json<ClinicalTrialView>), ApiError> {
     let nct_id = normalize_nct_id(&req.nct_id).map_err(ApiError::BadRequest)?;
     if req.enrollment.is_some_and(|e| e < 0) {
         return Err(ApiError::BadRequest("enrollment cannot be negative".into()));
@@ -528,6 +559,8 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
             completion_date: hit.completion_date,
             prev_status: None,
             prev_primary_completion_date: None,
+            protocol: hit.protocol,
+            endpoint_hardness_override: None,
             source: provider_key,
             external_id: Some(hit.nct_id),
             last_synced_at: Some(now),
@@ -552,6 +585,8 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
             completion_date: req.completion_date,
             prev_status: None,
             prev_primary_completion_date: None,
+            protocol: req.protocol,
+            endpoint_hardness_override: None,
             source: provider_key,
             external_id: Some(nct_id),
             last_synced_at: None,
@@ -563,14 +598,14 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
 
     let store = state.lock_store()?;
     store.create_clinical_trial(&trial)?;
-    Ok((StatusCode::CREATED, Json(trial)))
+    Ok((StatusCode::CREATED, Json(to_trial_view(trial, 0))))
 }
 
 pub(super) async fn update_trial<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(trial_id): Path<ClinicalTrialId>,
     Json(req): Json<UpdateTrialRequest>,
-) -> Result<Json<ClinicalTrial>, ApiError> {
+) -> Result<Json<ClinicalTrialView>, ApiError> {
     let store = state.lock_store()?;
     let mut trial = store
         .get_clinical_trial(trial_id)?
@@ -589,12 +624,127 @@ pub(super) async fn update_trial<P: MarketDataProvider>(
         }
         trial.program_id = pid_opt;
     }
+    if let Some(eh_opt) = req.endpoint_hardness_override {
+        trial.endpoint_hardness_override = eh_opt;
+    }
     if let Some(notes) = req.notes {
         trial.notes = notes.trim().to_string();
     }
     trial.updated_at = Utc::now();
     store.update_clinical_trial(&trial)?;
-    Ok(Json(trial))
+    let rev_count = store
+        .count_trial_revisions_by_asset(trial.asset_id)?
+        .get(&trial.id)
+        .copied()
+        .unwrap_or(0);
+    Ok(Json(to_trial_view(trial, rev_count)))
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevisionsQuery {
+    limit: Option<usize>,
+}
+
+pub(super) async fn list_trial_revisions<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(trial_id): Path<ClinicalTrialId>,
+    Query(params): Query<RevisionsQuery>,
+) -> Result<Json<Vec<TrialRevision>>, ApiError> {
+    let store = state.lock_store()?;
+    if store.get_clinical_trial(trial_id)?.is_none() {
+        return Err(ApiError::NotFound(format!(
+            "clinical trial {trial_id} not found"
+        )));
+    }
+    let revisions = store.list_trial_revisions(trial_id, params.limit.unwrap_or(50))?;
+    Ok(Json(revisions))
+}
+
+#[derive(Deserialize)]
+pub(super) struct LandscapeQueryParams {
+    condition: Option<String>,
+    terms: Option<String>,
+    statuses: Option<String>,
+    phases: Option<String>,
+    limit: Option<usize>,
+}
+
+fn split_csv(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) async fn search_clinical_landscape<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Query(params): Query<LandscapeQueryParams>,
+) -> Result<Json<ProgramLandscapeResponse>, ApiError> {
+    let query = LandscapeQuery {
+        condition: params.condition.unwrap_or_default().trim().to_string(),
+        terms: params.terms.unwrap_or_default().trim().to_string(),
+        statuses: split_csv(params.statuses),
+        phases: split_csv(params.phases),
+        limit: params.limit.unwrap_or(40).clamp(1, 50),
+    };
+    if query.condition.is_empty() && query.terms.is_empty() {
+        return Err(ApiError::BadRequest(
+            "provide at least 'condition' or 'terms' for landscape search".into(),
+        ));
+    }
+    let hits = state
+        .research
+        .clinical_trials
+        .search_landscape(&query)
+        .await?;
+    Ok(Json(summarize_landscape(query, hits)))
+}
+
+pub(super) async fn get_program_landscape<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(program_id): Path<DrugProgramId>,
+    Query(params): Query<LandscapeQueryParams>,
+) -> Result<Json<ProgramLandscapeResponse>, ApiError> {
+    let program = {
+        let store = state.lock_store()?;
+        store
+            .get_drug_program(program_id)?
+            .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?
+    };
+
+    let condition = params
+        .condition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(program.indication.trim())
+        .to_string();
+    let terms = match params.terms {
+        Some(t) => t.trim().to_string(),
+        None => program.mechanism_of_action.trim().to_string(),
+    };
+
+    if condition.is_empty() && terms.is_empty() {
+        return Err(ApiError::BadRequest(
+            "program has no indication or mechanism of action; pass ?condition= or ?terms=".into(),
+        ));
+    }
+
+    let query = LandscapeQuery {
+        condition,
+        terms,
+        statuses: split_csv(params.statuses),
+        phases: split_csv(params.phases),
+        limit: params.limit.unwrap_or(40).clamp(1, 50),
+    };
+    let hits = state
+        .research
+        .clinical_trials
+        .search_landscape(&query)
+        .await?;
+    Ok(Json(summarize_landscape(query, hits)))
 }
 
 pub(super) async fn delete_trial<P: MarketDataProvider>(
@@ -618,7 +768,7 @@ pub(super) struct TrialsSyncResponse {
     changed: usize,
     errors: Vec<String>,
     diffs: Vec<TrialDiff>,
-    trials: Vec<ClinicalTrial>,
+    trials: Vec<ClinicalTrialView>,
 }
 
 pub(super) async fn sync_trials<P: MarketDataProvider>(
@@ -648,6 +798,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
 
     let now = Utc::now();
     let mut updated_trials = Vec::new();
+    let mut revisions = Vec::new();
     let mut diffs = Vec::new();
     let mut errors = Vec::new();
 
@@ -659,30 +810,12 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
             .await
         {
             Ok(hit) => {
-                let diff = diff_clinical_trial(&trial, &hit);
-                let mut next = trial.clone();
-                if diff.status_changed {
-                    next.prev_status = Some(trial.overall_status.trim().to_string());
-                }
-                if diff.primary_completion_changed {
-                    next.prev_primary_completion_date = trial.primary_completion_date;
-                }
-                next.brief_title = hit.brief_title;
-                next.phase = hit.phase;
-                if !hit.overall_status.trim().is_empty() {
-                    next.overall_status = hit.overall_status.trim().to_string();
-                }
-                next.conditions = hit.conditions;
-                next.interventions = hit.interventions;
-                next.enrollment = hit.enrollment;
-                next.primary_completion_date = hit.primary_completion_date;
-                next.primary_completion_precision = hit.primary_completion_precision;
-                next.completion_date = hit.completion_date;
-                next.last_synced_at = Some(now);
-                next.updated_at = now;
-
+                let (next, diff, rev) = apply_trial_hit(&trial, &hit, now);
                 if diff.has_changes() {
                     diffs.push(diff);
+                }
+                if let Some(r) = rev {
+                    revisions.push(r);
                 }
                 updated_trials.push(next);
             }
@@ -692,14 +825,23 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         }
     }
 
-    let (updated_ids, trials, new_alerts, enabled_channels) = {
+    let (updated_ids, trial_views, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
         let updated_ids = if !updated_trials.is_empty() {
             store.update_clinical_trials_batch(&updated_trials)?
         } else {
             HashSet::new()
         };
+        let persisted_revs: Vec<TrialRevision> = revisions
+            .into_iter()
+            .filter(|r| updated_ids.contains(&r.trial_id))
+            .collect();
+        if !persisted_revs.is_empty() {
+            store.insert_trial_revisions(&persisted_revs)?;
+        }
+
         let trials = store.list_clinical_trials(asset_id)?;
+        let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
 
         // Emit TrialShift alerts for any changed trials on Held/Watchlist assets.
         let mut new_alerts = Vec::new();
@@ -727,7 +869,14 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                     .collect();
             }
         }
-        (updated_ids, trials, new_alerts, channels)
+        let views = trials
+            .into_iter()
+            .map(|t| {
+                let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
+                to_trial_view(t, cnt)
+            })
+            .collect();
+        (updated_ids, views, new_alerts, channels)
     };
 
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
@@ -750,7 +899,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         changed,
         errors,
         diffs,
-        trials,
+        trials: trial_views,
     }))
 }
 

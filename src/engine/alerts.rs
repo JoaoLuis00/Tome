@@ -20,7 +20,7 @@ use crate::domain::asset::Asset;
 use crate::domain::funds::{Fund13fFiling, TrackedFund};
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, ClinicalTrial, DatePrecision, FilingCategory,
-    RunwayStatus, RunwaySummary, SecFiling, TrialDiff,
+    RunwayStatus, RunwaySummary, SecFiling, TrialAmendmentSeverity, TrialDiff,
 };
 use crate::ids::AssetId;
 
@@ -334,7 +334,7 @@ pub fn evaluate_sec_filing_alerts(
     out
 }
 
-/// Evaluate a ClinicalTrials.gov status or primary-completion-date shift.
+/// Evaluate a ClinicalTrials.gov status, date, or protocol amendment shift.
 pub fn evaluate_trial_shift_alert(
     asset: &Asset,
     scope: AlertScope,
@@ -343,7 +343,7 @@ pub fn evaluate_trial_shift_alert(
     policies: &HashMap<AlertKind, AlertPolicy>,
     now: DateTime<Utc>,
 ) -> Option<NewResearchAlert> {
-    if !diff.status_changed && !diff.primary_completion_changed {
+    if !diff.has_changes() {
         return None;
     }
     let mode = resolve_delivery_mode(policies, AlertKind::TrialShift, scope);
@@ -352,29 +352,64 @@ pub fn evaluate_trial_shift_alert(
     }
 
     let mut changes = Vec::new();
-    if diff.status_changed {
-        changes.push(format!(
-            "status: {} -> {}",
-            diff.old_status.as_deref().unwrap_or("?"),
-            diff.new_status
-        ));
-    }
-    if diff.primary_completion_changed {
-        changes.push(format!(
-            "primary completion: {} -> {}",
-            diff.old_primary_completion_date
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "?".into()),
-            diff.new_primary_completion_date
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "?".into())
-        ));
+    let mut amend_tags = Vec::new();
+    if !diff.amendments.is_empty() {
+        for amend in &diff.amendments {
+            changes.push(amend.summary.clone());
+            amend_tags.push(format!(
+                "{}:{}",
+                amend.field,
+                amend.new_value.as_deref().unwrap_or("none")
+            ));
+        }
+    } else {
+        if diff.status_changed {
+            changes.push(format!(
+                "status: {} -> {}",
+                diff.old_status.as_deref().unwrap_or("?"),
+                diff.new_status
+            ));
+        }
+        if diff.primary_completion_changed {
+            changes.push(format!(
+                "primary completion: {} -> {}",
+                diff.old_primary_completion_date
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                diff.new_primary_completion_date
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ));
+        }
     }
 
-    let severity = if diff.status_changed {
+    let has_critical_amendment = diff
+        .amendments
+        .iter()
+        .any(|a| a.severity == TrialAmendmentSeverity::Critical);
+    let severity = if diff.status_changed || has_critical_amendment {
         AlertSeverity::Critical
     } else {
         AlertSeverity::Warning
+    };
+
+    let dedupe_suffix = if !diff.status_changed && !diff.primary_completion_changed {
+        format!("amend:{}", amend_tags.join("|"))
+    } else {
+        format!(
+            "{}:{}:{}",
+            diff.new_status,
+            diff.new_primary_completion_date
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "none".into()),
+            amend_tags.len()
+        )
+    };
+
+    let verb = if !diff.status_changed && !diff.primary_completion_changed {
+        "protocol amended"
+    } else {
+        "updated"
     };
 
     Some(NewResearchAlert {
@@ -382,22 +417,20 @@ pub fn evaluate_trial_shift_alert(
         fund_id: None,
         scope,
         dedupe_key: format!(
-            "trial_shift:{}:{}:{}:{}",
+            "trial_shift:{}:{}:{}",
             trial.id,
             now.date_naive(),
-            diff.new_status,
-            diff.new_primary_completion_date
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "none".into())
+            dedupe_suffix
         ),
         kind: AlertKind::TrialShift,
         delivery_mode: mode,
         severity,
         title: format!(
-            "{} {} trial {} updated",
+            "{} {} trial {} {}",
             scope.tag(),
             asset.ticker(),
-            trial.nct_id
+            trial.nct_id,
+            verb
         ),
         body: format!("{} — {}", trial.brief_title, changes.join("; ")),
         link_target: Some(format!("ticker:{}:pipeline", asset.id())),

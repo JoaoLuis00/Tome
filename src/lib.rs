@@ -41,10 +41,14 @@ pub use domain::position::{Position, PositionValuation};
 pub use domain::research::{
     AnalystAction, AnalystRating, AssetExternalId, AssetThesis, BiotechFinancials, Catalyst,
     CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, ClinicalTrialSearchHit,
-    Conviction, DatePrecision, DrugModality, DrugProgram, FilingCategory, NoteCategory,
-    PROVIDER_SEC_CIK, PipelineValuationSummary, ProgramStage, ProgramValuation, ResearchNote,
-    RunwayStatus, RunwaySummary, RunwayTier, SecFiling, ThesisStance, TrialDiff, Watchlist,
-    month_end, normalize_nct_id, normalize_sec_cik, resolve_catalyst_date,
+    Conviction, DatePrecision, DrugModality, DrugProgram, EndpointHardness, FilingCategory,
+    LandscapeQuery, LandscapeSummary, NoteCategory, PROVIDER_SEC_CIK, PhaseCount,
+    PipelineValuationSummary, ProgramLandscapeResponse, ProgramStage, ProgramValuation,
+    ResearchNote, RunwayStatus, RunwaySummary, RunwayTier, SecFiling, StopReasonCategory,
+    StopReasonCount, ThesisStance, TrialAmendment, TrialAmendmentKind, TrialAmendmentSeverity,
+    TrialArmGroup, TrialDiff, TrialOutcome, TrialProtocolDetails, TrialRevision,
+    TrialRigorDimension, TrialRigorScore, Watchlist, month_end, normalize_nct_id,
+    normalize_sec_cik, resolve_catalyst_date,
 };
 pub use domain::snapshot::PortfolioSnapshot;
 pub use domain::transaction::{Transaction, TransactionType};
@@ -65,11 +69,15 @@ pub use engine::portfolio_engine::{build_holdings, generate_snapshot};
 pub use engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
 };
+pub use engine::trial_analysis::{
+    apply_trial_hit, classify_endpoint_hardness, classify_stop_reason, compute_lead_trial_rigor,
+    diff_trial_protocol, score_trial_design, summarize_landscape,
+};
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{
     AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, FundFilingId,
     NotificationChannelId, PortfolioId, ResearchAlertId, ResearchNoteId, TrackedFundId,
-    TransactionId, WatchlistId,
+    TransactionId, TrialRevisionId, WatchlistId,
 };
 pub use market_data::{
     AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, HistoricalFxRates, MarketData,

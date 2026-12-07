@@ -279,22 +279,38 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out, "## Tracked Clinical Trials");
         let _ = writeln!(
             out,
-            "| NCT ID | Phase | Status | Primary Completion | Title |"
+            "| NCT ID | Phase | Status | Rigor | Primary Completion | Primary Endpoint / Title |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | :--- |");
         for t in &dossier.trials {
             let pc = t
                 .primary_completion_date
                 .map(|d| d.to_string())
                 .unwrap_or_else(|| "—".into());
+            let rigor_str = crate::engine::trial_analysis::score_trial_design(t)
+                .map(|r| format!("{} ({}/100)", r.grade, r.total.round_dp(0)))
+                .unwrap_or_else(|| "—".into());
+            let mut desc = t.brief_title.clone();
+            if let Some(proto) = &t.protocol {
+                if let Some(first_ep) = proto.primary_outcomes.first() {
+                    desc.push_str(&format!(" — Primary: {}", first_ep.measure));
+                }
+                if let Some(why) = &proto.why_stopped {
+                    desc.push_str(&format!(" [STOPPED: {why}]"));
+                }
+                if proto.has_results {
+                    desc.push_str(" [Results Posted]");
+                }
+            }
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} |",
                 md_cell(&t.nct_id),
                 md_cell(&t.phase),
                 md_cell(&t.overall_status),
+                md_cell(&rigor_str),
                 pc,
-                md_cell(&t.brief_title)
+                md_cell(&desc)
             );
         }
         let _ = writeln!(out);

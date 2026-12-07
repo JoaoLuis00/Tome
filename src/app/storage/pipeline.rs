@@ -10,9 +10,10 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, para
 use super::{StorageError, Store, invalid, parse_optional_decimal};
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, DatePrecision,
-    DrugModality, DrugProgram, ProgramStage,
+    DrugModality, DrugProgram, EndpointHardness, ProgramStage, TrialAmendment,
+    TrialProtocolDetails, TrialRevision,
 };
-use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
+use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId, TrialRevisionId};
 
 pub type NextCatalystRollup = (HashMap<AssetId, Catalyst>, HashMap<AssetId, usize>);
 
@@ -114,14 +115,26 @@ fn parse_clinical_trial_row(
     let cd_str: Option<String> = row.get(12)?;
     let prev_status: Option<String> = row.get(13)?;
     let prev_pcd_str: Option<String> = row.get(14)?;
-    let source: String = row.get(15)?;
-    let external_id: Option<String> = row.get(16)?;
-    let last_synced_str: Option<String> = row.get(17)?;
-    let notes: String = row.get(18)?;
-    let created_str: String = row.get(19)?;
-    let updated_str: String = row.get(20)?;
+    let protocol_json: Option<String> = row.get(15)?;
+    let endpoint_override_str: Option<String> = row.get(16)?;
+    let source: String = row.get(17)?;
+    let external_id: Option<String> = row.get(18)?;
+    let last_synced_str: Option<String> = row.get(19)?;
+    let notes: String = row.get(20)?;
+    let created_str: String = row.get(21)?;
+    let updated_str: String = row.get(22)?;
 
     Ok((|| {
+        let protocol = protocol_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| serde_json::from_str::<TrialProtocolDetails>(s).map_err(invalid))
+            .transpose()?;
+        let endpoint_hardness_override = endpoint_override_str
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| EndpointHardness::from_str(s).map_err(invalid))
+            .transpose()?;
         Ok(ClinicalTrial {
             id: ClinicalTrialId::from_str(&id_str).map_err(invalid)?,
             asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
@@ -142,6 +155,8 @@ fn parse_clinical_trial_row(
             completion_date: parse_opt_date(cd_str)?,
             prev_status,
             prev_primary_completion_date: parse_opt_date(prev_pcd_str)?,
+            protocol,
+            endpoint_hardness_override,
             source,
             external_id,
             last_synced_at: parse_opt_dt(last_synced_str)?,
@@ -206,7 +221,8 @@ const SELECT_DRUG_PROGRAM_COLS: &str = "id, asset_id, name, modality, mechanism_
 const SELECT_CLINICAL_TRIAL_COLS: &str = "id, asset_id, program_id, nct_id, brief_title, phase, \
     overall_status, conditions_json, interventions_json, enrollment, primary_completion_date, \
     primary_completion_precision, completion_date, prev_status, prev_primary_completion_date, \
-    source, external_id, last_synced_at, notes, created_at, updated_at";
+    protocol_json, endpoint_hardness_override, source, external_id, last_synced_at, notes, \
+    created_at, updated_at";
 
 const SELECT_CATALYST_COLS: &str = "id, asset_id, program_id, trial_id, title, catalyst_type, \
     date_precision, target_date, date_label, impact, outcome, outcome_notes, source, \
@@ -415,19 +431,25 @@ impl Store {
         self.ensure_program_belongs_to_asset(t.asset_id, t.program_id)?;
         let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
         let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+        let proto_json = t
+            .protocol
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(invalid)?;
         self.conn.execute(
             "INSERT INTO clinical_trials (
                 id, asset_id, program_id, nct_id, brief_title, phase, overall_status,
                 conditions_json, interventions_json, enrollment, primary_completion_date,
                 primary_completion_precision, completion_date, prev_status,
-                prev_primary_completion_date, source, external_id, last_synced_at,
-                notes, created_at, updated_at
+                prev_primary_completion_date, protocol_json, endpoint_hardness_override,
+                source, external_id, last_synced_at, notes, created_at, updated_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21
+                ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21, ?22, ?23
              )",
             params![
                 t.id.to_string(),
@@ -448,6 +470,8 @@ impl Store {
                 t.prev_status,
                 t.prev_primary_completion_date
                     .map(|d| d.format("%Y-%m-%d").to_string()),
+                proto_json,
+                t.endpoint_hardness_override.map(|e| e.as_str().to_string()),
                 t.source,
                 t.external_id,
                 t.last_synced_at.map(|d| d.to_rfc3339()),
@@ -463,13 +487,20 @@ impl Store {
         self.ensure_program_belongs_to_asset(t.asset_id, t.program_id)?;
         let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
         let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+        let proto_json = t
+            .protocol
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(invalid)?;
         let changed = self.conn.execute(
             "UPDATE clinical_trials
              SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
                  conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
                  primary_completion_date = ?9, primary_completion_precision = ?10,
                  completion_date = ?11, prev_status = ?12, prev_primary_completion_date = ?13,
-                 last_synced_at = ?14, notes = ?15, updated_at = ?16
+                 protocol_json = ?14, endpoint_hardness_override = ?15,
+                 last_synced_at = ?16, notes = ?17, updated_at = ?18
              WHERE id = ?1",
             params![
                 t.id.to_string(),
@@ -488,6 +519,8 @@ impl Store {
                 t.prev_status,
                 t.prev_primary_completion_date
                     .map(|d| d.format("%Y-%m-%d").to_string()),
+                proto_json,
+                t.endpoint_hardness_override.map(|e| e.as_str().to_string()),
                 t.last_synced_at.map(|d| d.to_rfc3339()),
                 t.notes,
                 t.updated_at.to_rfc3339(),
@@ -497,8 +530,9 @@ impl Store {
     }
 
     /// Batch-updates provider-managed clinical trial metadata after a ClinicalTrials.gov sync,
-    /// intentionally leaving user-managed `program_id` and `notes` untouched to prevent TOCTOU
-    /// overwrites or FK conflicts from concurrent edits. Returns the IDs of surviving rows updated.
+    /// intentionally leaving user-managed `program_id`, `notes`, and `endpoint_hardness_override`
+    /// untouched to prevent TOCTOU overwrites or FK conflicts from concurrent edits.
+    /// Returns the IDs of surviving rows updated.
     pub fn update_clinical_trials_batch(
         &self,
         trials: &[ClinicalTrial],
@@ -515,12 +549,18 @@ impl Store {
                      conditions_json = ?5, interventions_json = ?6, enrollment = ?7,
                      primary_completion_date = ?8, primary_completion_precision = ?9,
                      completion_date = ?10, prev_status = ?11, prev_primary_completion_date = ?12,
-                     last_synced_at = ?13, updated_at = ?14
+                     protocol_json = ?13, last_synced_at = ?14, updated_at = ?15
                  WHERE id = ?1",
             )?;
             for t in trials {
                 let cond_json = serde_json::to_string(&t.conditions).map_err(invalid)?;
                 let int_json = serde_json::to_string(&t.interventions).map_err(invalid)?;
+                let proto_json = t
+                    .protocol
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(invalid)?;
                 let n = stmt.execute(params![
                     t.id.to_string(),
                     t.brief_title,
@@ -537,6 +577,7 @@ impl Store {
                     t.prev_status,
                     t.prev_primary_completion_date
                         .map(|d| d.format("%Y-%m-%d").to_string()),
+                    proto_json,
                     t.last_synced_at.map(|d| d.to_rfc3339()),
                     t.updated_at.to_rfc3339(),
                 ])?;
@@ -547,6 +588,112 @@ impl Store {
         }
         tx.commit()?;
         Ok(updated_ids)
+    }
+
+    /// Bulk-loads all clinical trials grouped by `asset_id` for zero-N+1 matrix rigor rollups.
+    pub fn list_all_clinical_trials_grouped(
+        &self,
+    ) -> Result<HashMap<AssetId, Vec<ClinicalTrial>>, StorageError> {
+        let sql =
+            format!("SELECT {SELECT_CLINICAL_TRIAL_COLS} FROM clinical_trials ORDER BY nct_id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], parse_clinical_trial_row)?;
+        let mut map: HashMap<AssetId, Vec<ClinicalTrial>> = HashMap::new();
+        for row in rows {
+            let trial = row??;
+            map.entry(trial.asset_id).or_default().push(trial);
+        }
+        Ok(map)
+    }
+
+    pub fn insert_trial_revisions(&self, revisions: &[TrialRevision]) -> Result<(), StorageError> {
+        if revisions.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO clinical_trial_revisions (
+                    id, trial_id, nct_id, detected_at, summary, amendments_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for rev in revisions {
+                let amendments_json = serde_json::to_string(&rev.amendments).map_err(invalid)?;
+                stmt.execute(params![
+                    rev.id.to_string(),
+                    rev.trial_id.to_string(),
+                    rev.nct_id,
+                    rev.detected_at.to_rfc3339(),
+                    rev.summary,
+                    amendments_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_trial_revisions(
+        &self,
+        trial_id: ClinicalTrialId,
+        limit: usize,
+    ) -> Result<Vec<TrialRevision>, StorageError> {
+        let lim = if limit == 0 { 50 } else { limit.min(200) } as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, trial_id, nct_id, detected_at, summary, amendments_json
+             FROM clinical_trial_revisions
+             WHERE trial_id = ?1
+             ORDER BY detected_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![trial_id.to_string(), lim], |row| {
+            let id_s: String = row.get(0)?;
+            let tid_s: String = row.get(1)?;
+            let nct_id: String = row.get(2)?;
+            let dt_s: String = row.get(3)?;
+            let summary: String = row.get(4)?;
+            let amends_s: String = row.get(5)?;
+            Ok((id_s, tid_s, nct_id, dt_s, summary, amends_s))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_s, tid_s, nct_id, dt_s, summary, amends_s) = row?;
+            out.push(TrialRevision {
+                id: TrialRevisionId::from_str(&id_s).map_err(invalid)?,
+                trial_id: ClinicalTrialId::from_str(&tid_s).map_err(invalid)?,
+                nct_id,
+                detected_at: parse_dt(&dt_s)?,
+                summary,
+                amendments: serde_json::from_str::<Vec<TrialAmendment>>(&amends_s)
+                    .map_err(invalid)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn count_trial_revisions_by_asset(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<HashMap<ClinicalTrialId, usize>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.trial_id, COUNT(*)
+             FROM clinical_trial_revisions r
+             INNER JOIN clinical_trials t ON t.id = r.trial_id
+             WHERE t.asset_id = ?1
+             GROUP BY r.trial_id",
+        )?;
+        let rows = stmt.query_map(params![asset_id.to_string()], |row| {
+            let tid_s: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((tid_s, count))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (tid_s, count) = row?;
+            let id = ClinicalTrialId::from_str(&tid_s).map_err(invalid)?;
+            map.insert(id, count.max(0) as usize);
+        }
+        Ok(map)
     }
 
     /// Bulk-loads `trial_id -> nct_id` for zero-N+1 joins on cross-portfolio catalyst queries.

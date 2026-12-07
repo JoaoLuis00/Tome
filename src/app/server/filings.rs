@@ -22,6 +22,7 @@ use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alert
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
+use crate::engine::trial_analysis::compute_lead_trial_rigor;
 use crate::ids::AssetId;
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
@@ -669,6 +670,9 @@ pub(super) struct BiotechMatrixRow {
     program_count: usize,
     trial_count: usize,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    lead_trial_rigor_score: Option<Decimal>,
+    lead_trial_rigor_grade: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     total_pipeline_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     enterprise_value_usd: Option<Decimal>,
@@ -699,7 +703,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let rating_counts = store.count_analyst_ratings_by_asset()?;
     let cik_map = store.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK)?;
     let mut programs_map = store.list_all_drug_programs_grouped()?;
-    let trial_counts = store.count_clinical_trials_by_asset()?;
+    let mut trials_map = store.list_all_clinical_trials_grouped()?;
     let (mut next_catalysts, overdue_catalyst_counts) =
         store.list_next_upcoming_catalysts_by_asset(today)?;
     let fx = load_cached_usd_fx_rates(&store)?;
@@ -735,7 +739,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     for &id in programs_map.keys() {
         included_ids.insert(id);
     }
-    for &id in trial_counts.keys() {
+    for &id in trials_map.keys() {
         included_ids.insert(id);
     }
     for &id in next_catalysts.keys() {
@@ -773,7 +777,9 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
 
         let programs = programs_map.remove(&id).unwrap_or_default();
         let program_count = programs.len();
-        let trial_count = trial_counts.get(&id).copied().unwrap_or(0);
+        let asset_trials = trials_map.remove(&id).unwrap_or_default();
+        let trial_count = asset_trials.len();
+        let lead_rigor = compute_lead_trial_rigor(&asset_trials);
         let ev_usd = compute_enterprise_value_usd(
             fundamentals
                 .as_ref()
@@ -808,6 +814,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             lead_stage: pipe_val.lead_stage,
             program_count,
             trial_count,
+            lead_trial_rigor_score: lead_rigor.as_ref().map(|r| r.total),
+            lead_trial_rigor_grade: lead_rigor.map(|r| r.grade),
             total_pipeline_value_usd: pipe_val.total_pipeline_value_usd,
             enterprise_value_usd: pipe_val.enterprise_value_usd,
             pipeline_to_ev_ratio: pipe_val.pipeline_to_ev_ratio,

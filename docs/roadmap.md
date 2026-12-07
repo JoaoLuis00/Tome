@@ -77,3 +77,13 @@ Separate module(s) keyed by `AssetId` behind swappable provider traits (free pub
 - [x] **6C — Drug Pipeline, ClinicalTrials.gov & Catalysts:** Curated drug programs + selective ClinicalTrials.gov v2 NCT tracking/diffing, optional rNPV-lite vs EV, exact + fuzzy catalyst tracker (`Q3 2026` / `2H 2026`), chart overlays, and cross-portfolio Catalyst Calendar
 - [x] **6D — Specialist Hedge Funds (13F):** Quarterly SEC `13F-HR` holdings & QoQ variance (`NEW / ADDED / TRIMMED / EXITED`) for tracked biotech funds (Baker Bros, RA Capital, Perceptive, etc.), OpenFIGI CUSIP→Ticker mapping, Smart Money Consensus, and per-ticker fund ownership table
 - [x] **6E — Live Alerts, PRs, Weekly Digest & Dossier Export:** Wire-filtered PR / Company IR RSS alerts, intraday price-spike safety net, Held vs Watchlist policy matrix (`Off | In-App | Weekly Digest | Instant Push`), dual-cadence scheduler, push channels (`ntfy`, Discord, Telegram, Webhook), and full Markdown/JSON dossier export
+
+---
+
+## Phase 7 — Scientific & Clinical Intelligence (In Progress)
+
+Deepen the biotech research hub from financial/event tracking into clinical rigor, biological target validation, and translational analysis (details in [phase_7_plan.md](phase_7_plan.md)).
+
+- [x] **7A — Deep ClinicalTrials.gov, Trial Rigor, Protocol Drift & Competitive Graveyard:** Full CT.gov v2 protocol ingestion (design, masking, arms, primary/secondary endpoints, eligibility, site footprint, `whyStopped`, `hasResults`), pure 0–100 Trial Design Rigor Scorecard, protocol-amendment revision history & drift alerts, and per-program Competitive Landscape & Trial Graveyard analysis
+- [ ] **7B — Target Biology (Open Targets), Literature (Europe PMC) & Class Read-Through Alerts:** Structured `BiologicalTarget` graph linked to `DrugProgram`, human genetic validation/tractability/safety liabilities via Open Targets, PubMed/PMC/bioRxiv evidence feed via Europe PMC, Target Hub view, and cross-ticker `ClassReadThrough` alerts
+- [ ] **7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS:** Structured `TrialReadout` cards (CT.gov `resultsSection` + manual PR/poster entry) with power/MDE & red-flag checks, 5-pillar Translational Fidelity Matrix, openFDA class safety/SoC lookup, and evidence-calibrated PoS wired into rNPV & dossier export
