@@ -6,25 +6,27 @@ test.describe('Drug Pipeline CRUD & Null-Clearing Validation', () => {
     api,
   }) => {
     await api.getDefaultPortfolio();
-    const asset = await api.createAsset('PIPE', { name: 'Pipeline Bio Corp.' });
+    const ticker = api.uniqueTicker('PIPE');
+    const asset = await api.createAsset(ticker, { name: 'Pipeline Bio Corp.' });
     await api.addToDefaultWatchlist(asset.id);
 
     await page.goto('/');
 
-    // Open PIPE -> Research -> Pipeline & Trials.
+    // Open ticker -> Research -> Pipeline & Trials.
     const rail = page.getByRole('complementary', { name: 'Watchlist and holdings' });
-    await rail.getByRole('button', { name: /PIPE/ }).first().click();
+    await rail.getByRole('button', { name: new RegExp(ticker) }).first().click();
     await page
       .getByRole('tablist', { name: 'Ticker workspace mode' })
       .getByRole('tab', { name: 'Research' })
       .click();
     await page.getByRole('button', { name: /Pipeline & Trials/ }).click();
 
-    await expect(page.getByText('Pipeline Valuation (rNPV-lite vs EV) · PIPE')).toBeVisible();
+    await expect(page.getByText(`Pipeline Valuation (rNPV-lite vs EV) · ${ticker}`)).toBeVisible();
 
     // Empty valuation KPIs must display '—' (never '$0').
-    const riskAdjKpi = page.locator('div', { hasText: /^Risk-Adj\. Peak Sales/ }).first();
-    const estPipelineKpi = page.locator('div', { hasText: /^Est\. Pipeline Value/ }).first();
+    // Anchor from the exact KPI label to its direct KPI card parent.
+    const riskAdjKpi = page.getByText('Risk-Adj. Peak Sales', { exact: true }).locator('..');
+    const estPipelineKpi = page.getByText('Est. Pipeline Value', { exact: true }).locator('..');
     await expect(riskAdjKpi).toContainText('—');
     await expect(riskAdjKpi).not.toContainText('$0');
     await expect(estPipelineKpi).toContainText('—');
@@ -60,7 +62,7 @@ test.describe('Drug Pipeline CRUD & Null-Clearing Validation', () => {
 
     // Reload to verify null-cleared fields persisted in SQLite.
     await page.reload();
-    await rail.getByRole('button', { name: /PIPE/ }).first().click();
+    await rail.getByRole('button', { name: new RegExp(ticker) }).first().click();
     await page
       .getByRole('tablist', { name: 'Ticker workspace mode' })
       .getByRole('tab', { name: 'Research' })
@@ -69,7 +71,9 @@ test.describe('Drug Pipeline CRUD & Null-Clearing Validation', () => {
 
     await expect(page.getByText('VK-2735', { exact: true })).toBeVisible();
     await expect(riskAdjKpi).toContainText('—');
+    await expect(riskAdjKpi).not.toContainText('$0');
     await expect(estPipelineKpi).toContainText('—');
+    await expect(estPipelineKpi).not.toContainText('$0');
 
     // Delete the program (accept native confirmation dialog).
     page.once('dialog', (d) => d.accept());

@@ -6,7 +6,8 @@ test.describe('Command Palette navigation', () => {
     api,
   }) => {
     await api.getDefaultPortfolio();
-    const asset = await api.createAsset('CMDP', { name: 'Command Bio Corp.' });
+    const ticker = api.uniqueTicker('CMDP');
+    const asset = await api.createAsset(ticker, { name: 'Command Bio Corp.' });
     await api.addToDefaultWatchlist(asset.id);
 
     await page.goto('/');
@@ -17,11 +18,16 @@ test.describe('Command Palette navigation', () => {
     await expect(palette).toBeVisible();
 
     const input = palette.getByRole('combobox');
-    await input.fill('CMDP');
-    await expect(palette.getByRole('option', { name: /CMDP/ }).first()).toBeVisible();
+    await input.fill(ticker);
+    await expect(palette.getByRole('option', { name: new RegExp(ticker) }).first()).toBeVisible();
     await page.keyboard.press('Enter');
 
     await expect(palette).toBeHidden();
+    await expect(
+      page
+        .getByRole('navigation', { name: 'Workspace navigation' })
+        .getByRole('tab', { name: new RegExp(ticker) }),
+    ).toHaveAttribute('aria-selected', 'true');
     await expect(
       page.getByRole('tablist', { name: 'Ticker workspace mode' }),
     ).toBeVisible();

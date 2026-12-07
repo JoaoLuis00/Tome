@@ -268,9 +268,6 @@ impl MarketDataProvider for SyntheticMarketDataProvider {
             }
             cursor += Duration::days(1);
         }
-        if series.is_empty() {
-            series.insert(end, base);
-        }
         Ok(series)
     }
 
@@ -346,5 +343,48 @@ mod tests {
         assert!(!closes.is_empty());
         assert!(closes.contains_key(&end));
         assert!(closes.values().all(|p| *p > Decimal::ZERO));
+    }
+
+    #[tokio::test]
+    async fn synthetic_fx_lookup_and_search_cover_edge_cases() {
+        let start = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
+
+        let same_ccy = SyntheticMarketDataProvider
+            .daily_fx_rates(Currency::Usd, Currency::Usd, start, end)
+            .await
+            .unwrap();
+        assert_eq!(same_ccy.len(), 5);
+        assert!(same_ccy.values().all(|r| *r == Decimal::ONE));
+
+        let inverted = SyntheticMarketDataProvider
+            .daily_fx_rates(Currency::Eur, Currency::Usd, end, start)
+            .await
+            .unwrap();
+        assert!(inverted.is_empty());
+
+        let meta = SyntheticMarketDataProvider
+            .lookup_asset("  bctx ")
+            .await
+            .unwrap();
+        assert_eq!(meta.symbol, "BCTX");
+        assert_eq!(meta.currency, Currency::Usd);
+        assert!(
+            SyntheticMarketDataProvider
+                .lookup_asset("   ")
+                .await
+                .is_err()
+        );
+
+        assert!(
+            SyntheticMarketDataProvider
+                .search("  ")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let results = SyntheticMarketDataProvider.search("vktx").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].symbol, "VKTX");
     }
 }

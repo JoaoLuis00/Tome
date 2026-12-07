@@ -6,7 +6,9 @@ test.describe('Research Hub views & Dark/Light themes', () => {
     api,
   }) => {
     const portfolio = await api.getDefaultPortfolio();
-    const asset = await api.createAsset('HUBX', { name: 'HubX Genomics Inc.' });
+    const ticker = api.uniqueTicker('HUBX');
+    const catalystTitle = api.uniqueName('HUBX Phase 3 Topline');
+    const asset = await api.createAsset(ticker, { name: 'HubX Genomics Inc.' });
     await api.addToDefaultWatchlist(asset.id);
     await api.createBuy(portfolio.id, {
       asset_id: asset.id,
@@ -21,7 +23,7 @@ test.describe('Research Hub views & Dark/Light themes', () => {
       body_md: 'Platform genomics optionality.',
     });
     await api.createCatalyst(asset.id, {
-      title: 'HUBX Phase 3 Topline',
+      title: catalystTitle,
       date_precision: 'quarter',
       date_label: 'Q4 2026',
       sort_date: '2026-12-31',
@@ -39,12 +41,12 @@ test.describe('Research Hub views & Dark/Light themes', () => {
       // 1) Biotech Matrix
       await hubTabs.getByRole('tab', { name: /Biotech Matrix/ }).click();
       await expect(page.getByText('Biotech Runway & Dilution Matrix')).toBeVisible();
-      await expect(page.getByText('HUBX').first()).toBeVisible();
+      await expect(page.getByText(ticker).first()).toBeVisible();
 
       // 2) Catalyst Calendar (Timeline + Month Grid)
       await hubTabs.getByRole('tab', { name: /Catalyst Calendar/ }).click();
       await expect(page.getByText(/Cross-Portfolio Catalyst Calendar/)).toBeVisible();
-      await expect(page.getByText('HUBX Phase 3 Topline')).toBeVisible();
+      await expect(page.getByText(catalystTitle)).toBeVisible();
 
       const layoutTabs = page.getByRole('tablist', { name: 'Calendar Layout' });
       await layoutTabs.getByRole('tab', { name: 'Month Grid' }).click();
@@ -69,21 +71,19 @@ test.describe('Research Hub views & Dark/Light themes', () => {
       // 5) Theses & Coverage
       await hubTabs.getByRole('tab', { name: /Theses & Coverage/ }).click();
       await expect(page.getByText('Active Research Coverage & Theses')).toBeVisible();
-      await expect(page.getByText('HUBX').first()).toBeVisible();
+      await expect(page.getByText(ticker).first()).toBeVisible();
     };
 
-    // Pass 1: Default theme (dark)
-    const initialTheme = await page.evaluate(
-      () => document.documentElement.dataset.theme ?? 'dark',
-    );
+    // Pass 1: Initial theme ('dark' or 'light')
+    const html = page.locator('html');
+    const initialTheme = await html.getAttribute('data-theme');
+    expect(['dark', 'light']).toContain(initialTheme);
     await verifyHubViews();
 
     // Toggle theme (dark <-> light) and verify all Hub views again.
+    const expectedTheme = initialTheme === 'dark' ? 'light' : 'dark';
     await page.getByRole('button', { name: 'Toggle color theme' }).click();
-    const toggledTheme = await page.evaluate(
-      () => document.documentElement.dataset.theme ?? '',
-    );
-    expect(toggledTheme).not.toBe(initialTheme);
+    await expect(html).toHaveAttribute('data-theme', expectedTheme);
     await verifyHubViews();
   });
 });

@@ -47,18 +47,40 @@ export interface SeededTrial {
 }
 
 export class ApiHelper {
-  constructor(private readonly request: APIRequestContext) {}
+  constructor(
+    private readonly request: APIRequestContext,
+    private readonly retryIndex: number,
+  ) {}
+
+  /** Generates a retry-safe ticker symbol (e.g. `BCTX` -> `BCTXR1` on retry 1). */
+  uniqueTicker(base: string): string {
+    return this.retryIndex === 0 ? base : `${base}R${this.retryIndex}`;
+  }
+
+  /** Generates a retry-safe display name (e.g. `E2E Portfolio` -> `E2E Portfolio (retry 1)`). */
+  uniqueName(base: string): string {
+    return this.retryIndex === 0 ? base : `${base} (retry ${this.retryIndex})`;
+  }
+
+  /** Generates a retry-safe ClinicalTrials.gov NCT ID from an 8-digit numeric base. */
+  uniqueNctId(baseDigits: string): string {
+    return `NCT${String(Number(baseDigits) + this.retryIndex).padStart(8, '0')}`;
+  }
 
   async getDefaultPortfolio(): Promise<SeededPortfolio> {
     const res = await this.request.get('/api/portfolios');
     expect(res.ok(), `GET /api/portfolios failed: ${res.status()}`).toBe(true);
     const list = (await res.json()) as SeededPortfolio[];
     if (list.length > 0) return list[0];
-    const created = await this.request.post('/api/portfolios', {
-      data: { name: 'Default', base_currency: 'USD' },
+    return this.createPortfolio('Default', 'USD');
+  }
+
+  async createPortfolio(name: string, baseCurrency = 'USD'): Promise<SeededPortfolio> {
+    const res = await this.request.post('/api/portfolios', {
+      data: { name, base_currency: baseCurrency },
     });
-    expect(created.ok(), `POST /api/portfolios failed: ${created.status()}`).toBe(true);
-    return (await created.json()) as SeededPortfolio;
+    expect(res.ok(), `POST /api/portfolios (${name}) failed: ${res.status()} ${await res.text()}`).toBe(true);
+    return (await res.json()) as SeededPortfolio;
   }
 
   async createAsset(
@@ -180,8 +202,8 @@ export class ApiHelper {
 }
 
 export const test = base.extend<{ api: ApiHelper }>({
-  api: async ({ request }, use) => {
-    await use(new ApiHelper(request));
+  api: async ({ request }, use, testInfo) => {
+    await use(new ApiHelper(request, testInfo.retry));
   },
 
   page: async ({ page }, use) => {
@@ -189,7 +211,8 @@ export const test = base.extend<{ api: ApiHelper }>({
     const consoleErrors: string[] = [];
     const apiErrors: string[] = [];
     let expected422Probes = 0;
-    let unmatched422ConsoleMessages: string[] = [];
+    let matched422ConsoleMessages = 0;
+    const unmatched422ConsoleMessages: string[] = [];
 
     page.on('pageerror', (err) => {
       pageErrors.push(`${err.name}: ${err.message}`);
@@ -220,10 +243,11 @@ export const test = base.extend<{ api: ApiHelper }>({
       const text = msg.text();
       // Chromium logs a console error whenever fetch() receives HTTP 422 on an
       // intentional offline=true cache probe. Match by URL when available, or
-      // reconcile count against observed probes at teardown (order-independent).
+      // reconcile remaining budget against observed probes at teardown.
       if (text.includes('Failed to load resource') && text.includes('422')) {
         const locUrl = msg.location()?.url ?? '';
         if (locUrl && isExpectedOfflineCacheProbe(locUrl, 422)) {
+          matched422ConsoleMessages += 1;
           return;
         }
         unmatched422ConsoleMessages.push(text);
@@ -234,8 +258,9 @@ export const test = base.extend<{ api: ApiHelper }>({
 
     await use(page);
 
-    if (unmatched422ConsoleMessages.length > expected422Probes) {
-      consoleErrors.push(...unmatched422ConsoleMessages.slice(expected422Probes));
+    const remaining422Budget = Math.max(0, expected422Probes - matched422ConsoleMessages);
+    if (unmatched422ConsoleMessages.length > remaining422Budget) {
+      consoleErrors.push(...unmatched422ConsoleMessages.slice(remaining422Budget));
     }
 
     expect(pageErrors, `Uncaught page errors:\n${pageErrors.join('\n')}`).toEqual([]);

@@ -6,32 +6,34 @@ test.describe('Catalysts CRUD (Exact + Fuzzy + Linking + Outcome)', () => {
     api,
   }) => {
     await api.getDefaultPortfolio();
-    const asset = await api.createAsset('CATA', { name: 'Catalyst Bio Inc.' });
+    const ticker = api.uniqueTicker('CATA');
+    const nctId = api.uniqueNctId('06123456');
+    const asset = await api.createAsset(ticker, { name: 'Catalyst Bio Inc.' });
     await api.addToDefaultWatchlist(asset.id);
-    const program = await api.createProgram(asset.id, { name: 'CAT-101', stage: 'phase3' });
+    const program = await api.createProgram(asset.id, { name: 'PROG-101', stage: 'phase3' });
     const trial = await api.trackTrialOffline(asset.id, {
-      nct_id: 'NCT06123456',
-      brief_title: 'Phase 3 Study of CAT-101 in Solid Tumors',
+      nct_id: nctId,
+      brief_title: 'Phase 3 Study of PROG-101 in Solid Tumors',
       program_id: program.id,
       phase: 'PHASE3',
     });
 
     await page.goto('/');
 
-    // Open CATA -> Research -> Catalysts.
+    // Open ticker -> Research -> Catalysts.
     const rail = page.getByRole('complementary', { name: 'Watchlist and holdings' });
-    await rail.getByRole('button', { name: /CATA/ }).first().click();
+    await rail.getByRole('button', { name: new RegExp(ticker) }).first().click();
     await page
       .getByRole('tablist', { name: 'Ticker workspace mode' })
       .getByRole('tab', { name: 'Research' })
       .click();
     await page.getByRole('button', { name: /^Catalysts/ }).click();
 
-    await expect(page.getByText(/Catalysts · CATA/)).toBeVisible();
+    await expect(page.getByText(new RegExp(`Catalysts · ${ticker}`))).toBeVisible();
 
-    // 1) Exact date catalyst linked to program & trial.
+    // 1) Exact date catalyst linked to program & trial (title distinct from program name).
     await page.getByRole('button', { name: '+ Add Catalyst' }).click();
-    await page.getByLabel('Catalyst Title *').fill('PDUFA Decision for CAT-101');
+    await page.getByLabel('Catalyst Title *').fill('PDUFA Decision for Lead Asset');
     await page.getByLabel('Type').selectOption('pdufa');
     await page.getByLabel('Impact').selectOption('binary');
     await page.getByLabel('Date Precision').selectOption('exact');
@@ -40,9 +42,9 @@ test.describe('Catalysts CRUD (Exact + Fuzzy + Linking + Outcome)', () => {
     await page.getByLabel('Linked Trial (Optional)').selectOption(trial.id);
     await page.getByRole('button', { name: 'Create Catalyst' }).click();
 
-    await expect(page.getByText('PDUFA Decision for CAT-101').first()).toBeVisible();
-    await expect(page.getByText('CAT-101', { exact: false }).first()).toBeVisible();
-    await expect(page.getByText('NCT06123456').first()).toBeVisible();
+    await expect(page.getByText('PDUFA Decision for Lead Asset').first()).toBeVisible();
+    await expect(page.getByText('PROG-101', { exact: false }).first()).toBeVisible();
+    await expect(page.getByText(nctId).first()).toBeVisible();
 
     // 2) Quarter fuzzy catalyst (Q3 2026).
     await page.getByRole('button', { name: '+ Add Catalyst' }).click();
@@ -71,13 +73,22 @@ test.describe('Catalysts CRUD (Exact + Fuzzy + Linking + Outcome)', () => {
     await page.getByLabel('Linked Trial (Optional)').selectOption('');
     await page.getByRole('button', { name: 'Save Catalyst' }).click();
 
-    await expect(page.getByText('NCT06123456')).toHaveCount(0);
+    await expect(page.getByText('PROG-101')).toHaveCount(0);
+    await expect(page.getByText(nctId)).toHaveCount(0);
 
-    // Log outcome ('hit') via inline select and verify persistence after reload.
-    await page.getByLabel('Catalyst outcome').first().selectOption('hit');
+    // Log outcome ('hit') via inline select and await PATCH before reload.
+    await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === 'PATCH' &&
+          res.url().includes('/api/catalysts/') &&
+          res.status() === 200,
+      ),
+      page.getByLabel('Catalyst outcome').first().selectOption('hit'),
+    ]);
 
     await page.reload();
-    await rail.getByRole('button', { name: /CATA/ }).first().click();
+    await rail.getByRole('button', { name: new RegExp(ticker) }).first().click();
     await page
       .getByRole('tablist', { name: 'Ticker workspace mode' })
       .getByRole('tab', { name: 'Research' })
@@ -86,12 +97,29 @@ test.describe('Catalysts CRUD (Exact + Fuzzy + Linking + Outcome)', () => {
 
     await expect(page.getByLabel('Catalyst outcome').first()).toHaveValue('hit');
 
-    // Delete all 3 catalysts cleanly.
-    for (let i = 0; i < 3; i++) {
+    // Verify program & trial unlinking persisted in SQLite.
+    await page.getByRole('button', { name: 'Edit', exact: true }).first().click();
+    await expect(page.getByLabel('Linked Program (Optional)')).toHaveValue('');
+    await expect(page.getByLabel('Linked Trial (Optional)')).toHaveValue('');
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+    // Delete all 3 catalysts cleanly, awaiting each DELETE response & row removal.
+    const deleteButtons = page.getByRole('button', { name: 'Delete catalyst' });
+    await expect(deleteButtons).toHaveCount(3);
+    for (let remaining = 2; remaining >= 0; remaining--) {
       page.once('dialog', (d) => d.accept());
-      await page.getByRole('button', { name: 'Delete catalyst' }).first().click();
+      await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === 'DELETE' &&
+            res.url().includes('/api/catalysts/') &&
+            res.status() === 204,
+        ),
+        deleteButtons.first().click(),
+      ]);
+      await expect(deleteButtons).toHaveCount(remaining);
     }
-    await expect(page.getByText('PDUFA Decision for CAT-101')).toHaveCount(0);
+    await expect(page.getByText('PDUFA Decision for Lead Asset')).toHaveCount(0);
     await expect(page.getByText('Phase 2 Interim Readout')).toHaveCount(0);
     await expect(page.getByText('EU Commercial Launch')).toHaveCount(0);
   });

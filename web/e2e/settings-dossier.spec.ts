@@ -7,7 +7,8 @@ test.describe('Settings, Alert Policy Matrix & Dossier Export', () => {
     request,
   }) => {
     await api.getDefaultPortfolio();
-    const asset = await api.createAsset('DOSS', { name: 'Dossier Pharma Inc.' });
+    const ticker = api.uniqueTicker('DOSS');
+    const asset = await api.createAsset(ticker, { name: 'Dossier Pharma Inc.' });
     await api.addToDefaultWatchlist(asset.id);
     await api.saveThesis(asset.id, {
       stance: 'bullish',
@@ -51,10 +52,11 @@ test.describe('Settings, Alert Policy Matrix & Dossier Export', () => {
       'weekly_digest',
     );
     await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await expect(dialog).toBeHidden();
 
-    // Open DOSS ticker and verify Markdown & JSON dossier export links.
+    // Open ticker and verify Markdown & JSON dossier export links.
     const rail = page.getByRole('complementary', { name: 'Watchlist and holdings' });
-    await rail.getByRole('button', { name: /DOSS/ }).first().click();
+    await rail.getByRole('button', { name: new RegExp(ticker) }).first().click();
 
     const mdLink = page.getByRole('link', { name: 'MD', exact: true });
     const jsonLink = page.getByRole('link', { name: 'JSON', exact: true });
@@ -69,7 +71,7 @@ test.describe('Settings, Alert Policy Matrix & Dossier Export', () => {
     const mdRes = await request.get(mdHref!);
     expect(mdRes.ok()).toBe(true);
     const mdText = await mdRes.text();
-    expect(mdText).toContain('DOSS');
+    expect(mdText).toContain(ticker);
     expect(mdText).toContain('Dossier verification thesis body.');
 
     const jsonRes = await request.get(jsonHref!);
@@ -78,7 +80,7 @@ test.describe('Settings, Alert Policy Matrix & Dossier Export', () => {
       asset: { ticker: string };
       thesis: { body_md: string } | null;
     };
-    expect(jsonBody.asset.ticker).toBe('DOSS');
+    expect(jsonBody.asset.ticker).toBe(ticker);
     expect(jsonBody.thesis?.body_md).toContain('Dossier verification thesis body.');
   });
 });

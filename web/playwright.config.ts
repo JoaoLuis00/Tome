@@ -1,15 +1,12 @@
 import { defineConfig, devices } from '@playwright/test';
-import os from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(__dirname, '..');
+const rawPort = process.env.TOME_E2E_PORT?.trim() || '18080';
+const port = Number(rawPort);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  throw new Error(`Invalid TOME_E2E_PORT="${rawPort}" (expected integer 1..65535).`);
+}
 
-const port = Number(process.env.TOME_E2E_PORT ?? 18080);
 const baseURL = `http://127.0.0.1:${port}`;
-const dbPath = process.env.TOME_E2E_DB ?? path.join(os.tmpdir(), `tome-e2e-${port}.db`);
-const tomeBin = process.env.TOME_BIN ?? path.join(repoRoot, 'target', 'debug', 'tome');
 
 export default defineConfig({
   testDir: './e2e',
@@ -38,7 +35,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `rm -f "${dbPath}" "${dbPath}-wal" "${dbPath}-shm" && "${tomeBin}" --db "${dbPath}" serve --host 127.0.0.1 --port ${port} --mock-providers`,
+    command: 'node ./e2e/start-server.mjs',
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,
     timeout: 30_000,

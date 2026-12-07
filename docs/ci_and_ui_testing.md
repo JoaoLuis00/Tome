@@ -38,7 +38,7 @@ Uses **Playwright** (`@playwright/test` in `web/package.json`, config in `web/pl
   - Unexpected HTTP 4xx/5xx responses from `/api/*`
 - **Layout-resilient locators:** Uses semantic/accessible locators (`getByRole`, `getByLabel`, `getByPlaceholder`) rather than brittle CSS selectors or DOM paths.
 - **CI triggers & artifacts (`.github/workflows/ci.yml`):**
-  - Runs in the `e2e` job on pushes to `main`, manual `workflow_dispatch`, and PRs touching `web/**`, `src/app/server*`, `src/app/cli*`, `src/app/synthetic_market_data.rs`, `Cargo.*`, or `.github/workflows/ci.yml`.
+  - Runs in the `e2e` job on pushes to `main`, manual `workflow_dispatch`, and PRs touching `web/**`, `src/**`, `Cargo.*`, or `.github/workflows/ci.yml` (skipping docs-only PRs).
   - Caches Playwright Chromium (`~/.cache/ms-playwright`) and uploads `web/playwright-report/` + `web/test-results/` artifacts **on failure only** (`trace: 'retain-on-failure'`).
 
 #### Running Locally
