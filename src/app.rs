@@ -7,3 +7,4 @@ pub mod poller;
 pub mod research_providers;
 pub mod server;
 pub mod storage;
+pub mod synthetic_market_data;

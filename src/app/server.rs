@@ -615,20 +615,35 @@ pub async fn serve<P>(addr: SocketAddr, state: AppState<P>) -> Result<(), std::i
 where
     P: MarketDataProvider + Send + Sync + 'static,
 {
+    serve_with_poller(addr, state, true).await
+}
+
+/// Starts the HTTP server on `addr`, optionally disabling the background poller
+/// (e.g. for deterministic offline UI test runs).
+pub async fn serve_with_poller<P>(
+    addr: SocketAddr,
+    state: AppState<P>,
+    enable_poller: bool,
+) -> Result<(), std::io::Error>
+where
+    P: MarketDataProvider + Send + Sync + 'static,
+{
     if let Ok(store) = state.store.lock() {
         let _ = store.get_or_create_default_portfolio();
     }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let poller_handle = spawn_background_poller(state.clone(), shutdown_rx);
+    let poller_handle = enable_poller.then(|| spawn_background_poller(state.clone(), shutdown_rx));
     let res = axum::serve(listener, router(state))
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             let _ = shutdown_tx.send(true);
         })
         .await;
-    poller_handle.abort();
+    if let Some(handle) = poller_handle {
+        handle.abort();
+    }
     res
 }
 

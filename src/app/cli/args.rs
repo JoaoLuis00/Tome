@@ -227,6 +227,9 @@ pub enum Command {
         /// Default market quote/FX cache freshness TTL in minutes.
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
+        /// Use deterministic offline market & research providers (for automated UI tests).
+        #[arg(long, env = "TOME_MOCK_PROVIDERS", hide = true)]
+        mock_providers: bool,
     },
 }
 
