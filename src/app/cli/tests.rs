@@ -1739,3 +1739,24 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
         .unwrap();
     assert_eq!(fund_alerts.len(), 1);
 }
+
+#[test]
+fn serve_mock_providers_flag_defaults_false_and_parses_true() {
+    let default_cli = Cli::try_parse_from(["tome", "serve"]).unwrap();
+    assert!(matches!(
+        default_cli.command,
+        super::Command::Serve {
+            mock_providers: false,
+            ..
+        }
+    ));
+
+    let mock_cli = Cli::try_parse_from(["tome", "serve", "--mock-providers"]).unwrap();
+    assert!(matches!(
+        mock_cli.command,
+        super::Command::Serve {
+            mock_providers: true,
+            ..
+        }
+    ));
+}

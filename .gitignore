@@ -10,3 +10,7 @@
 /web/node_modules
 /web/dist/*
 !/web/dist/.gitkeep
+
+# Playwright E2E reports & traces
+/web/playwright-report
+/web/test-results

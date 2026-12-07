@@ -26,28 +26,36 @@ Add `.github/workflows/ci.yml` running on pushes to `main`, pull requests, and m
   - `cargo clippy --all-targets --locked -- -D warnings`
   - `cargo test --locked` (offline suite using `Store::open_in_memory()` and `MockProvider`)
 
-### Stage 2 — Playwright E2E Smoke Suite *(after Phase 6D & 6E UI settles)*
+### Stage 2 — Playwright E2E Smoke Suite *(implemented)*
 
-Use **Playwright** (free, open-source TypeScript runner — the standard web equivalent of GUI test tools like Squish, with auto-waiting, network inspection, and CI trace/screenshot replay on failure).
+Uses **Playwright** (`@playwright/test` in `web/package.json`, config in `web/playwright.config.ts`, tests in `web/e2e/`).
 
 #### Harness Design
-- **Real backend + embedded UI:** Start the compiled `tome serve --port <port> --db <tmp.db>` binary via Playwright's `webServer` hook (with deterministic seeded data via REST API calls — no live Yahoo/SEC/ClinicalTrials.gov traffic).
-- **Global failure traps:** Register shared listeners in a base fixture to automatically fail any test on:
+- **Real backend + embedded UI:** Playwright's `webServer` hook launches the compiled `tome --db <tmp.db> serve --host 127.0.0.1 --port <port> --mock-providers` binary against a fresh temporary SQLite DB (`SyntheticMarketDataProvider` + `Noop*` research providers, background poller disabled — zero live Yahoo/SEC/ClinicalTrials.gov traffic). Tests seed records strictly via real REST API calls.
+- **Global failure traps (`web/e2e/fixtures.ts`):** Shared base fixture automatically fails any test on:
   - Uncaught JS exceptions (`page.on('pageerror', ...)`)
-  - Console errors (`page.on('console', ...)` for `type === 'error'`)
+  - Console errors (`page.on('console', ...)` for `type === 'error'`, tolerating only Chromium's resource error for intentional `?offline=true` cache-probe `422`s)
   - Unexpected HTTP 4xx/5xx responses from `/api/*`
-- **Layout-resilient locators:** Use only accessible/semantic locators (`getByRole`, `getByLabel`, `getByPlaceholder`) — never brittle CSS class selectors or deep DOM paths — so visual redesigns do not break tests.
-- **CI triggers & artifacts:**
-  - Run in a dedicated E2E GitHub Actions job on PRs touching `web/**`, `src/app/server.rs`, or `src/app/server/**` (plus `workflow_dispatch` on demand).
-  - Upload Playwright HTML report / trace ZIPs as workflow artifacts **on failure only** (`trace: 'retain-on-failure'`).
+- **Layout-resilient locators:** Uses semantic/accessible locators (`getByRole`, `getByLabel`, `getByPlaceholder`) rather than brittle CSS selectors or DOM paths.
+- **CI triggers & artifacts (`.github/workflows/ci.yml`):**
+  - Runs in the `e2e` job on pushes to `main`, manual `workflow_dispatch`, and PRs touching `web/**`, `src/**`, `Cargo.*`, or `.github/workflows/ci.yml` (skipping docs-only PRs).
+  - Caches Playwright Chromium (`~/.cache/ms-playwright`) and uploads `web/playwright-report/` + `web/test-results/` artifacts **on failure only** (`trace: 'retain-on-failure'`).
 
-#### Target Smoke Journeys (~6–8 tests total)
-1. **Portfolio & Transactions:** Create asset/transaction → verify holdings & allocation update → delete transaction.
-2. **Ticker Chart & Research Foundation:** Open ticker → verify chart renders with zero console errors → toggle `Chart | Research` → save Living Thesis & dated Journal note.
-3. **Drug Pipeline CRUD & Validation:** Create drug program with numeric inputs (`Peak Sales`, `PoS`, `Ownership`, `Multiple`) → edit and clear optional fields (`null` PATCH round-trip) → verify empty KPI placeholders (`—`, not `$0`) → delete.
-4. **Catalysts CRUD (Exact + Fuzzy):** Create exact, quarter (`Q3 2026`), and year (`2027`) catalysts → link/unlink program & trial → log outcome → delete.
-5. **Research Hub Views:** Load Biotech Matrix, Catalyst Calendar (Timeline + Month Grid), Hedge Funds 13F (6D), and Alerts Inbox (6E) cleanly in both dark and light themes.
-6. **Settings & Dossier Export (6E):** Save settings, verify Alert Policy Matrix persistence, trigger dossier export.
+#### Running Locally
+```bash
+npm --prefix web run build
+touch src/app/server.rs && cargo build
+npm --prefix web run test:e2e
+```
+
+#### Smoke Journeys (`web/e2e/`)
+1. `portfolio-transactions.spec.ts` — Create isolated portfolio, log Buy trade via modal, verify holdings & `100.0%` allocation, delete transaction in Ledger, verify empty state.
+2. `ticker-research.spec.ts` — Open ticker chart, verify `lightweight-charts` canvas renders cleanly, switch range & indicator, toggle `Chart | Research`, persist Living Thesis & dated Journal note across reload, delete journal entry.
+3. `pipeline-crud.spec.ts` — Verify empty rNPV KPI placeholders (`—`, never `$0`), create drug program with numeric inputs, verify computed KPIs, edit & clear optional fields (`PATCH` explicit `null` round-trip), verify persistence after reload, delete program.
+4. `catalysts-crud.spec.ts` — Create exact, quarter (`Q3 2026`), and year (`2027`) catalysts, link/unlink drug program & clinical trial, log outcome via inline select, verify persistence after reload, delete catalysts.
+5. `research-hub-themes.spec.ts` — Load Biotech Matrix, Catalyst Calendar (`Timeline` + `Month Grid`), Hedge Funds (13F) views, Alerts Inbox + Weekly Digest preview, and Theses & Coverage cleanly in both dark and light themes.
+6. `settings-dossier.spec.ts` — Save Settings & Alert Policy Matrix, verify persistence across reload, and verify Markdown & JSON dossier export endpoints.
+7. `command-palette.spec.ts` — Open Command Palette via `Ctrl+K`, jump to ticker & Biotech Matrix, and dismiss via `Escape`.
 
 #### Optional: Pure-TS Unit Tests (`vitest`)
 If pure frontend utilities grow more complex (`web/src/lib/format.ts`, `indicators.ts`, `markdown.ts`), add minimal `vitest` tests strictly for pure functions — no DOM rendering or API mocking.

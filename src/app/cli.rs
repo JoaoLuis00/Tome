@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::app::market_data::YahooFinanceProvider;
 use crate::app::server::{self, AppState, ResearchServices};
 use crate::app::storage::{StorageError, Store};
+use crate::app::synthetic_market_data::SyntheticMarketDataProvider;
 use crate::domain::asset::Asset;
 use crate::domain::portfolio::Portfolio;
 use crate::domain::transaction::{Transaction, TransactionType};
@@ -121,23 +122,35 @@ impl From<MarketDataError> for CliError {
 /// Runs the CLI against the SQLite file specified by `--db` and Yahoo Finance.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     let store = Store::open(&cli.db)?;
-    let provider = YahooFinanceProvider::new()?;
-    let research_services = ResearchServices::live();
 
     if let Command::Serve {
         host,
         port,
         ttl_mins,
+        mock_providers,
     } = cli.command
     {
         let addr = SocketAddr::new(host, port);
         println!("Tome API listening on http://{addr}");
-        let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
-            .with_research_services(research_services);
-        server::serve(addr, state).await?;
+        if mock_providers {
+            let state = AppState::new(
+                store,
+                SyntheticMarketDataProvider,
+                Duration::minutes(ttl_mins),
+            );
+            server::serve_with_poller(addr, state, false).await?;
+        } else {
+            let provider = YahooFinanceProvider::new()?;
+            let research_services = ResearchServices::live();
+            let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
+                .with_research_services(research_services);
+            server::serve(addr, state).await?;
+        }
         return Ok(());
     }
 
+    let provider = YahooFinanceProvider::new()?;
+    let research_services = ResearchServices::live();
     let mut stdout = std::io::stdout().lock();
     execute_with_research(cli, &store, &provider, &research_services, &mut stdout).await
 }

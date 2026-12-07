@@ -63,3 +63,88 @@ jobs:
 
       - name: Run offline test suite
         run: cargo test --locked
+
+  changes:
+    name: Detect E2E Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_e2e: ${{ steps.always.outputs.run_e2e || steps.pr_filter.outputs.run_e2e }}
+    steps:
+      - name: Run E2E unconditionally outside pull requests
+        id: always
+        if: github.event_name != 'pull_request'
+        run: echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Check changed paths on pull request
+        id: pr_filter
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if git diff --name-only "$BASE_SHA"...HEAD | grep -Eq '^(web/|src/|\.github/workflows/ci\.yml|Cargo\.(toml|lock))$'; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_e2e=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  e2e:
+    name: UI E2E Smoke Suite
+    needs: [changes]
+    if: needs.changes.outputs.run_e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+
+      - name: Build production frontend bundle
+        run: npm --prefix web run build
+
+      - name: Build Tome binary with embedded frontend
+        run: |
+          touch src/app/server.rs
+          cargo build --locked
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+
+      - name: Install Playwright Chromium system dependencies
+        run: npx --prefix web playwright install-deps chromium
+
+      - name: Install Playwright Chromium browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx --prefix web playwright install chromium
+
+      - name: Run Playwright E2E smoke suite
+        run: npm --prefix web run test:e2e
+
+      - name: Upload Playwright report & traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-artifacts
+          path: |
+            web/playwright-report/
+            web/test-results/
+          retention-days: 7
