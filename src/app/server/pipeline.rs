@@ -15,7 +15,7 @@ use super::{ApiError, AppState};
 use crate::app::poller::{dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::storage::{CatalystFilter, StorageError, Store};
 use crate::domain::alerts::NewResearchAlert;
-use crate::domain::asset::{Asset, Currency};
+use crate::domain::asset::Asset;
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, ClinicalTrialSearchHit,
     DatePrecision, DrugModality, DrugProgram, PipelineValuationSummary, ProgramStage, TrialDiff,
@@ -31,18 +31,29 @@ use crate::market_data::{FxRates, MarketDataProvider};
 // ---- Shared Cached-FX Helper (Zero Network I/O) ----
 
 /// Loads any cached FX pairs involving USD from SQLite so EV / rNPV-lite comparisons
-/// stay aligned across currencies without triggering network requests.
-pub(super) fn load_cached_usd_fx_rates(store: &Store) -> Result<FxRates, StorageError> {
+/// stay aligned across currencies (including non-core reporting currencies like DKK,
+/// SEK, CAD, AUD, HKD) without triggering network requests.
+pub(crate) fn load_cached_usd_fx_rates(store: &Store) -> Result<FxRates, StorageError> {
     let mut fx = FxRates::new();
-    for ccy in [Currency::Eur, Currency::Gbp, Currency::Chf, Currency::Jpy] {
-        let direct = FxRates::yahoo_symbol(ccy, Currency::Usd);
+    let mut codes: HashSet<String> = ["EUR", "GBP", "CHF", "JPY"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for fin in store.list_biotech_financials()? {
+        let code = fin.reporting_currency.trim().to_ascii_uppercase();
+        if code.len() == 3 && code != "USD" {
+            codes.insert(code);
+        }
+    }
+    for code in codes {
+        let direct = FxRates::yahoo_symbol_code(&code, "USD");
         if let Some(cached) = store.get_cached_price(&direct)? {
-            fx.insert(ccy, Currency::Usd, cached.price);
+            fx.insert_code(&code, "USD", cached.price);
             continue;
         }
-        let inverse = FxRates::yahoo_symbol(Currency::Usd, ccy);
+        let inverse = FxRates::yahoo_symbol_code("USD", &code);
         if let Some(cached) = store.get_cached_price(&inverse)? {
-            fx.insert(Currency::Usd, ccy, cached.price);
+            fx.insert_code("USD", &code, cached.price);
         }
     }
     Ok(fx)
@@ -119,7 +130,9 @@ pub(super) struct CreateProgramRequest {
 
 /// Deserializes an explicit JSON `null` as `Some(None)` and a present value as `Some(Some(v))`,
 /// while `#[serde(default)]` handles an omitted key as `None` (no change).
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,

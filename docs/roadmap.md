@@ -70,7 +70,7 @@ Single self-hosted binary (`tome serve`) serving a Rust JSON API (`axum`) and an
 
 ## Phase 6 — Investment & Biotech Research Hub (Done)
 
-Separate module(s) keyed by `AssetId` behind swappable provider traits (free public feeds on day 1, upgradeable to paid biotech/market providers later). Full design blueprint in [`docs/phase6_research_hub.md`](phase6_research_hub.md).
+Separate module(s) keyed by `AssetId` behind swappable provider traits (free public feeds on day 1, upgradeable to paid biotech/market providers later).
 
 - [x] **6A — Research Foundation:** Multiple watchlists, per-asset Living Thesis (Markdown) & dated Research Journal, Wall Street consensus ratings/targets + per-bank targets table, dual-mode `TickerView` (`Chart | Research`), `Research Hub` tab shell, and minimal Settings modal
 - [x] **6B — SEC EDGAR & Biotech Cash Runway:** Filterable EDGAR filings feed (`10-K/Q`, `8-K`, `S-3/424B5` dilution, `Form 4/13D/G`), auto XBRL cash/burn/runway/dilution with manual pro-forma overrides, and cross-portfolio Biotech Matrix

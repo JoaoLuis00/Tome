@@ -350,6 +350,23 @@ impl MarketDataProvider for YahooFinanceProvider {
         Ok(rate)
     }
 
+    async fn fx_rate_code(&self, from: &str, to: &str) -> Result<Decimal, MarketDataError> {
+        let f = from.trim().to_ascii_uppercase();
+        let t = to.trim().to_ascii_uppercase();
+        if f.is_empty() || t.is_empty() {
+            return Err(MarketDataError::FetchFailed {
+                symbol: format!("{f}{t}=X"),
+                reason: "currency code cannot be empty".into(),
+            });
+        }
+        if f == t {
+            return Ok(Decimal::ONE);
+        }
+        let symbol = FxRates::yahoo_symbol_code(&f, &t);
+        let (rate, _) = self.quote_symbol(&symbol).await?;
+        Ok(rate)
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {
         let trimmed = query.trim();
         let response = self

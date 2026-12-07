@@ -47,6 +47,7 @@ impl MarketData {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FxRates {
     rates: HashMap<(Currency, Currency), Decimal>,
+    code_rates: HashMap<(String, String), Decimal>,
 }
 
 impl FxRates {
@@ -62,6 +63,23 @@ impl FxRates {
     pub fn insert(&mut self, from: Currency, to: Currency, rate: Decimal) {
         if from != to {
             self.rates.insert((from, to), rate);
+            self.code_rates
+                .insert((from.code().to_string(), to.code().to_string()), rate);
+        }
+    }
+
+    /// Inserts a spot FX rate by 3-letter ISO currency code (e.g. `"DKK"`, `"USD"`),
+    /// allowing research valuation math to handle reporting currencies beyond the core
+    /// portfolio `Currency` enum.
+    pub fn insert_code(&mut self, from: &str, to: &str, rate: Decimal) {
+        let f = from.trim().to_ascii_uppercase();
+        let t = to.trim().to_ascii_uppercase();
+        if f.is_empty() || t.is_empty() || f == t {
+            return;
+        }
+        self.code_rates.insert((f.clone(), t.clone()), rate);
+        if let (Ok(fc), Ok(tc)) = (f.parse::<Currency>(), t.parse::<Currency>()) {
+            self.rates.insert((fc, tc), rate);
         }
     }
 
@@ -84,9 +102,45 @@ impl FxRates {
         None
     }
 
+    /// Returns the multiplier converting ISO currency code `from` -> `to`, checking both
+    /// typed `Currency` pairs and dynamic code pairs (direct and inverse).
+    pub fn rate_code(&self, from: &str, to: &str) -> Option<Decimal> {
+        let f = from.trim().to_ascii_uppercase();
+        let t = to.trim().to_ascii_uppercase();
+        if f.is_empty() || t.is_empty() {
+            return None;
+        }
+        if f == t {
+            return Some(Decimal::ONE);
+        }
+        if let (Ok(fc), Ok(tc)) = (f.parse::<Currency>(), t.parse::<Currency>())
+            && let Some(r) = self.rate(fc, tc)
+        {
+            return Some(r);
+        }
+        if let Some(&direct) = self.code_rates.get(&(f.clone(), t.clone())) {
+            return Some(direct);
+        }
+        if let Some(&inverse) = self.code_rates.get(&(t, f))
+            && inverse > Decimal::ZERO
+        {
+            return Some(Decimal::ONE / inverse);
+        }
+        None
+    }
+
     /// Yahoo Finance FX ticker convention (e.g. `EUR` -> `USD` is `"EURUSD=X"`).
     pub fn yahoo_symbol(from: Currency, to: Currency) -> String {
         format!("{}{}=X", from.code(), to.code())
+    }
+
+    /// Yahoo Finance FX ticker convention for arbitrary ISO currency codes.
+    pub fn yahoo_symbol_code(from: &str, to: &str) -> String {
+        format!(
+            "{}{}=X",
+            from.trim().to_ascii_uppercase(),
+            to.trim().to_ascii_uppercase()
+        )
     }
 }
 
@@ -453,6 +507,35 @@ pub trait MarketDataProvider: Sync {
         }
     }
 
+    /// Fetches a spot FX rate by 3-letter ISO currency code (e.g. `"DKK"` -> `"USD"`),
+    /// enabling research valuation math to handle reporting currencies outside `Currency`.
+    fn fx_rate_code(
+        &self,
+        from_code: &str,
+        to_code: &str,
+    ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send {
+        let from_norm = from_code.trim().to_ascii_uppercase();
+        let to_norm = to_code.trim().to_ascii_uppercase();
+        async move {
+            if from_norm.is_empty() || to_norm.is_empty() {
+                return Err(MarketDataError::FetchFailed {
+                    symbol: format!("{from_norm}{to_norm}=X"),
+                    reason: "currency code cannot be empty".into(),
+                });
+            }
+            if from_norm == to_norm {
+                return Ok(Decimal::ONE);
+            }
+            if let (Ok(fc), Ok(tc)) = (from_norm.parse::<Currency>(), to_norm.parse::<Currency>()) {
+                return self.fx_rate(fc, tc).await;
+            }
+            Err(MarketDataError::FetchFailed {
+                symbol: FxRates::yahoo_symbol_code(&from_norm, &to_norm),
+                reason: "non-core FX code lookup is not supported by this provider".into(),
+            })
+        }
+    }
+
     fn search(
         &self,
         _query: &str,
@@ -605,6 +688,11 @@ impl MockProvider {
         self
     }
 
+    pub fn with_fx_rate_code(mut self, from: &str, to: &str, rate: Decimal) -> Self {
+        self.fx.insert_code(from, to, rate);
+        self
+    }
+
     pub fn with_search_results(mut self, results: Vec<SearchResult>) -> Self {
         self.search_results = results;
         self
@@ -650,6 +738,15 @@ impl MarketDataProvider for MockProvider {
         self.fx
             .rate(from, to)
             .ok_or(MarketDataError::FxNotFound { from, to })
+    }
+
+    async fn fx_rate_code(&self, from: &str, to: &str) -> Result<Decimal, MarketDataError> {
+        self.fx
+            .rate_code(from, to)
+            .ok_or_else(|| MarketDataError::FetchFailed {
+                symbol: FxRates::yahoo_symbol_code(from, to),
+                reason: "FX rate not configured in MockProvider".into(),
+            })
     }
 
     async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {

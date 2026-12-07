@@ -425,12 +425,22 @@ pub struct RunwaySummary {
     #[serde(default)]
     pub debt_is_override: bool,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub net_cash: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub effective_quarterly_burn: Option<Decimal>,
     pub burn_is_override: bool,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub monthly_burn: Option<Decimal>,
+    /// Remaining estimated runway months as of `today` (rolled forward from `anchor_date`).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub runway_months: Option<Decimal>,
+    /// Runway months as of `anchor_date` (`period_end_date` or `override_updated_at`) before rolling forward.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub reported_runway_months: Option<Decimal>,
+    #[serde(default)]
+    pub anchor_date: Option<NaiveDate>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub elapsed_months: Option<Decimal>,
     pub cash_out_date: Option<NaiveDate>,
     pub status: RunwayStatus,
     pub tier: RunwayTier,

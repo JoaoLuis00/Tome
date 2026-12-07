@@ -258,15 +258,15 @@ pub(super) struct SyncFundQuery {
 }
 
 #[derive(Serialize)]
-pub(super) struct FundSyncResponse {
-    fund_id: TrackedFundId,
-    cik: String,
-    filings_synced: usize,
-    quarters_synced: usize,
-    holdings_saved: usize,
-    cusips_resolved: usize,
-    unmapped_cusips: usize,
-    cusip_warning: Option<String>,
+pub(crate) struct FundSyncResponse {
+    pub(crate) fund_id: TrackedFundId,
+    pub(crate) cik: String,
+    pub(crate) filings_synced: usize,
+    pub(crate) quarters_synced: usize,
+    pub(crate) holdings_saved: usize,
+    pub(crate) cusips_resolved: usize,
+    pub(crate) unmapped_cusips: usize,
+    pub(crate) cusip_warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -503,8 +503,18 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
     Path(id): Path<TrackedFundId>,
     Query(query): Query<SyncFundQuery>,
 ) -> Result<Json<FundSyncResponse>, ApiError> {
-    let _guard = state.try_begin_fund_sync(id)?;
     let max_quarters = query.quarters.unwrap_or(4).clamp(1, 8);
+    let resp = sync_fund_inner(&state, id, max_quarters).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn sync_fund_inner<P: MarketDataProvider>(
+    state: &AppState<P>,
+    id: TrackedFundId,
+    max_quarters: usize,
+) -> Result<FundSyncResponse, ApiError> {
+    let _guard = state.try_begin_fund_sync(id)?;
+    let max_quarters = max_quarters.clamp(1, 8);
 
     let (
         fund,
@@ -704,7 +714,7 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         .await;
     }
 
-    Ok(Json(FundSyncResponse {
+    Ok(FundSyncResponse {
         fund_id: fund.id,
         cik: fund.cik,
         filings_synced,
@@ -713,7 +723,7 @@ pub(super) async fn sync_fund<P: MarketDataProvider>(
         cusips_resolved,
         unmapped_cusips,
         cusip_warning,
-    }))
+    })
 }
 
 pub(super) async fn get_fund_holdings<P: MarketDataProvider>(

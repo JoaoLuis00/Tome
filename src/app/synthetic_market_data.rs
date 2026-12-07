@@ -211,6 +211,38 @@ impl MarketDataProvider for SyntheticMarketDataProvider {
         Ok(Self::static_fx(from, to))
     }
 
+    async fn fx_rate_code(&self, from: &str, to: &str) -> Result<Decimal, MarketDataError> {
+        let f = from.trim().to_ascii_uppercase();
+        let t = to.trim().to_ascii_uppercase();
+        if f == t {
+            return Ok(Decimal::ONE);
+        }
+        let usd_per = |code: &str| -> Option<Decimal> {
+            match code {
+                "USD" => Some(Decimal::ONE),
+                "EUR" => Some(dec!(1.08)),
+                "GBP" => Some(dec!(1.27)),
+                "CHF" => Some(dec!(1.12)),
+                "JPY" => Some(dec!(0.0067)),
+                "DKK" => Some(dec!(0.145)),
+                "SEK" => Some(dec!(0.095)),
+                "NOK" => Some(dec!(0.093)),
+                "CAD" => Some(dec!(0.73)),
+                "AUD" => Some(dec!(0.66)),
+                "HKD" => Some(dec!(0.128)),
+                "CNY" => Some(dec!(0.138)),
+                _ => None,
+            }
+        };
+        if let (Some(fu), Some(tu)) = (usd_per(&f), usd_per(&t)) {
+            return Ok((fu / tu).round_dp(6));
+        }
+        Err(MarketDataError::FetchFailed {
+            symbol: crate::market_data::FxRates::yahoo_symbol_code(&f, &t),
+            reason: "unsupported synthetic FX pair".into(),
+        })
+    }
+
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {
         let clean = query.trim().to_ascii_uppercase();
         if clean.is_empty() {

@@ -14,6 +14,8 @@ use crate::domain::research::{
 };
 use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
 
+pub type NextCatalystRollup = (HashMap<AssetId, Catalyst>, HashMap<AssetId, usize>);
+
 #[derive(Debug, Default, Clone)]
 pub struct CatalystFilter {
     pub asset_id: Option<AssetId>,
@@ -742,10 +744,14 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Returns the earliest `upcoming` catalyst per asset (for Biotech Matrix bulk joins).
+    /// Returns `(next_catalyst_by_asset, overdue_count_by_asset)` for `upcoming` catalysts.
+    /// Prefers the earliest `target_date >= today` so an un-resolved overdue catalyst never
+    /// shadows a future upcoming catalyst; falls back to the most recent overdue catalyst
+    /// only when an asset has no future upcoming catalysts.
     pub fn list_next_upcoming_catalysts_by_asset(
         &self,
-    ) -> Result<HashMap<AssetId, Catalyst>, StorageError> {
+        today: NaiveDate,
+    ) -> Result<NextCatalystRollup, StorageError> {
         let sql = format!(
             "SELECT {SELECT_CATALYST_COLS} FROM catalysts \
              WHERE outcome = 'upcoming' \
@@ -753,11 +759,21 @@ impl Store {
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], parse_catalyst_row)?;
-        let mut map: HashMap<AssetId, Catalyst> = HashMap::new();
+        let mut next_future: HashMap<AssetId, Catalyst> = HashMap::new();
+        let mut fallback_overdue: HashMap<AssetId, Catalyst> = HashMap::new();
+        let mut overdue_counts: HashMap<AssetId, usize> = HashMap::new();
         for row in rows {
             let c = row??;
-            map.entry(c.asset_id).or_insert(c);
+            if c.target_date >= today {
+                next_future.entry(c.asset_id).or_insert(c);
+            } else {
+                *overdue_counts.entry(c.asset_id).or_insert(0) += 1;
+                fallback_overdue.insert(c.asset_id, c);
+            }
         }
-        Ok(map)
+        for (aid, overdue) in fallback_overdue {
+            next_future.entry(aid).or_insert(overdue);
+        }
+        Ok((next_future, overdue_counts))
     }
 }

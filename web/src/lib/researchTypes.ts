@@ -91,6 +91,10 @@ export interface AppSettings {
   poller_enabled: SettingField;
   intraday_interval_minutes: SettingField;
   trials_interval_hours: SettingField;
+  sec_auto_sync_enabled: SettingField;
+  sec_held_interval_hours: SettingField;
+  sec_watch_interval_hours: SettingField;
+  funds_auto_sync_enabled: SettingField;
   weekly_digest_day: SettingField;
   weekly_digest_time: SettingField;
   weekly_digest_timezone: SettingField;
@@ -166,10 +170,14 @@ export interface RunwaySummary {
   cash_is_override: boolean;
   total_debt?: string | null;
   debt_is_override?: boolean;
+  net_cash?: string | null;
   effective_quarterly_burn?: string | null;
   burn_is_override: boolean;
   monthly_burn?: string | null;
   runway_months?: string | null;
+  reported_runway_months?: string | null;
+  anchor_date?: string | null;
+  elapsed_months?: string | null;
   cash_out_date?: string | null;
   status: RunwayStatus;
   tier: RunwayTier;
@@ -412,6 +420,7 @@ export interface BiotechMatrixRow {
   pipeline_to_ev_ratio?: string | null;
   next_catalyst?: Catalyst | null;
   next_catalyst_days?: number | null;
+  overdue_catalyst_count?: number;
   tracked_funds_count: number;
   tracked_funds_added_count: number;
 }

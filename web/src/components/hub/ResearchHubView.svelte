@@ -32,7 +32,8 @@
     onFundNavConsumed?: () => void;
     onOpenSettings?: () => void;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
-    onOpenAssetById?: (assetId: string) => void;
+    onOpenAssetById?: (assetId: string, target?: TickerNavTarget) => void;
+    onOpenFund?: (fundId: string) => void;
     onUnreadChange?: (count: number) => void;
     onToast?: (msg: string) => void;
   }
@@ -55,6 +56,7 @@
     onOpenSettings,
     onOpenAsset,
     onOpenAssetById,
+    onOpenFund,
     onUnreadChange,
     onToast,
   }: Props = $props();
@@ -208,7 +210,8 @@
   {:else if hubTab === 'alerts'}
     <AlertsInbox
       {refreshTick}
-      onOpenAssetById={(id) => onOpenAssetById?.(id)}
+      onOpenAssetById={(id, target) => onOpenAssetById?.(id, target)}
+      onOpenFund={(fundId) => onOpenFund?.(fundId)}
       {onUnreadChange}
       {onToast}
     />

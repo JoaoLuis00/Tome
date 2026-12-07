@@ -6,17 +6,20 @@
     type AlertKind,
     type AlertScope,
     type ResearchAlert,
+    type ResearchSubTab,
+    type TickerNavTarget,
     type WeeklyDigestReport,
   } from '../../lib/researchTypes';
 
   interface Props {
     refreshTick: number;
-    onOpenAssetById: (assetId: string) => void;
+    onOpenAssetById: (assetId: string, target?: TickerNavTarget) => void;
+    onOpenFund?: (fundId: string) => void;
     onUnreadChange?: (count: number) => void;
     onToast?: (msg: string) => void;
   }
 
-  let { refreshTick, onOpenAssetById, onUnreadChange, onToast }: Props = $props();
+  let { refreshTick, onOpenAssetById, onOpenFund, onUnreadChange, onToast }: Props = $props();
 
   let alerts = $state<ResearchAlert[]>([]);
   let unreadCount = $state(0);
@@ -114,12 +117,66 @@
     }
   }
 
+  const VALID_SUBTABS = new Set<ResearchSubTab>(['thesis', 'pipeline', 'catalysts', 'filings']);
+
+  type AlertAction =
+    | { kind: 'asset'; assetId: string; target?: TickerNavTarget }
+    | { kind: 'fund'; fundId: string };
+
+  function resolveAlertAction(alert: ResearchAlert): AlertAction | null {
+    const link = alert.link_target?.trim() ?? '';
+    if (link.startsWith('ticker:')) {
+      const parts = link.split(':');
+      const aid = parts[1] || alert.asset_id;
+      const rawTab = parts[2];
+      if (aid) {
+        if (rawTab === 'chart') {
+          return { kind: 'asset', assetId: aid, target: { viewMode: 'chart' } };
+        }
+        if (rawTab && VALID_SUBTABS.has(rawTab as ResearchSubTab)) {
+          return {
+            kind: 'asset',
+            assetId: aid,
+            target: { viewMode: 'research', researchSubTab: rawTab as ResearchSubTab },
+          };
+        }
+        return { kind: 'asset', assetId: aid };
+      }
+    }
+
+    if (link.startsWith('hub:funds:')) {
+      const fid = link.slice('hub:funds:'.length) || alert.fund_id;
+      if (fid && onOpenFund) {
+        return { kind: 'fund', fundId: fid };
+      }
+    }
+
+    if (alert.fund_id && onOpenFund) {
+      return { kind: 'fund', fundId: alert.fund_id };
+    }
+
+    if (alert.asset_id) {
+      return { kind: 'asset', assetId: alert.asset_id };
+    }
+
+    return null;
+  }
+
+  function canOpenAlert(alert: ResearchAlert): boolean {
+    return resolveAlertAction(alert) !== null;
+  }
+
   function handleOpenAlert(alert: ResearchAlert) {
-    if (!alert.asset_id) return;
+    const action = resolveAlertAction(alert);
+    if (!action) return;
     if (!alert.read_at) {
       void handleMarkRead(alert);
     }
-    onOpenAssetById(alert.asset_id);
+    if (action.kind === 'fund') {
+      onOpenFund?.(action.fundId);
+    } else {
+      onOpenAssetById(action.assetId, action.target);
+    }
   }
 
   async function handleMarkAllRead() {
@@ -406,14 +463,14 @@
           <div
             class="alert-item"
             class:unread={!alert.read_at}
-            class:clickable={Boolean(alert.asset_id)}
+            class:clickable={canOpenAlert(alert)}
             class:just-read={recentlyReadIds.has(alert.id)}
-            role={alert.asset_id ? 'button' : undefined}
-            tabindex={alert.asset_id ? 0 : undefined}
-            onclick={() => alert.asset_id && handleOpenAlert(alert)}
+            role={canOpenAlert(alert) ? 'button' : undefined}
+            tabindex={canOpenAlert(alert) ? 0 : undefined}
+            onclick={() => canOpenAlert(alert) && handleOpenAlert(alert)}
             onkeydown={(e) => {
               if (e.target !== e.currentTarget) return;
-              if (alert.asset_id && (e.key === 'Enter' || e.key === ' ')) {
+              if (canOpenAlert(alert) && (e.key === 'Enter' || e.key === ' ')) {
                 e.preventDefault();
                 handleOpenAlert(alert);
               }
@@ -434,6 +491,17 @@
                     }}
                   >
                     {alert.ticker}
+                  </button>
+                {:else if alert.fund_name && canOpenAlert(alert)}
+                  <button
+                    type="button"
+                    class="ticker-link mono"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      handleOpenAlert(alert);
+                    }}
+                  >
+                    {alert.fund_name}
                   </button>
                 {:else if alert.fund_name}
                   <span class="mono" style="font-size:12px;font-weight:600">{alert.fund_name}</span>

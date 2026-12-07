@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday,
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Timelike, Utc,
+    Weekday,
 };
 use chrono_tz::Tz;
 use rust_decimal::{Decimal, dec};
@@ -943,6 +944,100 @@ pub fn should_send_weekly_digest(
     Some(iso_week)
 }
 
+/// Returns `true` when `now_utc` falls inside US Eastern Mon–Fri (used to skip
+/// weekend polling for feeds that only publish on business days).
+pub fn is_weekday_et(now_utc: DateTime<Utc>) -> bool {
+    let et = now_utc.with_timezone(&chrono_tz::America::New_York);
+    !matches!(et.weekday(), Weekday::Sat | Weekday::Sun)
+}
+
+/// Returns `true` during SEC EDGAR's filing acceptance window (Mon–Fri, 06:00–22:00 US Eastern).
+pub fn is_sec_filing_window(now_utc: DateTime<Utc>) -> bool {
+    let et = now_utc.with_timezone(&chrono_tz::America::New_York);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return false;
+    }
+    let hour = et.time().hour();
+    (6..22).contains(&hour)
+}
+
+/// Returns the most recently ended calendar quarter-end strictly before `today`
+/// (e.g. `2026-05-10` -> `2026-03-31`, `2026-01-15` -> `2025-12-31`).
+pub fn most_recently_ended_quarter(today: NaiveDate) -> NaiveDate {
+    let year = today.year();
+    let candidates = [
+        NaiveDate::from_ymd_opt(year, 12, 31).unwrap(),
+        NaiveDate::from_ymd_opt(year, 9, 30).unwrap(),
+        NaiveDate::from_ymd_opt(year, 6, 30).unwrap(),
+        NaiveDate::from_ymd_opt(year, 3, 31).unwrap(),
+        NaiveDate::from_ymd_opt(year - 1, 12, 31).unwrap(),
+    ];
+    candidates
+        .into_iter()
+        .find(|&q| q < today)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year - 1, 12, 31).unwrap())
+}
+
+/// Decides whether an asset with a known `sec_cik` should be checked for new SEC
+/// submissions now (only during US EDGAR filing hours, only when at least one SEC
+/// or runway alert policy is enabled for `scope`, and only once the configured
+/// per-scope interval has elapsed).
+pub fn should_poll_asset_sec(
+    scope: AlertScope,
+    last_synced_at: Option<DateTime<Utc>>,
+    held_interval_hours: u64,
+    watch_interval_hours: u64,
+    now_utc: DateTime<Utc>,
+    policies: &HashMap<AlertKind, AlertPolicy>,
+) -> bool {
+    if !is_sec_filing_window(now_utc) {
+        return false;
+    }
+    let sec_kinds = [
+        AlertKind::SecMaterial8K,
+        AlertKind::SecDilution,
+        AlertKind::SecFinancial,
+        AlertKind::SecOwnership,
+        AlertKind::LowRunway,
+    ];
+    let any_active = sec_kinds
+        .iter()
+        .any(|&kind| resolve_delivery_mode(policies, kind, scope) != AlertDeliveryMode::Off);
+    if !any_active {
+        return false;
+    }
+    let interval_hours = match scope {
+        AlertScope::Held => held_interval_hours,
+        AlertScope::Watchlist => watch_interval_hours,
+        AlertScope::Fund => return false,
+    };
+    match last_synced_at {
+        None => true,
+        Some(prev) => now_utc.signed_duration_since(prev) >= Duration::hours(interval_hours as i64),
+    }
+}
+
+/// Quarter-aware 13F polling gate: checks at most once per 24h *only* while a tracked fund
+/// is still missing a 13F-HR filing for the most recently ended calendar quarter. Once that
+/// quarter is synced, returns `false` until the next quarter ends.
+pub fn should_poll_fund_13f(
+    latest_synced_period: Option<NaiveDate>,
+    last_checked_at: Option<DateTime<Utc>>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    let et_today = now_utc
+        .with_timezone(&chrono_tz::America::New_York)
+        .date_naive();
+    let target_quarter = most_recently_ended_quarter(et_today);
+    if latest_synced_period.is_some_and(|p| p >= target_quarter) {
+        return false;
+    }
+    match last_checked_at {
+        None => true,
+        Some(prev) => now_utc.signed_duration_since(prev) >= Duration::hours(24),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1191,10 +1286,14 @@ mod tests {
             cash_is_override: false,
             total_debt: None,
             debt_is_override: false,
+            net_cash: Some(dec!(50_000_000)),
             effective_quarterly_burn: Some(dec!(18_000_000)),
             burn_is_override: false,
             monthly_burn: Some(dec!(6_000_000)),
             runway_months: Some(dec!(8.3)),
+            reported_runway_months: Some(dec!(8.3)),
+            anchor_date: None,
+            elapsed_months: None,
             cash_out_date: NaiveDate::from_ymd_opt(2027, 3, 1),
             status: RunwayStatus::Burning,
             tier: RunwayTier::Critical,
@@ -1318,5 +1417,122 @@ mod tests {
             should_send_weekly_digest(after, "monday", "08:00", "Not/A_Zone", None),
             None
         );
+    }
+
+    #[test]
+    fn sec_filing_window_respects_eastern_business_hours_and_weekends() {
+        // Monday 2026-05-11 10:00 EDT (14:00 UTC) -> open
+        let mon_open = Utc.with_ymd_and_hms(2026, 5, 11, 14, 0, 0).unwrap();
+        assert!(is_sec_filing_window(mon_open));
+        assert!(is_weekday_et(mon_open));
+
+        // Monday 2026-05-11 04:30 EDT (08:30 UTC) -> before 06:00 ET
+        let mon_early = Utc.with_ymd_and_hms(2026, 5, 11, 8, 30, 0).unwrap();
+        assert!(!is_sec_filing_window(mon_early));
+
+        // Monday 2026-05-11 22:30 EDT (Tuesday 02:30 UTC) -> after 22:00 ET
+        let mon_late = Utc.with_ymd_and_hms(2026, 5, 12, 2, 30, 0).unwrap();
+        assert!(!is_sec_filing_window(mon_late));
+
+        // Saturday 2026-05-16 14:00 UTC -> weekend closed
+        let sat = Utc.with_ymd_and_hms(2026, 5, 16, 14, 0, 0).unwrap();
+        assert!(!is_sec_filing_window(sat));
+        assert!(!is_weekday_et(sat));
+    }
+
+    #[test]
+    fn fund_13f_polling_goes_quiet_once_latest_quarter_is_synced() {
+        // On 2026-05-10, most recently ended quarter is 2026-03-31
+        let now = Utc.with_ymd_and_hms(2026, 5, 10, 15, 0, 0).unwrap();
+        assert_eq!(
+            most_recently_ended_quarter(NaiveDate::from_ymd_opt(2026, 5, 10).unwrap()),
+            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()
+        );
+        assert_eq!(
+            most_recently_ended_quarter(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()),
+            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()
+        );
+
+        // Missing Q1 2026 (only has Q4 2025) -> polls once per 24h
+        let q4_2025 = NaiveDate::from_ymd_opt(2025, 12, 31);
+        assert!(should_poll_fund_13f(q4_2025, None, now));
+        assert!(!should_poll_fund_13f(
+            q4_2025,
+            Some(now - Duration::hours(6)),
+            now
+        ));
+        assert!(should_poll_fund_13f(
+            q4_2025,
+            Some(now - Duration::hours(25)),
+            now
+        ));
+
+        // Already synced Q1 2026 -> completely quiet until Q2 ends
+        let q1_2026 = NaiveDate::from_ymd_opt(2026, 3, 31);
+        assert!(!should_poll_fund_13f(q1_2026, None, now));
+    }
+
+    #[test]
+    fn asset_sec_polling_respects_policy_scope_and_interval() {
+        let now = Utc.with_ymd_and_hms(2026, 5, 11, 15, 0, 0).unwrap(); // Mon 11:00 EDT
+        let policies = policy_map(&default_alert_policies());
+
+        // Held: 3h interval
+        assert!(should_poll_asset_sec(
+            AlertScope::Held,
+            Some(now - Duration::hours(4)),
+            3,
+            24,
+            now,
+            &policies
+        ));
+        assert!(!should_poll_asset_sec(
+            AlertScope::Held,
+            Some(now - Duration::hours(2)),
+            3,
+            24,
+            now,
+            &policies
+        ));
+
+        // Watchlist: 24h interval
+        assert!(!should_poll_asset_sec(
+            AlertScope::Watchlist,
+            Some(now - Duration::hours(12)),
+            3,
+            24,
+            now,
+            &policies
+        ));
+        assert!(should_poll_asset_sec(
+            AlertScope::Watchlist,
+            Some(now - Duration::hours(25)),
+            3,
+            24,
+            now,
+            &policies
+        ));
+
+        // All SEC policies Off -> skips completely
+        let mut all_off = policies.clone();
+        for kind in [
+            AlertKind::SecMaterial8K,
+            AlertKind::SecDilution,
+            AlertKind::SecFinancial,
+            AlertKind::SecOwnership,
+            AlertKind::LowRunway,
+        ] {
+            if let Some(p) = all_off.get_mut(&kind) {
+                p.held_mode = AlertDeliveryMode::Off;
+            }
+        }
+        assert!(!should_poll_asset_sec(
+            AlertScope::Held,
+            None,
+            3,
+            24,
+            now,
+            &all_off
+        ));
     }
 }

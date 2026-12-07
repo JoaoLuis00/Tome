@@ -367,10 +367,10 @@
     }
   }
 
-  async function openAssetById(assetId: string) {
+  async function openAssetById(assetId: string, target?: TickerNavTarget) {
     const cached = assetsById[assetId];
     if (cached) {
-      openAssetTab(cached);
+      openAssetTab(cached, target);
       return;
     }
     try {
@@ -378,7 +378,7 @@
       registerAssets(allAssets);
       const found = assetsById[assetId];
       if (found) {
-        openAssetTab(found);
+        openAssetTab(found, target);
       } else {
         showToast('Asset not found');
       }
@@ -811,9 +811,10 @@
           onFundNavConsumed={() => (researchHubFundId = null)}
           onOpenSettings={() => (settingsModalOpen = true)}
           onOpenAsset={openAssetTab}
-          onOpenAssetById={(assetId) => {
-            void openAssetById(assetId);
+          onOpenAssetById={(assetId, target) => {
+            void openAssetById(assetId, target);
           }}
+          onOpenFund={(fundId) => openHubTab('funds', { fundId })}
           onUnreadChange={(cnt) => (unreadAlerts = cnt)}
           onToast={showToast}
         />

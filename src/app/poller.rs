@@ -13,28 +13,35 @@ use rust_decimal::dec;
 use serde::Serialize;
 
 use crate::app::notifier::Notifier;
-use crate::app::server::{AppState, ResearchServices};
+use crate::app::server::{
+    AppState, ResearchServices, extract_cik_info, load_cached_usd_fx_rates, resolve_sec_user_agent,
+    sync_asset_filings_inner, sync_fund_inner,
+};
 use crate::app::storage::{CatalystFilter, StorageError, Store};
 use crate::domain::alerts::{
     AlertDeliveryMode, AlertScope, AssetDossier, DEFAULT_CATALYST_LEAD_DAYS,
-    DEFAULT_INTRADAY_INTERVAL_MINUTES, DEFAULT_POLLER_ENABLED, DEFAULT_PR_KEYWORDS,
-    DEFAULT_PRICE_SPIKE_HELD_PCT, DEFAULT_PRICE_SPIKE_WATCH_PCT, DEFAULT_RUNWAY_WARNING_MONTHS,
-    DEFAULT_TRIALS_INTERVAL_HOURS, DEFAULT_WEEKLY_DIGEST_DAY, DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS,
-    DEFAULT_WEEKLY_DIGEST_TIME, DEFAULT_WEEKLY_DIGEST_TIMEZONE, DossierMarketSnapshot,
-    KEY_CATALYST_LEAD_DAYS, KEY_INTRADAY_INTERVAL_MINUTES, KEY_LAST_WEEKLY_DIGEST_ISO_WEEK,
-    KEY_POLLER_ENABLED, KEY_PR_KEYWORDS, KEY_PRICE_SPIKE_HELD_PCT, KEY_PRICE_SPIKE_WATCH_PCT,
-    KEY_RUNWAY_WARNING_MONTHS, KEY_TRIALS_INTERVAL_HOURS, KEY_WEEKLY_DIGEST_DAY,
+    DEFAULT_FUNDS_AUTO_SYNC_ENABLED, DEFAULT_INTRADAY_INTERVAL_MINUTES, DEFAULT_POLLER_ENABLED,
+    DEFAULT_PR_KEYWORDS, DEFAULT_PRICE_SPIKE_HELD_PCT, DEFAULT_PRICE_SPIKE_WATCH_PCT,
+    DEFAULT_RUNWAY_WARNING_MONTHS, DEFAULT_SEC_AUTO_SYNC_ENABLED, DEFAULT_SEC_HELD_INTERVAL_HOURS,
+    DEFAULT_SEC_WATCH_INTERVAL_HOURS, DEFAULT_TRIALS_INTERVAL_HOURS, DEFAULT_WEEKLY_DIGEST_DAY,
+    DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS, DEFAULT_WEEKLY_DIGEST_TIME, DEFAULT_WEEKLY_DIGEST_TIMEZONE,
+    DossierMarketSnapshot, KEY_CATALYST_LEAD_DAYS, KEY_FUNDS_AUTO_SYNC_ENABLED,
+    KEY_INTRADAY_INTERVAL_MINUTES, KEY_LAST_WEEKLY_DIGEST_ISO_WEEK, KEY_POLLER_ENABLED,
+    KEY_PR_KEYWORDS, KEY_PRICE_SPIKE_HELD_PCT, KEY_PRICE_SPIKE_WATCH_PCT,
+    KEY_RUNWAY_WARNING_MONTHS, KEY_SEC_AUTO_SYNC_ENABLED, KEY_SEC_HELD_INTERVAL_HOURS,
+    KEY_SEC_WATCH_INTERVAL_HOURS, KEY_TRIALS_INTERVAL_HOURS, KEY_WEEKLY_DIGEST_DAY,
     KEY_WEEKLY_DIGEST_HORIZON_DAYS, KEY_WEEKLY_DIGEST_TIME, KEY_WEEKLY_DIGEST_TIMEZONE,
     NewResearchAlert, PressRelease, ResearchAlert, WeeklyDigest,
 };
-use crate::domain::asset::{Asset, Currency};
+use crate::domain::asset::Asset;
 use crate::domain::funds::{Fund13fFiling, TrackedFund};
 use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
 use crate::engine::alerts::{
     AlertEvalConfig, DigestAssetInput, build_weekly_digest, evaluate_catalyst_alerts,
     evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_price_spike_alert,
-    evaluate_sec_filing_alerts, evaluate_trial_shift_alert, parse_lead_days, parse_pr_keywords,
-    policy_map, render_digest_markdown, should_send_weekly_digest,
+    evaluate_sec_filing_alerts, evaluate_trial_shift_alert, is_sec_filing_window, is_weekday_et,
+    parse_lead_days, parse_pr_keywords, policy_map, render_digest_markdown, should_poll_asset_sec,
+    should_poll_fund_13f, should_send_weekly_digest,
 };
 use crate::engine::funds::{
     FundLatestQuarter, compute_fund_quarter_diff, compute_ticker_fund_ownership,
@@ -44,7 +51,7 @@ use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
 };
 use crate::ids::{AssetId, TrackedFundId};
-use crate::market_data::{FxRates, MarketDataProvider};
+use crate::market_data::MarketDataProvider;
 
 // ---------------------------------------------------------------------------
 // Settings Resolution (DB + TOME_* Env Overrides)
@@ -53,6 +60,10 @@ use crate::market_data::{FxRates, MarketDataProvider};
 pub const ENV_POLLER_ENABLED: &str = "TOME_POLLER_ENABLED";
 pub const ENV_INTRADAY_INTERVAL_MINUTES: &str = "TOME_INTRADAY_INTERVAL_MINUTES";
 pub const ENV_TRIALS_INTERVAL_HOURS: &str = "TOME_TRIALS_INTERVAL_HOURS";
+pub const ENV_SEC_AUTO_SYNC_ENABLED: &str = "TOME_SEC_AUTO_SYNC_ENABLED";
+pub const ENV_SEC_HELD_INTERVAL_HOURS: &str = "TOME_SEC_HELD_INTERVAL_HOURS";
+pub const ENV_SEC_WATCH_INTERVAL_HOURS: &str = "TOME_SEC_WATCH_INTERVAL_HOURS";
+pub const ENV_FUNDS_AUTO_SYNC_ENABLED: &str = "TOME_FUNDS_AUTO_SYNC_ENABLED";
 pub const ENV_WEEKLY_DIGEST_DAY: &str = "TOME_WEEKLY_DIGEST_DAY";
 pub const ENV_WEEKLY_DIGEST_TIME: &str = "TOME_WEEKLY_DIGEST_TIME";
 pub const ENV_WEEKLY_DIGEST_TIMEZONE: &str = "TOME_WEEKLY_DIGEST_TIMEZONE";
@@ -68,6 +79,10 @@ pub struct ResolvedAlertSettings {
     pub poller_enabled: bool,
     pub intraday_interval_minutes: u64,
     pub trials_interval_hours: u64,
+    pub sec_auto_sync_enabled: bool,
+    pub sec_held_interval_hours: u64,
+    pub sec_watch_interval_hours: u64,
+    pub funds_auto_sync_enabled: bool,
     pub weekly_digest_day: String,
     pub weekly_digest_time: String,
     pub weekly_digest_timezone: String,
@@ -108,8 +123,46 @@ impl ResolvedAlertSettings {
             DEFAULT_TRIALS_INTERVAL_HOURS,
         )
         .parse::<u64>()
-        .unwrap_or(6)
+        .unwrap_or(12)
         .clamp(1, 168);
+        let sec_auto_raw = resolve_str(
+            db,
+            KEY_SEC_AUTO_SYNC_ENABLED,
+            ENV_SEC_AUTO_SYNC_ENABLED,
+            DEFAULT_SEC_AUTO_SYNC_ENABLED,
+        );
+        let sec_auto_sync_enabled = matches!(
+            sec_auto_raw.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        );
+        let sec_held_interval_hours = resolve_str(
+            db,
+            KEY_SEC_HELD_INTERVAL_HOURS,
+            ENV_SEC_HELD_INTERVAL_HOURS,
+            DEFAULT_SEC_HELD_INTERVAL_HOURS,
+        )
+        .parse::<u64>()
+        .unwrap_or(3)
+        .clamp(1, 24);
+        let sec_watch_interval_hours = resolve_str(
+            db,
+            KEY_SEC_WATCH_INTERVAL_HOURS,
+            ENV_SEC_WATCH_INTERVAL_HOURS,
+            DEFAULT_SEC_WATCH_INTERVAL_HOURS,
+        )
+        .parse::<u64>()
+        .unwrap_or(24)
+        .clamp(4, 168);
+        let funds_auto_raw = resolve_str(
+            db,
+            KEY_FUNDS_AUTO_SYNC_ENABLED,
+            ENV_FUNDS_AUTO_SYNC_ENABLED,
+            DEFAULT_FUNDS_AUTO_SYNC_ENABLED,
+        );
+        let funds_auto_sync_enabled = matches!(
+            funds_auto_raw.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        );
         let weekly_digest_day = resolve_str(
             db,
             KEY_WEEKLY_DIGEST_DAY,
@@ -182,6 +235,10 @@ impl ResolvedAlertSettings {
             poller_enabled,
             intraday_interval_minutes,
             trials_interval_hours,
+            sec_auto_sync_enabled,
+            sec_held_interval_hours,
+            sec_watch_interval_hours,
+            funds_auto_sync_enabled,
             weekly_digest_day,
             weekly_digest_time,
             weekly_digest_timezone,
@@ -799,7 +856,7 @@ pub fn build_asset_dossier(
 
     let programs = store.list_drug_programs(asset_id)?;
     let pipeline_valuation = if !programs.is_empty() {
-        let fx = load_cached_usd_fx(store)?;
+        let fx = load_cached_usd_fx_rates(store)?;
         let total_cash = runway.as_ref().and_then(|r| r.total_cash);
         let total_debt = runway.as_ref().and_then(|r| r.total_debt);
         let cash_ccy = runway.as_ref().map(|r| r.reporting_currency.as_str());
@@ -845,22 +902,6 @@ pub fn build_asset_dossier(
         filings,
         press_releases,
     }))
-}
-
-fn load_cached_usd_fx(store: &Store) -> Result<FxRates, StorageError> {
-    let mut fx = FxRates::new();
-    for ccy in [Currency::Eur, Currency::Gbp, Currency::Chf, Currency::Jpy] {
-        let direct = FxRates::yahoo_symbol(ccy, Currency::Usd);
-        if let Some(cached) = store.get_cached_price(&direct)? {
-            fx.insert(ccy, Currency::Usd, cached.price);
-            continue;
-        }
-        let inverse = FxRates::yahoo_symbol(Currency::Usd, ccy);
-        if let Some(cached) = store.get_cached_price(&inverse)? {
-            fx.insert(Currency::Usd, ccy, cached.price);
-        }
-    }
-    Ok(fx)
 }
 
 fn compute_cached_fund_ownership(
@@ -1054,6 +1095,10 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
     tokio::spawn(async move {
         let mut last_intraday: Option<tokio::time::Instant> = None;
         let mut last_trials = tokio::time::Instant::now();
+        let mut last_sec_sweep: Option<tokio::time::Instant> = None;
+        let mut last_funds_sweep: Option<tokio::time::Instant> = None;
+        let mut sec_last_attempted: HashMap<AssetId, DateTime<Utc>> = HashMap::new();
+        let mut fund_last_checked: HashMap<TrackedFundId, DateTime<Utc>> = HashMap::new();
         let mut digest_backoff_week: Option<String> = None;
         let mut digest_fail_count: u32 = 0;
         let mut digest_next_retry: Option<tokio::time::Instant> = None;
@@ -1090,14 +1135,34 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
                         let _ = run_alert_check(&state, true, true).await;
                     }
 
-                    // 2. ClinicalTrials.gov tracked study diff sync
+                    // 2. ClinicalTrials.gov tracked study diff sync (weekdays only)
                     let trials_interval = Duration::from_secs(settings.trials_interval_hours * 3600);
-                    if last_trials.elapsed() >= trials_interval {
+                    if last_trials.elapsed() >= trials_interval && is_weekday_et(Utc::now()) {
                         last_trials = tokio::time::Instant::now();
                         run_background_trials_sync(&state).await;
                     }
 
-                    // 3. Restart-safe start-of-week digest check (with retry backoff when channels fail)
+                    // 3. Event-driven SEC EDGAR submissions sync (Mon-Fri 06:00-22:00 ET only;
+                    //    triggers XBRL runway refresh ONLY when a new 10-Q/10-K/20-F lands)
+                    if settings.sec_auto_sync_enabled
+                        && last_sec_sweep.is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
+                        && is_sec_filing_window(Utc::now())
+                    {
+                        last_sec_sweep = Some(tokio::time::Instant::now());
+                        run_background_sec_sync(&state, &settings, &mut sec_last_attempted).await;
+                    }
+
+                    // 4. Quarter-aware 13F fund sync (Mon-Fri filing hours, checks at most
+                    //    once/24h only for enabled funds missing the latest completed quarter)
+                    if settings.funds_auto_sync_enabled
+                        && last_funds_sweep.is_none_or(|t| t.elapsed() >= Duration::from_secs(60 * 60))
+                        && is_sec_filing_window(Utc::now())
+                    {
+                        last_funds_sweep = Some(tokio::time::Instant::now());
+                        run_background_funds_sync(&state, &mut fund_last_checked).await;
+                    }
+
+                    // 5. Restart-safe start-of-week digest check (with retry backoff when channels fail)
                     if has_enabled_channel
                         && let Some(iso_week) = should_send_weekly_digest(
                             Utc::now(),
@@ -1249,6 +1314,108 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             )
             .await;
         }
+    }
+}
+
+/// Filing-window-aware SEC submissions sweep: checks only scoped (Held/Watchlist)
+/// assets that already have a `sec_cik` and an enabled SEC/runway policy, using
+/// conditional HTTP (`ETag`/`If-Modified-Since`) and triggering XBRL runway refresh
+/// ONLY when a brand-new `10-Q`/`10-K`/`20-F` filing lands.
+async fn run_background_sec_sync<P: MarketDataProvider>(
+    state: &AppState<P>,
+    settings: &ResolvedAlertSettings,
+    sec_last_attempted: &mut HashMap<AssetId, DateTime<Utc>>,
+) {
+    let now = Utc::now();
+    let due_assets: Vec<AssetId> = {
+        let Ok(guard) = state.store_arc().lock() else {
+            return;
+        };
+        // Skip silently when SEC User-Agent is not configured yet.
+        if resolve_sec_user_agent(&guard).is_err() {
+            return;
+        }
+        let Ok(scoped) = load_scoped_assets(&guard) else {
+            return;
+        };
+        let Ok(pols) = guard.list_alert_policies() else {
+            return;
+        };
+        let policies = policy_map(&pols);
+        let Ok(cik_map) = guard.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK) else {
+            return;
+        };
+
+        let mut out = Vec::new();
+        for (asset, scope) in scoped {
+            let Some(ext) = cik_map.get(&asset.id()) else {
+                continue;
+            };
+            let (_, _, last_filings_synced_at) = extract_cik_info(Some(ext));
+            let effective_last = match (
+                last_filings_synced_at,
+                sec_last_attempted.get(&asset.id()).copied(),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if should_poll_asset_sec(
+                scope,
+                effective_last,
+                settings.sec_held_interval_hours,
+                settings.sec_watch_interval_hours,
+                now,
+                &policies,
+            ) {
+                out.push(asset.id());
+            }
+        }
+        out
+    };
+
+    for asset_id in due_assets {
+        sec_last_attempted.insert(asset_id, now);
+        let _ = sync_asset_filings_inner(state, asset_id, None, true).await;
+    }
+}
+
+/// Quarter-aware 13F fund sweep: checks at most once per 24h only for enabled tracked
+/// funds that do not yet have a filing for the most recently ended calendar quarter.
+async fn run_background_funds_sync<P: MarketDataProvider>(
+    state: &AppState<P>,
+    fund_last_checked: &mut HashMap<TrackedFundId, DateTime<Utc>>,
+) {
+    let now = Utc::now();
+    let due_funds: Vec<TrackedFundId> = {
+        let Ok(guard) = state.store_arc().lock() else {
+            return;
+        };
+        if resolve_sec_user_agent(&guard).is_err() {
+            return;
+        }
+        let Ok(funds) = guard.list_tracked_funds() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for fund in funds {
+            if !fund.enabled {
+                continue;
+            }
+            let latest_period = guard
+                .list_fund_13f_filings(fund.id)
+                .ok()
+                .and_then(|rows| rows.into_iter().map(|f| f.period_of_report).max());
+            if should_poll_fund_13f(latest_period, fund_last_checked.get(&fund.id).copied(), now) {
+                out.push(fund.id);
+            }
+        }
+        out
+    };
+
+    for fund_id in due_funds {
+        fund_last_checked.insert(fund_id, now);
+        // Fetch at most 2 recent quarters (enough to capture the newly filed quarter + QoQ diff).
+        let _ = sync_fund_inner(state, fund_id, 2).await;
     }
 }
 

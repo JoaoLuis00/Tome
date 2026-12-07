@@ -23,6 +23,10 @@ use crate::ids::{AssetId, NotificationChannelId, ResearchAlertId, TrackedFundId}
 pub const KEY_POLLER_ENABLED: &str = "poller_enabled";
 pub const KEY_INTRADAY_INTERVAL_MINUTES: &str = "intraday_interval_minutes";
 pub const KEY_TRIALS_INTERVAL_HOURS: &str = "trials_interval_hours";
+pub const KEY_SEC_AUTO_SYNC_ENABLED: &str = "sec_auto_sync_enabled";
+pub const KEY_SEC_HELD_INTERVAL_HOURS: &str = "sec_held_interval_hours";
+pub const KEY_SEC_WATCH_INTERVAL_HOURS: &str = "sec_watch_interval_hours";
+pub const KEY_FUNDS_AUTO_SYNC_ENABLED: &str = "funds_auto_sync_enabled";
 pub const KEY_WEEKLY_DIGEST_DAY: &str = "weekly_digest_day";
 pub const KEY_WEEKLY_DIGEST_TIME: &str = "weekly_digest_time";
 pub const KEY_WEEKLY_DIGEST_TIMEZONE: &str = "weekly_digest_timezone";
@@ -36,7 +40,11 @@ pub const KEY_PR_KEYWORDS: &str = "pr_keywords";
 
 pub const DEFAULT_POLLER_ENABLED: &str = "true";
 pub const DEFAULT_INTRADAY_INTERVAL_MINUTES: &str = "20";
-pub const DEFAULT_TRIALS_INTERVAL_HOURS: &str = "6";
+pub const DEFAULT_TRIALS_INTERVAL_HOURS: &str = "12";
+pub const DEFAULT_SEC_AUTO_SYNC_ENABLED: &str = "true";
+pub const DEFAULT_SEC_HELD_INTERVAL_HOURS: &str = "3";
+pub const DEFAULT_SEC_WATCH_INTERVAL_HOURS: &str = "24";
+pub const DEFAULT_FUNDS_AUTO_SYNC_ENABLED: &str = "true";
 pub const DEFAULT_WEEKLY_DIGEST_DAY: &str = "monday";
 pub const DEFAULT_WEEKLY_DIGEST_TIME: &str = "08:00";
 pub const DEFAULT_WEEKLY_DIGEST_TIMEZONE: &str = "UTC";
