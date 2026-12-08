@@ -227,7 +227,7 @@
             No studies in this bucket for the current query. Try broadening the MoA/target keywords.
           </div>
         {:else}
-          <div style="overflow-x:auto">
+          <div class="ti-table-wrap">
             <table class="data-table">
               <thead>
                 <tr>

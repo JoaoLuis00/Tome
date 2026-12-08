@@ -91,6 +91,11 @@
   gap: 14px;
 }
 
+.ti-modal-body .mode-seg {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
 .ti-notice-banner {
   padding: 9px 12px;
   border-radius: var(--radius-sm);
@@ -134,6 +139,9 @@
 .ti-modal-body table.data-table tbody td.num,
 .ti-modal-body table.data-table tbody td.mono {
   white-space: nowrap;
+}
+
+.ti-modal-body table.data-table.compact tbody td {
   vertical-align: middle;
 }
 

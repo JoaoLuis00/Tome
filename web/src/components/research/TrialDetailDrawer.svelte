@@ -387,15 +387,21 @@
               {/if}
             </div>
           {/if}
-        {:else}
+        {:else if rigor}
           <div class="field-hint">
             No protocol metadata synced yet. Run Sync Trials to populate study design and eligibility.
           </div>
         {/if}
       {:else if activeTab === 'outcomes'}
+        {#if !proto}
+          <div class="ti-notice-banner">
+            Deep protocol metadata has not been synced for <span class="mono">{trial.nct_id}</span> yet. Click
+            <strong>Sync Trials</strong> to fetch arm groups and primary/secondary endpoints.
+          </div>
+        {:else}
         <div>
-          <div class="ti-section-title">Primary Outcomes ({proto?.primary_outcomes.length ?? 0})</div>
-          {#if proto && proto.primary_outcomes.length > 0}
+          <div class="ti-section-title">Primary Outcomes ({proto.primary_outcomes.length})</div>
+          {#if proto.primary_outcomes.length > 0}
             <div class="ti-table-wrap">
               <table class="data-table">
                 <thead>
@@ -425,8 +431,8 @@
         </div>
 
         <div>
-          <div class="ti-section-title">Arm Groups ({proto?.arm_groups.length ?? 0})</div>
-          {#if proto && proto.arm_groups.length > 0}
+          <div class="ti-section-title">Arm Groups ({proto.arm_groups.length})</div>
+          {#if proto.arm_groups.length > 0}
             <div class="ti-table-wrap">
               <table class="data-table">
                 <thead>
@@ -459,7 +465,7 @@
           {/if}
         </div>
 
-        {#if proto && proto.secondary_outcomes.length > 0}
+        {#if proto.secondary_outcomes.length > 0}
           <div>
             <div class="ti-section-title">Secondary Outcomes ({proto.secondary_outcomes.length})</div>
             <div class="ti-table-wrap">
@@ -486,6 +492,7 @@
               </div>
             {/if}
           </div>
+        {/if}
         {/if}
       {:else if activeTab === 'readouts'}
         <TrialReadoutsPanel

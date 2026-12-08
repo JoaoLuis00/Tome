@@ -5,7 +5,7 @@
 //! openFDA SoC label, and upcoming catalysts featured in `docs/assets/tome-demo.gif`.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use rust_decimal::dec;
@@ -36,26 +36,64 @@ pub struct DemoStoreInit {
     pub seeded: Option<DemoSummary>,
 }
 
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_db_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = lexically_normalize(&abs);
+
+    // Canonicalize the nearest existing ancestor so symlinked parent dirs match
+    // even when the target database file does not exist yet.
+    let mut existing = normalized.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        existing = parent;
+    }
+    let Ok(mut base) = std::fs::canonicalize(existing) else {
+        return normalized;
+    };
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
 /// Returns `true` if `candidate` appears to refer to the same database file as `default_db`.
 pub fn targets_default_db(candidate: &Path, default_db: &Path) -> bool {
     if candidate == default_db {
         return true;
     }
-    if let (Ok(a), Ok(b)) = (
-        std::fs::canonicalize(candidate),
-        std::fs::canonicalize(default_db),
-    ) && a == b
-    {
-        return true;
-    }
-    let norm = |p: &Path| {
-        let mut s = p.to_path_buf();
-        if let Ok(stripped) = p.strip_prefix(".") {
-            s = stripped.to_path_buf();
-        }
-        s
-    };
-    norm(candidate) == norm(default_db)
+    normalize_db_path(candidate) == normalize_db_path(default_db)
 }
 
 fn remove_sqlite_sidecars(path: &Path) -> std::io::Result<()> {
@@ -85,9 +123,25 @@ pub fn open_demo_store(persist: Option<&Path>, reset: bool) -> Result<DemoStoreI
             })
         }
         Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(crate::app::storage::StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "demo --persist path cannot be empty",
+                ))
+                .into());
+            }
+            if path.is_dir() {
+                return Err(crate::app::storage::StorageError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "demo --persist path '{}' is a directory; pass a SQLite file path instead",
+                        path.display()
+                    ),
+                ))
+                .into());
+            }
             if reset {
-                remove_sqlite_sidecars(path)
-                    .map_err(|e| crate::app::storage::StorageError::InvalidData(e.to_string()))?;
+                remove_sqlite_sidecars(path).map_err(crate::app::storage::StorageError::Io)?;
             }
             let store = Store::open(path)?;
             let seeded = if store.list_assets()?.is_empty() {
@@ -237,12 +291,12 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     argx_fin.override_updated_at = Some(now);
     store.upsert_biotech_financials(&argx_fin)?;
 
-    // 4. Living Theses
+    // 4. Living Theses (fair values calibrated to SyntheticMarketDataProvider spot levels)
     store.upsert_thesis(&AssetThesis {
         asset_id: vktx.id(),
         stance: ThesisStance::Bullish,
         conviction: Conviction::High,
-        fair_value: Some(dec!(105.00)),
+        fair_value: Some(dec!(265.00)),
         body_md: "### Core Thesis\nBest-in-class oral & subcutaneous **GLP-1/GIP dual agonist** (`VK-2735`) with clean tolerability and unencumbered global rights.".into(),
         updated_at: now,
     })?;
@@ -250,7 +304,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         asset_id: vrtx.id(),
         stance: ThesisStance::Bullish,
         conviction: Conviction::High,
-        fair_value: Some(dec!(540.00)),
+        fair_value: Some(dec!(82.00)),
         body_md: "Durable CF cash engine + non-opioid NaV1.8 franchise optionality.".into(),
         updated_at: now,
     })?;
@@ -258,7 +312,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         asset_id: argx.id(),
         stance: ThesisStance::Bullish,
         conviction: Conviction::Medium,
-        fair_value: Some(dec!(680.00)),
+        fair_value: Some(dec!(260.00)),
         body_md: "FcRn pipeline-in-a-product expanding across autoimmune indications.".into(),
         updated_at: now,
     })?;
@@ -763,10 +817,34 @@ mod tests {
             Path::new("./tome.db"),
             Path::new("tome.db")
         ));
+        assert!(targets_default_db(
+            Path::new("./sub/../tome.db"),
+            Path::new("tome.db")
+        ));
+        let non_existent = format!("tome-guard-test-{}.db", uuid::Uuid::now_v7());
+        let cwd_abs = std::env::current_dir().unwrap().join(&non_existent);
+        assert!(targets_default_db(&cwd_abs, Path::new(&non_existent)));
         assert!(!targets_default_db(
             Path::new("/tmp/tome-demo.db"),
             Path::new("tome.db")
         ));
+    }
+
+    #[test]
+    fn open_demo_store_rejects_directory_path_as_io_error() {
+        let dir = std::env::temp_dir().join(format!("tome-demo-dir-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = match open_demo_store(Some(&dir), true) {
+            Ok(_) => panic!("expected directory --persist path to fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Storage(crate::app::storage::StorageError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -831,5 +909,20 @@ mod tests {
             .unwrap();
         assert_eq!(fundamentals.len(), 3);
         assert!(fundamentals["VKTX"].market_cap.is_some());
+
+        // Every seeded Bullish thesis should imply positive upside vs synthetic spot.
+        for asset in init.store.list_assets().unwrap() {
+            if let Some(thesis) = init.store.get_thesis(asset.id()).unwrap()
+                && thesis.stance == ThesisStance::Bullish
+            {
+                let fv = thesis.fair_value.expect("bullish demo thesis fair_value");
+                let spot = quotes[asset.market_symbol()].price;
+                assert!(
+                    fv > spot,
+                    "{} bullish fair_value ({fv}) should exceed synthetic spot ({spot})",
+                    asset.ticker()
+                );
+            }
+        }
     }
 }

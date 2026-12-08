@@ -187,13 +187,19 @@ async fn run_demo(
     live_providers: bool,
     default_db: &Path,
 ) -> Result<(), CliError> {
-    if let Some(ref path) = persist
-        && crate::app::demo::targets_default_db(path, default_db)
-    {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to use '{}' for demo mode; omit --persist for an in-memory demo or pass a dedicated path like --persist /tmp/tome-demo.db",
-            path.display()
-        )));
+    if let Some(ref path) = persist {
+        if path.as_os_str().is_empty() || path.is_dir() {
+            return Err(CliError::InvalidInput(format!(
+                "invalid --persist path '{}': provide a dedicated SQLite file path like --persist /tmp/tome-demo.db",
+                path.display()
+            )));
+        }
+        if crate::app::demo::targets_default_db(path, default_db) {
+            return Err(CliError::InvalidInput(format!(
+                "refusing to use '{}' for demo mode; omit --persist for an in-memory demo or pass a dedicated path like --persist /tmp/tome-demo.db",
+                path.display()
+            )));
+        }
     }
 
     let DemoStoreInit { store, seeded } = open_demo_store(persist.as_deref(), reset)?;
@@ -236,9 +242,7 @@ async fn run_demo(
         server::serve_with_poller(addr, state, false).await?;
     } else {
         println!("  Providers: synthetic offline market data (no network calls)");
-        if seeded.is_some() {
-            prime_demo_market_cache(&store).await?;
-        }
+        prime_demo_market_cache(&store).await?;
         let state = AppState::new(
             store,
             SyntheticMarketDataProvider,

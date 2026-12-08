@@ -38,6 +38,8 @@ const DEFAULT_WATCHLIST_NAME: &str = "Watchlist";
 pub enum StorageError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error("storage I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("invalid stored data: {0}")]
     InvalidData(String),
 }
