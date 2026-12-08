@@ -1270,7 +1270,7 @@
         <div class="dock-body">
           {#if dockTab === 'notes'}
             <div class="notes-wrap">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div class="dock-panel-head">
                 <span class="micro-label">
                   Browser scratchpad for {sym} (not exported — use Research mode for database notes)
                 </span>
@@ -1294,7 +1294,7 @@
             </div>
           {:else if dockTab === 'filings'}
             <div class="notes-wrap">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div class="dock-panel-head">
                 <span class="micro-label">Recent cached SEC filings ({sym})</span>
                 <button
                   type="button"
@@ -1322,7 +1322,7 @@
                   </div>
                 </div>
               {:else}
-                <div style="overflow-y:auto;flex:1">
+                <div style="overflow-y:auto;flex:1;min-height:0">
                   <table class="data-table">
                     <tbody>
                       {#each dockFilings as f (f.accession_number)}
@@ -1354,31 +1354,19 @@
               {/if}
             </div>
           {:else if dockTab === 'catalysts'}
-            <div style="display:flex;flex-direction:column;height:100%;gap:6px">
-              <div style="display:flex;justify-content:space-between;align-items:center">
+            <div class="notes-wrap">
+              <div class="dock-panel-head">
                 <span class="micro-label">Catalysts ({assetCatalysts.length})</span>
-                <div style="display:flex;gap:12px">
-                  <button
-                    type="button"
-                    class="insp-link"
-                    onclick={() => {
-                      researchSubTab = 'pipeline';
-                      viewMode = 'research';
-                    }}
-                  >
-                    Open Pipeline ↗
-                  </button>
-                  <button
-                    type="button"
-                    class="insp-link"
-                    onclick={() => {
-                      researchSubTab = 'catalysts';
-                      viewMode = 'research';
-                    }}
-                  >
-                    Open Catalysts ↗
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  class="insp-link"
+                  onclick={() => {
+                    researchSubTab = 'catalysts';
+                    viewMode = 'research';
+                  }}
+                >
+                  Open Catalysts ↗
+                </button>
               </div>
               {#if catalystsError}
                 <div class="error-banner" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
@@ -1396,7 +1384,7 @@
                   </div>
                 </div>
               {:else}
-                <div style="overflow:auto;flex:1">
+                <div style="overflow:auto;flex:1;min-height:0">
                   <table class="data-table">
                     <tbody>
                       {#each [...assetCatalysts]
@@ -1436,8 +1424,8 @@
               {/if}
             </div>
           {:else}
-            <div style="display:flex;flex-direction:column;height:100%;gap:6px">
-              <div style="display:flex;justify-content:space-between;align-items:center">
+            <div class="notes-wrap">
+              <div class="dock-panel-head">
                 <span class="micro-label">
                   Drug Pipeline ({dockPrograms.length}
                   {#if dockTrialsCount > 0}
@@ -1482,7 +1470,7 @@
                   </div>
                 </div>
               {:else}
-                <div style="overflow:auto;flex:1">
+                <div style="overflow:auto;flex:1;min-height:0">
                   <table class="data-table">
                     <tbody>
                       {#each dockPrograms.slice(0, 10) as p (p.id)}
