@@ -231,6 +231,28 @@ pub enum Command {
         #[arg(long, env = "TOME_MOCK_PROVIDERS", hide = true)]
         mock_providers: bool,
     },
+
+    /// Launch an isolated demo instance pre-populated with sample portfolio & biotech research data.
+    Demo {
+        /// Bind address (use 0.0.0.0 to listen on the local network).
+        #[arg(long, env = "TOME_HOST", default_value = "127.0.0.1")]
+        host: IpAddr,
+        /// Port to listen on.
+        #[arg(long, env = "TOME_PORT", default_value_t = 3000)]
+        port: u16,
+        /// Default market quote/FX cache freshness TTL in minutes.
+        #[arg(long, default_value_t = 15)]
+        ttl_mins: i64,
+        /// Optional SQLite file to persist demo edits across restarts (defaults to in-memory; never touches `tome.db`).
+        #[arg(long)]
+        persist: Option<PathBuf>,
+        /// Wipe and re-seed the `--persist` database file before starting.
+        #[arg(long, requires = "persist")]
+        reset: bool,
+        /// Use live Yahoo Finance & research APIs instead of deterministic offline synthetic providers.
+        #[arg(long)]
+        live_providers: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

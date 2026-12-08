@@ -91,7 +91,8 @@ tome/
     ├── app.rs
     └── app/
         ├── market_data.rs              # Async YahooFinanceProvider + CachedMarketData
-        ├── synthetic_market_data.rs    # Deterministic offline MarketDataProvider for `--mock-providers` / E2E
+        ├── synthetic_market_data.rs    # Deterministic offline MarketDataProvider for `--mock-providers`, `demo`, & E2E
+        ├── demo.rs                     # Isolated demo store initializer & sample portfolio/biotech seeder (`tome demo`)
         ├── poller.rs                   # Dual-cadence background poller, alert dispatch, build_asset_dossier (zero I/O)
         ├── notifier.rs                 # Push delivery adapters (ntfy, Discord, Telegram, Webhook)
         ├── research_providers/

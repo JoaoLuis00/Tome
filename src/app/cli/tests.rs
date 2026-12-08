@@ -1769,3 +1769,43 @@ fn serve_mock_providers_flag_defaults_false_and_parses_true() {
         }
     ));
 }
+
+#[test]
+fn demo_subcommand_parses_defaults_and_flags() {
+    let default_cli = Cli::try_parse_from(["tome", "demo"]).unwrap();
+    assert!(matches!(
+        default_cli.command,
+        super::Command::Demo {
+            port: 3000,
+            persist: None,
+            reset: false,
+            live_providers: false,
+            ..
+        }
+    ));
+
+    let custom_cli = Cli::try_parse_from([
+        "tome",
+        "demo",
+        "--port",
+        "8081",
+        "--persist",
+        "/tmp/tome-demo.db",
+        "--reset",
+        "--live-providers",
+    ])
+    .unwrap();
+    assert!(matches!(
+        custom_cli.command,
+        super::Command::Demo {
+            port: 8081,
+            persist: Some(_),
+            reset: true,
+            live_providers: true,
+            ..
+        }
+    ));
+
+    // `--reset` without `--persist` must be rejected by clap.
+    assert!(Cli::try_parse_from(["tome", "demo", "--reset"]).is_err());
+}

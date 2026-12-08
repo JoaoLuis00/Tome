@@ -12,13 +12,15 @@ mod research;
 mod tests;
 
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use thiserror::Error;
 
+use crate::app::demo::{DemoStoreInit, open_demo_store, prime_demo_market_cache};
 use crate::app::market_data::YahooFinanceProvider;
 use crate::app::server::{self, AppState, ResearchServices};
 use crate::app::storage::{StorageError, Store};
@@ -121,6 +123,27 @@ impl From<MarketDataError> for CliError {
 
 /// Runs the CLI against the SQLite file specified by `--db` and Yahoo Finance.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Command::Demo {
+        host,
+        port,
+        ttl_mins,
+        persist,
+        reset,
+        live_providers,
+    } = cli.command
+    {
+        return run_demo(
+            host,
+            port,
+            ttl_mins,
+            persist,
+            reset,
+            live_providers,
+            &cli.db,
+        )
+        .await;
+    }
+
     let store = Store::open(&cli.db)?;
 
     if let Command::Serve {
@@ -153,6 +176,77 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     let research_services = ResearchServices::live();
     let mut stdout = std::io::stdout().lock();
     execute_with_research(cli, &store, &provider, &research_services, &mut stdout).await
+}
+
+async fn run_demo(
+    host: IpAddr,
+    port: u16,
+    ttl_mins: i64,
+    persist: Option<PathBuf>,
+    reset: bool,
+    live_providers: bool,
+    default_db: &Path,
+) -> Result<(), CliError> {
+    if let Some(ref path) = persist
+        && crate::app::demo::targets_default_db(path, default_db)
+    {
+        return Err(CliError::InvalidInput(format!(
+            "refusing to use '{}' for demo mode; omit --persist for an in-memory demo or pass a dedicated path like --persist /tmp/tome-demo.db",
+            path.display()
+        )));
+    }
+
+    let DemoStoreInit { store, seeded } = open_demo_store(persist.as_deref(), reset)?;
+    let addr = SocketAddr::new(host, port);
+
+    println!("Tome Demo Mode listening on http://{addr}");
+    match (&persist, &seeded) {
+        (None, Some(s)) => {
+            println!(
+                "  Storage:   in-memory (ephemeral; {} untouched)",
+                default_db.display()
+            );
+            println!(
+                "  Seeded:    {} assets, {} transactions, {} programs, {} trial, {} readout, {} catalysts",
+                s.assets, s.transactions, s.programs, s.trials, s.readouts, s.catalysts
+            );
+        }
+        (Some(p), Some(s)) => {
+            println!("  Storage:   {} (newly seeded)", p.display());
+            println!(
+                "  Seeded:    {} assets, {} transactions, {} programs, {} trial, {} readout, {} catalysts",
+                s.assets, s.transactions, s.programs, s.trials, s.readouts, s.catalysts
+            );
+        }
+        (Some(p), None) => {
+            println!(
+                "  Storage:   {} (resumed existing demo DB; pass --reset to re-seed)",
+                p.display()
+            );
+        }
+        (None, None) => {}
+    }
+
+    if live_providers {
+        println!("  Providers: live Yahoo Finance & research APIs");
+        let provider = YahooFinanceProvider::new()?;
+        let research_services = ResearchServices::live();
+        let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
+            .with_research_services(research_services);
+        server::serve_with_poller(addr, state, false).await?;
+    } else {
+        println!("  Providers: synthetic offline market data (no network calls)");
+        if seeded.is_some() {
+            prime_demo_market_cache(&store).await?;
+        }
+        let state = AppState::new(
+            store,
+            SyntheticMarketDataProvider,
+            Duration::minutes(ttl_mins),
+        );
+        server::serve_with_poller(addr, state, false).await?;
+    }
+    Ok(())
 }
 
 /// Core CLI dispatcher with injected store, market data provider, and output
@@ -347,6 +441,10 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
         }
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;
+            Ok(())
+        }
+        Command::Demo { .. } => {
+            writeln!(out, "Use `cli::run` to start the demo HTTP server.")?;
             Ok(())
         }
     }
