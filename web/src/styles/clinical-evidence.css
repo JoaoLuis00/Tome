@@ -44,6 +44,21 @@
   margin-top: 2px;
 }
 
+.ce-card-sub a {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.ce-card-sub a:hover {
+  text-decoration: underline;
+}
+
+.ce-card .table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
 .ce-pill-row {
   display: flex;
   align-items: center;
