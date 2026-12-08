@@ -799,6 +799,7 @@ mod tests {
             modality: DrugModality::SmallMolecule,
             mechanism_of_action: String::new(),
             indication: "2L+ locally advanced or metastatic NSCLC\\lung".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Phase2,
             is_lead: true,
             partner_name: None,

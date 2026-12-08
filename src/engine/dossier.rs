@@ -222,12 +222,20 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
 
     // Drug Pipeline & rNPV-lite
     if !dossier.programs.is_empty() {
+        let val_by_prog: std::collections::HashMap<_, _> = dossier
+            .pipeline_valuation
+            .as_ref()
+            .map(|pv| pv.programs.iter().map(|v| (v.program_id, v)).collect())
+            .unwrap_or_default();
         let _ = writeln!(out, "## Drug Pipeline & rNPV-lite");
         let _ = writeln!(
             out,
-            "| Program | Stage | Modality | Indication | Partner | Peak Sales ($) | PoS % |"
+            "| Program | Stage | Modality | Indication | Partner | Peak Sales ($) | Manual PoS | Evidence PoS |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |"
+        );
         for p in &dossier.programs {
             let lead = if p.is_lead { " (Lead)" } else { "" };
             let ps = p
@@ -238,9 +246,14 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
                 .probability_of_success
                 .map(|v| format!("{}%", v.round_dp(0)))
                 .unwrap_or_else(|| "—".into());
+            let ev_pos = val_by_prog
+                .get(&p.id)
+                .and_then(|v| v.evidence_pos_pct)
+                .map(|v| format!("{}%", v.round_dp(1)))
+                .unwrap_or_else(|| "—".into());
             let _ = writeln!(
                 out,
-                "| {}{} | {} | {} | {} | {} | {} | {} |",
+                "| {}{} | {} | {} | {} | {} | {} | {} | {} |",
                 md_cell(&p.name),
                 lead,
                 p.stage,
@@ -248,7 +261,8 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
                 md_cell(&p.indication),
                 md_cell(p.partner_name.as_deref().unwrap_or("")),
                 ps,
-                pos
+                pos,
+                ev_pos
             );
         }
         if let Some(ref pv) = dossier.pipeline_valuation {
@@ -256,20 +270,148 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
             if let Some(peak) = pv.total_risk_adjusted_peak_sales_usd {
                 let _ = writeln!(
                     out,
-                    "- **Total Risk-Adjusted Peak Sales:** {}",
+                    "- **Total Risk-Adjusted Peak Sales (Manual PoS):** {}",
                     fmt_compact_money(peak)
                 );
             }
             if let Some(val) = pv.total_pipeline_value_usd {
                 let _ = writeln!(
                     out,
-                    "- **Estimated Pipeline Value (rNPV-lite):** {}",
+                    "- **Estimated Pipeline Value (Manual rNPV-lite):** {}",
                     fmt_compact_money(val)
                 );
             }
             if let Some(ratio) = pv.pipeline_to_ev_ratio {
-                let _ = writeln!(out, "- **Pipeline Value / EV:** {:.2}x", ratio);
+                let _ = writeln!(out, "- **Pipeline Value / EV (Manual):** {:.2}x", ratio);
             }
+            if let Some(ev_val) = pv.evidence_total_pipeline_value_usd {
+                let ratio_str = pv
+                    .evidence_pipeline_to_ev_ratio
+                    .map(|r| format!(" ({:.2}x EV)", r))
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "- **Evidence-Anchored Pipeline Value:** {}{}",
+                    fmt_compact_money(ev_val),
+                    ratio_str
+                );
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    // Clinical Readouts & Statistical Audit (Phase 7C)
+    if !dossier.readouts.is_empty() {
+        let _ = writeln!(out, "## Clinical Readouts & Statistical Audit");
+        let _ = writeln!(
+            out,
+            "| NCT | Readout | Endpoint | p-value | Verdict | Audit Grade | Flags |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | ---: | :--- | :---: | :--- |");
+        for item in &dossier.readouts {
+            let r = &item.readout;
+            let a = &item.audit;
+            let p_str = match r.p_value {
+                Some(p) if r.p_value_is_nominal => format!("{p} (nominal)"),
+                Some(p) => p.to_string(),
+                None => "—".into(),
+            };
+            let flags_str = if a.flags.is_empty() {
+                "None".to_string()
+            } else {
+                a.flags
+                    .iter()
+                    .map(|f| f.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | {} ({}/100) | {} |",
+                md_cell(&item.nct_id),
+                md_cell(&r.title),
+                md_cell(&r.primary_endpoint_name),
+                md_cell(&p_str),
+                md_cell(&a.statistical_verdict),
+                a.grade,
+                a.credibility_score.round_dp(0),
+                md_cell(&flags_str)
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // Translational Fidelity Matrix (Phase 7C)
+    if !dossier.translational_assessments.is_empty() {
+        let _ = writeln!(out, "## Translational Fidelity Matrix");
+        for tr in &dossier.translational_assessments {
+            let score_label = tr
+                .summary
+                .total_score
+                .map(|s| {
+                    format!(
+                        "{s}/100 (Grade {})",
+                        tr.summary.grade.as_deref().unwrap_or("—")
+                    )
+                })
+                .unwrap_or_else(|| "Unscored".into());
+            let _ = writeln!(
+                out,
+                "### {} — {} ({}/5 pillars)",
+                md_cell(&tr.program_name),
+                score_label,
+                tr.summary.assessed_pillars
+            );
+            for pillar in &tr.summary.pillars {
+                let s = pillar
+                    .score
+                    .map(|v| format!("{v}/{}", pillar.max_score))
+                    .unwrap_or_else(|| "—".into());
+                let auto_tag = if pillar.is_auto_suggested {
+                    " *(auto)*"
+                } else {
+                    ""
+                };
+                let note = if pillar.notes.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", pillar.notes.trim())
+                };
+                let _ = writeln!(out, "- **{}:** {}{}{}", pillar.label, s, auto_tag, note);
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    // FDA Class Safety & Standard of Care Labels (Phase 7C)
+    if !dossier.fda_labels.is_empty() {
+        let _ = writeln!(out, "## FDA Class Safety & Standard of Care Labels");
+        let _ = writeln!(
+            out,
+            "| Drug | Application | Role | Boxed Warning | Pharm Class |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
+        for l in &dossier.fda_labels {
+            let role = if l.is_soc_benchmark {
+                "SoC Benchmark"
+            } else {
+                "Class Comparator"
+            };
+            let box_str = if l.has_boxed_warning {
+                "YES — Boxed Warning"
+            } else {
+                "None"
+            };
+            let _ = writeln!(
+                out,
+                "| {} ({}) | {} | {} | {} | {} |",
+                md_cell(&l.brand_name),
+                md_cell(&l.generic_name),
+                md_cell(l.application_number.as_deref().unwrap_or("")),
+                role,
+                box_str,
+                md_cell(&l.pharm_class.join(", "))
+            );
         }
         let _ = writeln!(out);
     }
@@ -627,6 +769,9 @@ mod tests {
             press_releases: Vec::new(),
             targets: Vec::new(),
             literature: Vec::new(),
+            readouts: Vec::new(),
+            translational_assessments: Vec::new(),
+            fda_labels: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -778,6 +923,9 @@ mod tests {
             }],
             targets: Vec::new(),
             literature: Vec::new(),
+            readouts: Vec::new(),
+            translational_assessments: Vec::new(),
+            fda_labels: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -898,6 +1046,9 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }],
+            readouts: Vec::new(),
+            translational_assessments: Vec::new(),
+            fda_labels: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);

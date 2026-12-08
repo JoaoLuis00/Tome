@@ -7,6 +7,7 @@
 
 pub mod alerts;
 pub mod asset;
+pub mod clinical_evidence;
 pub mod errors;
 pub mod funds;
 pub mod performance;

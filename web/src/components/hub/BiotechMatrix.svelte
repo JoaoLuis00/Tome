@@ -690,10 +690,19 @@
                         {row.lead_trial_rigor_grade}
                       </span>
                     {/if}
+                    {#if row.lead_translational_grade}
+                      <span
+                        class="rigor-pill grade-{row.lead_translational_grade.toLowerCase()}"
+                        style="cursor:default;padding:1px 5px;font-size:10px"
+                        title={`Lead translational fidelity grade: ${row.lead_translational_grade}`}
+                      >
+                        T:{row.lead_translational_grade}
+                      </span>
+                    {/if}
                   </div>
-                  {#if row.program_count > 1 || row.trial_count > 0}
+                  {#if row.program_count > 1 || row.trial_count > 0 || row.lead_evidence_pos_pct || (row.fda_boxed_warning_count ?? 0) > 0}
                     <div class="dim mono" style="font-size:10.5px;margin-top:2px">
-                      {row.program_count}p · {row.trial_count}t
+                      {row.program_count}p · {row.trial_count}t{#if row.lead_evidence_pos_pct} · Ev {row.lead_evidence_pos_pct}%{/if}{#if (row.fda_boxed_warning_count ?? 0) > 0} · <span class="down" title="Pinned FDA class Boxed Warning">Box</span>{/if}
                     </div>
                   {/if}
                 {:else if row.trial_count > 0}
@@ -815,6 +824,28 @@
                     {#if row.total_pipeline_value_usd}
                       <div class="dim" style="font-size:10.5px">
                         {fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}
+                      </div>
+                    {/if}
+                    {#if row.evidence_pipeline_to_ev_ratio && row.evidence_pipeline_to_ev_ratio !== row.pipeline_to_ev_ratio}
+                      <div class="dim" style="font-size:10px" title="Evidence-anchored PoS rNPV / EV">
+                        Ev {row.evidence_pipeline_to_ev_ratio}×
+                      </div>
+                    {/if}
+                  </button>
+                {:else if row.evidence_pipeline_to_ev_ratio}
+                  <button
+                    type="button"
+                    class="cell-jump num"
+                    title="Evidence-anchored PoS rNPV / EV — open {assetSymbol(row.asset)} Pipeline"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'pipeline' });
+                    }}
+                  >
+                    <span class="muted">Ev {row.evidence_pipeline_to_ev_ratio}×</span>
+                    {#if row.evidence_pipeline_value_usd}
+                      <div class="dim" style="font-size:10.5px">
+                        {fmtCompactMoney(row.evidence_pipeline_value_usd, 'USD')}
                       </div>
                     {/if}
                   </button>

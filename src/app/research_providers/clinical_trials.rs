@@ -4,13 +4,17 @@
 //! All JSON and partial-date parsing lives in pure helper functions so every
 //! edge case is unit-tested offline.
 
+use std::collections::HashMap;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use rust_decimal::Decimal;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::domain::clinical_evidence::{CtGovResultReadout, ReadoutArmResult, ReadoutEndpointType};
 use crate::domain::research::{
     ClinicalTrialSearchHit, DatePrecision, LandscapeQuery, TrialArmGroup, TrialOutcome,
     TrialProtocolDetails, month_end, normalize_nct_id,
@@ -22,6 +26,7 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_PAGE_SIZE: usize = 50;
 const STUDY_FIELDS: &str = "protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.identificationModule.officialTitle,protocolSection.identificationModule.acronym,protocolSection.sponsorCollaboratorsModule.leadSponsor,protocolSection.sponsorCollaboratorsModule.collaborators,protocolSection.statusModule.overallStatus,protocolSection.statusModule.startDateStruct,protocolSection.statusModule.primaryCompletionDateStruct,protocolSection.statusModule.completionDateStruct,protocolSection.statusModule.lastUpdatePostDateStruct,protocolSection.statusModule.whyStopped,protocolSection.designModule,protocolSection.conditionsModule.conditions,protocolSection.armsInterventionsModule,protocolSection.outcomesModule,protocolSection.eligibilityModule,protocolSection.contactsLocationsModule.locations,hasResults";
+const RESULTS_FIELDS: &str = "protocolSection.statusModule.resultsFirstPostDateStruct,hasResults,resultsSection.participantFlowModule,resultsSection.outcomeMeasuresModule";
 const MAX_ELIGIBILITY_CRITERIA_CHARS: usize = 4_000;
 
 /// Rate-limited ClinicalTrials.gov v2 HTTP client implementing `ClinicalTrialsProvider`.
@@ -202,6 +207,30 @@ impl ClinicalTrialsProvider for ClinicalTrialsGovProvider {
             }
             let json = self.fetch_json(STUDIES_API_BASE, &params).await?;
             parse_search_response_json(&json)
+        })
+    }
+
+    fn fetch_study_results<'a>(
+        &'a self,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CtGovResultReadout>, ResearchDataError>> {
+        let raw = nct_id.to_string();
+        Box::pin(async move {
+            let normalized =
+                normalize_nct_id(&raw).map_err(|reason| ResearchDataError::FetchFailed {
+                    provider: "clinicaltrials_gov".into(),
+                    reason,
+                })?;
+            let url = format!("{STUDIES_API_BASE}/{normalized}");
+            let params = [("fields", RESULTS_FIELDS.to_string())];
+            let json = self.fetch_json(&url, &params).await.map_err(|e| match e {
+                ResearchDataError::NotFound { provider, .. } => ResearchDataError::NotFound {
+                    provider,
+                    resource: normalized.clone(),
+                },
+                other => other,
+            })?;
+            Ok(parse_study_results_json(&json))
         })
     }
 }
@@ -690,6 +719,357 @@ pub(crate) fn parse_search_response_json(
     Ok(hits)
 }
 
+fn parse_decimal_loose(raw: &str) -> Option<Decimal> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('<')
+        .trim_start_matches('>')
+        .trim_start_matches('=')
+        .trim_start_matches('≤')
+        .trim_start_matches('≥')
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Decimal::from_str(trimmed).ok().or_else(|| {
+        // Fallback for scientific notation like "1.2e-4"
+        trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .and_then(|v| Decimal::try_from(v).ok())
+            .map(|d| d.round_dp(6))
+    })
+}
+
+fn parse_i64_loose(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok()
+}
+
+fn is_control_arm_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("placebo")
+        || lower.contains("control")
+        || lower.contains("standard of care")
+        || lower.contains("soc")
+        || lower.contains("sham")
+        || lower.contains("vehicle")
+}
+
+/// Pure parser for ClinicalTrials.gov v2 `resultsSection` into structured `CtGovResultReadout`s.
+pub(crate) fn parse_study_results_json(study: &Value) -> Vec<CtGovResultReadout> {
+    let Some(results) = study.get("resultsSection") else {
+        return Vec::new();
+    };
+    let readout_date = study
+        .pointer("/protocolSection/statusModule/resultsFirstPostDateStruct/date")
+        .and_then(|v| v.as_str())
+        .and_then(parse_ctgov_date)
+        .map(|(d, _)| d);
+
+    // 1. Parse participant flow per arm title (enrolled / completed / not completed).
+    let mut flow_by_title: HashMap<String, (Option<i64>, Option<i64>)> = HashMap::new();
+    if let Some(flow) = results.get("participantFlowModule") {
+        let mut group_id_to_title: HashMap<String, String> = HashMap::new();
+        if let Some(groups) = flow.get("groups").and_then(|v| v.as_array()) {
+            for g in groups {
+                if let (Some(id), Some(title)) = (
+                    g.get("id").and_then(|v| v.as_str()),
+                    g.get("title").and_then(|v| v.as_str()),
+                ) {
+                    group_id_to_title.insert(id.to_string(), title.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(first_period) = flow
+            .get("periods")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            && let Some(milestones) = first_period.get("milestones").and_then(|v| v.as_array())
+        {
+            for ms in milestones {
+                let mtype = ms
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                let Some(achs) = ms.get("achievements").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for ach in achs {
+                    let Some(gid) = ach.get("groupId").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(title_key) = group_id_to_title.get(gid) else {
+                        continue;
+                    };
+                    let num = ach
+                        .get("numSubjects")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_i64_loose);
+                    let entry = flow_by_title
+                        .entry(title_key.clone())
+                        .or_insert((None, None));
+                    if mtype == "STARTED" && num.is_some() {
+                        entry.0 = num;
+                    } else if mtype == "NOT COMPLETED" && num.is_some() {
+                        entry.1 = num;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse outcome measures (prioritize PRIMARY outcomes; fall back to top 3 if none tagged).
+    let Some(measures) = results
+        .pointer("/outcomeMeasuresModule/outcomeMeasures")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let primary_measures: Vec<&Value> = measures
+        .iter()
+        .filter(|m| {
+            m.get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case("PRIMARY"))
+        })
+        .collect();
+    let selected: Vec<&Value> = if primary_measures.is_empty() {
+        measures.iter().take(2).collect()
+    } else {
+        primary_measures.into_iter().take(4).collect()
+    };
+
+    let mut out = Vec::new();
+    for m in selected {
+        let ep_title = m
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Primary Outcome")
+            .to_string();
+        let unit = m
+            .get("unitOfMeasure")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let param_type = m
+            .get("paramType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        let analysis = m
+            .get("analyses")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first());
+        let analysis_param = analysis
+            .and_then(|a| a.get("paramType"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let endpoint_type = if analysis_param.contains("hazard")
+            || unit.contains("month")
+            || unit.contains("day")
+            || ep_title.to_ascii_lowercase().contains("survival")
+            || ep_title.to_ascii_lowercase().contains("time to")
+        {
+            ReadoutEndpointType::TimeToEvent
+        } else if unit.contains("percent")
+            || unit.contains("%")
+            || unit.contains("participant")
+            || param_type == "COUNT_OF_PARTICIPANTS"
+            || ep_title.to_ascii_lowercase().contains("percentage")
+            || ep_title.to_ascii_lowercase().contains("proportion")
+            || ep_title.to_ascii_lowercase().contains("response rate")
+        {
+            ReadoutEndpointType::Binary
+        } else if param_type.contains("MEAN") || param_type.contains("LEAST_SQUARES") {
+            ReadoutEndpointType::Continuous
+        } else {
+            ReadoutEndpointType::Other
+        };
+
+        // Group denominators (analyzed N)
+        let mut analyzed_by_gid: HashMap<String, i64> = HashMap::new();
+        if let Some(denoms) = m.get("denoms").and_then(|v| v.as_array()) {
+            for d in denoms {
+                if let Some(counts) = d.get("counts").and_then(|v| v.as_array()) {
+                    for c in counts {
+                        if let (Some(gid), Some(n)) = (
+                            c.get("groupId").and_then(|v| v.as_str()),
+                            c.get("value")
+                                .and_then(|v| v.as_str())
+                                .and_then(parse_i64_loose),
+                        ) {
+                            analyzed_by_gid.entry(gid.to_string()).or_insert(n);
+                        }
+                    }
+                }
+            }
+        }
+
+        // First class/category measurement per group
+        let mut meas_by_gid: HashMap<String, (Option<Decimal>, Option<Decimal>)> = HashMap::new();
+        if let Some(first_class) = m
+            .get("classes")
+            .and_then(|v| v.as_array())
+            .and_then(|c| c.first())
+            && let Some(first_cat) = first_class
+                .get("categories")
+                .and_then(|v| v.as_array())
+                .and_then(|c| c.first())
+            && let Some(measurements) = first_cat.get("measurements").and_then(|v| v.as_array())
+        {
+            for meas in measurements {
+                if let Some(gid) = meas.get("groupId").and_then(|v| v.as_str()) {
+                    let val = meas
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_decimal_loose);
+                    let spread = meas
+                        .get("spread")
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_decimal_loose);
+                    meas_by_gid.insert(gid.to_string(), (val, spread));
+                }
+            }
+        }
+
+        let mut arms = Vec::new();
+        if let Some(groups) = m.get("groups").and_then(|v| v.as_array()) {
+            for g in groups {
+                let Some(gid) = g.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let arm_name = g
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(gid)
+                    .to_string();
+                let analyzed_n = analyzed_by_gid.get(gid).copied();
+                let (enrolled_n, discontinued_n) = flow_by_title
+                    .get(&arm_name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or((analyzed_n, None));
+                let (val, spread) = meas_by_gid.get(gid).copied().unwrap_or((None, None));
+
+                let mut arm = ReadoutArmResult {
+                    arm_name: arm_name.clone(),
+                    is_control: is_control_arm_name(&arm_name),
+                    enrolled_n,
+                    analyzed_n,
+                    discontinued_n,
+                    ..Default::default()
+                };
+                match endpoint_type {
+                    ReadoutEndpointType::Binary => {
+                        if let Some(v) = val {
+                            if unit.contains("percent")
+                                || unit.contains('%')
+                                || v <= Decimal::from(100)
+                            {
+                                arm.response_rate_pct = Some(v.round_dp(1));
+                            } else if let Some(n) = analyzed_n
+                                && n > 0
+                            {
+                                arm.responder_n = v.to_string().parse::<i64>().ok();
+                                let pct = (v * Decimal::from(100) / Decimal::from(n)).round_dp(1);
+                                arm.response_rate_pct = Some(pct);
+                            }
+                        }
+                    }
+                    ReadoutEndpointType::Continuous => {
+                        arm.mean_change = val;
+                        arm.sd = spread;
+                    }
+                    ReadoutEndpointType::TimeToEvent => {
+                        arm.median_tte_months = val;
+                    }
+                    ReadoutEndpointType::Other => {
+                        arm.mean_change = val;
+                    }
+                }
+                arms.push(arm);
+            }
+        }
+
+        let p_value = analysis
+            .and_then(|a| a.get("pValue"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_decimal_loose);
+        let ci_lower = analysis
+            .and_then(|a| a.get("ciLowerLimit"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_decimal_loose);
+        let ci_upper = analysis
+            .and_then(|a| a.get("ciUpperLimit"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_decimal_loose);
+        let param_val = analysis
+            .and_then(|a| a.get("paramValue"))
+            .and_then(|v| v.as_str())
+            .and_then(parse_decimal_loose);
+        let hazard_ratio = if analysis_param.contains("hazard") {
+            param_val
+        } else {
+            None
+        };
+        let effect_size_label = match (
+            analysis
+                .and_then(|a| a.get("paramType"))
+                .and_then(|v| v.as_str()),
+            analysis
+                .and_then(|a| a.get("paramValue"))
+                .and_then(|v| v.as_str()),
+        ) {
+            (Some(pt), Some(pv)) => format!("{pt}: {pv}"),
+            (None, Some(pv)) => pv.to_string(),
+            _ => String::new(),
+        };
+        let stat_method = analysis
+            .and_then(|a| a.get("statisticalMethod"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let raw_notes = if stat_method.is_empty() {
+            "Imported from ClinicalTrials.gov resultsSection.".to_string()
+        } else {
+            format!("Imported from ClinicalTrials.gov resultsSection (Method: {stat_method}).")
+        };
+
+        let short_title = if ep_title.chars().count() > 72 {
+            format!(
+                "CT.gov: {}…",
+                ep_title.chars().take(72).collect::<String>().trim_end()
+            )
+        } else {
+            format!("CT.gov: {ep_title}")
+        };
+
+        out.push(CtGovResultReadout {
+            title: short_title,
+            readout_date,
+            primary_endpoint_name: ep_title,
+            endpoint_type,
+            effect_size_label,
+            hazard_ratio,
+            ci_lower,
+            ci_upper,
+            p_value,
+            arms,
+            raw_notes,
+        });
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -939,6 +1319,116 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "filter.advanced" && v == "AREA[Phase](PHASE2 OR PHASE3)")
         );
+    }
+
+    #[test]
+    fn parses_ctgov_results_section_into_structured_readouts() {
+        let payload = serde_json::json!({
+            "hasResults": true,
+            "protocolSection": {
+                "statusModule": {
+                    "resultsFirstPostDateStruct": { "date": "2026-02-15" }
+                }
+            },
+            "resultsSection": {
+                "participantFlowModule": {
+                    "groups": [
+                        { "id": "FG000", "title": "Drug 100mg" },
+                        { "id": "FG001", "title": "Placebo" }
+                    ],
+                    "periods": [
+                        {
+                            "milestones": [
+                                {
+                                    "type": "STARTED",
+                                    "achievements": [
+                                        { "groupId": "FG000", "numSubjects": "120" },
+                                        { "groupId": "FG001", "numSubjects": "120" }
+                                    ]
+                                },
+                                {
+                                    "type": "COMPLETED",
+                                    "achievements": [
+                                        { "groupId": "FG000", "numSubjects": "108" },
+                                        { "groupId": "FG001", "numSubjects": "114" }
+                                    ]
+                                },
+                                {
+                                    "type": "NOT COMPLETED",
+                                    "achievements": [
+                                        { "groupId": "FG000", "numSubjects": "12" },
+                                        { "groupId": "FG001", "numSubjects": "6" }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "outcomeMeasuresModule": {
+                    "outcomeMeasures": [
+                        {
+                            "type": "PRIMARY",
+                            "title": "Percentage of Participants Achieving ACR50 at Week 24",
+                            "paramType": "NUMBER",
+                            "unitOfMeasure": "percentage of participants",
+                            "groups": [
+                                { "id": "OG000", "title": "Drug 100mg" },
+                                { "id": "OG001", "title": "Placebo" }
+                            ],
+                            "denoms": [
+                                {
+                                    "units": "Participants",
+                                    "counts": [
+                                        { "groupId": "OG000", "value": "118" },
+                                        { "groupId": "OG001", "value": "119" }
+                                    ]
+                                }
+                            ],
+                            "classes": [
+                                {
+                                    "categories": [
+                                        {
+                                            "measurements": [
+                                                { "groupId": "OG000", "value": "52.5" },
+                                                { "groupId": "OG001", "value": "24.4" }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
+                            "analyses": [
+                                {
+                                    "pValue": "<0.0001",
+                                    "statisticalMethod": "Cochran-Mantel-Haenszel",
+                                    "paramType": "Risk Difference",
+                                    "paramValue": "28.1",
+                                    "ciLowerLimit": "16.2",
+                                    "ciUpperLimit": "40.0"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let readouts = parse_study_results_json(&payload);
+        assert_eq!(readouts.len(), 1);
+        let r = &readouts[0];
+        assert_eq!(r.readout_date, NaiveDate::from_ymd_opt(2026, 2, 15));
+        assert_eq!(r.endpoint_type, ReadoutEndpointType::Binary);
+        assert_eq!(r.p_value, Some(Decimal::from_str("0.0001").unwrap()));
+        assert_eq!(r.ci_lower, Some(Decimal::from_str("16.2").unwrap()));
+        assert_eq!(r.ci_upper, Some(Decimal::from_str("40.0").unwrap()));
+        assert_eq!(r.arms.len(), 2);
+        assert_eq!(r.arms[0].enrolled_n, Some(120));
+        assert_eq!(r.arms[0].analyzed_n, Some(118));
+        assert_eq!(r.arms[0].discontinued_n, Some(12));
+        assert_eq!(
+            r.arms[0].response_rate_pct,
+            Some(Decimal::from_str("52.5").unwrap())
+        );
+        assert!(r.arms[1].is_control);
     }
 
     #[tokio::test]

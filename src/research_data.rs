@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
+use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
 use crate::domain::target_biology::{
@@ -218,6 +219,13 @@ pub trait ClinicalTrialsProvider: Send + Sync {
         &'a self,
         query: &'a LandscapeQuery,
     ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>>;
+
+    fn fetch_study_results<'a>(
+        &'a self,
+        _nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CtGovResultReadout>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op clinical trials provider used when no live trials source is wired.
@@ -466,6 +474,35 @@ impl LiteratureProvider for NoopLiteratureProvider {
     }
 }
 
+/// openFDA drug labeling provider (Phase 7C — `api.fda.gov/drug/label.json`).
+pub trait OpenFdaProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn search_labels<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>>;
+}
+
+/// Default no-op openFDA provider returning empty results.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopOpenFdaProvider;
+
+impl OpenFdaProvider for NoopOpenFdaProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn search_labels<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`,
 /// `ClinicalTrialsProvider`, `InstitutionalHoldingsProvider`, `PressReleaseProvider`,
 /// `TargetBiologyProvider`, and `LiteratureProvider`.
@@ -474,6 +511,7 @@ pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
+    trial_results: HashMap<String, Vec<CtGovResultReadout>>,
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
     fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
     cusip_mappings: HashMap<String, CusipTickerMapping>,
@@ -483,6 +521,7 @@ pub struct MockResearchProvider {
     target_searches: HashMap<String, Vec<OpenTargetsSearchHit>>,
     target_profiles: HashMap<String, TargetBiologyProfile>,
     literature_searches: HashMap<String, Vec<LiteratureSearchHit>>,
+    fda_searches: HashMap<String, Vec<OpenFdaSearchHit>>,
     require_user_agent: bool,
 }
 
@@ -508,6 +547,26 @@ impl MockResearchProvider {
 
     pub fn with_trial(mut self, hit: ClinicalTrialSearchHit) -> Self {
         self.trials.insert(hit.nct_id.to_ascii_uppercase(), hit);
+        self
+    }
+
+    pub fn with_trial_results(
+        mut self,
+        nct_id: impl Into<String>,
+        readouts: Vec<CtGovResultReadout>,
+    ) -> Self {
+        self.trial_results
+            .insert(nct_id.into().trim().to_ascii_uppercase(), readouts);
+        self
+    }
+
+    pub fn with_fda_search(
+        mut self,
+        query: impl Into<String>,
+        hits: Vec<OpenFdaSearchHit>,
+    ) -> Self {
+        self.fda_searches
+            .insert(query.into().trim().to_ascii_lowercase(), hits);
         self
     }
 
@@ -780,6 +839,15 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         }
         Box::pin(async move { Ok(matched) })
     }
+
+    fn fetch_study_results<'a>(
+        &'a self,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<CtGovResultReadout>, ResearchDataError>> {
+        let key = nct_id.trim().to_ascii_uppercase();
+        let res = self.trial_results.get(&key).cloned().unwrap_or_default();
+        Box::pin(async move { Ok(res) })
+    }
 }
 
 impl InstitutionalHoldingsProvider for MockResearchProvider {
@@ -979,6 +1047,43 @@ impl LiteratureProvider for MockResearchProvider {
                     .filter(|h| seen.insert(h.external_key.to_ascii_lowercase()))
                     .collect();
                 matched.sort_by(|a, b| a.external_key.cmp(&b.external_key));
+                matched
+            })
+            .into_iter()
+            .take(limit)
+            .collect();
+        Box::pin(async move { Ok(hits) })
+    }
+}
+
+impl OpenFdaProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_openfda"
+    }
+
+    fn search_labels<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>> {
+        let key = query.trim().to_ascii_lowercase();
+        if key.is_empty() || limit == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
+        let hits: Vec<OpenFdaSearchHit> = self
+            .fda_searches
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut seen = HashSet::new();
+                let mut matched: Vec<OpenFdaSearchHit> = self
+                    .fda_searches
+                    .iter()
+                    .filter(|(k, _)| key.contains(k.as_str()) || k.contains(key.as_str()))
+                    .flat_map(|(_, v)| v.iter().cloned())
+                    .filter(|h| seen.insert(h.set_id.to_ascii_lowercase()))
+                    .collect();
+                matched.sort_by(|a, b| a.brand_name.cmp(&b.brand_name));
                 matched
             })
             .into_iter()

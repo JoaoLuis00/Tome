@@ -16,7 +16,8 @@ pub use app::cli::{Cli, CliError};
 pub use app::market_data::{CachedMarketData, YahooFinanceProvider};
 pub use app::notifier::Notifier;
 pub use app::research_providers::{
-    ClinicalTrialsGovProvider, RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
+    ClinicalTrialsGovProvider, OpenFdaApiProvider, RssPressReleaseProvider, Sec13fProvider,
+    SecEdgarProvider,
 };
 pub use app::server::{ApiError, AppState, ResearchServices};
 pub use app::storage::{
@@ -29,6 +30,13 @@ pub use domain::alerts::{
     WeeklyDigest, default_alert_policies,
 };
 pub use domain::asset::{Asset, AssetType, Currency, Ticker};
+pub use domain::clinical_evidence::{
+    CtGovResultReadout, DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
+    OpenFdaSearchHit, PosAdjustment, PosCalibration, ReadoutAnalysisPopulation, ReadoutArmResult,
+    ReadoutAuditFlag, ReadoutAuditReport, ReadoutEndpointType, ReadoutFlagSeverity, ReadoutSource,
+    StatisticalPowerEstimate, TherapeuticArea, TranslationalAssessment, TranslationalPillarDetail,
+    TranslationalPillarKey, TranslationalScoreSummary, TrialReadout,
+};
 pub use domain::funds::{
     AmendmentType, ConsensusFundBrief, CusipTickerMapping, Fund13fFiling, Fund13fHolding,
     FundCategory, FundHoldingDiff, FundPositionAction, FundQuarterSummary, FundSearchHit, PutCall,
@@ -58,6 +66,10 @@ pub use engine::alerts::{
     evaluate_price_spike_alert, evaluate_sec_filing_alerts, evaluate_trial_shift_alert,
     render_digest_markdown, should_send_weekly_digest,
 };
+pub use engine::clinical_evidence::{
+    audit_trial_readout, calibrate_program_pos, historical_pos_base_rate, infer_therapeutic_area,
+    score_translational_assessment,
+};
 pub use engine::dossier::render_dossier_markdown;
 pub use engine::funds::{
     FundLatestQuarter, compute_asset_fund_counts, compute_fund_quarter_diff,
@@ -67,7 +79,8 @@ pub use engine::funds::{
 pub use engine::performance::{compute_performance, compute_xirr};
 pub use engine::portfolio_engine::{build_holdings, generate_snapshot};
 pub use engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway, diff_clinical_trial,
+    compute_enterprise_value_usd, compute_pipeline_valuation,
+    compute_pipeline_valuation_with_evidence, compute_runway, diff_clinical_trial,
 };
 pub use engine::trial_analysis::{
     apply_trial_hit, classify_endpoint_hardness, classify_stop_reason, compute_lead_trial_rigor,
@@ -75,9 +88,9 @@ pub use engine::trial_analysis::{
 };
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{
-    AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, FundFilingId,
+    AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, FdaLabelId, FundFilingId,
     NotificationChannelId, PortfolioId, ResearchAlertId, ResearchNoteId, TrackedFundId,
-    TransactionId, TrialRevisionId, WatchlistId,
+    TransactionId, TrialReadoutId, TrialRevisionId, WatchlistId,
 };
 pub use market_data::{
     AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, HistoricalFxRates, MarketData,
@@ -87,9 +100,9 @@ pub use research_data::{
     AnalystRatingsProvider, ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding,
     FilingsProvider, FilingsSyncResult, InstitutionalHoldingsProvider, MockAnalystRatingsProvider,
     MockResearchProvider, NoopAnalystRatingsProvider, NoopClinicalTrialsProvider,
-    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopPressReleaseProvider,
-    NoopXbrlFinancialsProvider, PressReleaseProvider, ResearchDataError, XbrlFinancialsProvider,
-    XbrlFinancialsSnapshot,
+    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopOpenFdaProvider,
+    NoopPressReleaseProvider, NoopXbrlFinancialsProvider, OpenFdaProvider, PressReleaseProvider,
+    ResearchDataError, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

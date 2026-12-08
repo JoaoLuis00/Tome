@@ -142,6 +142,8 @@ define_uuid_id!(ResearchAlertId);
 define_uuid_id!(TrialRevisionId);
 define_uuid_id!(BiologicalTargetId);
 define_uuid_id!(LiteraturePaperId);
+define_uuid_id!(TrialReadoutId);
+define_uuid_id!(FdaLabelId);
 
 #[cfg(test)]
 mod tests {

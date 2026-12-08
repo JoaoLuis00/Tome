@@ -31,9 +31,13 @@ Multi-milestone plan for upgrading Tome's biotech research hub from financial/ev
 
 ---
 
-## Phase 7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS (Next)
+## Phase 7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS (Done)
 
-- Structured `TrialReadout` cards (auto-ingesting CT.gov `resultsSection` + quick manual entry for PRs/posters) with pure `engine/` statistical power/MDE sanity checks and PR red-flag linting (post-hoc subgroups, dropout imbalance, nominal vs. multiplicity-adjusted *p*-values).
-- 5-pillar **Animal-to-Human Translational Fidelity Matrix** (species homology/model fidelity, PK/PD target engagement, biomarker bridge, human genetic concordance, safety margin).
-- Lightweight `OpenFdaProvider` (`api.fda.gov`) for class boxed warnings and approved SoC label lookups.
-- **Evidence-Anchored PoS Calibration** in `engine/` combining historical phase × therapeutic-area base rates with 7A/7B/7C scientific signals, surfaced alongside manual PoS in `compute_pipeline_valuation`, `BiotechMatrix`, and dossier export.
+- **Domain (`src/domain/clinical_evidence.rs`, `src/domain/research.rs`, `src/domain/alerts.rs`) & Engine (`src/engine/clinical_evidence.rs`, `src/engine/research.rs`, `src/engine/dossier.rs`):**
+  - Structured `TrialReadout` + `ReadoutArmResult` cards (`ctgov_results`, `press_release`, `conference_poster`, `publication`, `manual`) with pure `audit_trial_readout` computing statistical power, MDE at 80% power, recomputed two-sided *p*-value (two-proportion Z, Welch two-sample, Schoenfeld log-rank), dropout imbalance, and PR spin/red-flag linting (`POST_HOC_SUBGROUP`, `NOMINAL_P_VALUE`, `DROPOUT_IMBALANCE`, `PRIMARY_ENDPOINT_MISSED`, `PR_TREND_LANGUAGE`, `CI_CROSSES_NULL`, etc.).
+  - 5-pillar **Animal-to-Human Translational Fidelity Matrix** (`TranslationalAssessment` + pure `score_translational_assessment` covering species homology, PK/PD engagement, biomarker bridge, human genetics with Open Targets auto-suggestion, and safety margin).
+  - `FdaDrugLabel` & `OpenFdaSearchHit` for approved Standard of Care benchmarks and FDA Boxed Warning tracking.
+  - Pure **Evidence-Anchored PoS Calibration** (`calibrate_program_pos` + `compute_pipeline_valuation_with_evidence`) combining historical Phase × Therapeutic Area base rates with log-odds adjustments from 7A/7B/7C scientific streams, surfaced alongside manual PoS in `PipelineValuationSummary`, `BiotechMatrixRow`, and Markdown/JSON dossier export.
+- **Storage (Migration v14):** `drug_programs.therapeutic_area`, `trial_readouts`, `program_translational_matrix`, and `fda_drug_labels`.
+- **Providers & Server:** CT.gov v2 `resultsSection` ingestion (`ClinicalTrialsGovProvider::fetch_study_results`), `OpenFdaApiProvider` (`api.fda.gov/drug/label.json`), `/api/trials/{id}/readouts*`, `/api/readouts/{id}`, `/api/programs/{id}/translational`, `/api/openfda/search`, `/api/programs/{id}/fda-labels*`, and `/api/fda-labels/{id}`.
+- **Frontend:** `TrialReadoutsPanel.svelte` (new `Readouts & Stats` tab in `TrialDetailDrawer.svelte`), `ProgramEvidenceDrawer.svelte` (PoS Calibration waterfall, 5-pillar Translational Matrix, openFDA search & Boxed Warning pinning), and inline Evidence PoS / Translational / FDA Boxed Warning badges in `TickerPipelineView.svelte` and `BiotechMatrix.svelte`.

@@ -20,12 +20,13 @@ use crate::domain::research::{
 };
 use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alerts, policy_map};
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
+    compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
 };
 use crate::engine::trial_analysis::compute_lead_trial_rigor;
 use crate::ids::AssetId;
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
+use super::clinical_evidence::assemble_asset_program_evidence;
 use super::pipeline::load_cached_usd_fx_rates;
 use super::{ApiError, AppState};
 
@@ -673,11 +674,22 @@ pub(super) struct BiotechMatrixRow {
     lead_trial_rigor_score: Option<Decimal>,
     lead_trial_rigor_grade: Option<String>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    lead_manual_pos_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    lead_evidence_pos_pct: Option<Decimal>,
+    lead_translational_grade: Option<String>,
+    readout_count: usize,
+    fda_boxed_warning_count: usize,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     total_pipeline_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    evidence_pipeline_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     enterprise_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pipeline_to_ev_ratio: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    evidence_pipeline_to_ev_ratio: Option<Decimal>,
     next_catalyst: Option<Catalyst>,
     next_catalyst_days: Option<i64>,
     overdue_catalyst_count: usize,
@@ -791,7 +803,50 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             financials.as_ref().map(|f| f.reporting_currency.as_str()),
             &fx,
         );
-        let pipe_val = compute_pipeline_valuation(&programs, ev_usd);
+        let evidence_opt = if !programs.is_empty() || trial_count > 0 {
+            Some(assemble_asset_program_evidence(&store, id, &programs)?)
+        } else {
+            None
+        };
+        let pipe_val = match evidence_opt.as_ref() {
+            Some(ev) if !programs.is_empty() => {
+                compute_pipeline_valuation_with_evidence(&programs, ev_usd, &ev.calibrations)
+            }
+            _ => compute_pipeline_valuation_with_evidence(&programs, ev_usd, &HashMap::new()),
+        };
+        let lead_prog = programs
+            .iter()
+            .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
+            .max_by_key(|p| p.stage.rank())
+            .or_else(|| {
+                programs
+                    .iter()
+                    .filter(|p| p.stage != ProgramStage::Discontinued)
+                    .max_by_key(|p| p.stage.rank())
+            });
+        let lead_manual_pos_pct = lead_prog.and_then(|p| p.probability_of_success);
+        let lead_evidence_pos_pct = lead_prog.and_then(|p| {
+            evidence_opt
+                .as_ref()
+                .and_then(|ev| ev.calibrations.get(&p.id))
+                .map(|c| c.evidence_pos_pct)
+        });
+        let lead_translational_grade = lead_prog.and_then(|p| {
+            evidence_opt
+                .as_ref()
+                .and_then(|ev| ev.translational_summaries.get(&p.id))
+                .and_then(|s| s.grade.clone())
+        });
+        let readout_count = evidence_opt
+            .as_ref()
+            .map_or(0, |ev| ev.readout_audits.len());
+        let fda_boxed_warning_count = evidence_opt.as_ref().map_or(0, |ev| {
+            ev.fda_labels_by_program
+                .values()
+                .flatten()
+                .filter(|l| l.has_boxed_warning)
+                .count()
+        });
         let next_catalyst = next_catalysts.remove(&id);
         let next_catalyst_days = next_catalyst
             .as_ref()
@@ -816,9 +871,16 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             trial_count,
             lead_trial_rigor_score: lead_rigor.as_ref().map(|r| r.total),
             lead_trial_rigor_grade: lead_rigor.map(|r| r.grade),
+            lead_manual_pos_pct,
+            lead_evidence_pos_pct,
+            lead_translational_grade,
+            readout_count,
+            fda_boxed_warning_count,
             total_pipeline_value_usd: pipe_val.total_pipeline_value_usd,
+            evidence_pipeline_value_usd: pipe_val.evidence_total_pipeline_value_usd,
             enterprise_value_usd: pipe_val.enterprise_value_usd,
             pipeline_to_ev_ratio: pipe_val.pipeline_to_ev_ratio,
+            evidence_pipeline_to_ev_ratio: pipe_val.evidence_pipeline_to_ev_ratio,
             next_catalyst,
             next_catalyst_days,
             overdue_catalyst_count: overdue_catalyst_counts.get(&id).copied().unwrap_or(0),

@@ -4,16 +4,20 @@
 //! 1Y/3Y share dilution. Phase 6C (rNPV-lite), 6D (13F QoQ diff), and 6E
 //! (alert evaluation) will extend this module.
 
+use std::collections::HashMap;
+
 use chrono::{Duration, NaiveDate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, dec};
 
 use crate::domain::asset::Currency;
+use crate::domain::clinical_evidence::PosCalibration;
 use crate::domain::research::{
     BiotechFinancials, ClinicalTrial, ClinicalTrialSearchHit, DrugProgram,
     PipelineValuationSummary, ProgramStage, ProgramValuation, RunwayStatus, RunwaySummary,
     RunwayTier, TrialDiff,
 };
+use crate::ids::DrugProgramId;
 use crate::market_data::FxRates;
 
 const MONTHS_PER_QUARTER: Decimal = dec!(3);
@@ -292,12 +296,28 @@ pub fn compute_pipeline_valuation(
     programs: &[DrugProgram],
     enterprise_value_usd: Option<Decimal>,
 ) -> PipelineValuationSummary {
+    compute_pipeline_valuation_with_evidence(programs, enterprise_value_usd, &HashMap::new())
+}
+
+/// Computes both analyst-manual rNPV-lite and Evidence-Anchored rNPV-lite side-by-side
+/// using optional per-program [`PosCalibration`] inputs from Phase 7A/7B/7C evidence.
+pub fn compute_pipeline_valuation_with_evidence(
+    programs: &[DrugProgram],
+    enterprise_value_usd: Option<Decimal>,
+    calibrations: &HashMap<DrugProgramId, PosCalibration>,
+) -> PipelineValuationSummary {
     let mut active_program_count = 0usize;
     let mut valued_program_count = 0usize;
     let mut total_risk_adj = Decimal::ZERO;
     let mut total_value = Decimal::ZERO;
     let mut any_valued = false;
     let mut overflowed = false;
+
+    let mut ev_total_risk_adj = Decimal::ZERO;
+    let mut ev_total_value = Decimal::ZERO;
+    let mut ev_any_valued = false;
+    let mut ev_overflowed = false;
+
     let mut valuations = Vec::with_capacity(programs.len());
 
     // Prefer an explicitly flagged active lead program; otherwise fall back to highest active stage.
@@ -313,45 +333,66 @@ pub fn compute_pipeline_valuation(
         })
         .map(|p| p.stage);
 
+    let compute_val = |peak: Decimal, pos: Decimal, ownership: Decimal, multiple: Decimal| {
+        if peak < Decimal::ZERO
+            || !(Decimal::ZERO..=dec!(100)).contains(&pos)
+            || !(Decimal::ZERO..=dec!(100)).contains(&ownership)
+            || multiple < Decimal::ZERO
+        {
+            return (None, None);
+        }
+        let calc = peak
+            .checked_mul(pos)
+            .and_then(|v| v.checked_div(dec!(100)))
+            .and_then(|v| v.checked_mul(ownership))
+            .and_then(|v| v.checked_div(dec!(100)));
+        match calc {
+            Some(ra_raw) => {
+                let mut ra = ra_raw.round_dp(2);
+                ra.rescale(2);
+                let val_opt = ra_raw.checked_mul(multiple).map(|v| {
+                    let mut r = v.round_dp(2);
+                    r.rescale(2);
+                    r
+                });
+                (Some(ra), val_opt)
+            }
+            None => (None, None),
+        }
+    };
+
     for p in programs {
         let active = p.stage != ProgramStage::Discontinued;
         if active {
             active_program_count += 1;
         }
 
+        let ownership = p.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
+        let multiple = p.peak_sales_multiple.unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
+        let valid_params =
+            (Decimal::ZERO..=dec!(100)).contains(&ownership) && multiple >= Decimal::ZERO;
+
         let (eff_own, eff_mult, risk_adj, est_val) =
             match (p.peak_sales_usd, p.probability_of_success) {
                 (Some(peak), Some(pos))
-                    if peak >= Decimal::ZERO && (Decimal::ZERO..=dec!(100)).contains(&pos) =>
+                    if peak >= Decimal::ZERO
+                        && (Decimal::ZERO..=dec!(100)).contains(&pos)
+                        && valid_params =>
                 {
-                    let ownership = p.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
-                    let multiple = p.peak_sales_multiple.unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
-                    if !(Decimal::ZERO..=dec!(100)).contains(&ownership) || multiple < Decimal::ZERO
-                    {
-                        (None, None, None, None)
-                    } else {
-                        let calc = peak
-                            .checked_mul(pos)
-                            .and_then(|v| v.checked_div(dec!(100)))
-                            .and_then(|v| v.checked_mul(ownership))
-                            .and_then(|v| v.checked_div(dec!(100)));
-                        match calc {
-                            Some(ra_raw) => {
-                                let mut ra = ra_raw.round_dp(2);
-                                ra.rescale(2);
-                                let ev_opt = ra_raw.checked_mul(multiple).map(|v| {
-                                    let mut r = v.round_dp(2);
-                                    r.rescale(2);
-                                    r
-                                });
-                                (Some(ownership), Some(multiple), Some(ra), ev_opt)
-                            }
-                            None => (Some(ownership), Some(multiple), None, None),
-                        }
-                    }
+                    let (ra, val) = compute_val(peak, pos, ownership, multiple);
+                    (Some(ownership), Some(multiple), ra, val)
                 }
                 _ => (None, None, None, None),
             };
+
+        let calibration = calibrations.get(&p.id).cloned();
+        let evidence_pos_pct = calibration.as_ref().map(|c| c.evidence_pos_pct);
+        let (ev_risk_adj, ev_est_val) = match (p.peak_sales_usd, evidence_pos_pct) {
+            (Some(peak), Some(pos)) if peak >= Decimal::ZERO && valid_params => {
+                compute_val(peak, pos, ownership, multiple)
+            }
+            _ => (None, None),
+        };
 
         let included = active && est_val.is_some();
         if included {
@@ -368,6 +409,20 @@ pub fn compute_pipeline_valuation(
             }
         }
 
+        if active && let (Some(ra), Some(val)) = (ev_risk_adj, ev_est_val) {
+            ev_any_valued = true;
+            match (
+                ev_total_risk_adj.checked_add(ra),
+                ev_total_value.checked_add(val),
+            ) {
+                (Some(next_ra), Some(next_val)) => {
+                    ev_total_risk_adj = next_ra;
+                    ev_total_value = next_val;
+                }
+                _ => ev_overflowed = true,
+            }
+        }
+
         valuations.push(ProgramValuation {
             program_id: p.id,
             included_in_total: included,
@@ -375,6 +430,10 @@ pub fn compute_pipeline_valuation(
             effective_multiple: eff_mult,
             risk_adjusted_peak_sales_usd: risk_adj,
             estimated_value_usd: est_val,
+            evidence_pos_pct,
+            evidence_risk_adjusted_peak_sales_usd: ev_risk_adj,
+            evidence_estimated_value_usd: ev_est_val,
+            pos_calibration: calibration,
         });
     }
 
@@ -387,7 +446,16 @@ pub fn compute_pipeline_valuation(
             (None, None)
         };
 
-    let pipeline_to_ev_ratio = match (total_pipeline_value_usd, enterprise_value_usd) {
+    let (evidence_total_risk_adjusted_peak_sales_usd, evidence_total_pipeline_value_usd) =
+        if ev_any_valued && !ev_overflowed {
+            ev_total_risk_adj.rescale(2);
+            ev_total_value.rescale(2);
+            (Some(ev_total_risk_adj), Some(ev_total_value))
+        } else {
+            (None, None)
+        };
+
+    let ratio_for = |pipe_opt: Option<Decimal>| match (pipe_opt, enterprise_value_usd) {
         (Some(pipe), Some(ev)) if ev > Decimal::ZERO => pipe.checked_div(ev).map(|v| {
             let mut r = v.round_dp(2);
             r.rescale(2);
@@ -402,8 +470,11 @@ pub fn compute_pipeline_valuation(
         lead_stage,
         total_risk_adjusted_peak_sales_usd,
         total_pipeline_value_usd,
+        evidence_total_risk_adjusted_peak_sales_usd,
+        evidence_total_pipeline_value_usd,
         enterprise_value_usd,
-        pipeline_to_ev_ratio,
+        pipeline_to_ev_ratio: ratio_for(total_pipeline_value_usd),
+        evidence_pipeline_to_ev_ratio: ratio_for(evidence_total_pipeline_value_usd),
         programs: valuations,
     }
 }
@@ -593,6 +664,7 @@ mod tests {
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP dual agonist".into(),
             indication: "Obesity".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Phase2,
             is_lead: true,
             partner_name: None,
@@ -614,6 +686,7 @@ mod tests {
             modality: DrugModality::SmallMolecule,
             mechanism_of_action: "TR-beta agonist".into(),
             indication: "MASH".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Phase2_3,
             is_lead: false,
             partner_name: Some("BigPharma".into()),
@@ -635,6 +708,7 @@ mod tests {
             modality: DrugModality::SmallMolecule,
             mechanism_of_action: String::new(),
             indication: "Legacy".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Discontinued,
             is_lead: false,
             partner_name: None,

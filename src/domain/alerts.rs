@@ -9,6 +9,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::asset::{Asset, Currency};
+use crate::domain::clinical_evidence::{
+    DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
+};
 use crate::domain::funds::TickerFundOwnershipSummary;
 use crate::domain::research::{
     AnalystRating, AssetThesis, BiotechFinancials, Catalyst, ClinicalTrial, DrugProgram,
@@ -1026,6 +1029,12 @@ pub struct AssetDossier {
     pub targets: Vec<DossierTargetSummary>,
     #[serde(default)]
     pub literature: Vec<LiteraturePaper>,
+    #[serde(default)]
+    pub readouts: Vec<DossierReadoutSummary>,
+    #[serde(default)]
+    pub translational_assessments: Vec<DossierTranslationalSummary>,
+    #[serde(default)]
+    pub fda_labels: Vec<FdaDrugLabel>,
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
 use serde::{Deserialize, Serialize};
 
+use super::clinical_evidence::assemble_asset_program_evidence;
 use super::{ApiError, AppState};
 use crate::app::poller::{
     dispatch_instant_alerts, load_class_read_through_peers, resolve_asset_scope,
@@ -18,6 +19,7 @@ use crate::app::poller::{
 use crate::app::storage::{CatalystFilter, StorageError, Store};
 use crate::domain::alerts::NewResearchAlert;
 use crate::domain::asset::Asset;
+use crate::domain::clinical_evidence::{TherapeuticArea, TranslationalScoreSummary};
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, ClinicalTrialSearchHit,
     DatePrecision, DrugModality, DrugProgram, EndpointHardness, LandscapeQuery,
@@ -30,7 +32,7 @@ use crate::engine::alerts::{
     evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
+    compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
 };
 use crate::engine::trial_analysis::{apply_trial_hit, score_trial_design, summarize_landscape};
 use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
@@ -105,6 +107,9 @@ pub(super) struct DrugProgramView {
     #[serde(flatten)]
     program: DrugProgram,
     targets: Vec<ProgramTargetBadge>,
+    translational_summary: Option<TranslationalScoreSummary>,
+    fda_label_count: usize,
+    boxed_warning_count: usize,
 }
 
 #[derive(Serialize)]
@@ -123,6 +128,8 @@ pub(super) struct CreateProgramRequest {
     mechanism_of_action: String,
     #[serde(default)]
     indication: String,
+    #[serde(default)]
+    therapeutic_area: Option<TherapeuticArea>,
     #[serde(default)]
     stage: ProgramStage,
     #[serde(default)]
@@ -161,6 +168,8 @@ pub(super) struct UpdateProgramRequest {
     modality: Option<DrugModality>,
     mechanism_of_action: Option<String>,
     indication: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    therapeutic_area: Option<Option<TherapeuticArea>>,
     stage: Option<ProgramStage>,
     is_lead: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -250,15 +259,31 @@ pub(super) async fn list_programs<P: MarketDataProvider>(
         .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
     let programs = store.list_drug_programs(asset_id)?;
     let mut targets_by_prog = store.list_targets_for_asset_programs(asset_id)?;
+    let mut evidence = assemble_asset_program_evidence(&store, asset_id, &programs)?;
     let fx = load_cached_usd_fx_rates(&store)?;
     let ev_usd = compute_cached_asset_ev_usd(&store, &asset, &fx, today)?;
-    let valuation = compute_pipeline_valuation(&programs, ev_usd);
+    let valuation =
+        compute_pipeline_valuation_with_evidence(&programs, ev_usd, &evidence.calibrations);
 
     let views = programs
         .into_iter()
         .map(|program| {
             let targets = targets_by_prog.remove(&program.id).unwrap_or_default();
-            DrugProgramView { program, targets }
+            let translational_summary = evidence.translational_summaries.remove(&program.id);
+            let fda_labels = evidence
+                .fda_labels_by_program
+                .get(&program.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let fda_label_count = fda_labels.len();
+            let boxed_warning_count = fda_labels.iter().filter(|l| l.has_boxed_warning).count();
+            DrugProgramView {
+                program,
+                targets,
+                translational_summary,
+                fda_label_count,
+                boxed_warning_count,
+            }
         })
         .collect();
 
@@ -296,6 +321,7 @@ pub(super) async fn create_program<P: MarketDataProvider>(
         modality: req.modality,
         mechanism_of_action: req.mechanism_of_action.trim().to_string(),
         indication: req.indication.trim().to_string(),
+        therapeutic_area: req.therapeutic_area,
         stage: req.stage,
         is_lead: req.is_lead,
         partner_name: req
@@ -343,6 +369,9 @@ pub(super) async fn update_program<P: MarketDataProvider>(
     }
     if let Some(indication) = req.indication {
         program.indication = indication.trim().to_string();
+    }
+    if let Some(ta_opt) = req.therapeutic_area {
+        program.therapeutic_area = ta_opt;
     }
     if let Some(stage) = req.stage {
         program.stage = stage;
@@ -443,14 +472,20 @@ pub(super) struct ClinicalTrialView {
     trial: ClinicalTrial,
     rigor: Option<TrialRigorScore>,
     revision_count: usize,
+    readout_count: usize,
 }
 
-fn to_trial_view(trial: ClinicalTrial, revision_count: usize) -> ClinicalTrialView {
+fn to_trial_view(
+    trial: ClinicalTrial,
+    revision_count: usize,
+    readout_count: usize,
+) -> ClinicalTrialView {
     let rigor = score_trial_design(&trial);
     ClinicalTrialView {
         trial,
         rigor,
         revision_count,
+        readout_count,
     }
 }
 
@@ -464,11 +499,16 @@ pub(super) async fn list_trials<P: MarketDataProvider>(
     }
     let trials = store.list_clinical_trials(asset_id)?;
     let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
+    let mut readout_counts: HashMap<ClinicalTrialId, usize> = HashMap::new();
+    for r in store.list_asset_readouts(asset_id)? {
+        *readout_counts.entry(r.trial_id).or_insert(0) += 1;
+    }
     let views = trials
         .into_iter()
         .map(|t| {
             let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
-            to_trial_view(t, cnt)
+            let r_cnt = readout_counts.get(&t.id).copied().unwrap_or(0);
+            to_trial_view(t, cnt, r_cnt)
         })
         .collect();
     Ok(Json(views))
@@ -620,7 +660,7 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
 
     let store = state.lock_store()?;
     store.create_clinical_trial(&trial)?;
-    Ok((StatusCode::CREATED, Json(to_trial_view(trial, 0))))
+    Ok((StatusCode::CREATED, Json(to_trial_view(trial, 0, 0))))
 }
 
 pub(super) async fn update_trial<P: MarketDataProvider>(
@@ -659,7 +699,8 @@ pub(super) async fn update_trial<P: MarketDataProvider>(
         .get(&trial.id)
         .copied()
         .unwrap_or(0);
-    Ok(Json(to_trial_view(trial, rev_count)))
+    let readout_count = store.list_trial_readouts(trial.id)?.len();
+    Ok(Json(to_trial_view(trial, rev_count, readout_count)))
 }
 
 #[derive(Deserialize)]
@@ -972,11 +1013,16 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                 }
             }
         }
+        let mut readout_counts: HashMap<ClinicalTrialId, usize> = HashMap::new();
+        for r in store.list_asset_readouts(asset_id)? {
+            *readout_counts.entry(r.trial_id).or_insert(0) += 1;
+        }
         let views = trials
             .into_iter()
             .map(|t| {
                 let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
-                to_trial_view(t, cnt)
+                let r_cnt = readout_counts.get(&t.id).copied().unwrap_or(0);
+                to_trial_view(t, cnt, r_cnt)
             })
             .collect();
         (updated_ids, views, new_alerts, channels)
