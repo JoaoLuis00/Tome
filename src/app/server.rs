@@ -7,6 +7,7 @@
 
 mod alerts;
 mod assets;
+mod clinical_evidence;
 mod command_palette;
 mod filings;
 mod funds;
@@ -22,6 +23,7 @@ mod tests;
 mod transactions;
 mod watchlist;
 
+pub(crate) use clinical_evidence::assemble_asset_program_evidence;
 pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
 pub(crate) use funds::sync_fund_inner;
 pub(crate) use pipeline::load_cached_usd_fx_rates;
@@ -48,8 +50,8 @@ struct WebAssets;
 use crate::app::notifier::Notifier;
 use crate::app::poller::spawn_background_poller;
 use crate::app::research_providers::{
-    ClinicalTrialsGovProvider, EuropePmcProvider, OpenTargetsProvider, RssPressReleaseProvider,
-    Sec13fProvider, SecEdgarProvider,
+    ClinicalTrialsGovProvider, EuropePmcProvider, OpenFdaApiProvider, OpenTargetsProvider,
+    RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
 };
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
@@ -61,8 +63,9 @@ use crate::research_data::{
     AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider,
     LiteratureProvider, NoopAnalystRatingsProvider, NoopClinicalTrialsProvider,
     NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopLiteratureProvider,
-    NoopPressReleaseProvider, NoopTargetBiologyProvider, NoopXbrlFinancialsProvider,
-    PressReleaseProvider, ResearchDataError, TargetBiologyProvider, XbrlFinancialsProvider,
+    NoopOpenFdaProvider, NoopPressReleaseProvider, NoopTargetBiologyProvider,
+    NoopXbrlFinancialsProvider, OpenFdaProvider, PressReleaseProvider, ResearchDataError,
+    TargetBiologyProvider, XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
@@ -77,6 +80,7 @@ pub struct ResearchServices {
     pub press_releases: Arc<dyn PressReleaseProvider>,
     pub target_biology: Arc<dyn TargetBiologyProvider>,
     pub literature: Arc<dyn LiteratureProvider>,
+    pub open_fda: Arc<dyn OpenFdaProvider>,
 }
 
 impl Default for ResearchServices {
@@ -90,6 +94,7 @@ impl Default for ResearchServices {
             press_releases: Arc::new(NoopPressReleaseProvider),
             target_biology: Arc::new(NoopTargetBiologyProvider),
             literature: Arc::new(NoopLiteratureProvider),
+            open_fda: Arc::new(NoopOpenFdaProvider),
         }
     }
 }
@@ -98,7 +103,7 @@ impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
     /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
     /// `ClinicalTrialsGovProvider`, `RssPressReleaseProvider`, `OpenTargetsProvider`,
-    /// and `EuropePmcProvider`).
+    /// `EuropePmcProvider`, and `OpenFdaApiProvider`).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
@@ -111,6 +116,7 @@ impl ResearchServices {
             press_releases: Arc::new(RssPressReleaseProvider::new()),
             target_biology: Arc::new(OpenTargetsProvider::new()),
             literature: Arc::new(EuropePmcProvider::new()),
+            open_fda: Arc::new(OpenFdaApiProvider::new()),
         }
     }
 }
@@ -578,6 +584,43 @@ where
         .route(
             "/api/trials/{trial_id}/revisions",
             get(pipeline::list_trial_revisions::<P>),
+        )
+        .route(
+            "/api/trials/{trial_id}/readouts",
+            get(clinical_evidence::list_trial_readouts::<P>)
+                .post(clinical_evidence::create_trial_readout::<P>),
+        )
+        .route(
+            "/api/trials/{trial_id}/readouts/import-ctgov",
+            post(clinical_evidence::import_ctgov_readouts::<P>),
+        )
+        .route(
+            "/api/assets/{id}/readouts",
+            get(clinical_evidence::list_asset_readouts::<P>),
+        )
+        .route(
+            "/api/readouts/{readout_id}",
+            patch(clinical_evidence::update_trial_readout::<P>)
+                .delete(clinical_evidence::delete_trial_readout::<P>),
+        )
+        .route(
+            "/api/programs/{program_id}/translational",
+            get(clinical_evidence::get_program_translational::<P>)
+                .put(clinical_evidence::put_program_translational::<P>),
+        )
+        .route(
+            "/api/openfda/search",
+            get(clinical_evidence::search_openfda::<P>),
+        )
+        .route(
+            "/api/programs/{program_id}/fda-labels",
+            get(clinical_evidence::list_program_fda_labels::<P>)
+                .post(clinical_evidence::pin_program_fda_label::<P>),
+        )
+        .route(
+            "/api/fda-labels/{label_id}",
+            patch(clinical_evidence::update_fda_label::<P>)
+                .delete(clinical_evidence::delete_fda_label::<P>),
         )
         .route(
             "/api/catalysts",

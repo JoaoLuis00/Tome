@@ -8,6 +8,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 
 use super::{StorageError, Store, invalid, parse_optional_decimal};
+use crate::domain::clinical_evidence::TherapeuticArea;
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, DatePrecision,
     DrugModality, DrugProgram, EndpointHardness, ProgramStage, TrialAmendment,
@@ -71,8 +72,14 @@ fn parse_drug_program_row(
     let position: i64 = row.get(16)?;
     let created_str: String = row.get(17)?;
     let updated_str: String = row.get(18)?;
+    let ta_str: Option<String> = row.get(19)?;
 
     Ok((|| {
+        let therapeutic_area = ta_str
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| TherapeuticArea::from_str(s).map_err(invalid))
+            .transpose()?;
         Ok(DrugProgram {
             id: DrugProgramId::from_str(&id_str).map_err(invalid)?,
             asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
@@ -80,6 +87,7 @@ fn parse_drug_program_row(
             modality: DrugModality::from_str(&modality_str).map_err(invalid)?,
             mechanism_of_action,
             indication,
+            therapeutic_area,
             stage: ProgramStage::from_str(&stage_str).map_err(invalid)?,
             is_lead: is_lead_int != 0,
             partner_name,
@@ -216,7 +224,7 @@ fn parse_catalyst_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Cataly
 const SELECT_DRUG_PROGRAM_COLS: &str = "id, asset_id, name, modality, mechanism_of_action, \
     indication, stage, is_lead, partner_name, peak_sales_usd, probability_of_success, \
     ownership_pct, peak_sales_multiple, source, external_id, notes, position, \
-    created_at, updated_at";
+    created_at, updated_at, therapeutic_area";
 
 const SELECT_CLINICAL_TRIAL_COLS: &str = "id, asset_id, program_id, nct_id, brief_title, phase, \
     overall_status, conditions_json, interventions_json, enrollment, primary_completion_date, \
@@ -257,11 +265,12 @@ impl Store {
             "INSERT INTO drug_programs (
                 id, asset_id, name, modality, mechanism_of_action, indication, stage,
                 is_lead, partner_name, peak_sales_usd, probability_of_success, ownership_pct,
-                peak_sales_multiple, source, external_id, notes, position, created_at, updated_at
+                peak_sales_multiple, source, external_id, notes, position, created_at, updated_at,
+                therapeutic_area
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
              )",
             params![
                 p.id.to_string(),
@@ -283,6 +292,7 @@ impl Store {
                 p.position,
                 p.created_at.to_rfc3339(),
                 p.updated_at.to_rfc3339(),
+                p.therapeutic_area.map(|t| t.as_str().to_string()),
             ],
         )?;
         Ok(())
@@ -294,7 +304,7 @@ impl Store {
              SET name = ?2, modality = ?3, mechanism_of_action = ?4, indication = ?5,
                  stage = ?6, is_lead = ?7, partner_name = ?8, peak_sales_usd = ?9,
                  probability_of_success = ?10, ownership_pct = ?11, peak_sales_multiple = ?12,
-                 notes = ?13, position = ?14, updated_at = ?15
+                 notes = ?13, position = ?14, updated_at = ?15, therapeutic_area = ?16
              WHERE id = ?1",
             params![
                 p.id.to_string(),
@@ -312,6 +322,7 @@ impl Store {
                 p.notes,
                 p.position,
                 p.updated_at.to_rfc3339(),
+                p.therapeutic_area.map(|t| t.as_str().to_string()),
             ],
         )?;
         Ok(changed > 0)
@@ -433,7 +444,7 @@ impl Store {
             .transpose()
     }
 
-    fn ensure_program_belongs_to_asset(
+    pub(super) fn ensure_program_belongs_to_asset(
         &self,
         asset_id: AssetId,
         program_id: Option<DrugProgramId>,
@@ -449,7 +460,7 @@ impl Store {
         Ok(())
     }
 
-    fn ensure_trial_belongs_to_asset(
+    pub(super) fn ensure_trial_belongs_to_asset(
         &self,
         asset_id: AssetId,
         trial_id: Option<ClinicalTrialId>,
@@ -531,7 +542,10 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(invalid)?;
-        let changed = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let trial_id_str = t.id.to_string();
+        let prog_id_str = t.program_id.map(|id| id.to_string());
+        let changed = tx.execute(
             "UPDATE clinical_trials
              SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
                  conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
@@ -541,8 +555,8 @@ impl Store {
                  last_synced_at = ?16, notes = ?17, updated_at = ?18
              WHERE id = ?1",
             params![
-                t.id.to_string(),
-                t.program_id.map(|id| id.to_string()),
+                trial_id_str,
+                prog_id_str,
                 t.brief_title,
                 t.phase,
                 t.overall_status,
@@ -564,6 +578,13 @@ impl Store {
                 t.updated_at.to_rfc3339(),
             ],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE trial_readouts SET program_id = ?2 WHERE trial_id = ?1",
+                params![trial_id_str, prog_id_str],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 

@@ -692,5 +692,93 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 14 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE drug_programs ADD COLUMN therapeutic_area TEXT;
+
+            CREATE TABLE trial_readouts (
+                id TEXT PRIMARY KEY,
+                trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                readout_date TEXT,
+                source TEXT NOT NULL DEFAULT 'manual',
+                source_url TEXT,
+                is_interim INTEGER NOT NULL DEFAULT 0,
+                primary_endpoint_name TEXT NOT NULL DEFAULT '',
+                endpoint_type TEXT NOT NULL DEFAULT 'other',
+                analysis_population TEXT NOT NULL DEFAULT 'unknown',
+                effect_size_label TEXT NOT NULL DEFAULT '',
+                hazard_ratio TEXT,
+                ci_lower TEXT,
+                ci_upper TEXT,
+                p_value TEXT,
+                p_value_is_nominal INTEGER NOT NULL DEFAULT 0,
+                alpha_threshold TEXT,
+                multiplicity_adjusted INTEGER NOT NULL DEFAULT 0,
+                primary_endpoint_met INTEGER,
+                arms_json TEXT NOT NULL DEFAULT '[]',
+                raw_notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_trial_readouts_trial ON trial_readouts(trial_id);
+            CREATE INDEX idx_trial_readouts_asset ON trial_readouts(asset_id);
+            CREATE INDEX idx_trial_readouts_program ON trial_readouts(program_id);
+
+            CREATE TABLE program_translational_matrix (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                species_homology_score INTEGER,
+                species_homology_notes TEXT NOT NULL DEFAULT '',
+                pk_pd_engagement_score INTEGER,
+                pk_pd_engagement_notes TEXT NOT NULL DEFAULT '',
+                biomarker_bridge_score INTEGER,
+                biomarker_bridge_notes TEXT NOT NULL DEFAULT '',
+                human_genetics_score INTEGER,
+                human_genetics_notes TEXT NOT NULL DEFAULT '',
+                safety_margin_score INTEGER,
+                safety_margin_notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_translational_asset ON program_translational_matrix(asset_id);
+
+            CREATE TABLE fda_drug_labels (
+                id TEXT PRIMARY KEY,
+                program_id TEXT NOT NULL REFERENCES drug_programs(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                set_id TEXT NOT NULL,
+                brand_name TEXT NOT NULL,
+                generic_name TEXT NOT NULL DEFAULT '',
+                manufacturer TEXT,
+                application_number TEXT,
+                pharm_class_json TEXT NOT NULL DEFAULT '[]',
+                route_json TEXT NOT NULL DEFAULT '[]',
+                indications_and_usage TEXT,
+                boxed_warning TEXT,
+                has_boxed_warning INTEGER NOT NULL DEFAULT 0,
+                warnings_and_cautions TEXT,
+                adverse_reactions_summary TEXT,
+                effective_time TEXT,
+                is_soc_benchmark INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                fetched_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(program_id, set_id)
+            );
+
+            CREATE INDEX idx_fda_labels_program ON fda_drug_labels(program_id);
+            CREATE INDEX idx_fda_labels_asset ON fda_drug_labels(asset_id);
+
+            PRAGMA user_version = 14;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

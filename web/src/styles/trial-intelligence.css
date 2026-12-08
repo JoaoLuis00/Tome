@@ -66,19 +66,22 @@
   color: var(--warn, #d97706);
 }
 
+.modal.ti-modal-wide,
 .ti-modal-wide {
   width: min(920px, 95vw);
+  max-width: min(920px, 95vw);
   max-height: 90vh;
   display: flex;
   flex-direction: column;
 }
 
 .ti-modal-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding-right: 2px;
 }
 
 .ti-score-header {

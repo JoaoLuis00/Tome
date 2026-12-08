@@ -5,16 +5,25 @@
     TrialRevision,
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
+  import TrialReadoutsPanel from './TrialReadoutsPanel.svelte';
 
   interface Props {
     trial: ClinicalTrial;
-    initialTab?: 'protocol' | 'outcomes' | 'revisions';
+    initialTab?: 'protocol' | 'outcomes' | 'readouts' | 'revisions';
     onClose: () => void;
     onTrialUpdated?: (updated: ClinicalTrial) => void;
+    onReadoutsChanged?: () => void;
     onToast?: (msg: string) => void;
   }
 
-  let { trial, initialTab = 'protocol', onClose, onTrialUpdated, onToast }: Props = $props();
+  let {
+    trial,
+    initialTab = 'protocol',
+    onClose,
+    onTrialUpdated,
+    onReadoutsChanged,
+    onToast,
+  }: Props = $props();
 
   const ENDPOINT_OPTIONS: { value: '' | EndpointHardness; label: string }[] = [
     { value: '', label: 'Auto-classified' },
@@ -25,7 +34,11 @@
     { value: 'unknown', label: 'Unknown (10 pts)' },
   ];
 
-  let activeTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
+  let activeTab = $state<'protocol' | 'outcomes' | 'readouts' | 'revisions'>('protocol');
+  let readoutCount = $state<number>(0);
+  $effect(() => {
+    readoutCount = trial.readout_count ?? 0;
+  });
   let lastTrialId = $state<string | null>(null);
   let revisions = $state<TrialRevision[]>([]);
   let loadingRevs = $state(false);
@@ -252,6 +265,14 @@
         <button
           type="button"
           class="mode-seg-btn"
+          class:active={activeTab === 'readouts'}
+          onclick={() => (activeTab = 'readouts')}
+        >
+          Readouts &amp; Stats ({readoutCount})
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
           class:active={activeTab === 'revisions'}
           onclick={() => (activeTab = 'revisions')}
         >
@@ -450,6 +471,16 @@
             {/if}
           </div>
         {/if}
+      {:else if activeTab === 'readouts'}
+        <TrialReadoutsPanel
+          {trial}
+          onReadoutsChanged={(cnt) => {
+            readoutCount = cnt;
+            onTrialUpdated?.({ ...trial, readout_count: cnt });
+            onReadoutsChanged?.();
+          }}
+          {onToast}
+        />
       {:else if activeTab === 'revisions'}
         {#if loadingRevs}
           <div class="field-hint">Loading protocol revision history…</div>

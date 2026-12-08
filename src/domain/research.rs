@@ -7,6 +7,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::clinical_evidence::{PosCalibration, TherapeuticArea};
 use crate::ids::{
     AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, ResearchNoteId,
     TrialRevisionId, WatchlistId,
@@ -614,6 +615,8 @@ pub struct DrugProgram {
     pub modality: DrugModality,
     pub mechanism_of_action: String,
     pub indication: String,
+    #[serde(default)]
+    pub therapeutic_area: Option<TherapeuticArea>,
     pub stage: ProgramStage,
     pub is_lead: bool,
     pub partner_name: Option<String>,
@@ -646,6 +649,14 @@ pub struct ProgramValuation {
     pub risk_adjusted_peak_sales_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub estimated_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_pos_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_risk_adjusted_peak_sales_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_estimated_value_usd: Option<Decimal>,
+    #[serde(default)]
+    pub pos_calibration: Option<PosCalibration>,
 }
 
 /// Pure engine output summarizing an asset's rNPV-lite pipeline valuation vs Enterprise Value.
@@ -659,9 +670,15 @@ pub struct PipelineValuationSummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub total_pipeline_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_total_risk_adjusted_peak_sales_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_total_pipeline_value_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     pub enterprise_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub pipeline_to_ev_ratio: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub evidence_pipeline_to_ev_ratio: Option<Decimal>,
     pub programs: Vec<ProgramValuation>,
 }
 

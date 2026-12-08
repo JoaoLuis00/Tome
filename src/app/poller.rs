@@ -14,8 +14,8 @@ use serde::Serialize;
 
 use crate::app::notifier::Notifier;
 use crate::app::server::{
-    AppState, ResearchServices, extract_cik_info, load_cached_usd_fx_rates, resolve_sec_user_agent,
-    sync_asset_filings_inner, sync_fund_inner,
+    AppState, ResearchServices, assemble_asset_program_evidence, extract_cik_info,
+    load_cached_usd_fx_rates, resolve_sec_user_agent, sync_asset_filings_inner, sync_fund_inner,
 };
 use crate::app::storage::{CatalystFilter, LiteratureFilter, StorageError, Store};
 use crate::domain::alerts::{
@@ -34,6 +34,7 @@ use crate::domain::alerts::{
     NewResearchAlert, PressRelease, ResearchAlert, WeeklyDigest,
 };
 use crate::domain::asset::Asset;
+use crate::domain::clinical_evidence::{DossierReadoutSummary, DossierTranslationalSummary};
 use crate::domain::funds::{Fund13fFiling, TrackedFund};
 use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
 use crate::domain::target_biology::DossierTargetSummary;
@@ -49,9 +50,7 @@ use crate::engine::funds::{
     FundLatestQuarter, compute_fund_quarter_diff, compute_ticker_fund_ownership,
     resolve_effective_quarter_holdings,
 };
-use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
-};
+use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
 use crate::engine::target_biology::summarize_target_biology;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::{AssetId, TrackedFundId};
@@ -859,6 +858,7 @@ pub fn build_asset_dossier(
         .map(|fin| compute_runway(fin, today));
 
     let programs = store.list_drug_programs(asset_id)?;
+    let evidence = assemble_asset_program_evidence(store, asset_id, &programs)?;
     let pipeline_valuation = if !programs.is_empty() {
         let fx = load_cached_usd_fx_rates(store)?;
         let total_cash = runway.as_ref().and_then(|r| r.total_cash);
@@ -872,12 +872,61 @@ pub fn build_asset_dossier(
             cash_ccy,
             &fx,
         );
-        Some(compute_pipeline_valuation(&programs, ev_usd))
+        Some(
+            crate::engine::research::compute_pipeline_valuation_with_evidence(
+                &programs,
+                ev_usd,
+                &evidence.calibrations,
+            ),
+        )
     } else {
         None
     };
 
-    let trials = store.list_clinical_trials(asset_id)?;
+    let trials = evidence.trials;
+    let trial_nct_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t.nct_id.clone())).collect();
+    let trial_prog_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t.program_id)).collect();
+    let prog_name_by_id: HashMap<_, _> = programs.iter().map(|p| (p.id, p.name.clone())).collect();
+    let readouts: Vec<DossierReadoutSummary> = evidence
+        .readout_audits
+        .into_iter()
+        .map(|(readout, audit)| {
+            let resolved_prog_id = trial_prog_by_id
+                .get(&readout.trial_id)
+                .copied()
+                .flatten()
+                .or(readout.program_id);
+            DossierReadoutSummary {
+                nct_id: trial_nct_by_id
+                    .get(&readout.trial_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                program_name: resolved_prog_id.and_then(|pid| prog_name_by_id.get(&pid).cloned()),
+                readout,
+                audit,
+            }
+        })
+        .collect();
+    let translational_assessments: Vec<DossierTranslationalSummary> = programs
+        .iter()
+        .filter_map(|p| {
+            let summary = evidence.translational_summaries.get(&p.id)?;
+            if summary.assessed_pillars == 0 {
+                return None;
+            }
+            Some(DossierTranslationalSummary {
+                program_id: p.id,
+                program_name: p.name.clone(),
+                summary: summary.clone(),
+            })
+        })
+        .collect();
+    let mut fda_labels = Vec::new();
+    for p in &programs {
+        if let Some(labels) = evidence.fda_labels_by_program.get(&p.id) {
+            fda_labels.extend(labels.iter().cloned());
+        }
+    }
     let catalysts = store.list_asset_catalysts(asset_id)?;
     let filings = store.list_sec_filings(asset_id, None, Some(50))?;
     let press_releases = store.list_press_releases(asset_id, 50)?;
@@ -947,6 +996,9 @@ pub fn build_asset_dossier(
         press_releases,
         targets,
         literature,
+        readouts,
+        translational_assessments,
+        fda_labels,
     }))
 }
 
@@ -1758,6 +1810,7 @@ mod tests {
             modality: DrugModality::SmallMolecule,
             mechanism_of_action: "KRAS inhibitor".into(),
             indication: "NSCLC".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Phase2,
             is_lead: true,
             partner_name: None,
@@ -1779,6 +1832,7 @@ mod tests {
             modality: DrugModality::SmallMolecule,
             mechanism_of_action: "KRAS inhibitor".into(),
             indication: "NSCLC".into(),
+            therapeutic_area: None,
             stage: ProgramStage::Phase2,
             is_lead: true,
             partner_name: None,

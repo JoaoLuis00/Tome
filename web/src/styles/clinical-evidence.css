@@ -1,0 +1,418 @@
+/* Phase 7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence PoS */
+
+.ce-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.ce-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ce-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.ce-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.ce-card-title {
+  font-weight: 600;
+  color: var(--fg);
+  font-size: 0.92rem;
+}
+
+.ce-card-sub {
+  font-size: 0.76rem;
+  color: var(--fg-muted);
+  margin-top: 2px;
+}
+
+.ce-card-sub a {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.ce-card-sub a:hover {
+  text-decoration: underline;
+}
+
+.ce-card .table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.ce-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ce-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+}
+
+.ce-badge.good {
+  background: color-mix(in srgb, var(--up) 15%, transparent);
+  border-color: color-mix(in srgb, var(--up) 35%, transparent);
+  color: var(--up);
+}
+
+.ce-badge.warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+}
+
+.ce-badge.bad {
+  background: color-mix(in srgb, var(--down) 16%, transparent);
+  border-color: color-mix(in srgb, var(--down) 40%, transparent);
+  color: var(--down);
+}
+
+.ce-badge.accent {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  color: var(--accent);
+}
+
+.ce-grade-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 0.78rem;
+  border: 1px solid var(--border);
+}
+
+.ce-grade-box.g-a,
+.ce-grade-box.g-b {
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+  border-color: color-mix(in srgb, var(--up) 40%, transparent);
+  color: var(--up);
+}
+
+.ce-grade-box.g-c {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+}
+
+.ce-grade-box.g-d,
+.ce-grade-box.g-f {
+  background: color-mix(in srgb, var(--down) 16%, transparent);
+  border-color: color-mix(in srgb, var(--down) 40%, transparent);
+  color: var(--down);
+}
+
+.ce-stats-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.ce-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ce-stat-label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+}
+
+.ce-stat-val {
+  font-family: var(--mono);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.ce-flag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ce-flag {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.78rem;
+  border-left: 3px solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.ce-flag.critical {
+  border-left-color: var(--down);
+  background: color-mix(in srgb, var(--down) 9%, transparent);
+}
+
+.ce-flag.warning {
+  border-left-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+}
+
+.ce-flag.info {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.ce-flag-title {
+  font-weight: 600;
+  color: var(--fg);
+  margin-bottom: 2px;
+}
+
+.ce-flag-detail {
+  color: var(--fg-secondary);
+  line-height: 1.4;
+}
+
+/* Readout Entry Form */
+.ce-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.ce-card .field > span,
+.ce-toolbar .field > span {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.ce-arm-editor {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  margin: 8px 0;
+  background: var(--bg-low);
+}
+
+.ce-arm-row {
+  display: grid;
+  grid-template-columns: 1.5fr 0.6fr repeat(5, 0.8fr) auto;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.ce-arm-row .input {
+  min-width: 0;
+  width: 100%;
+}
+
+.ce-pillar-card .input {
+  width: 100%;
+}
+
+@media (max-width: 780px) {
+  .ce-arm-row {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* PoS Calibration Waterfall */
+.ce-pos-hero {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.ce-pos-kpi {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 10px 12px;
+}
+
+.ce-pos-kpi .ce-pos-num {
+  font-family: var(--mono);
+  font-size: 1.2rem;
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.ce-waterfall {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ce-wf-row {
+  display: grid;
+  grid-template-columns: 1.4fr 90px 2fr;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.82rem;
+}
+
+@media (max-width: 640px) {
+  .ce-wf-row {
+    grid-template-columns: 1fr auto;
+  }
+  .ce-wf-row > :last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+.ce-wf-delta {
+  font-family: var(--mono);
+  font-weight: 700;
+  text-align: right;
+}
+
+.ce-wf-delta.pos {
+  color: var(--up);
+}
+
+.ce-wf-delta.neg {
+  color: var(--down);
+}
+
+/* 5-Pillar Translational Matrix */
+.ce-pillar-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--bg-surface);
+}
+
+.ce-pillar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ce-score-pills {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.ce-score-pill {
+  min-width: 28px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ce-score-pill:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
+.ce-score-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg, #fff);
+}
+
+/* openFDA Boxed Warning Callout */
+.ce-boxed-warning {
+  border: 1.5px solid var(--down);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--down) 10%, transparent);
+  padding: 8px 10px;
+  margin: 8px 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--fg);
+}
+
+.ce-boxed-warning-label {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--down);
+  margin-bottom: 3px;
+}
+
+/* Inline Evidence Badges on Program Card & Matrix */
+.ce-ev-pos-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.ce-ev-pos-chip:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}

@@ -5,6 +5,7 @@
 
 mod alerts;
 mod cache;
+mod clinical_evidence;
 mod filings;
 mod funds;
 mod migrations;

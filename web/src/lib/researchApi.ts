@@ -31,24 +31,34 @@ import type {
   DrugModality,
   DrugProgram,
   EndpointHardness,
+  FdaDrugLabel,
   FilingCategory,
   FilingsSyncResponse,
   FundCategory,
   FundHoldingsResponse,
   FundSearchHit,
   FundSyncResponse,
+  ImportCtGovReadoutsResponse,
   LiteraturePaper,
   LiteratureSearchHit,
   NoteCategory,
   NotificationChannel,
   NotificationChannelKind,
+  OpenFdaSearchHit,
+  OpenFdaSearchResponse,
   OpenTargetsSearchHit,
   PreclinicalRigorChecklist,
   PressReleaseSyncReport,
+  ProgramFdaLabelsResponse,
   ProgramLandscapeResponse,
   ProgramStage,
   ProgramTargetBadge,
+  ProgramTranslationalResponse,
   PublicationSource,
+  ReadoutAnalysisPopulation,
+  ReadoutArmResult,
+  ReadoutEndpointType,
+  ReadoutSource,
   ResearchNote,
   ResearchOverviewRow,
   SmartMoneyConsensusResponse,
@@ -56,12 +66,15 @@ import type {
   TargetActionType,
   TargetDetailResponse,
   TargetHubResponse,
+  TherapeuticArea,
   ThesisResponse,
   ThesisStance,
   TickerFundOwnershipSummary,
   TrackedFund,
   TrackedFundSummary,
   TrialProtocolDetails,
+  TrialReadout,
+  TrialReadoutsResponse,
   TrialRevision,
   TrialsSyncResponse,
   WatchlistSummary,
@@ -267,6 +280,7 @@ export const researchApi = {
       modality?: DrugModality;
       mechanism_of_action?: string;
       indication?: string;
+      therapeutic_area?: TherapeuticArea | null;
       stage?: ProgramStage;
       is_lead?: boolean;
       partner_name?: string | null;
@@ -289,6 +303,7 @@ export const researchApi = {
       modality?: DrugModality;
       mechanism_of_action?: string;
       indication?: string;
+      therapeutic_area?: TherapeuticArea | null;
       stage?: ProgramStage;
       is_lead?: boolean;
       partner_name?: string | null;
@@ -790,4 +805,123 @@ export const researchApi = {
 
   deleteLiterature: (paperId: string) =>
     request<void>(`/api/literature/${paperId}`, { method: 'DELETE' }),
+
+  // ---- Phase 7C: Readout Auditor, Translational Matrix & openFDA ----
+  listTrialReadouts: (trialId: string) =>
+    request<TrialReadoutsResponse>(`/api/trials/${trialId}/readouts`),
+
+  createTrialReadout: (
+    trialId: string,
+    payload: {
+      title: string;
+      readout_date?: string | null;
+      source?: ReadoutSource;
+      source_url?: string | null;
+      is_interim?: boolean;
+      primary_endpoint_name?: string;
+      endpoint_type?: ReadoutEndpointType;
+      analysis_population?: ReadoutAnalysisPopulation;
+      effect_size_label?: string;
+      hazard_ratio?: string | null;
+      ci_lower?: string | null;
+      ci_upper?: string | null;
+      p_value?: string | null;
+      p_value_is_nominal?: boolean;
+      alpha_threshold?: string | null;
+      multiplicity_adjusted?: boolean;
+      primary_endpoint_met?: boolean | null;
+      arms?: ReadoutArmResult[];
+      raw_notes?: string;
+    },
+  ) =>
+    request<TrialReadout>(`/api/trials/${trialId}/readouts`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTrialReadout: (
+    readoutId: string,
+    payload: {
+      title: string;
+      readout_date?: string | null;
+      source?: ReadoutSource;
+      source_url?: string | null;
+      is_interim?: boolean;
+      primary_endpoint_name?: string;
+      endpoint_type?: ReadoutEndpointType;
+      analysis_population?: ReadoutAnalysisPopulation;
+      effect_size_label?: string;
+      hazard_ratio?: string | null;
+      ci_lower?: string | null;
+      ci_upper?: string | null;
+      p_value?: string | null;
+      p_value_is_nominal?: boolean;
+      alpha_threshold?: string | null;
+      multiplicity_adjusted?: boolean;
+      primary_endpoint_met?: boolean | null;
+      arms?: ReadoutArmResult[];
+      raw_notes?: string;
+    },
+  ) =>
+    request<TrialReadout>(`/api/readouts/${readoutId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTrialReadout: (readoutId: string) =>
+    request<void>(`/api/readouts/${readoutId}`, { method: 'DELETE' }),
+
+  importCtGovReadouts: (trialId: string) =>
+    request<ImportCtGovReadoutsResponse>(`/api/trials/${trialId}/readouts/import-ctgov`, {
+      method: 'POST',
+    }),
+
+  getProgramTranslational: (programId: string) =>
+    request<ProgramTranslationalResponse>(`/api/programs/${programId}/translational`),
+
+  putProgramTranslational: (
+    programId: string,
+    payload: {
+      species_homology_score?: number | null;
+      species_homology_notes?: string;
+      pk_pd_engagement_score?: number | null;
+      pk_pd_engagement_notes?: string;
+      biomarker_bridge_score?: number | null;
+      biomarker_bridge_notes?: string;
+      human_genetics_score?: number | null;
+      human_genetics_notes?: string;
+      safety_margin_score?: number | null;
+      safety_margin_notes?: string;
+    },
+  ) =>
+    request<ProgramTranslationalResponse>(`/api/programs/${programId}/translational`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  searchOpenFda: (q: string, limit = 10) => {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    return request<OpenFdaSearchResponse>(`/api/openfda/search?${params.toString()}`);
+  },
+
+  listProgramFdaLabels: (programId: string) =>
+    request<ProgramFdaLabelsResponse>(`/api/programs/${programId}/fda-labels`),
+
+  pinProgramFdaLabel: (
+    programId: string,
+    payload: OpenFdaSearchHit & { is_soc_benchmark?: boolean; notes?: string },
+  ) =>
+    request<FdaDrugLabel>(`/api/programs/${programId}/fda-labels`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateFdaLabel: (labelId: string, payload: { is_soc_benchmark?: boolean; notes?: string }) =>
+    request<FdaDrugLabel>(`/api/fda-labels/${labelId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFdaLabel: (labelId: string) =>
+    request<void>(`/api/fda-labels/${labelId}`, { method: 'DELETE' }),
 };

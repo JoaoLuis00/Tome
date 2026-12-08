@@ -18,6 +18,7 @@
   import { assetSymbol } from '../../lib/format';
   import TrialDetailDrawer from './TrialDetailDrawer.svelte';
   import ProgramLandscapeModal from './ProgramLandscapeModal.svelte';
+  import ProgramEvidenceDrawer from './ProgramEvidenceDrawer.svelte';
   import LiteraturePanel from './LiteraturePanel.svelte';
 
   interface Props {
@@ -63,10 +64,15 @@
   let savingProgram = $state(false);
   let programError = $state<string | null>(null);
 
-  // Phase 7A: Protocol Detail Drawer & Competitive Landscape Modal
+  // Phase 7A & 7C: Protocol Detail Drawer, Landscape Modal & Evidence Drawer
   let inspectedTrialId = $state<string | null>(null);
-  let inspectedTrialInitialTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
+  let inspectedTrialInitialTab = $state<'protocol' | 'outcomes' | 'readouts' | 'revisions'>('protocol');
   let landscapeProgram = $state<DrugProgram | null>(null);
+  let evidenceProgramId = $state<string | null>(null);
+  let evidenceInitialTab = $state<'pos' | 'translational' | 'fda'>('pos');
+  const evidenceProgram = $derived(
+    evidenceProgramId ? (programs.find((p) => p.id === evidenceProgramId) ?? null) : null,
+  );
 
   // Phase 7B: Many-to-many Program <-> Target linking & Literature section
   const TARGET_ACTIONS = Object.entries(TARGET_ACTION_LABELS) as [TargetActionType, string][];
@@ -114,6 +120,7 @@
         targetNotesInput = '';
       }
       onToast?.(`Linked ${symInput.toUpperCase()} to ${program.name}`);
+      void refreshPrograms();
     } catch (err) {
       targetLinkError = err instanceof Error ? err.message : 'Failed to link target';
       targetLinkErrorProgramId = program.id;
@@ -138,6 +145,7 @@
           : p,
       );
       onToast?.(`Unlinked ${hgnc} from ${program.name}`);
+      void refreshPrograms();
     } catch (err) {
       targetLinkError = err instanceof Error ? err.message : 'Failed to unlink target';
       targetLinkErrorProgramId = program.id;
@@ -148,9 +156,20 @@
     }
   }
 
-  function openTrialDrawer(trialId: string, tab: 'protocol' | 'outcomes' | 'revisions' = 'protocol') {
+  function openTrialDrawer(
+    trialId: string,
+    tab: 'protocol' | 'outcomes' | 'readouts' | 'revisions' = 'protocol',
+  ) {
     inspectedTrialInitialTab = tab;
     inspectedTrialId = trialId;
+  }
+
+  function openEvidenceDrawer(
+    programId: string,
+    tab: 'pos' | 'translational' | 'fda' = 'pos',
+  ) {
+    evidenceInitialTab = tab;
+    evidenceProgramId = programId;
   }
 
   function rigorGradeClass(grade: string | undefined): string {
@@ -260,6 +279,9 @@
         discoverOpen = false;
         discoverLoading = false;
         discoverHits = [];
+        inspectedTrialId = null;
+        landscapeProgram = null;
+        evidenceProgramId = null;
         void loadAll(id);
       });
     }
@@ -467,6 +489,7 @@
       onToast?.(
         `Synced ${res.synced} trial${res.synced === 1 ? '' : 's'}${res.changed > 0 ? ` (${res.changed} changed!)` : ''}`,
       );
+      void refreshPrograms();
     } catch (err) {
       trialsError = err instanceof Error ? err.message : 'ClinicalTrials.gov sync failed';
     } finally {
@@ -485,6 +508,7 @@
         program_id: programId || null,
       });
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
+      void refreshPrograms();
     } catch (err) {
       if (selectEl) {
         selectEl.value = prevValue;
@@ -503,6 +527,7 @@
       await researchApi.deleteTrial(trial.id);
       trials = trials.filter((t) => t.id !== trial.id);
       onToast?.(`Untracked ${trial.nct_id}`);
+      void refreshPrograms();
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to untrack trial');
     } finally {
@@ -708,7 +733,13 @@
       <div class="runway-kpi-val mono">
         {fmtUsdCompact(valuation?.total_pipeline_value_usd)}
       </div>
-      <div class="runway-kpi-sub">Sum of active rNPV-lite</div>
+      <div class="runway-kpi-sub">
+        {#if valuation?.evidence_total_pipeline_value_usd}
+          Ev. PoS: <span class="mono">{fmtUsdCompact(valuation.evidence_total_pipeline_value_usd)}</span>
+        {:else}
+          Sum of active rNPV-lite
+        {/if}
+      </div>
     </div>
 
     <div class="runway-kpi">
@@ -733,7 +764,9 @@
         {/if}
       </div>
       <div class="runway-kpi-sub">
-        {#if pipelineToEvRatio !== null}
+        {#if valuation?.evidence_pipeline_to_ev_ratio}
+          Ev. PoS: <span class="mono">{valuation.evidence_pipeline_to_ev_ratio}×</span>
+        {:else if pipelineToEvRatio !== null}
           {pipelineToEvRatio >= 1 ? 'Implied upside vs EV' : 'Trading above rNPV-lite'}
         {:else}
           Add peak sales &amp; PoS
@@ -775,10 +808,16 @@
                 >
                   {t.nct_id} ↗
                 </a>
-                {#if t.protocol?.has_results}
-                  <span class="trial-meta-chip results" title="ClinicalTrials.gov results posted">
-                    Results
-                  </span>
+                {#if t.protocol?.has_results || (t.readout_count ?? 0) > 0}
+                  <button
+                    type="button"
+                    class="trial-meta-chip results"
+                    style="border:none;cursor:pointer"
+                    title="Inspect ClinicalTrials.gov results & statistical readout audit"
+                    onclick={() => openTrialDrawer(t.id, 'readouts')}
+                  >
+                    {(t.readout_count ?? 0) > 0 ? `${t.readout_count} readout${t.readout_count === 1 ? '' : 's'}` : 'Results'}
+                  </button>
                 {/if}
                 {#if t.protocol?.why_stopped}
                   <span class="trial-meta-chip stopped" title={t.protocol.why_stopped}>
@@ -1080,6 +1119,38 @@
                   {/if}
                   <span class="stage-pill {p.stage}">{stageLabel(p.stage)}</span>
                   <span class="journal-cat">{modalityLabel(p.modality)}</span>
+                  {#if pv?.evidence_pos_pct}
+                    <button
+                      type="button"
+                      class="ce-ev-pos-chip"
+                      title="Evidence-anchored PoS calibration — click to inspect waterfall"
+                      onclick={() => openEvidenceDrawer(p.id, 'pos')}
+                    >
+                      Ev. PoS {pv.evidence_pos_pct}%
+                    </button>
+                  {/if}
+                  {#if p.translational_summary?.grade}
+                    <button
+                      type="button"
+                      class="ce-badge {p.translational_summary.grade === 'A' || p.translational_summary.grade === 'B' ? 'good' : p.translational_summary.grade === 'C' ? 'warn' : 'bad'}"
+                      style="cursor:pointer"
+                      title="Translational Fidelity Matrix ({p.translational_summary.total_score}/100)"
+                      onclick={() => openEvidenceDrawer(p.id, 'translational')}
+                    >
+                      Trans. {p.translational_summary.grade}
+                    </button>
+                  {/if}
+                  {#if (p.boxed_warning_count ?? 0) > 0}
+                    <button
+                      type="button"
+                      class="ce-badge bad"
+                      style="cursor:pointer"
+                      title="{p.boxed_warning_count} pinned FDA class label(s) carry a Boxed Warning"
+                      onclick={() => openEvidenceDrawer(p.id, 'fda')}
+                    >
+                      FDA Boxed Warning
+                    </button>
+                  {/if}
                   {#if p.partner_name}
                     <span class="field-hint">Partner: {p.partner_name}</span>
                   {/if}
@@ -1185,13 +1256,28 @@
                   {#if pv?.estimated_value_usd}
                     <strong class="mono">{fmtUsdCompact(pv.estimated_value_usd)}</strong>
                     <span class="field-hint mono" style="font-size:10px">
-                      {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                      {#if pv.evidence_estimated_value_usd}
+                        Ev: {fmtUsdCompact(pv.evidence_estimated_value_usd)}
+                      {:else}
+                        {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                      {/if}
                     </span>
+                  {:else if pv?.evidence_estimated_value_usd}
+                    <strong class="mono">{fmtUsdCompact(pv.evidence_estimated_value_usd)}</strong>
+                    <span class="field-hint mono" style="font-size:10px">Evidence PoS</span>
                   {:else}
                     <span class="dim mono">—</span>
                   {/if}
                 </div>
                 <div class="program-card-actions">
+                  <button
+                    type="button"
+                    class="btn sm"
+                    title="Evidence PoS calibration, 5-pillar Translational Matrix & openFDA class safety"
+                    onclick={() => openEvidenceDrawer(p.id, 'pos')}
+                  >
+                    Evidence
+                  </button>
                   <button
                     type="button"
                     class="btn sm"
@@ -1440,7 +1526,14 @@
     initialTab={inspectedTrialInitialTab}
     onClose={() => (inspectedTrialId = null)}
     onTrialUpdated={(updated) => {
+      const prev = trials.find((t) => t.id === updated.id);
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
+      if (prev && prev.endpoint_hardness_override !== updated.endpoint_hardness_override) {
+        void refreshPrograms();
+      }
+    }}
+    onReadoutsChanged={() => {
+      void refreshPrograms();
     }}
     {onToast}
   />
@@ -1452,5 +1545,16 @@
     trackedNcts={trackedNctSet}
     onClose={() => (landscapeProgram = null)}
     onTrackHit={trackHitFromLandscape}
+  />
+{/if}
+
+{#if evidenceProgram}
+  <ProgramEvidenceDrawer
+    program={evidenceProgram}
+    valuation={valuationMap.get(evidenceProgram.id) ?? null}
+    initialTab={evidenceInitialTab}
+    onClose={() => (evidenceProgramId = null)}
+    onProgramUpdated={refreshPrograms}
+    {onToast}
   />
 {/if}

@@ -4,6 +4,7 @@ import './styles.css';
 import './styles/research.css';
 import './styles/trial-intelligence.css';
 import './styles/target-biology.css';
+import './styles/clinical-evidence.css';
 import './styles/workspace.css';
 import './styles/archival.css';
 import './styles/command-palette.css';

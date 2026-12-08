@@ -2,19 +2,25 @@
 
 A self-hosted personal investment & biotech research workbench built in Rust + Svelte 5.
 
-**Core idea:** transaction history plus market data in, a reproducible portfolio snapshot out.
+**Core idea:** transaction history plus market & scientific data in, reproducible portfolio valuations and evidence-anchored research out.
+
+![Tome workbench presentation](docs/assets/tome-demo.gif)
 
 ## Features
 
-- **Multi-currency portfolio engine:** exact `rust_decimal` accounting (average cost, buy/sell fees, dividends with withholding tax, splits, historical & spot FX across USD, EUR, GBP, CHF, JPY).
-- **Single-binary self-hosted web workbench (`tome serve`):**
-  - Interactive **Portfolio Equity Curve** (`1M`–`ALL`, Value vs. Cost Basis & `TWR %` modes, XIRR, Max Drawdown) and **Allocation Donut** (grouped by Asset, Currency, or Type)
-  - Persistent collapsible & resizable **Watchlist Rail** with live intraday `%` updates
-  - Multi-ticker **workspace tabs** for keeping several charts open simultaneously
-  - Interactive **TradingView `lightweight-charts`** candlestick/line charts (1D–ALL, EMA 20, SMA 50, volume, `Avg Cost` line, Buy/Sell execution markers)
-  - Cached **Key Metrics & Valuation Fundamentals** (Market Cap, P/E, Forward P/E, EPS, Div Yield, Beta, P/B, P/S, margins, growth, 52W range) + per-ticker research dock
-  - Dark & light modes, multi-portfolio switcher, live Yahoo Finance ticker search (`Ctrl+K` / `⌘K`), and PWA support
-- **Fast CLI** over the same SQLite database (`tome buy/sell/dividend/split/holdings/snapshot/performance`).
+- **Multi-currency portfolio engine:** exact `rust_decimal` accounting (average cost, buy/sell fees, dividends with withholding tax, splits, historical & spot FX across USD, EUR, GBP, CHF, JPY) with interactive **Equity Curve** (`1M`–`ALL`, Value vs. Cost Basis & `TWR %`, XIRR, Max Drawdown) and **Allocation Donut** (Asset / Currency / Type).
+- **Single-binary self-hosted workbench (`tome serve`):**
+  - Multi-watchlist collapsible & resizable **Watchlist Rail** with live intraday `%` updates
+  - Dual-mode **Ticker Workspace** (`Chart | Research`): TradingView `lightweight-charts` v5 (1D–ALL, EMA 20, SMA 50, volume, `Avg Cost`, Buy/Sell & Catalyst markers), cached Valuation Fundamentals, Living Thesis (Markdown), Research Journal, and Analyst Ratings
+  - **Biotech Research Hub:**
+    - **SEC EDGAR & Cash Runway:** filterable filings (`10-K/Q`, `8-K`, `S-3/424B5`, `Form 4/13D/G`), XBRL cash/burn/runway/1Y dilution with pro-forma overrides, and cross-portfolio **Biotech Matrix**
+    - **Pipeline, ClinicalTrials.gov v2 & Catalysts:** curated drug programs, rNPV-lite vs. EV, Trial Design Rigor Scorecard (0–100), protocol-amendment drift tracking, Competitive Landscape & Trial Graveyard, and exact/fuzzy Catalyst Calendar
+    - **Target Biology & Preclinical Literature:** `BiologicalTarget` graph via **Open Targets** (human genetics, tractability, organ safety), PubMed/PMC/bioRxiv feed via **Europe PMC** with 7-criterion preclinical rigor checklists, **Target Hub**, and cross-ticker Class Read-Through alerts
+    - **Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS:** CT.gov `resultsSection` & PR/poster readout auditing (two-proportion Z, Welch Student-t, Schoenfeld log-rank power/MDE, dropout imbalance, PR spin linting), 5-pillar Translational Fidelity Matrix, **openFDA** class boxed-warning & SoC lookup, and 6-stream Evidence-Anchored PoS calibration wired into rNPV & Markdown/JSON Dossier export
+    - **Specialist Hedge Funds (13F):** quarterly SEC `13F-HR` holdings & QoQ variance (`NEW / ADDED / TRIMMED / EXITED`), OpenFIGI CUSIP→Ticker mapping, Smart Money Consensus, and per-ticker fund ownership
+    - **Alerts & Push Delivery:** wire-filtered PR / IR RSS alerts, intraday price spikes, Held vs. Watchlist policy matrix (`Off | In-App | Weekly Digest | Instant Push`), dual-cadence background poller, and push channels (`ntfy`, Discord, Telegram, Webhook)
+  - Dark & light modes, multi-portfolio switcher, `Ctrl+K` / `⌘K` Command Palette, and PWA support
+- **Fast CLI** over the same SQLite database (`tome buy/sell/dividend/split/holdings/snapshot/performance/research/funds/alerts`).
 
 ## Quick Start
 
@@ -37,7 +43,7 @@ docker build -t tome .
 docker run -d --name tome -p 8080:8080 -v tome-data:/data tome
 ```
 
-Back up your entire portfolio history by copying the single SQLite file (`tome.db` / `/data/tome.db`) — e.g. `sqlite3 /data/tome.db ".backup '/backups/tome.db'"`.
+Back up your entire portfolio and research database by copying the single SQLite file (`tome.db` / `/data/tome.db`) — e.g. `sqlite3 /data/tome.db ".backup '/backups/tome.db'"`.
 
 ### CLI
 
@@ -60,21 +66,31 @@ cargo run -- snapshot
 cargo run -- snapshot --offline
 cargo run -- snapshot --json
 cargo run -- performance --range 1y
+
+# Biotech research, 13F hedge funds & alerts
+cargo run -- research sync MRNA
+cargo run -- research runway MRNA
+cargo run -- research export MRNA --md -o mrna-dossier.md
+cargo run -- funds sync
+cargo run -- funds consensus --limit 25
+cargo run -- alerts check --sync --notify
+cargo run -- alerts digest --notify
 ```
 
 Use `--db <PATH>` (or `TOME_DB`) to pick the SQLite database file and `-p / --portfolio <NAME>` (or `TOME_PORTFOLIO`) to target a specific portfolio (`Default` in `USD` is created automatically).
 
 ## Architecture & Testing
 
-The engine is stateless and pure: only portfolios, assets, watchlists, and transactions are persisted in SQLite. Positions and snapshots are always regenerated on demand from history alone.
+All analytics engines under `src/engine/` are stateless and pure (zero I/O): positions, snapshots, performance series, runway tiers, trial rigor scores, statistical readout audits, translational scores, and calibrated PoS are always recomputed deterministically from persisted history in SQLite (`tome.db`).
 
 ```bash
-cargo test                # Rust unit + integration tests (in-memory SQLite, mocked market data)
-cargo test -- --ignored   # also exercises live Yahoo Finance fetching
-cd web && npm run check   # Svelte 5 + TypeScript typecheck
+cargo test                         # Rust unit + integration tests (in-memory SQLite, mocked providers)
+cargo test -- --ignored            # also exercises live Yahoo / CT.gov / Open Targets / Europe PMC tests
+npm --prefix web run check         # Svelte 5 + TypeScript typecheck
+npm --prefix web run test:e2e      # Playwright E2E smoke suite against `tome serve --mock-providers`
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for overall philosophy and system diagrams,
-[`docs/roadmap.md`](docs/roadmap.md) for current progress and upcoming milestones,
+[`docs/roadmap.md`](docs/roadmap.md) for completed milestones,
 [`docs/domain.md`](docs/domain.md) for the domain model, and
 [`docs/crate_structure.md`](docs/crate_structure.md) for module layout.

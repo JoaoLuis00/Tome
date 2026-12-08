@@ -1,27 +1,27 @@
 # Tome — Architecture
 
-Tome is a single-binary, self-hosted personal investment and research workbench written in Rust and Svelte 5. This document explains the design philosophy, layer boundaries, data flows, caching model, and how upcoming performance and biotech research modules fit into the system.
+Tome is a single-binary, self-hosted personal investment and biotech research workbench written in Rust and Svelte 5. This document explains the design philosophy, layer boundaries, data flows, caching model, SQLite persistence schema, and frontend architecture.
 
 ---
 
 ## Core Philosophy
 
-1. **Event-sourced ledger, stateless pure engine.**
-   Only immutable inputs (`Portfolio`, `Asset`, `Transaction`) and user workspace state (`watchlist_items`) are stored as source of truth. `Position`, `PositionValuation`, and `PortfolioSnapshot` are **never persisted** — they are deterministically replayed from transaction history on every request. Inserting a backdated trade, fixing a fee, or recording a stock split automatically recomputes every downstream number with zero state drift.
+1. **Event-sourced ledger, stateless pure engines.**
+   Only source-of-truth inputs (`Portfolio`, `Asset`, `Transaction`, watchlists, curated research records, and cached provider payloads) are persisted. Derived outputs — `Position`, `PositionValuation`, `PortfolioSnapshot`, `PortfolioPerformance`, `CashRunwaySummary`, `PipelineValuationSummary`, `TrialDesignScore`, `TargetBiologySummary`, `ReadoutAuditReport`, `TranslationalScoreSummary`, `PosCalibration`, and `AssetDossier` — are **never persisted** and are deterministically recomputed from stored state on demand.
 2. **Exact decimal math end-to-end.**
-   All quantities, prices, fees, taxes, FX rates, and valuations use `rust_decimal::Decimal` — never `f64`. SQLite stores decimals as `TEXT`, and the JSON API serializes them as strings so JavaScript never introduces floating-point rounding drift.
+   All quantities, prices, fees, taxes, FX rates, valuations, runway metrics, and audit/calibration scores use `rust_decimal::Decimal` — never `f64` (internal numerical solvers such as XIRR, normal/Student-t distributions, and log-odds calibration convert outputs back to `Decimal`). SQLite stores decimals as `TEXT`, and the JSON API serializes them as strings so JavaScript never introduces floating-point drift.
 3. **Dependencies point strictly inward (`app/` → `engine/` → `domain/`).**
-   `domain/` and `engine/` perform zero I/O (no SQLite, no HTTP, no filesystem). Accounting logic is fast, deterministic, and tested entirely in memory.
+   `domain/` and `engine/` perform zero I/O (no SQLite, no HTTP, no filesystem). Portfolio accounting, performance analytics, runway/rNPV math, trial rigor scoring, statistical readout auditing, and PoS calibration are deterministic and tested entirely in memory.
 4. **Single binary, local-first, cached-first.**
-   The compiled Svelte 5 frontend (`web/dist/`) is embedded directly into the Rust binary via `rust-embed`, and SQLite is compiled in via bundled `rusqlite` (WAL mode). Running Tome is one executable and one database file (`tome.db`). The UI paints immediately from local cache (`?offline=true`), then refreshes live prices in the background.
+   The compiled Svelte 5 PWA (`web/dist/`) is embedded directly into the Rust binary via `rust-embed`, and SQLite is compiled in via bundled `rusqlite` (WAL mode, `PRAGMA foreign_keys = ON`). Running Tome is one executable and one database file (`tome.db`). Read endpoints paint immediately from local SQLite cache (`?offline=true` for market quotes; zero network I/O for research matrices, dossiers, and valuations) and refresh external providers only on explicit sync or background poller cadences.
 5. **Asset-centric extensibility.**
-   Everything beyond transaction accounting — watchlists, valuation fundamentals, and upcoming personal theses, SEC EDGAR filings, and biotech clinical pipelines/catalysts — attaches by `AssetId` (UUIDv7) in its own persistence/app modules without complicating the pure portfolio engine.
+   Research modules (theses, notes, SEC EDGAR filings, cash runway, drug programs, ClinicalTrials.gov trials, catalysts, 13F hedge funds, press releases, alerts, biological targets, preclinical literature, trial readouts, translational matrices, and FDA labels) attach by `AssetId` (UUIDv7) without complicating the core portfolio ledger.
 
 ---
 
 ## System Overview
 
-Both the CLI (`tome buy`, `tome snapshot`, ...) and the HTTP server (`tome serve`) sit in `src/app/` and share the exact same `Store`, `CachedMarketData`, and pure `engine/`.
+Both the CLI (`tome buy`, `tome snapshot`, `tome research ...`, `tome funds ...`, `tome alerts ...`) and the HTTP server (`tome serve`) sit in `src/app/` and share the exact same `Store`, `CachedMarketData`, `ResearchServices`, background `poller`, and pure `engine/`.
 
 ```mermaid
 flowchart TB
@@ -32,44 +32,57 @@ flowchart TB
 
     subgraph Binary["Single Rust Binary (tome)"]
         subgraph AppLayer["app/ — I/O, Transport & Orchestration"]
-            Server["app/server.rs (Axum REST API + rust-embed UI)"]
-            CLI["app/cli.rs (clap commands & tables)"]
+            Server["app/server/ (Axum REST API + rust-embed UI)"]
+            CLI["app/cli/ (clap subcommands & tables)"]
+            Poller["app/poller.rs + notifier.rs (dual-cadence scheduler, dossier builder, push)"]
             MD["app/market_data.rs (YahooFinanceProvider + CachedMarketData)"]
-            Store["app/storage.rs (SQLite Store, migrations v1-v5)"]
+            RP["app/research_providers/ (EDGAR, 13F/OpenFIGI, CT.gov, PR/RSS, Open Targets, Europe PMC, openFDA)"]
+            Store["app/storage/ (SQLite Store, migrations v1-v14)"]
         end
 
         subgraph Core["Pure Core — Zero I/O"]
-            Engine["engine/ (portfolio_engine, performance: TWR, XIRR, max drawdown)"]
-            Domain["domain/ (Portfolio, Asset, Transaction, Position, Snapshot, Performance)"]
-            MDTypes["market_data.rs (MarketDataProvider trait, HistoricalFxRates, Quote, Candle, Fundamentals)"]
+            Engine["engine/ (portfolio, performance, research/rNPV, trial_analysis, target_biology, clinical_evidence, funds, alerts, dossier)"]
+            Domain["domain/ (Portfolio, Asset, Transaction, Research, TargetBiology, ClinicalEvidence, Funds, Alerts)"]
+            Contracts["market_data.rs & research_data.rs (provider traits, DTOs, MockProvider, MockResearchProvider)"]
         end
     end
 
     subgraph External["External State & Feeds"]
         DB[("SQLite (tome.db, WAL)")]
         Yahoo["Yahoo Finance (Quotes, FX, OHLCV, Fundamentals)"]
-        FutureFeeds["Future Phase 6 Feeds (SEC EDGAR, ClinicalTrials / Catalysts)"]
+        ResearchAPIs["SEC EDGAR · OpenFIGI · ClinicalTrials.gov v2 · IR/PR RSS · Open Targets · Europe PMC · openFDA"]
+        Push["Push Channels (ntfy, Discord, Telegram, Webhook)"]
     end
 
-    Browser -- "HTTP JSON (/api/*) & Embedded Assets" --> Server
+    Browser -- "HTTP JSON (/api/*) & Embedded SPA" --> Server
     Terminal --> CLI
 
     Server --> Store
     Server --> MD
+    Server --> RP
     Server --> Engine
+    Server --> Poller
 
     CLI --> Store
     CLI --> MD
+    CLI --> RP
     CLI --> Engine
+
+    Poller --> Store
+    Poller --> MD
+    Poller --> RP
+    Poller --> Engine
+    Poller --> Push
 
     MD --> Store
     MD --> Yahoo
+    RP --> ResearchAPIs
     Store --> DB
 
     Engine --> Domain
-    Engine --> MDTypes
-    MD -. implements .-> MDTypes
-    AppLayer -. "Phase 6 (keyed by AssetId)" .-> FutureFeeds
+    Engine --> Contracts
+    MD -. implements .-> Contracts
+    RP -. implements .-> Contracts
 ```
 
 ---
@@ -78,11 +91,15 @@ flowchart TB
 
 | Layer | Path | Responsibility | Allowed Dependencies |
 | :--- | :--- | :--- | :--- |
-| **Domain** | `src/domain/` | Entities (`Portfolio`, `Asset`, `Transaction`, `Position`, `PortfolioSnapshot`), value types (`Ticker`, `Currency`, UUIDv7 IDs), and validation invariants. | `std`, `chrono`, `rust_decimal`, `serde`, `uuid` |
-| **Market Data Contract** | `src/market_data.rs` | Provider-agnostic data structs (`MarketData`, `FxRates`, `QuoteSummary`, `Candle`, `AssetFundamentals`), async `MarketDataProvider` trait, and `MockProvider` for tests. | `domain/` |
-| **Engine** | `src/engine/` | Pure accounting replay (`build_holdings`) and multi-currency valuation (`generate_snapshot`). Sorts transactions internally by `(date, id)` and tracks `cost_basis` directly to prevent repeating-decimal drift. | `domain/`, `market_data.rs` |
-| **App** | `src/app/` | SQLite persistence (`storage.rs`), Yahoo Finance & TTL caching (`market_data.rs`), CLI (`cli.rs`), and Axum HTTP server + embedded UI (`server.rs`). | Everything inward |
-| **Web Workbench** | `web/src/` | Svelte 5 + TypeScript SPA communicating strictly over `/api/*`, compiled by Vite into `web/dist/` and embedded into the binary. | REST API only |
+| **Domain** | `src/domain/` | Core ledger entities, biotech research & scientific intelligence models, value types (`Ticker`, `Currency`, 18 UUIDv7 IDs in `src/ids.rs`), and validation invariants. | `std`, `chrono`, `rust_decimal`, `serde`, `uuid` |
+| **Provider Contracts** | `src/market_data.rs`, `src/research_data.rs` | Provider-agnostic DTOs and traits (`MarketDataProvider`, `SecEdgarProvider`, `ClinicalTrialsProvider`, `Sec13fProvider`, `OpenFigiProvider`, `PressReleaseProvider`, `OpenTargetsProvider`, `LiteratureProvider`, `OpenFdaProvider`) plus offline `MockProvider` / `MockResearchProvider` and `Noop*` adapters. | `domain/` |
+| **Engine** | `src/engine/` | Pure accounting replay, TWR/XIRR/drawdown performance, cash runway & rNPV-lite valuation, trial design rigor & protocol drift diffing, target biology & preclinical literature rigor scoring, statistical readout auditing, 5-pillar translational fidelity scoring, evidence-anchored PoS calibration, 13F QoQ diffing, alert policy routing, and Markdown dossier rendering. | `domain/`, `market_data.rs`, `research_data.rs` |
+| **App** | `src/app/` | SQLite persistence & migrations (`storage/`), Yahoo Finance + TTL caching (`market_data.rs`), rate-limited research providers (`research_providers/`), dual-cadence background poller & push notifier (`poller.rs`, `notifier.rs`), CLI (`cli/`), and Axum HTTP server + `rust-embed` UI (`server/`). | Everything inward |
+| **Web Workbench** | `web/src/` | Svelte 5 + TypeScript SPA communicating strictly over `/api/*`, compiled by Vite into `web/dist/` and embedded into the binary. Verified by Playwright E2E specs (`web/e2e/`) running against `tome serve --mock-providers`. | REST API only |
+
+### Concurrency Invariant
+
+`AppState.store` is an `Arc<Mutex<Store>>`. Handlers acquire the lock only for synchronous SQLite reads/writes and **never hold the lock across `.await`**. Long-running external syncs (`SEC`, `ClinicalTrials.gov`, `13F`, `PRs`, `Open Targets`, `Europe PMC`, `CT.gov readouts`) are deduplicated via per-key `try_begin_sync` in-flight guards on `AppState`.
 
 ---
 
@@ -137,51 +154,32 @@ sequenceDiagram
     end
 ```
 
----
+### 2. Multi-Tier Market Data Caching
 
-### 2. Multi-Tier Market Data & Ticker Workbench Caching
+Different market data has distinct latency, rate-limit, and freshness profiles, isolated into independent cache tables:
 
-Different market data has very different latency, rate-limit, and freshness profiles. Tome isolates them into independent cache tables and endpoints so opening a ticker or polling the watchlist never blocks on slow fundamentals scrapes:
+- **`price_cache`** (TTL ~15m): spot price + serialized `QuoteSummary` JSON for watchlist/holdings quotes and FX pairs (`EURUSD=X`).
+- **`candle_cache`** (TTL 5m intraday / 6h daily): range-keyed OHLCV candles for `TickerView` charts.
+- **`fundamentals_cache`** (TTL 6h): valuation ratios and analyst consensus fetched through Yahoo's cookie/crumb-authenticated `info_connector` mutex so slow scrapes never block fast quote/chart calls.
+- **`daily_price_cache` + `daily_price_meta`**: split-unadjusted daily closes and historical FX series backing `engine/performance.rs` (TWR, XIRR, Max Drawdown).
 
-```mermaid
-flowchart LR
-    subgraph UI["Workbench Views"]
-        WL["Watchlist Rail & Overview"]
-        Chart["Ticker Chart (1D-ALL)"]
-        Metrics["Ticker Key Metrics Inspector"]
-    end
+### 3. Research Sync, Evidence Assembly & Alert Routing
 
-    subgraph API["Axum Endpoints"]
-        QEP["/api/assets/{id}/quote & /snapshot"]
-        HEP["/api/assets/{id}/history?range=..."]
-        FEP["/api/assets/{id}/fundamentals"]
-    end
+External scientific/regulatory providers are fetched only during explicit user syncs or background poller ticks (respecting per-provider rate limits and `try_begin_sync` deduplication). Read paths (`GET /api/research/matrix`, `GET /api/assets/{id}/programs`, `GET /api/assets/{id}/dossier`, `tome research export`) perform **zero network I/O**:
 
-    subgraph Cache["SQLite Cache Tables"]
-        PC[("price_cache (TTL ~15m, spot + QuoteSummary)")]
-        CC[("candle_cache (TTL 5m intraday / 6h daily)")]
-        FC[("fundamentals_cache (TTL 6h, valuation ratios)")]
-    end
-
-    subgraph Yahoo["YahooFinanceProvider"]
-        FastConn["Primary YahooConnector (stateless quote/chart/search)"]
-        InfoConn["info_connector Mutex (cookie + crumb auth for ticker info)"]
-    end
-
-    WL --> QEP --> PC
-    Chart --> HEP --> CC
-    Metrics --> FEP --> FC
-
-    PC -- miss/stale --> FastConn
-    CC -- miss/stale --> FastConn
-    FC -- miss/stale --> InfoConn
-```
-
-Keeping Yahoo's cookie/crumb-authenticated `info_connector` in its own `tokio::sync::Mutex` prevents fundamentals fetches from serializing fast quote, chart, or ticker-search calls.
+- **`BulkEvidenceCache`** (`src/app/server/clinical_evidence.rs`) preloads all Phase 7B/7C tables in O(1) SQL queries for `GET /api/research/matrix`, avoiding N+1 queries inside the `Store` mutex.
+- **6-Stream Evidence-Anchored PoS Calibration** (`engine/clinical_evidence.rs`) combines historical Therapeutic Area × Stage base rates with bounded log-odds shifts from:
+  1. Trial Design Rigor & Halted Trials (7A)
+  2. Open Targets Human Genetic Validation & Organ Safety (7B)
+  3. Preclinical Literature Rigor (7B)
+  4. Statistical Readout Audit — power/MDE, Welch Student-t, Schoenfeld log-rank, dropout imbalance, PR spin linting (7C)
+  5. 5-Pillar Translational Fidelity Matrix (7C, deduplicated against Stream 2 genetics)
+  6. openFDA Class Safety & Approved SoC Labels (7C)
+- **Dual-Cadence Poller & Alerts** (`src/app/poller.rs`, `src/app/notifier.rs`): runs intraday price-spike & PR/RSS checks alongside slower SEC/CT.gov/13F syncs, evaluates Held vs Watchlist `alert_policies`, emits cross-ticker `ClassReadThrough` alerts on shared biological targets, delivers instant push notifications (`ntfy`, Discord, Telegram, Webhook), and compiles weekly digests.
 
 ---
 
-## SQLite Persistence Schema (v5)
+## SQLite Persistence Schema (v14)
 
 Migrations run automatically on `Store::open` via `PRAGMA user_version` inside `BEGIN IMMEDIATE` transactions with `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`.
 
@@ -189,105 +187,50 @@ Migrations run automatically on `Store::open` via `PRAGMA user_version` inside `
 erDiagram
     PORTFOLIOS ||--o{ TRANSACTIONS : "contains (CASCADE)"
     ASSETS ||--o{ TRANSACTIONS : "referenced by (RESTRICT)"
-    ASSETS ||--o| WATCHLIST_ITEMS : "pinned in (CASCADE)"
-
-    PORTFOLIOS {
-        TEXT id PK "UUIDv7"
-        TEXT name UK
-        TEXT base_currency "USD | EUR | GBP | CHF | JPY"
-    }
-
-    ASSETS {
-        TEXT id PK "UUIDv7"
-        TEXT ticker "UNIQUE(ticker, exchange)"
-        TEXT exchange "UNIQUE(ticker, exchange)"
-        TEXT name
-        TEXT currency
-        TEXT asset_type "Stock | Etf"
-        TEXT yahoo_symbol "nullable provider override"
-        TEXT isin "nullable"
-        TEXT sector "nullable"
-        TEXT industry "nullable"
-        TEXT country "nullable"
-    }
-
-    TRANSACTIONS {
-        TEXT id PK "UUIDv7 (time-ordered)"
-        TEXT portfolio_id FK
-        TEXT asset_id FK
-        TEXT date "ISO-8601 YYYY-MM-DD"
-        TEXT kind "buy | sell | dividend | split"
-        TEXT quantity "Decimal as TEXT"
-        TEXT price "Decimal as TEXT"
-        TEXT fee "Decimal as TEXT"
-        TEXT amount "Decimal as TEXT"
-        TEXT tax "Decimal as TEXT"
-        TEXT split_ratio "Decimal as TEXT"
-        TEXT fx_rate "optional historical FX"
-        TEXT notes "nullable"
-    }
-
-    WATCHLIST_ITEMS {
-        TEXT asset_id PK,FK
-        INTEGER position
-        TEXT added_at "RFC-3339 UTC"
-    }
-
-    PRICE_CACHE {
-        TEXT symbol PK "ticker or FX pair e.g. EURUSD=X"
-        TEXT price "Decimal as TEXT"
-        TEXT quote_json "optional QuoteSummary JSON"
-        TEXT as_of "RFC-3339 UTC"
-    }
-
-    CANDLE_CACHE {
-        TEXT symbol PK
-        TEXT range_key PK "1d | 5d | 1mo | 3mo | 6mo | ytd | 1y | 5y | max"
-        TEXT candles_json "Vec of Candle JSON"
-        TEXT as_of "RFC-3339 UTC"
-    }
-
-    FUNDAMENTALS_CACHE {
-        TEXT symbol PK
-        TEXT fundamentals_json "AssetFundamentals JSON"
-        TEXT as_of "RFC-3339 UTC"
-    }
-
-    DAILY_PRICE_CACHE {
-        TEXT symbol PK "ticker or FX pair"
-        TEXT date PK "ISO-8601 YYYY-MM-DD"
-        TEXT close "Unadjusted Decimal close as TEXT"
-    }
-
-    DAILY_PRICE_META {
-        TEXT symbol PK
-        TEXT earliest_date "ISO-8601 YYYY-MM-DD"
-        TEXT latest_date "ISO-8601 YYYY-MM-DD"
-        TEXT as_of "RFC-3339 UTC"
-    }
+    WATCHLISTS ||--o{ WATCHLIST_MEMBERS : "groups (CASCADE)"
+    ASSETS ||--o{ WATCHLIST_MEMBERS : "pinned in (CASCADE)"
+    ASSETS ||--o| ASSET_THESES : "has thesis (CASCADE)"
+    ASSETS ||--o{ RESEARCH_NOTES : "has journal (CASCADE)"
+    ASSETS ||--o{ SEC_FILINGS : "files (CASCADE)"
+    ASSETS ||--o| BIOTECH_FINANCIALS : "has runway (CASCADE)"
+    ASSETS ||--o{ DRUG_PROGRAMS : "develops (CASCADE)"
+    ASSETS ||--o{ CLINICAL_TRIALS : "runs (CASCADE)"
+    DRUG_PROGRAMS ||--o{ CLINICAL_TRIALS : "linked (SET NULL)"
+    CLINICAL_TRIALS ||--o{ CLINICAL_TRIAL_REVISIONS : "amendments (CASCADE)"
+    CLINICAL_TRIALS ||--o{ TRIAL_READOUTS : "readouts (CASCADE)"
+    DRUG_PROGRAMS ||--o| PROGRAM_TRANSLATIONAL_MATRIX : "scored by (CASCADE)"
+    DRUG_PROGRAMS ||--o{ FDA_DRUG_LABELS : "benchmarked by (CASCADE)"
+    DRUG_PROGRAMS ||--o{ DRUG_PROGRAM_TARGETS : "targets (CASCADE)"
+    BIOLOGICAL_TARGETS ||--o{ DRUG_PROGRAM_TARGETS : "linked (CASCADE)"
+    TRACKED_FUNDS ||--o{ FUND_13F_FILINGS : "files (CASCADE)"
+    FUND_13F_FILINGS ||--o{ FUND_13F_HOLDINGS : "reports (CASCADE)"
 ```
+
+### Table Catalog by Migration
+
+| Domain | Migrations | Tables |
+| :--- | :--- | :--- |
+| **Core Ledger** | v1–v2 | `portfolios`, `assets`, `transactions` |
+| **Market Caches** | v1, v3–v5 | `price_cache`, `candle_cache`, `fundamentals_cache`, `daily_price_cache`, `daily_price_meta` |
+| **Research Foundation** | v6 | `watchlists`, `watchlist_members` (migrated from v3 `watchlist_items`), `asset_theses`, `research_notes`, `analyst_ratings`, `app_settings` |
+| **SEC EDGAR & Runway** | v7, v11 | `asset_external_ids`, `sec_filings`, `biotech_financials` (XBRL cash/burn/debt + pro-forma overrides) |
+| **Pipeline, Trials & Catalysts** | v8, v12 | `drug_programs` (`therapeutic_area` added in v14), `clinical_trials` (`protocol_json`, `endpoint_hardness_override`), `clinical_trial_revisions`, `catalysts` |
+| **Specialist 13F Funds** | v9 | `tracked_funds`, `fund_13f_filings`, `fund_13f_holdings`, `cusip_ticker_map` |
+| **PRs, Alerts & Delivery** | v10 | `asset_feeds`, `press_releases`, `alert_policies`, `notification_channels`, `research_alerts` |
+| **Target Biology & Literature** | v13 | `biological_targets`, `drug_program_targets`, `literature_papers` |
+| **Clinical Evidence (7C)** | v14 | `trial_readouts`, `program_translational_matrix`, `fda_drug_labels` |
 
 ---
 
 ## Frontend Workbench Architecture
 
-The web UI (`web/src/`) is a deliberately minimal, zero-framework-bloat Svelte 5 workbench designed around edge-to-edge hairline-divided panes:
+The web UI (`web/src/`) is a zero-framework-bloat Svelte 5 + TypeScript SPA built around hairline-divided panes with Dark (Soft Charcoal) and Light (Warm Cream Paper) themes:
 
-- **`App.svelte` (Workbench Coordinator):** Owns active portfolio selection, open ticker workspace tabs, watchlist state, global `LIVE`/`OFFLINE` toggle, theme (`dark` Soft Charcoal / `light` Warm Cream Paper), cached-first snapshot loading, and periodic intraday quote polling.
-- **Independent Ticker Tabs (`TickerView.svelte`):** Each open ticker loads its own quote, OHLCV history (`lightweight-charts` with EMA 20 / SMA 50 / volume / `Avg Cost` line / Buy & Sell execution markers), valuation fundamentals (`Key Metrics` inspector), portfolio position summary, and bottom research dock (`Research & Notes`, `SEC Filings`, `Catalysts`).
-- **Resizable Panes (`web/src/lib/resize.ts`):** Pointer-driven hairline drag handles let the user resize the left Watchlist Rail, Overview Allocation pane, right Key Metrics Inspector, and bottom Research Dock, persisted in `localStorage` (`tome:*`) with double-click reset to defaults.
-- **Single-Binary Embedding:** Vite outputs static assets into `web/dist/`. At compile time, `rust-embed` packs `web/dist/` into the `tome` binary; `app/server.rs` serves `/api/*` first and falls back to the embedded SPA assets for all other routes.
-
----
-
-## Extension Points (Roadmap Alignment)
-
-The architecture is intentionally shaped for the next two major phases without refactoring the core:
-
-- **Phase 5 — Historical Performance & Charting (Done):**
-  - Daily historical price & FX series retrieval/caching (`daily_price_cache`, `daily_price_meta` with split-unadjusted closes) in `app/market_data.rs` + `app/storage.rs`.
-  - Pure day-by-day time-series replay, Time-Weighted Return (TWR), Money-Weighted Return (XIRR), and Max Drawdown in `src/engine/performance.rs`.
-  - Exposed via `GET /api/portfolios/{id}/performance` and `tome performance`, and rendered as an interactive Equity Curve (`Value` / `TWR %`) and interactive Allocation Donut (`Asset` / `Ccy` / `Type`) in `OverviewView.svelte`.
-- **Phase 6 — Investment & Biotech Research Hub:**
-  - Persist per-asset markdown theses/notes, SEC EDGAR filings (10-K, 10-Q, 8-K), and biotech clinical pipeline / PDUFA / readout catalyst records in new SQLite tables keyed by `asset_id REFERENCES assets(id)`.
-  - Wire those endpoints directly into the existing bottom Research Dock tabs (`Research & Notes`, `SEC Filings`, `Catalysts`) in `TickerView.svelte` and add a cross-portfolio catalyst calendar view.
+- **`App.svelte` (Workbench Coordinator):** Manages active portfolio selection, multi-watchlist switching, open tabs (`Overview`, `Research Hub`, individual `TickerView` tabs), global `LIVE`/`OFFLINE` toggle, `Cmd+K` / `Ctrl+K` `CommandPalette`, settings modal, theme toggle, and intraday quote polling.
+- **`OverviewView.svelte`:** Portfolio KPIs, interactive `EquityCurveChart` (`Value` / `TWR %`), interactive `AllocationChart` (`Asset` / `Ccy` / `Type`), open holdings table, and `TransactionsView`.
+- **Dual-Mode `TickerView.svelte` (`Chart | Research`):**
+  - *Chart mode:* `lightweight-charts` v5 OHLCV with EMA 20 / SMA 50, volume, `Avg Cost` line, trade execution markers, catalyst markers, and right-hand `Key Metrics` inspector.
+  - *Research mode (`TickerResearchView.svelte`):* Living Thesis (Markdown) & Research Journal, Analyst Ratings, `TickerFilingsRunway` (SEC filings + cash runway/dilution overrides), `TickerPipelineView` (Drug Programs, rNPV vs EV, Target Biology linking, `ProgramLandscapeModal`, `ProgramEvidenceDrawer` for PoS/Translational/openFDA, `TrialDetailDrawer` with `TrialReadoutsPanel`, and `LiteraturePanel`), `TickerCatalystsView`, `TickerFundOwnership`, `TickerPressReleases`, and one-click Markdown/JSON Dossier export.
+- **`ResearchHubView.svelte`:** Cross-portfolio command center with 5 sub-tabs — `BiotechMatrix` (cash runway, trial rigor, Evidence PoS, translational grade, FDA boxed warnings, rNPV/EV, smart money), `CatalystCalendar`, `HedgeFundsView` (13F consensus & holdings), `TargetHubView` (shared target graph & cross-ticker programs), and `AlertsInbox` (triage + policy/channel management).
+- **Resizable Panes (`web/src/lib/resize.ts`) & Modular CSS (`web/src/styles/`):** Pointer-driven hairline drag handles persisted in `localStorage` (`tome:*`), with modular theme tokens (`tokens.css`) and feature stylesheets (`archival.css`, `research.css`, `trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `command-palette.css`, `workspace.css`).
+- **Single-Binary Embedding & E2E Testing:** Vite builds static assets into `web/dist/` which `rust-embed` packs into `tome`. Playwright E2E specs (`web/e2e/*.spec.ts`) run against `tome serve --mock-providers` using isolated temporary SQLite databases.
