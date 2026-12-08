@@ -24,6 +24,21 @@ A self-hosted personal investment & biotech research workbench built in Rust + S
 
 ## Quick Start
 
+### Try It Immediately (Demo Mode)
+
+Launch an isolated sandbox pre-populated with the portfolio, biotech pipeline, clinical readout, translational matrix, openFDA SoC label, and upcoming catalysts shown in the GIF above — **completely in-memory** (never touches `tome.db`, zero network calls):
+
+```bash
+# 1. Build the embedded Svelte 5 frontend once (if not already built)
+npm --prefix web ci && npm --prefix web run build
+
+# 2. Launch the in-memory demo workbench (default http://127.0.0.1:3000)
+cargo run -- demo
+# or pick a port / keep edits across restarts in a separate file:
+cargo run -- demo --port 8081 --persist /tmp/tome-demo.db
+cargo run -- demo --port 8081 --persist /tmp/tome-demo.db --reset
+```
+
 ### Web Workbench (Single Binary)
 
 ```bash

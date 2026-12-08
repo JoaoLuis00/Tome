@@ -165,6 +165,16 @@
           {#if proto?.has_results}
             <span class="trial-meta-chip results">Results Posted</span>
           {/if}
+          {#if rigor}
+            <button
+              type="button"
+              class="rigor-pill {gradeClass(rigor.grade)}"
+              title="Jump to Trial Design Rigor Scorecard"
+              onclick={() => (activeTab = 'protocol')}
+            >
+              Rigor {rigor.grade} · {Number(rigor.total).toFixed(0)}/100
+            </button>
+          {/if}
           <a
             class="mono filing-link"
             style="font-size:12px"
@@ -186,62 +196,6 @@
       {#if proto?.why_stopped}
         <div class="ti-stop-banner">
           <strong>Why Stopped:</strong> {proto.why_stopped}
-        </div>
-      {/if}
-
-      {#if rigor}
-        <div class="ti-score-header">
-          <div class="ti-grade-box">
-            <span class="ti-grade-letter rigor-pill {gradeClass(rigor.grade)}" style="border:none;background:transparent;padding:0">
-              {rigor.grade}
-            </span>
-            <span class="ti-grade-pts mono">{Number(rigor.total).toFixed(0)}/100</span>
-          </div>
-          <div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
-              <strong style="font-size:13px">Trial Design Rigor Scorecard</strong>
-              <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-muted)">
-                <span>Primary Endpoint:</span>
-                <select
-                  class="input"
-                  style="padding:3px 6px;font-size:11.5px;width:auto"
-                  value={trial.endpoint_hardness_override ?? ''}
-                  disabled={savingOverride}
-                  onchange={(e) => handleEndpointOverrideChange((e.currentTarget as HTMLSelectElement).value)}
-                >
-                  {#each ENDPOINT_OPTIONS as opt}
-                    <option value={opt.value}>{opt.label}</option>
-                  {/each}
-                </select>
-              </label>
-            </div>
-            <div class="ti-dim-list">
-              {#each rigor.dimensions as d (d.key)}
-                <div class="ti-dim-row">
-                  <div class="ti-dim-top">
-                    <span>{d.label}</span>
-                    <span class="mono">{Number(d.score).toFixed(0)}/{Number(d.max_score).toFixed(0)}</span>
-                  </div>
-                  <div class="ti-dim-bar">
-                    <div class="ti-dim-fill" style={`width:${pctWidth(d.score, d.max_score)}%`}></div>
-                  </div>
-                  <div class="field-hint" style="font-size:11px">{d.detail}</div>
-                </div>
-              {/each}
-            </div>
-            {#if rigor.flags.length > 0}
-              <div class="ti-flag-row">
-                {#each rigor.flags as flag}
-                  <span class="ti-flag-pill">{flag}</span>
-                {/each}
-              </div>
-            {/if}
-          </div>
-        </div>
-      {:else}
-        <div class="empty-state" style="padding:14px">
-          Deep protocol metadata has not been synced for {trial.nct_id} yet. Click
-          <strong>Sync Trials</strong> to fetch design, masking, arms, endpoints, and rigor score.
         </div>
       {/if}
 
@@ -281,6 +235,62 @@
       </div>
 
       {#if activeTab === 'protocol'}
+        {#if rigor}
+          <div class="ti-score-header">
+            <div class="ti-grade-box">
+              <span class="ti-grade-letter rigor-pill {gradeClass(rigor.grade)}" style="border:none;background:transparent;padding:0">
+                {rigor.grade}
+              </span>
+              <span class="ti-grade-pts mono">{Number(rigor.total).toFixed(0)}/100</span>
+            </div>
+            <div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+                <strong style="font-size:13px">Trial Design Rigor Scorecard</strong>
+                <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-muted)">
+                  <span>Primary Endpoint:</span>
+                  <select
+                    class="input"
+                    style="padding:3px 6px;font-size:11.5px;width:auto"
+                    value={trial.endpoint_hardness_override ?? ''}
+                    disabled={savingOverride}
+                    onchange={(e) => handleEndpointOverrideChange((e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    {#each ENDPOINT_OPTIONS as opt}
+                      <option value={opt.value}>{opt.label}</option>
+                    {/each}
+                  </select>
+                </label>
+              </div>
+              <div class="ti-dim-list">
+                {#each rigor.dimensions as d (d.key)}
+                  <div class="ti-dim-row">
+                    <div class="ti-dim-top">
+                      <span>{d.label}</span>
+                      <span class="mono">{Number(d.score).toFixed(0)}/{Number(d.max_score).toFixed(0)}</span>
+                    </div>
+                    <div class="ti-dim-bar">
+                      <div class="ti-dim-fill" style={`width:${pctWidth(d.score, d.max_score)}%`}></div>
+                    </div>
+                    <div class="field-hint" style="font-size:11px">{d.detail}</div>
+                  </div>
+                {/each}
+              </div>
+              {#if rigor.flags.length > 0}
+                <div class="ti-flag-row">
+                  {#each rigor.flags as flag}
+                    <span class="ti-flag-pill">{flag}</span>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          </div>
+        {:else}
+          <div class="ti-notice-banner">
+            Deep protocol metadata has not been synced for <span class="mono">{trial.nct_id}</span> yet. Click
+            <strong>Sync Trials</strong> to fetch study design, masking, arms, endpoints, and rigor score.
+          </div>
+        {/if}
+
         {#if proto}
           <div class="ti-kv-grid">
             <div>
@@ -377,99 +387,112 @@
               {/if}
             </div>
           {/if}
-        {:else}
+        {:else if rigor}
           <div class="field-hint">
             No protocol metadata synced yet. Run Sync Trials to populate study design and eligibility.
           </div>
         {/if}
       {:else if activeTab === 'outcomes'}
+        {#if !proto}
+          <div class="ti-notice-banner">
+            Deep protocol metadata has not been synced for <span class="mono">{trial.nct_id}</span> yet. Click
+            <strong>Sync Trials</strong> to fetch arm groups and primary/secondary endpoints.
+          </div>
+        {:else}
         <div>
-          <div class="ti-section-title">Primary Outcomes ({proto?.primary_outcomes.length ?? 0})</div>
-          {#if proto && proto.primary_outcomes.length > 0}
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Measure</th>
-                  <th style="width:160px">Timeframe</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each proto.primary_outcomes as o}
+          <div class="ti-section-title">Primary Outcomes ({proto.primary_outcomes.length})</div>
+          {#if proto.primary_outcomes.length > 0}
+            <div class="ti-table-wrap">
+              <table class="data-table">
+                <thead>
                   <tr>
-                    <td>
-                      <div style="font-weight:500">{o.measure}</div>
-                      {#if o.description}
-                        <div class="field-hint" style="margin-top:2px">{o.description}</div>
-                      {/if}
-                    </td>
-                    <td class="mono" style="font-size:12px">{o.time_frame ?? '—'}</td>
+                    <th>Measure</th>
+                    <th style="width:160px">Timeframe</th>
                   </tr>
-                {/each}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {#each proto.primary_outcomes as o}
+                    <tr>
+                      <td>
+                        <div style="font-weight:500">{o.measure}</div>
+                        {#if o.description}
+                          <div class="field-hint" style="margin-top:2px">{o.description}</div>
+                        {/if}
+                      </td>
+                      <td class="mono" style="font-size:12px">{o.time_frame ?? '—'}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
           {:else}
             <div class="field-hint">No primary outcomes recorded.</div>
           {/if}
         </div>
 
         <div>
-          <div class="ti-section-title">Arm Groups ({proto?.arm_groups.length ?? 0})</div>
-          {#if proto && proto.arm_groups.length > 0}
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Arm</th>
-                  <th>Type</th>
-                  <th>Interventions / Description</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each proto.arm_groups as a}
+          <div class="ti-section-title">Arm Groups ({proto.arm_groups.length})</div>
+          {#if proto.arm_groups.length > 0}
+            <div class="ti-table-wrap">
+              <table class="data-table">
+                <thead>
                   <tr>
-                    <td style="font-weight:500">{a.label}</td>
-                    <td style="white-space:nowrap">{fmtEnum(a.arm_type)}</td>
-                    <td>
-                      {#if a.intervention_names.length > 0}
-                        <div style="font-size:12px">{a.intervention_names.join(', ')}</div>
-                      {/if}
-                      {#if a.description}
-                        <div class="field-hint">{a.description}</div>
-                      {/if}
-                    </td>
+                    <th>Arm</th>
+                    <th>Type</th>
+                    <th>Interventions / Description</th>
                   </tr>
-                {/each}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {#each proto.arm_groups as a}
+                    <tr>
+                      <td style="font-weight:500">{a.label}</td>
+                      <td style="white-space:nowrap">{fmtEnum(a.arm_type)}</td>
+                      <td>
+                        {#if a.intervention_names.length > 0}
+                          <div style="font-size:12px">{a.intervention_names.join(', ')}</div>
+                        {/if}
+                        {#if a.description}
+                          <div class="field-hint">{a.description}</div>
+                        {/if}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
           {:else}
             <div class="field-hint">No arm groups recorded.</div>
           {/if}
         </div>
 
-        {#if proto && proto.secondary_outcomes.length > 0}
+        {#if proto.secondary_outcomes.length > 0}
           <div>
             <div class="ti-section-title">Secondary Outcomes ({proto.secondary_outcomes.length})</div>
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Measure</th>
-                  <th style="width:160px">Timeframe</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each proto.secondary_outcomes.slice(0, 12) as o}
+            <div class="ti-table-wrap">
+              <table class="data-table">
+                <thead>
                   <tr>
-                    <td>{o.measure}</td>
-                    <td class="mono" style="font-size:12px">{o.time_frame ?? '—'}</td>
+                    <th>Measure</th>
+                    <th style="width:160px">Timeframe</th>
                   </tr>
-                {/each}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {#each proto.secondary_outcomes.slice(0, 12) as o}
+                    <tr>
+                      <td>{o.measure}</td>
+                      <td class="mono" style="font-size:12px">{o.time_frame ?? '—'}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
             {#if proto.secondary_outcomes.length > 12}
               <div class="field-hint" style="margin-top:4px">
                 Showing 12 of {proto.secondary_outcomes.length} secondary outcomes — see CT.gov for full list.
               </div>
             {/if}
           </div>
+        {/if}
         {/if}
       {:else if activeTab === 'readouts'}
         <TrialReadoutsPanel

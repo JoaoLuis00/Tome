@@ -130,7 +130,7 @@
 
     <form
       onsubmit={runSearch}
-      style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:10px"
+      style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;padding:12px 20px 0"
     >
       <label class="field" style="flex:1;min-width:170px;margin:0">
         <span class="field-label">Indication / Condition</span>
@@ -154,7 +154,7 @@
     </form>
 
     {#if error}
-      <div class="form-error" style="margin-bottom:10px">{error}</div>
+      <div class="form-error" style="margin:10px 20px 0">{error}</div>
     {/if}
 
     <div class="ti-modal-body">
@@ -227,7 +227,7 @@
             No studies in this bucket for the current query. Try broadening the MoA/target keywords.
           </div>
         {:else}
-          <div style="overflow-x:auto">
+          <div class="ti-table-wrap">
             <table class="data-table">
               <thead>
                 <tr>

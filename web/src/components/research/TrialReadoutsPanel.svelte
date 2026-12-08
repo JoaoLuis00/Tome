@@ -715,26 +715,28 @@
         </div>
       {/if}
 
-      {#if r.audit.flags.length > 0}
-        <div class="ce-flag-list">
-          {#each r.audit.flags as flag (flag.code)}
-            <div class="ce-flag {flag.severity}">
-              <div class="ce-flag-title">{flag.title}</div>
-              <div class="ce-flag-detail">{flag.detail}</div>
-            </div>
-          {/each}
-        </div>
-      {:else}
-        <div class="field-hint" style="margin-top: 6px; color: var(--up);">
-          No statistical red flags or PR spin markers detected.
-        </div>
-      {/if}
+      <div class="ce-card-footer">
+        {#if r.audit.flags.length > 0}
+          <div class="ce-flag-list" style="margin-top: 0;">
+            {#each r.audit.flags as flag (flag.code)}
+              <div class="ce-flag {flag.severity}">
+                <div class="ce-flag-title">{flag.title}</div>
+                <div class="ce-flag-detail">{flag.detail}</div>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="field-hint" style="color: var(--up);">
+            ✓ No statistical red flags or PR spin markers detected.
+          </div>
+        {/if}
 
-      {#if r.raw_notes}
-        <div class="field-hint" style="margin-top: 6px;">
-          <strong>Notes:</strong> {r.raw_notes}
-        </div>
-      {/if}
+        {#if r.raw_notes}
+          <div class="field-hint">
+            <strong>Notes:</strong> {r.raw_notes}
+          </div>
+        {/if}
+      </div>
     </div>
   {/each}
 {/if}
