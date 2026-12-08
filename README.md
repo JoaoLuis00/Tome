@@ -4,6 +4,8 @@ A self-hosted personal investment & biotech research workbench built in Rust + S
 
 **Core idea:** transaction history plus market & scientific data in, reproducible portfolio valuations and evidence-anchored research out.
 
+![Tome workbench presentation](docs/assets/tome-demo.gif)
+
 ## Features
 
 - **Multi-currency portfolio engine:** exact `rust_decimal` accounting (average cost, buy/sell fees, dividends with withholding tax, splits, historical & spot FX across USD, EUR, GBP, CHF, JPY) with interactive **Equity Curve** (`1M`–`ALL`, Value vs. Cost Basis & `TWR %`, XIRR, Max Drawdown) and **Allocation Donut** (Asset / Currency / Type).
