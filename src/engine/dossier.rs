@@ -274,6 +274,101 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out);
     }
 
+    // Biological Targets & Validation
+    if !dossier.targets.is_empty() {
+        let _ = writeln!(out, "## Biological Targets & Validation");
+        let _ = writeln!(
+            out,
+            "| Target | Ensembl / UniProt | Pathway | Linked Programs | Genetic Validation | Safety Liabilities |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | ---: |");
+        for tgt in &dossier.targets {
+            let id_parts: Vec<&str> = [tgt.ensembl_id.as_deref(), tgt.uniprot_id.as_deref()]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let ids = if id_parts.is_empty() {
+                "—".into()
+            } else {
+                id_parts.join(" / ")
+            };
+            let gen_str = tgt
+                .biology_summary
+                .as_ref()
+                .map(|s| match s.genetic_validation_score {
+                    Some(sc) => format!(
+                        "{} ({})",
+                        s.genetic_validation_tier,
+                        crate::engine::target_biology::format_genetic_score(sc)
+                    ),
+                    None => s.genetic_validation_tier.to_string(),
+                })
+                .unwrap_or_else(|| "Unsynced".into());
+            let safety_str = tgt
+                .biology_summary
+                .as_ref()
+                .map(|s| s.safety_liability_count.to_string())
+                .unwrap_or_else(|| "—".into());
+            let _ = writeln!(
+                out,
+                "| **{}** ({}) | {} | {} | {} | {} | {} |",
+                md_cell(&tgt.hgnc_symbol),
+                md_cell(&tgt.name),
+                md_cell(&ids),
+                md_cell(tgt.pathway.as_deref().unwrap_or("—")),
+                md_cell(&tgt.linked_programs.join(", ")),
+                md_cell(&gen_str),
+                safety_str,
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // Literature & Preclinical Evidence
+    if !dossier.literature.is_empty() {
+        let _ = writeln!(out, "## Literature & Preclinical Evidence");
+        let _ = writeln!(
+            out,
+            "| Year | Source | Title | Citations | Preclinical Rigor |"
+        );
+        let _ = writeln!(out, "| ---: | :--- | :--- | ---: | :--- |");
+        for paper in &dossier.literature {
+            let year = paper
+                .pub_year
+                .or_else(|| paper.published_date.map(|d| chrono::Datelike::year(&d)))
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "—".into());
+            let rigor = paper
+                .preclinical_rigor
+                .as_ref()
+                .and_then(|c| {
+                    crate::engine::target_biology::score_preclinical_rigor(
+                        c,
+                        paper.effective_is_preprint(),
+                    )
+                })
+                .map(|r| {
+                    format!(
+                        "{} ({:.1}/100, {}/{})",
+                        r.grade, r.score, r.evaluated_count, r.total_criteria
+                    )
+                })
+                .unwrap_or_else(|| "—".into());
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                year,
+                paper.source.label(),
+                md_cell(&paper.title),
+                paper.cited_by_count,
+                md_cell(&rigor),
+            );
+        }
+        let _ = writeln!(out);
+    }
+
     // Clinical Trials
     if !dossier.trials.is_empty() {
         let _ = writeln!(out, "## Tracked Clinical Trials");
@@ -530,6 +625,8 @@ mod tests {
             fund_ownership: None,
             filings: Vec::new(),
             press_releases: Vec::new(),
+            targets: Vec::new(),
+            literature: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -679,6 +776,8 @@ mod tests {
                 is_material_pr: true,
                 fetched_at: now,
             }],
+            targets: Vec::new(),
+            literature: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -706,5 +805,109 @@ mod tests {
         let md_with_debt = render_dossier_markdown(&with_debt);
         assert!(md_with_debt.contains("- **Total Debt:** 200.0M EUR"));
         assert!(md_with_debt.contains("- **Net Cash:** 3.00B EUR"));
+    }
+
+    #[test]
+    fn renders_targets_and_literature_with_preprint_and_date_fallbacks() {
+        use chrono::NaiveDate;
+
+        use crate::domain::target_biology::{
+            DossierTargetSummary, GeneticValidationTier, LiteraturePaper,
+            PreclinicalRigorChecklist, PublicationSource, TargetBiologySummary,
+        };
+        use crate::ids::{BiologicalTargetId, LiteraturePaperId};
+
+        let now = Utc::now();
+        let asset = Asset::new(
+            Ticker::new("KRSB"),
+            "KRAS Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let dossier = AssetDossier {
+            asset: asset.clone(),
+            generated_at: now,
+            sec_cik: None,
+            ir_rss_url: None,
+            market: None,
+            thesis: None,
+            notes: Vec::new(),
+            analyst_ratings: Vec::new(),
+            biotech_financials: None,
+            runway: None,
+            programs: Vec::new(),
+            pipeline_valuation: None,
+            trials: Vec::new(),
+            catalysts: Vec::new(),
+            fund_ownership: None,
+            filings: Vec::new(),
+            press_releases: Vec::new(),
+            targets: vec![DossierTargetSummary {
+                target_id: BiologicalTargetId::new(),
+                hgnc_symbol: "KRAS".into(),
+                name: "KRAS proto-oncogene".into(),
+                ensembl_id: Some("  ".into()),
+                uniprot_id: Some("P01116".into()),
+                pathway: Some("MAPK".into()),
+                linked_programs: vec!["KRSB-101".into()],
+                biology_summary: Some(TargetBiologySummary {
+                    genetic_validation_score: Some(dec!(0.4960)),
+                    genetic_validation_tier: GeneticValidationTier::Moderate,
+                    matched_disease: Some("lung carcinoma".into()),
+                    associated_disease_count: 5,
+                    tractability_summary: Vec::new(),
+                    safety_liability_count: 1,
+                    critical_organ_risks: Vec::new(),
+                    flags: Vec::new(),
+                }),
+            }],
+            literature: vec![LiteraturePaper {
+                id: LiteraturePaperId::new(),
+                external_key: "doi:10.1101/2026.01.01".into(),
+                asset_id: Some(asset.id()),
+                program_id: None,
+                target_id: None,
+                nct_id: None,
+                pmid: None,
+                pmcid: None,
+                doi: Some("10.1101/2026.01.01".into()),
+                source: PublicationSource::BioRxiv,
+                title: "KRAS Preprint".into(),
+                authors: "Smith J".into(),
+                journal: Some("bioRxiv".into()),
+                pub_year: None,
+                published_date: Some(NaiveDate::from_ymd_opt(2026, 2, 15).unwrap()),
+                abstract_text: None,
+                cited_by_count: 4,
+                is_open_access: true,
+                // Deliberately false to verify effective_is_preprint() catches BioRxiv
+                is_preprint: false,
+                url: None,
+                query_tag: None,
+                preclinical_rigor: Some(PreclinicalRigorChecklist {
+                    randomized: Some(true),
+                    blinded_assessment: Some(true),
+                    independent_replication: Some(true),
+                    sample_size_justified: Some(true),
+                    human_primary_cells_or_pdx: Some(true),
+                    dose_response_and_pk_pd: None,
+                    peer_reviewed: None,
+                    notes: String::new(),
+                }),
+                created_at: now,
+                updated_at: now,
+            }],
+        };
+
+        let md = render_dossier_markdown(&dossier);
+        // Blank ensembl_id omitted (no leading " / ")
+        assert!(md.contains("| **KRAS** (KRAS proto-oncogene) | P01116 |"));
+        // Moderate 0.4960 does not round up to 0.50
+        assert!(md.contains("moderate (0.49)"));
+        // pub_year falls back to published_date year (2026)
+        assert!(md.contains("| 2026 | bioRxiv | KRAS Preprint | 4 |"));
+        // BioRxiv inferred peer_reviewed = false -> 80/90 = 88.9 -> A (88.9/100, 6/7)
+        assert!(md.contains("A (88.9/100, 6/7)"));
     }
 }

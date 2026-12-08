@@ -37,15 +37,25 @@ import type {
   FundHoldingsResponse,
   FundSearchHit,
   FundSyncResponse,
+  LiteraturePaper,
+  LiteratureSearchHit,
   NoteCategory,
   NotificationChannel,
   NotificationChannelKind,
+  OpenTargetsSearchHit,
+  PreclinicalRigorChecklist,
   PressReleaseSyncReport,
   ProgramLandscapeResponse,
   ProgramStage,
+  ProgramTargetBadge,
+  PublicationSource,
   ResearchNote,
   ResearchOverviewRow,
   SmartMoneyConsensusResponse,
+  SyncLiteratureResponse,
+  TargetActionType,
+  TargetDetailResponse,
+  TargetHubResponse,
   ThesisResponse,
   ThesisStance,
   TickerFundOwnershipSummary,
@@ -633,4 +643,151 @@ export const researchApi = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+
+  // ---- Phase 7B: Target Biology (Open Targets) ----
+  listTargets: () => request<TargetHubResponse>('/api/targets'),
+
+  getTarget: (targetId: string) => request<TargetDetailResponse>(`/api/targets/${targetId}`),
+
+  createTarget: (payload: {
+    hgnc_symbol: string;
+    name?: string;
+    ensembl_id?: string | null;
+    uniprot_id?: string | null;
+    pathway?: string | null;
+    biology_summary?: string;
+    auto_sync?: boolean;
+  }) =>
+    request<TargetDetailResponse>('/api/targets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTarget: (
+    targetId: string,
+    payload: {
+      name?: string;
+      ensembl_id?: string | null;
+      uniprot_id?: string | null;
+      pathway?: string | null;
+      biology_summary?: string;
+    },
+  ) =>
+    request<TargetDetailResponse>(`/api/targets/${targetId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTarget: (targetId: string) =>
+    request<void>(`/api/targets/${targetId}`, { method: 'DELETE' }),
+
+  searchOpenTargets: (q: string, limit = 10) => {
+    const qs = new URLSearchParams({ q: q.trim(), limit: String(limit) });
+    return request<OpenTargetsSearchHit[]>(`/api/opentargets/search?${qs}`);
+  },
+
+  syncTarget: (targetId: string) =>
+    request<TargetDetailResponse>(`/api/targets/${targetId}/sync`, {
+      method: 'POST',
+    }),
+
+  listProgramTargets: (programId: string) =>
+    request<ProgramTargetBadge[]>(`/api/programs/${programId}/targets`),
+
+  linkProgramTarget: (
+    programId: string,
+    payload: {
+      target_id?: string;
+      hgnc_symbol?: string;
+      name?: string;
+      ensembl_id?: string;
+      pathway?: string;
+      action_type?: TargetActionType;
+      notes?: string;
+    },
+  ) =>
+    request<ProgramTargetBadge[]>(`/api/programs/${programId}/targets`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  unlinkProgramTarget: (programId: string, targetId: string) =>
+    request<void>(`/api/programs/${programId}/targets/${targetId}`, {
+      method: 'DELETE',
+    }),
+
+  // ---- Phase 7B: Literature (Europe PMC) & Preclinical Rigor ----
+  searchLiterature: (q: string, limit = 15) => {
+    const qs = new URLSearchParams({ q: q.trim(), limit: String(limit) });
+    return request<LiteratureSearchHit[]>(`/api/literature/search?${qs}`);
+  },
+
+  listLiterature: (
+    opts: {
+      asset_id?: string;
+      program_id?: string;
+      target_id?: string;
+      nct_id?: string;
+      limit?: number;
+    } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.asset_id) qs.set('asset_id', opts.asset_id);
+    if (opts.program_id) qs.set('program_id', opts.program_id);
+    if (opts.target_id) qs.set('target_id', opts.target_id);
+    if (opts.nct_id) qs.set('nct_id', opts.nct_id);
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs}` : '';
+    return request<LiteraturePaper[]>(`/api/literature${suffix}`);
+  },
+
+  saveLiterature: (payload: {
+    external_key?: string;
+    asset_id?: string | null;
+    program_id?: string | null;
+    target_id?: string | null;
+    nct_id?: string | null;
+    pmid?: string | null;
+    pmcid?: string | null;
+    doi?: string | null;
+    source?: PublicationSource;
+    title: string;
+    authors?: string;
+    journal?: string | null;
+    pub_year?: number | null;
+    published_date?: string | null;
+    abstract_text?: string | null;
+    cited_by_count?: number;
+    is_open_access?: boolean;
+    is_preprint?: boolean;
+    url?: string | null;
+    query_tag?: string | null;
+    preclinical_rigor?: PreclinicalRigorChecklist | null;
+  }) =>
+    request<LiteraturePaper>('/api/literature', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  syncLiterature: (payload: {
+    asset_id?: string;
+    program_id?: string;
+    target_id?: string;
+    nct_id?: string;
+    query?: string;
+    limit?: number;
+  }) =>
+    request<SyncLiteratureResponse>('/api/literature/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateLiteratureRigor: (paperId: string, preclinical_rigor: PreclinicalRigorChecklist | null) =>
+    request<LiteraturePaper>(`/api/literature/${paperId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ preclinical_rigor }),
+    }),
+
+  deleteLiterature: (paperId: string) =>
+    request<void>(`/api/literature/${paperId}`, { method: 'DELETE' }),
 };

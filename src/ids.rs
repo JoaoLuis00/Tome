@@ -140,6 +140,8 @@ define_uuid_id!(FundFilingId);
 define_uuid_id!(NotificationChannelId);
 define_uuid_id!(ResearchAlertId);
 define_uuid_id!(TrialRevisionId);
+define_uuid_id!(BiologicalTargetId);
+define_uuid_id!(LiteraturePaperId);
 
 #[cfg(test)]
 mod tests {

@@ -16,6 +16,7 @@ mod pipeline;
 mod portfolios;
 mod research;
 mod snapshot;
+mod target_biology;
 #[cfg(test)]
 mod tests;
 mod transactions;
@@ -47,7 +48,8 @@ struct WebAssets;
 use crate::app::notifier::Notifier;
 use crate::app::poller::spawn_background_poller;
 use crate::app::research_providers::{
-    ClinicalTrialsGovProvider, RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
+    ClinicalTrialsGovProvider, EuropePmcProvider, OpenTargetsProvider, RssPressReleaseProvider,
+    Sec13fProvider, SecEdgarProvider,
 };
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
@@ -57,13 +59,14 @@ use crate::ids::{AssetId, PortfolioId, TrackedFundId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::{
     AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider,
-    NoopAnalystRatingsProvider, NoopClinicalTrialsProvider, NoopFilingsProvider,
-    NoopInstitutionalHoldingsProvider, NoopPressReleaseProvider, NoopXbrlFinancialsProvider,
-    PressReleaseProvider, ResearchDataError, XbrlFinancialsProvider,
+    LiteratureProvider, NoopAnalystRatingsProvider, NoopClinicalTrialsProvider,
+    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopLiteratureProvider,
+    NoopPressReleaseProvider, NoopTargetBiologyProvider, NoopXbrlFinancialsProvider,
+    PressReleaseProvider, ResearchDataError, TargetBiologyProvider, XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
-/// on `AppState` as 6A–6E providers plug in).
+/// on `AppState` as 6A–7B providers plug in).
 #[derive(Clone)]
 pub struct ResearchServices {
     pub analyst_ratings: Arc<dyn AnalystRatingsProvider>,
@@ -72,6 +75,8 @@ pub struct ResearchServices {
     pub clinical_trials: Arc<dyn ClinicalTrialsProvider>,
     pub institutional_holdings: Arc<dyn InstitutionalHoldingsProvider>,
     pub press_releases: Arc<dyn PressReleaseProvider>,
+    pub target_biology: Arc<dyn TargetBiologyProvider>,
+    pub literature: Arc<dyn LiteratureProvider>,
 }
 
 impl Default for ResearchServices {
@@ -83,6 +88,8 @@ impl Default for ResearchServices {
             clinical_trials: Arc::new(NoopClinicalTrialsProvider),
             institutional_holdings: Arc::new(NoopInstitutionalHoldingsProvider),
             press_releases: Arc::new(NoopPressReleaseProvider),
+            target_biology: Arc::new(NoopTargetBiologyProvider),
+            literature: Arc::new(NoopLiteratureProvider),
         }
     }
 }
@@ -90,7 +97,8 @@ impl Default for ResearchServices {
 impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
     /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
-    /// `ClinicalTrialsGovProvider` and `RssPressReleaseProvider`).
+    /// `ClinicalTrialsGovProvider`, `RssPressReleaseProvider`, `OpenTargetsProvider`,
+    /// and `EuropePmcProvider`).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
@@ -101,6 +109,8 @@ impl ResearchServices {
             clinical_trials: Arc::new(ClinicalTrialsGovProvider::new()),
             institutional_holdings: sec_13f as Arc<dyn InstitutionalHoldingsProvider>,
             press_releases: Arc::new(RssPressReleaseProvider::new()),
+            target_biology: Arc::new(OpenTargetsProvider::new()),
+            literature: Arc::new(EuropePmcProvider::new()),
         }
     }
 }
@@ -500,6 +510,50 @@ where
         .route(
             "/api/programs/{program_id}/landscape",
             get(pipeline::get_program_landscape::<P>),
+        )
+        .route(
+            "/api/programs/{program_id}/targets",
+            get(target_biology::list_program_targets::<P>)
+                .post(target_biology::link_program_target::<P>),
+        )
+        .route(
+            "/api/programs/{program_id}/targets/{target_id}",
+            delete(target_biology::unlink_program_target::<P>),
+        )
+        .route(
+            "/api/targets",
+            get(target_biology::list_targets::<P>).post(target_biology::create_target::<P>),
+        )
+        .route(
+            "/api/targets/{target_id}",
+            get(target_biology::get_target::<P>)
+                .patch(target_biology::update_target::<P>)
+                .delete(target_biology::delete_target::<P>),
+        )
+        .route(
+            "/api/targets/{target_id}/sync",
+            post(target_biology::sync_target::<P>),
+        )
+        .route(
+            "/api/opentargets/search",
+            get(target_biology::search_open_targets::<P>),
+        )
+        .route(
+            "/api/literature",
+            get(target_biology::list_literature::<P>).post(target_biology::save_literature::<P>),
+        )
+        .route(
+            "/api/literature/search",
+            get(target_biology::search_literature::<P>),
+        )
+        .route(
+            "/api/literature/sync",
+            post(target_biology::sync_literature::<P>),
+        )
+        .route(
+            "/api/literature/{paper_id}",
+            patch(target_biology::update_literature::<P>)
+                .delete(target_biology::delete_literature::<P>),
         )
         .route(
             "/api/clinicaltrials/search",

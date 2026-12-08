@@ -2324,7 +2324,10 @@ async fn phase_6e_prs_alerts_policies_channels_digest_settings_and_dossier_expor
     // 3. Alert Policies GET & PUT
     let (status, pol_body) = send_json(&app, Method::GET, "/api/alert-policies", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(pol_body["policies"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        pol_body["policies"].as_array().unwrap().len(),
+        crate::domain::alerts::AlertKind::ALL.len()
+    );
 
     let (status, pol_upd) = send_json(
         &app,

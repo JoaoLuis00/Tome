@@ -43,6 +43,10 @@ test.describe('Research Hub views & Dark/Light themes', () => {
       await expect(page.getByText('Biotech Runway & Dilution Matrix')).toBeVisible();
       await expect(page.getByText(ticker).first()).toBeVisible();
 
+      // 1b) Targets & Pathways Hub
+      await hubTabs.getByRole('tab', { name: /Targets & Pathways/ }).click();
+      await expect(page.getByText('Tracked Targets')).toBeVisible();
+
       // 2) Catalyst Calendar (Timeline + Month Grid)
       await hubTabs.getByRole('tab', { name: /Catalyst Calendar/ }).click();
       await expect(page.getByText(/Cross-Portfolio Catalyst Calendar/)).toBeVisible();

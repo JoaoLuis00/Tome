@@ -610,5 +610,87 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 13 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE biological_targets (
+                id TEXT PRIMARY KEY,
+                hgnc_symbol TEXT NOT NULL,
+                name TEXT NOT NULL,
+                ensembl_id TEXT,
+                uniprot_id TEXT,
+                biotype TEXT,
+                pathway TEXT,
+                biology_summary TEXT NOT NULL DEFAULT '',
+                open_targets_json TEXT,
+                synced_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE UNIQUE INDEX idx_biological_targets_hgnc
+                ON biological_targets(UPPER(hgnc_symbol));
+            CREATE INDEX idx_biological_targets_ensembl
+                ON biological_targets(ensembl_id);
+
+            CREATE TABLE drug_program_targets (
+                program_id TEXT NOT NULL REFERENCES drug_programs(id) ON DELETE CASCADE,
+                target_id TEXT NOT NULL REFERENCES biological_targets(id) ON DELETE CASCADE,
+                action_type TEXT NOT NULL DEFAULT 'inhibitor',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (program_id, target_id)
+            );
+
+            CREATE INDEX idx_program_targets_target
+                ON drug_program_targets(target_id);
+
+            CREATE TABLE literature_papers (
+                id TEXT PRIMARY KEY,
+                external_key TEXT NOT NULL,
+                asset_id TEXT REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                target_id TEXT REFERENCES biological_targets(id) ON DELETE SET NULL,
+                nct_id TEXT,
+                pmid TEXT,
+                pmcid TEXT,
+                doi TEXT,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                authors TEXT NOT NULL DEFAULT '',
+                journal TEXT,
+                pub_year INTEGER,
+                published_date TEXT,
+                abstract_text TEXT,
+                cited_by_count INTEGER NOT NULL DEFAULT 0,
+                is_open_access INTEGER NOT NULL DEFAULT 0,
+                is_preprint INTEGER NOT NULL DEFAULT 0,
+                url TEXT,
+                query_tag TEXT,
+                preclinical_rigor_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_literature_asset ON literature_papers(asset_id);
+            CREATE INDEX idx_literature_program ON literature_papers(program_id);
+            CREATE INDEX idx_literature_target ON literature_papers(target_id);
+            CREATE INDEX idx_literature_nct ON literature_papers(nct_id);
+            CREATE UNIQUE INDEX idx_literature_scope_ext
+                ON literature_papers(
+                    external_key,
+                    COALESCE(asset_id, ''),
+                    COALESCE(program_id, ''),
+                    COALESCE(target_id, '')
+                );
+
+            INSERT OR IGNORE INTO alert_policies (alert_kind, held_mode, watchlist_mode)
+                VALUES ('class_read_through', 'instant_push', 'in_app');
+
+            PRAGMA user_version = 13;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

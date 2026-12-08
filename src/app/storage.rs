@@ -11,11 +11,13 @@ mod migrations;
 mod pipeline;
 mod portfolio;
 mod research;
+mod target_biology;
 #[cfg(test)]
 mod tests;
 
 pub use alerts::AlertFilter;
 pub use pipeline::CatalystFilter;
+pub use target_biology::LiteratureFilter;
 
 use std::path::Path;
 use std::str::FromStr;

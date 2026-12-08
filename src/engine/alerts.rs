@@ -449,6 +449,295 @@ pub fn evaluate_trial_shift_alert(
     })
 }
 
+/// Peer asset sharing one or more biological targets with a competitor program
+/// that just terminated a trial or missed a catalyst.
+#[derive(Debug, Clone)]
+pub struct ClassReadThroughPeer {
+    pub asset: Asset,
+    pub scope: AlertScope,
+    pub shared_targets: Vec<String>,
+    pub affected_programs: Vec<String>,
+}
+
+/// Returns true if a ClinicalTrials.gov `overall_status` string represents a
+/// negative halt (terminated, suspended, or withdrawn).
+pub fn is_trial_halt_status(status: &str) -> bool {
+    let norm = status.trim().to_ascii_uppercase();
+    matches!(norm.as_str(), "TERMINATED" | "SUSPENDED" | "WITHDRAWN")
+}
+
+fn normalize_and_dedupe_peers(
+    source_asset_id: AssetId,
+    peers: &[ClassReadThroughPeer],
+) -> Vec<ClassReadThroughPeer> {
+    let mut merged: Vec<ClassReadThroughPeer> = Vec::new();
+    let mut index_by_asset: HashMap<AssetId, usize> = HashMap::new();
+
+    for peer in peers {
+        if peer.asset.id() == source_asset_id || peer.scope == AlertScope::Fund {
+            continue;
+        }
+        let clean_targets: Vec<String> = peer
+            .shared_targets
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if clean_targets.is_empty() {
+            continue;
+        }
+        let clean_programs: Vec<String> = peer
+            .affected_programs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        if let Some(&idx) = index_by_asset.get(&peer.asset.id()) {
+            let entry = &mut merged[idx];
+            if peer.scope == AlertScope::Held {
+                entry.scope = AlertScope::Held;
+            }
+            for t in clean_targets {
+                if !entry
+                    .shared_targets
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&t))
+                {
+                    entry.shared_targets.push(t);
+                }
+            }
+            for p in clean_programs {
+                if !entry
+                    .affected_programs
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&p))
+                {
+                    entry.affected_programs.push(p);
+                }
+            }
+        } else {
+            let mut deduped_targets = Vec::new();
+            for t in clean_targets {
+                if !deduped_targets
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(&t))
+                {
+                    deduped_targets.push(t);
+                }
+            }
+            let mut deduped_programs = Vec::new();
+            for p in clean_programs {
+                if !deduped_programs
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(&p))
+                {
+                    deduped_programs.push(p);
+                }
+            }
+            index_by_asset.insert(peer.asset.id(), merged.len());
+            merged.push(ClassReadThroughPeer {
+                asset: peer.asset.clone(),
+                scope: peer.scope,
+                shared_targets: deduped_targets,
+                affected_programs: deduped_programs,
+            });
+        }
+    }
+
+    for entry in &mut merged {
+        entry.shared_targets.sort();
+        entry.affected_programs.sort();
+    }
+    merged
+}
+
+/// Evaluate [`AlertKind::ClassReadThrough`] alerts for peer assets sharing a
+/// biological target when a competitor trial transitions into `TERMINATED`,
+/// `SUSPENDED`, or `WITHDRAWN`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_class_read_through_trial_alerts(
+    source_asset: &Asset,
+    source_program_name: Option<&str>,
+    source_trial: &ClinicalTrial,
+    old_status: Option<&str>,
+    peers: &[ClassReadThroughPeer],
+    policies: &HashMap<AlertKind, AlertPolicy>,
+    now: DateTime<Utc>,
+) -> Vec<NewResearchAlert> {
+    if !is_trial_halt_status(&source_trial.overall_status) {
+        return Vec::new();
+    }
+    let Some(old) = old_status.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if old.eq_ignore_ascii_case(source_trial.overall_status.trim()) {
+        return Vec::new();
+    }
+
+    let status_upper = source_trial.overall_status.trim().to_ascii_uppercase();
+    let severity = if status_upper == "SUSPENDED" {
+        AlertSeverity::Warning
+    } else {
+        AlertSeverity::Critical
+    };
+
+    let why_stopped = source_trial
+        .protocol
+        .as_ref()
+        .and_then(|p| p.why_stopped.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let clean_prog_name = source_program_name.map(str::trim).filter(|s| !s.is_empty());
+    let deduped_peers = normalize_and_dedupe_peers(source_asset.id(), peers);
+
+    let mut out = Vec::new();
+    for peer in &deduped_peers {
+        let mode = resolve_delivery_mode(policies, AlertKind::ClassReadThrough, peer.scope);
+        if mode == AlertDeliveryMode::Off {
+            continue;
+        }
+
+        let targets_str = peer.shared_targets.join(", ");
+        let prog_str = clean_prog_name
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let affected_str = if peer.affected_programs.is_empty() {
+            peer.asset.ticker().to_string()
+        } else {
+            format!(
+                "{} ({})",
+                peer.asset.ticker(),
+                peer.affected_programs.join(", ")
+            )
+        };
+        let reason_str = why_stopped
+            .map(|w| format!(" Reason: {w}."))
+            .unwrap_or_default();
+
+        out.push(NewResearchAlert {
+            asset_id: Some(peer.asset.id()),
+            fund_id: None,
+            scope: peer.scope,
+            dedupe_key: format!(
+                "class_read_through:trial:{}:{}:{}:{}",
+                source_trial.id,
+                peer.asset.id(),
+                status_upper,
+                now.date_naive()
+            ),
+            kind: AlertKind::ClassReadThrough,
+            delivery_mode: mode,
+            severity,
+            title: format!(
+                "{} Class read-through ({targets_str}): {} trial {} {}",
+                peer.scope.tag(),
+                source_asset.ticker(),
+                source_trial.nct_id,
+                status_upper
+            ),
+            body: format!(
+                "Peer {}{} trial {} ({}) moved to {}.{reason_str} Shares target {targets_str} with {affected_str}.",
+                source_asset.ticker(),
+                prog_str,
+                source_trial.nct_id,
+                source_trial.brief_title,
+                status_upper,
+            ),
+            link_target: Some(format!("ticker:{}:pipeline", peer.asset.id())),
+            triggered_at: now,
+        });
+    }
+
+    out
+}
+
+/// Evaluate [`AlertKind::ClassReadThrough`] alerts for peer assets sharing a
+/// biological target when a competitor catalyst transitions to a `Miss` outcome.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_class_read_through_catalyst_alerts(
+    source_asset: &Asset,
+    source_program_name: Option<&str>,
+    catalyst: &Catalyst,
+    previous_outcome: Option<CatalystOutcome>,
+    peers: &[ClassReadThroughPeer],
+    policies: &HashMap<AlertKind, AlertPolicy>,
+    now: DateTime<Utc>,
+) -> Vec<NewResearchAlert> {
+    if catalyst.outcome != CatalystOutcome::Miss || previous_outcome == Some(CatalystOutcome::Miss)
+    {
+        return Vec::new();
+    }
+
+    let severity = match catalyst.impact {
+        crate::domain::research::CatalystImpact::Low => AlertSeverity::Warning,
+        _ => AlertSeverity::Critical,
+    };
+    let clean_prog_name = source_program_name.map(str::trim).filter(|s| !s.is_empty());
+    let deduped_peers = normalize_and_dedupe_peers(source_asset.id(), peers);
+
+    let mut out = Vec::new();
+    for peer in &deduped_peers {
+        let mode = resolve_delivery_mode(policies, AlertKind::ClassReadThrough, peer.scope);
+        if mode == AlertDeliveryMode::Off {
+            continue;
+        }
+
+        let targets_str = peer.shared_targets.join(", ");
+        let prog_str = clean_prog_name
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let affected_str = if peer.affected_programs.is_empty() {
+            peer.asset.ticker().to_string()
+        } else {
+            format!(
+                "{} ({})",
+                peer.asset.ticker(),
+                peer.affected_programs.join(", ")
+            )
+        };
+        let notes_suffix = if catalyst.outcome_notes.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" Notes: {}", catalyst.outcome_notes.trim())
+        };
+
+        out.push(NewResearchAlert {
+            asset_id: Some(peer.asset.id()),
+            fund_id: None,
+            scope: peer.scope,
+            dedupe_key: format!(
+                "class_read_through:catalyst:{}:{}",
+                catalyst.id,
+                peer.asset.id()
+            ),
+            kind: AlertKind::ClassReadThrough,
+            delivery_mode: mode,
+            severity,
+            title: format!(
+                "{} Class read-through ({targets_str}): {} missed catalyst — {}",
+                peer.scope.tag(),
+                source_asset.ticker(),
+                catalyst.title
+            ),
+            body: format!(
+                "Peer {}{} recorded a negative catalyst outcome ({}, {}).{notes_suffix} Shares target {targets_str} with {affected_str}.",
+                source_asset.ticker(),
+                prog_str,
+                catalyst.title,
+                catalyst.date_label,
+            ),
+            link_target: Some(format!("ticker:{}:pipeline", peer.asset.id())),
+            triggered_at: now,
+        });
+    }
+
+    out
+}
+
 fn fnv1a64_hex(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in input.as_bytes() {
@@ -1670,5 +1959,198 @@ mod tests {
         assert_eq!(alert_a1.dedupe_key, alert_a2.dedupe_key);
         assert_ne!(alert_a1.dedupe_key, alert_b.dedupe_key);
         assert_eq!(alert_a1.severity, AlertSeverity::Critical);
+    }
+
+    #[test]
+    fn class_read_through_alerts_fire_for_trial_halt_and_catalyst_miss() {
+        use crate::domain::asset::{AssetType, Currency, Ticker};
+        use crate::domain::research::{
+            CatalystImpact, CatalystType, ClinicalTrial, TrialProtocolDetails,
+        };
+        use crate::ids::{CatalystId, ClinicalTrialId};
+
+        let now = Utc::now();
+        let policies: HashMap<AlertKind, AlertPolicy> = default_alert_policies()
+            .into_iter()
+            .map(|p| (p.alert_kind, p))
+            .collect();
+
+        let rival = Asset::new(
+            Ticker::new("RIVL"),
+            "Rival Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let held = Asset::new(
+            Ticker::new("MINE"),
+            "My Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+
+        let peers = vec![ClassReadThroughPeer {
+            asset: held.clone(),
+            scope: AlertScope::Held,
+            shared_targets: vec!["KRAS".into()],
+            affected_programs: vec!["MINE-101".into()],
+        }];
+
+        let trial = ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: rival.id(),
+            program_id: None,
+            nct_id: "NCT05550001".into(),
+            brief_title: "Phase 2 KRAS study".into(),
+            phase: "PHASE2".into(),
+            overall_status: "TERMINATED".into(),
+            enrollment: Some(120),
+            conditions: vec!["NSCLC".into()],
+            interventions: vec!["RIVL-1".into()],
+            primary_completion_date: None,
+            primary_completion_precision: Some(DatePrecision::Exact),
+            completion_date: None,
+            prev_status: None,
+            prev_primary_completion_date: None,
+            last_synced_at: Some(now),
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT05550001".into()),
+            protocol: Some(TrialProtocolDetails {
+                why_stopped: Some("Lack of efficacy at interim".into()),
+                ..Default::default()
+            }),
+            endpoint_hardness_override: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let trial_alerts = evaluate_class_read_through_trial_alerts(
+            &rival,
+            Some("RIVL-1"),
+            &trial,
+            Some("RECRUITING"),
+            &peers,
+            &policies,
+            now,
+        );
+        assert_eq!(trial_alerts.len(), 1);
+        assert_eq!(trial_alerts[0].kind, AlertKind::ClassReadThrough);
+        assert_eq!(trial_alerts[0].severity, AlertSeverity::Critical);
+        assert_eq!(trial_alerts[0].asset_id, Some(held.id()));
+        assert!(trial_alerts[0].title.contains("KRAS"));
+        assert!(trial_alerts[0].body.contains("Lack of efficacy"));
+
+        // Unchanged status should NOT re-fire
+        let duplicate = evaluate_class_read_through_trial_alerts(
+            &rival,
+            Some("RIVL-1"),
+            &trial,
+            Some("TERMINATED"),
+            &peers,
+            &policies,
+            now,
+        );
+        assert!(duplicate.is_empty());
+
+        // Missing/blank old_status should NOT fire (no observed transition)
+        assert!(
+            evaluate_class_read_through_trial_alerts(
+                &rival,
+                Some("RIVL-1"),
+                &trial,
+                None,
+                &peers,
+                &policies,
+                now,
+            )
+            .is_empty()
+        );
+
+        // Missed catalyst should fire ClassReadThrough on transition
+        let catalyst = Catalyst {
+            id: CatalystId::new(),
+            asset_id: rival.id(),
+            program_id: None,
+            trial_id: None,
+            title: "Phase 2 Topline".into(),
+            catalyst_type: CatalystType::default(),
+            date_precision: DatePrecision::Exact,
+            target_date: now.date_naive(),
+            date_label: now.date_naive().to_string(),
+            impact: CatalystImpact::High,
+            outcome: CatalystOutcome::Miss,
+            outcome_notes: "Missed PFS primary endpoint".into(),
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let cat_alerts = evaluate_class_read_through_catalyst_alerts(
+            &rival,
+            Some("RIVL-1"),
+            &catalyst,
+            Some(CatalystOutcome::Upcoming),
+            &peers,
+            &policies,
+            now,
+        );
+        assert_eq!(cat_alerts.len(), 1);
+        assert_eq!(cat_alerts[0].kind, AlertKind::ClassReadThrough);
+        assert!(cat_alerts[0].body.contains("Missed PFS primary endpoint"));
+
+        // Editing an already-missed catalyst should NOT re-fire
+        assert!(
+            evaluate_class_read_through_catalyst_alerts(
+                &rival,
+                Some("RIVL-1"),
+                &catalyst,
+                Some(CatalystOutcome::Miss),
+                &peers,
+                &policies,
+                now,
+            )
+            .is_empty()
+        );
+
+        // Duplicate peer entries merge targets/programs into one alert
+        let dup_peers = vec![
+            ClassReadThroughPeer {
+                asset: held.clone(),
+                scope: AlertScope::Watchlist,
+                shared_targets: vec!["KRAS".into(), " ".into()],
+                affected_programs: vec!["MINE-101".into()],
+            },
+            ClassReadThroughPeer {
+                asset: held.clone(),
+                scope: AlertScope::Held,
+                shared_targets: vec!["EGFR".into(), "KRAS".into()],
+                affected_programs: vec!["MINE-202".into()],
+            },
+            ClassReadThroughPeer {
+                asset: held.clone(),
+                scope: AlertScope::Fund,
+                shared_targets: vec!["BRAF".into()],
+                affected_programs: vec![],
+            },
+        ];
+        let merged_alerts = evaluate_class_read_through_catalyst_alerts(
+            &rival,
+            Some(" "),
+            &catalyst,
+            Some(CatalystOutcome::Upcoming),
+            &dup_peers,
+            &policies,
+            now,
+        );
+        assert_eq!(merged_alerts.len(), 1);
+        assert_eq!(merged_alerts[0].scope, AlertScope::Held);
+        assert!(merged_alerts[0].title.contains("EGFR, KRAS"));
+        assert!(!merged_alerts[0].title.contains("BRAF"));
+        assert!(merged_alerts[0].body.contains("MINE-101, MINE-202"));
+        assert!(!merged_alerts[0].body.contains("()"));
     }
 }
