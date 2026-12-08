@@ -19,8 +19,8 @@ use crate::domain::clinical_evidence::{
 };
 use crate::domain::research::{
     AssetThesis, BiotechFinancials, Catalyst, CatalystImpact, CatalystOutcome, CatalystType,
-    ClinicalTrial, Conviction, DatePrecision, DrugModality, DrugProgram, ProgramStage,
-    ThesisStance,
+    ClinicalTrial, Conviction, DatePrecision, DrugModality, DrugProgram, EndpointHardness,
+    ProgramStage, ThesisStance, TrialArmGroup, TrialOutcome, TrialProtocolDetails,
 };
 use crate::domain::transaction::{Transaction, TransactionType};
 use crate::errors::Error;
@@ -376,8 +376,79 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         completion_date: Some(today - Duration::days(100)),
         prev_status: None,
         prev_primary_completion_date: None,
-        protocol: None,
-        endpoint_hardness_override: None,
+        protocol: Some(TrialProtocolDetails {
+            acronym: Some("VENTURE".into()),
+            sponsor: Some("Viking Therapeutics, Inc.".into()),
+            sponsor_class: Some("INDUSTRY".into()),
+            collaborators: Vec::new(),
+            study_type: Some("INTERVENTIONAL".into()),
+            allocation: Some("RANDOMIZED".into()),
+            intervention_model: Some("PARALLEL".into()),
+            masking: Some("QUADRUPLE".into()),
+            masked_roles: vec![
+                "PARTICIPANT".into(),
+                "CARE_PROVIDER".into(),
+                "INVESTIGATOR".into(),
+                "OUTCOMES_ASSESSOR".into(),
+            ],
+            primary_purpose: Some("TREATMENT".into()),
+            enrollment_type: Some("ACTUAL".into()),
+            start_date: Some(today - Duration::days(380)),
+            last_update_post_date: Some(today - Duration::days(85)),
+            why_stopped: None,
+            has_results: true,
+            site_count: Some(24),
+            countries: vec!["United States".into()],
+            arm_groups: vec![
+                TrialArmGroup {
+                    label: "VK-2735 (Weekly SC)".into(),
+                    arm_type: Some("EXPERIMENTAL".into()),
+                    description: Some(
+                        "Escalating weekly subcutaneous VK-2735 doses (up to 15 mg QW) for 13 weeks."
+                            .into(),
+                    ),
+                    intervention_names: vec!["Drug: VK-2735".into()],
+                },
+                TrialArmGroup {
+                    label: "Placebo".into(),
+                    arm_type: Some("PLACEBO_COMPARATOR".into()),
+                    description: Some("Matching weekly subcutaneous placebo for 13 weeks.".into()),
+                    intervention_names: vec!["Drug: Placebo".into()],
+                },
+            ],
+            primary_outcomes: vec![TrialOutcome {
+                measure: "Percent change from baseline in body weight and proportion achieving ≥10% weight reduction"
+                    .into(),
+                time_frame: Some("Week 13".into()),
+                description: Some(
+                    "Evaluated in the intent-to-treat (ITT) population comparing active VK-2735 arms vs. placebo."
+                        .into(),
+                ),
+            }],
+            secondary_outcomes: vec![
+                TrialOutcome {
+                    measure: "Proportion of participants achieving ≥5% and ≥15% body weight reduction"
+                        .into(),
+                    time_frame: Some("Week 13".into()),
+                    description: None,
+                },
+                TrialOutcome {
+                    measure: "Incidence of treatment-emergent adverse events (TEAEs) and GI tolerability"
+                        .into(),
+                    time_frame: Some("Up to Week 17".into()),
+                    description: None,
+                },
+            ],
+            eligibility_sex: Some("ALL".into()),
+            eligibility_min_age: Some("18 Years".into()),
+            eligibility_max_age: Some("75 Years".into()),
+            healthy_volunteers: Some(false),
+            eligibility_criteria: Some(
+                "Inclusion Criteria:\n- Adults aged 18–75 with BMI ≥ 30 kg/m² (or ≥ 27 kg/m² with ≥ 1 weight-related comorbidity)\n- Stable body weight (<5% change) for 3 months prior to screening\n\nExclusion Criteria:\n- History of type 1 or type 2 diabetes mellitus\n- Personal or family history of medullary thyroid carcinoma (MTC) or MEN 2"
+                    .into(),
+            ),
+        }),
+        endpoint_hardness_override: Some(EndpointHardness::ValidatedSurrogate),
         source: "manual".into(),
         external_id: None,
         last_synced_at: None,
