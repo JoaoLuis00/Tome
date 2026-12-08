@@ -12,8 +12,9 @@
   import BiotechMatrix from './BiotechMatrix.svelte';
   import CatalystCalendar from './CatalystCalendar.svelte';
   import HedgeFundsView from './HedgeFundsView.svelte';
+  import TargetHubView from './TargetHubView.svelte';
 
-  type HubTab = 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+  type HubTab = 'matrix' | 'targets' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
 
   interface Props {
     refreshTick: number;
@@ -134,6 +135,16 @@
       <button
         type="button"
         role="tab"
+        aria-selected={hubTab === 'targets'}
+        class="hub-tab"
+        class:active={hubTab === 'targets'}
+        onclick={() => selectHubTab('targets')}
+      >
+        Targets &amp; Pathways
+      </button>
+      <button
+        type="button"
+        role="tab"
         aria-selected={hubTab === 'catalysts'}
         class="hub-tab"
         class:active={hubTab === 'catalysts'}
@@ -187,6 +198,12 @@
       {watchlists}
       {activeWatchlistId}
       {onOpenAsset}
+    />
+  {:else if hubTab === 'targets'}
+    <TargetHubView
+      {refreshTick}
+      onOpenAssetById={(id, target) => onOpenAssetById?.(id, target)}
+      {onToast}
     />
   {:else if hubTab === 'catalysts'}
     <CatalystCalendar

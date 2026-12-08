@@ -18,16 +18,20 @@ Multi-milestone plan for upgrading Tome's biotech research hub from financial/ev
 
 ---
 
-## Phase 7B — Target Biology (Open Targets), Literature (Europe PMC) & Class Read-Through Alerts (Next)
+## Phase 7B — Target Biology (Open Targets), Literature (Europe PMC) & Class Read-Through Alerts (Done)
 
-- Structured `BiologicalTarget` entities (HGNC symbol, Ensembl/UniProt ID, action type) linked many-to-many to `DrugProgram` (supports bispecifics, ADCs, combos).
-- `OpenTargetsProvider` (GraphQL `api.platform.opentargets.org/api/v4/graphql`) for human genetic validation scores, tractability, baseline tissue expression, and target safety liabilities.
-- `EuropePmcProvider` (`ebi.ac.uk/europepmc/webservices/rest/search`) for auto-synced PubMed/PMC/bioRxiv/medRxiv papers per drug/target/NCT + optional preclinical rigor checklist.
-- **Target / Pathway Hub** view in `ResearchHubView` + `AlertKind::ClassReadThrough` when a tracked competitor sharing a target terminates or misses a catalyst.
+- **Domain (`src/domain/target_biology.rs`, `src/domain/alerts.rs`) & Engine (`src/engine/target_biology.rs`, `src/engine/alerts.rs`):**
+  - Structured `BiologicalTarget` entities (HGNC symbol, Ensembl/UniProt ID, biotype, pathway, biology summary, cached Open Targets profile) linked many-to-many to `DrugProgram` via `ProgramTargetLink` with `TargetActionType` (supports bispecifics, ADCs, combos).
+  - `TargetBiologyProfile` + pure `summarize_target_biology` -> human genetic validation score/tier (`Strong`/`Moderate`/`Weak`/`None`), modality tractability breakdown (`SM`/`AB`/`PR`/`OC`), baseline tissue expression, safety liabilities, and critical organ flags.
+  - `LiteraturePaper` + optional 7-criterion `PreclinicalRigorChecklist` + pure `score_preclinical_rigor` (0–100 `Decimal`, A–F grade, red-flag callouts) and `build_literature_search_queries`.
+  - `AlertKind::ClassReadThrough` + pure `evaluate_class_read_through_trial_alerts` and `evaluate_class_read_through_catalyst_alerts` firing when a tracked competitor sharing a target halts a trial (`TERMINATED`/`SUSPENDED`/`WITHDRAWN`) or records a `Miss` catalyst outcome.
+- **Storage (Migration v13):** `biological_targets`, `drug_program_targets`, `literature_papers`, and seeded `class_read_through` alert policy.
+- **Providers & Server:** `OpenTargetsProvider` (GraphQL `api.platform.opentargets.org/api/v4/graphql`), `EuropePmcProvider` (`ebi.ac.uk/europepmc/webservices/rest/search`), `/api/targets*`, `/api/opentargets/search`, `/api/programs/{id}/targets*`, `/api/literature*`, `ClassReadThrough` hooks in trial sync/poller and catalyst updates, and `AssetDossier` JSON/Markdown enrichment.
+- **Frontend:** `TargetHubView.svelte` (`Targets & Pathways` tab in `ResearchHubView` + command palette action), `LiteraturePanel.svelte` (Europe PMC sync/search + 7-item preclinical rigor checklist), and inline many-to-many target linking on `TickerPipelineView.svelte`.
 
 ---
 
-## Phase 7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS (Planned)
+## Phase 7C — Statistical Readout Auditor, Translational Matrix, openFDA & Evidence-Anchored PoS (Next)
 
 - Structured `TrialReadout` cards (auto-ingesting CT.gov `resultsSection` + quick manual entry for PRs/posters) with pure `engine/` statistical power/MDE sanity checks and PR red-flag linting (post-hoc subgroups, dropout imbalance, nominal vs. multiplicity-adjusted *p*-values).
 - 5-pillar **Animal-to-Human Translational Fidelity Matrix** (species homology/model fidelity, PK/PD target engagement, biomarker bridge, human genetic concordance, safety margin).

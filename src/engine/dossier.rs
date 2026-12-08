@@ -274,6 +274,83 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out);
     }
 
+    // Biological Targets & Validation
+    if !dossier.targets.is_empty() {
+        let _ = writeln!(out, "## Biological Targets & Validation");
+        let _ = writeln!(
+            out,
+            "| Target | Ensembl / UniProt | Pathway | Linked Programs | Genetic Validation | Safety Liabilities |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | ---: |");
+        for tgt in &dossier.targets {
+            let ids = match (&tgt.ensembl_id, &tgt.uniprot_id) {
+                (Some(e), Some(u)) => format!("{e} / {u}"),
+                (Some(e), None) => e.clone(),
+                (None, Some(u)) => u.clone(),
+                (None, None) => "—".into(),
+            };
+            let gen_str = tgt
+                .biology_summary
+                .as_ref()
+                .map(|s| match s.genetic_validation_score {
+                    Some(sc) => format!("{} ({:.2})", s.genetic_validation_tier, sc.round_dp(2)),
+                    None => s.genetic_validation_tier.to_string(),
+                })
+                .unwrap_or_else(|| "Unsynced".into());
+            let safety_str = tgt
+                .biology_summary
+                .as_ref()
+                .map(|s| s.safety_liability_count.to_string())
+                .unwrap_or_else(|| "—".into());
+            let _ = writeln!(
+                out,
+                "| **{}** ({}) | {} | {} | {} | {} | {} |",
+                md_cell(&tgt.hgnc_symbol),
+                md_cell(&tgt.name),
+                md_cell(&ids),
+                md_cell(tgt.pathway.as_deref().unwrap_or("—")),
+                md_cell(&tgt.linked_programs.join(", ")),
+                md_cell(&gen_str),
+                safety_str,
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    // Literature & Preclinical Evidence
+    if !dossier.literature.is_empty() {
+        let _ = writeln!(out, "## Literature & Preclinical Evidence");
+        let _ = writeln!(
+            out,
+            "| Year | Source | Title | Citations | Preclinical Rigor |"
+        );
+        let _ = writeln!(out, "| ---: | :--- | :--- | ---: | :--- |");
+        for paper in &dossier.literature {
+            let year = paper
+                .pub_year
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "—".into());
+            let rigor = paper
+                .preclinical_rigor
+                .as_ref()
+                .and_then(|c| {
+                    crate::engine::target_biology::score_preclinical_rigor(c, paper.is_preprint)
+                })
+                .map(|r| format!("{} ({}/100)", r.grade, r.score.round_dp(0)))
+                .unwrap_or_else(|| "—".into());
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                year,
+                paper.source.label(),
+                md_cell(&paper.title),
+                paper.cited_by_count,
+                md_cell(&rigor),
+            );
+        }
+        let _ = writeln!(out);
+    }
+
     // Clinical Trials
     if !dossier.trials.is_empty() {
         let _ = writeln!(out, "## Tracked Clinical Trials");
@@ -530,6 +607,8 @@ mod tests {
             fund_ownership: None,
             filings: Vec::new(),
             press_releases: Vec::new(),
+            targets: Vec::new(),
+            literature: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -679,6 +758,8 @@ mod tests {
                 is_material_pr: true,
                 fetched_at: now,
             }],
+            targets: Vec::new(),
+            literature: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);

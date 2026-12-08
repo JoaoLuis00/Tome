@@ -17,7 +17,7 @@ use crate::app::server::{
     AppState, ResearchServices, extract_cik_info, load_cached_usd_fx_rates, resolve_sec_user_agent,
     sync_asset_filings_inner, sync_fund_inner,
 };
-use crate::app::storage::{CatalystFilter, StorageError, Store};
+use crate::app::storage::{CatalystFilter, LiteratureFilter, StorageError, Store};
 use crate::domain::alerts::{
     AlertDeliveryMode, AlertScope, AssetDossier, DEFAULT_CATALYST_LEAD_DAYS,
     DEFAULT_FUNDS_AUTO_SYNC_ENABLED, DEFAULT_INTRADAY_INTERVAL_MINUTES, DEFAULT_POLLER_ENABLED,
@@ -36,11 +36,13 @@ use crate::domain::alerts::{
 use crate::domain::asset::Asset;
 use crate::domain::funds::{Fund13fFiling, TrackedFund};
 use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
+use crate::domain::target_biology::DossierTargetSummary;
 use crate::engine::alerts::{
-    AlertEvalConfig, DigestAssetInput, build_weekly_digest, evaluate_catalyst_alerts,
-    evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_price_spike_alert,
-    evaluate_sec_filing_alerts, evaluate_trial_shift_alert, is_sec_filing_window, is_weekday_et,
-    parse_lead_days, parse_pr_keywords, policy_map, render_digest_markdown, should_poll_asset_sec,
+    AlertEvalConfig, ClassReadThroughPeer, DigestAssetInput, build_weekly_digest,
+    evaluate_catalyst_alerts, evaluate_class_read_through_trial_alerts, evaluate_low_runway_alert,
+    evaluate_press_release_alerts, evaluate_price_spike_alert, evaluate_sec_filing_alerts,
+    evaluate_trial_shift_alert, is_sec_filing_window, is_weekday_et, parse_lead_days,
+    parse_pr_keywords, policy_map, render_digest_markdown, should_poll_asset_sec,
     should_poll_fund_13f, should_send_weekly_digest,
 };
 use crate::engine::funds::{
@@ -50,6 +52,7 @@ use crate::engine::funds::{
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation, compute_runway,
 };
+use crate::engine::target_biology::summarize_target_biology;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::{AssetId, TrackedFundId};
 use crate::market_data::MarketDataProvider;
@@ -884,6 +887,37 @@ pub fn build_asset_dossier(
         .and_then(|f| f.shares_outstanding);
     let fund_ownership = compute_cached_fund_ownership(store, &asset, shares_outstanding)?;
 
+    let targets: Vec<DossierTargetSummary> = store
+        .list_targets_linked_to_asset(asset_id)?
+        .into_iter()
+        .map(|(target, progs)| {
+            let linked_programs = progs
+                .into_iter()
+                .map(|(pname, action)| format!("{pname} ({})", action.label()))
+                .collect();
+            let biology_summary = target
+                .open_targets_profile
+                .as_ref()
+                .map(|p| summarize_target_biology(p, None));
+            DossierTargetSummary {
+                target_id: target.id,
+                hgnc_symbol: target.hgnc_symbol,
+                name: target.name,
+                ensembl_id: target.ensembl_id,
+                uniprot_id: target.uniprot_id,
+                pathway: target.pathway,
+                linked_programs,
+                biology_summary,
+            }
+        })
+        .collect();
+
+    let literature = store.list_literature_papers(&LiteratureFilter {
+        asset_id: Some(asset_id),
+        limit: Some(50),
+        ..Default::default()
+    })?;
+
     Ok(Some(AssetDossier {
         generated_at: now,
         asset,
@@ -902,7 +936,55 @@ pub fn build_asset_dossier(
         fund_ownership,
         filings,
         press_releases,
+        targets,
+        literature,
     }))
+}
+
+/// Load all held/watchlisted peer assets whose drug programs share at least one
+/// [`crate::domain::target_biology::BiologicalTarget`] with `source_program_id`.
+pub fn load_class_read_through_peers(
+    store: &Store,
+    source_program_id: crate::ids::DrugProgramId,
+) -> Result<Vec<ClassReadThroughPeer>, StorageError> {
+    let pairs = store.list_peer_programs_sharing_targets(source_program_id)?;
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let scoped: HashMap<AssetId, (Asset, AlertScope)> = load_scoped_assets(store)?
+        .into_iter()
+        .map(|(asset, scope)| (asset.id(), (asset, scope)))
+        .collect();
+
+    let mut grouped: HashMap<AssetId, (Vec<String>, Vec<String>)> = HashMap::new();
+    for (target, prog) in pairs {
+        if !scoped.contains_key(&prog.asset_id) {
+            continue;
+        }
+        let entry = grouped.entry(prog.asset_id).or_default();
+        if !entry.0.contains(&target.hgnc_symbol) {
+            entry.0.push(target.hgnc_symbol);
+        }
+        if !entry.1.contains(&prog.name) {
+            entry.1.push(prog.name);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (peer_asset_id, (mut shared_targets, mut affected_programs)) in grouped {
+        if let Some((asset, scope)) = scoped.get(&peer_asset_id) {
+            shared_targets.sort();
+            affected_programs.sort();
+            out.push(ClassReadThroughPeer {
+                asset: asset.clone(),
+                scope: *scope,
+                shared_targets,
+                affected_programs,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn compute_cached_fund_ownership(
@@ -1244,6 +1326,7 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
         let mut updated_trials = Vec::new();
         let mut revisions = Vec::new();
         let mut alert_candidates = Vec::new();
+        let mut status_transitions = Vec::new();
 
         for existing in trials {
             let Ok(hit) = state
@@ -1254,11 +1337,15 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             else {
                 continue;
             };
+            let prev_status = existing.overall_status.clone();
             let (next, diff, rev) = apply_trial_hit(&existing, &hit, now);
             if let Some(alert) =
                 evaluate_trial_shift_alert(&asset, scope, &next, &diff, &policies, now)
             {
                 alert_candidates.push((next.id, alert));
+            }
+            if diff.status_changed {
+                status_transitions.push((next.clone(), prev_status));
             }
             if let Some(r) = rev {
                 revisions.push(r);
@@ -1280,11 +1367,35 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             if !persisted_revs.is_empty() {
                 let _ = guard.insert_trial_revisions(&persisted_revs);
             }
-            let persisted_candidates: Vec<_> = alert_candidates
+            let mut persisted_candidates: Vec<_> = alert_candidates
                 .into_iter()
                 .filter(|(tid, _)| updated_ids.contains(tid))
                 .map(|(_, a)| a)
                 .collect();
+
+            // Emit ClassReadThrough alerts for peers sharing targets with any halted trial
+            for (next_trial, prev_status) in &status_transitions {
+                if !updated_ids.contains(&next_trial.id) {
+                    continue;
+                }
+                if let Some(pid) = next_trial.program_id
+                    && let Ok(peers) = load_class_read_through_peers(&guard, pid)
+                    && !peers.is_empty()
+                {
+                    let prog_name = guard.get_drug_program(pid).ok().flatten().map(|p| p.name);
+                    let rt_alerts = evaluate_class_read_through_trial_alerts(
+                        &asset,
+                        prog_name.as_deref(),
+                        next_trial,
+                        Some(prev_status.as_str()),
+                        &peers,
+                        &policies,
+                        now,
+                    );
+                    persisted_candidates.extend(rt_alerts);
+                }
+            }
+
             let inserted = guard
                 .insert_alerts_deduped(&persisted_candidates)
                 .unwrap_or_default();

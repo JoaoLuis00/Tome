@@ -14,4 +14,5 @@ pub mod portfolio;
 pub mod position;
 pub mod research;
 pub mod snapshot;
+pub mod target_biology;
 pub mod transaction;

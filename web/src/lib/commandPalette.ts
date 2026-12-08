@@ -18,7 +18,7 @@ import type {
 } from './types';
 
 export type PaletteMode = 'all' | 'portfolio' | 'watchlist';
-export type HubTab = 'matrix' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+export type HubTab = 'matrix' | 'targets' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
 
 export type PaletteSectionId =
   | 'portfolios'
@@ -608,6 +608,19 @@ function buildResearchSection(
         { text: 'research hub clinical phase runway pipeline ev valuation', weight: 1.0 },
       ],
       onPrimary: () => actions.openHubTab('matrix'),
+    },
+    {
+      id: 'hub:targets',
+      kind: 'action',
+      icon: 'layers',
+      title: 'Open Targets & Pathways Hub',
+      badgeText: 'Research Hub',
+      defaultVisible: true,
+      fields: [
+        { text: 'Open Targets & Pathways Hub', weight: 1.5 },
+        { text: 'biological target open targets genetics tractability safety europe pmc literature', weight: 1.0 },
+      ],
+      onPrimary: () => actions.openHubTab('targets'),
     },
     {
       id: 'hub:catalysts',

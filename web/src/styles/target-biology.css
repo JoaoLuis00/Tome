@@ -1,0 +1,494 @@
+/* ==========================================================================
+   PHASE 7B — TARGET BIOLOGY (OPEN TARGETS), LITERATURE & PRECLINICAL RIGOR
+   ========================================================================== */
+
+.tb-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.tb-kpi-card {
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--surface));
+  border-radius: 4px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tb-kpi-value {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--fg);
+  line-height: 1.2;
+}
+
+.tb-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.tb-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.tb-split {
+  display: grid;
+  grid-template-columns: minmax(270px, 330px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .tb-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: calc(100vh - 280px);
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.tb-target-row {
+  text-align: left;
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--surface));
+  border-radius: 4px;
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.tb-target-row:hover {
+  border-color: var(--accent);
+}
+
+.tb-target-row.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated, var(--surface)));
+}
+
+.tb-target-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tb-symbol {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--fg);
+}
+
+.tb-name {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tb-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.tb-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+}
+
+.tb-tier-pill.strong {
+  background: color-mix(in srgb, var(--up) 16%, transparent);
+  color: var(--up);
+  border-color: color-mix(in srgb, var(--up) 35%, transparent);
+}
+
+.tb-tier-pill.moderate {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.tb-tier-pill.weak {
+  background: color-mix(in srgb, var(--warn, #d97706) 15%, transparent);
+  color: var(--warn, #d97706);
+  border-color: color-mix(in srgb, var(--warn, #d97706) 35%, transparent);
+}
+
+.tb-tier-pill.none {
+  background: var(--tag-bg);
+  color: var(--muted);
+}
+
+.tb-detail-card {
+  border: 1px solid var(--border);
+  background: var(--bg-elevated, var(--surface));
+  border-radius: 4px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tb-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+}
+
+.tb-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.tb-subtab {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.tb-subtab:hover {
+  color: var(--fg);
+  background: var(--tag-bg);
+}
+
+.tb-subtab.active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.tb-score-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 84px;
+}
+
+.tb-score-bar-track {
+  width: 48px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--tag-bg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.tb-score-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.tb-score-bar-fill.strong {
+  background: var(--up);
+}
+
+.tb-tract-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.tb-tract-card {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tb-tract-card.tractable {
+  border-color: color-mix(in srgb, var(--up) 40%, var(--border));
+}
+
+.tb-expr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tb-expr-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) 1fr 90px;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.tb-expr-bar-track {
+  height: 8px;
+  border-radius: 2px;
+  background: var(--tag-bg);
+  overflow: hidden;
+}
+
+.tb-expr-bar-fill {
+  height: 100%;
+  background: var(--accent);
+}
+
+.tb-safety-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tb-safety-item {
+  border: 1px solid color-mix(in srgb, var(--down) 30%, var(--border));
+  background: color-mix(in srgb, var(--down) 5%, transparent);
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+/* Program Target Badges (inline on TickerPipelineView program cards) */
+.prog-targets-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--fg);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.target-chip-action {
+  font-weight: 500;
+  color: var(--fg-secondary);
+  font-size: 10.5px;
+}
+
+.target-chip-rm {
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.target-chip-rm:hover {
+  color: var(--down);
+}
+
+.target-link-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+/* Literature & Preclinical Rigor */
+.lit-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lit-card {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 10px 12px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lit-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lit-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.35;
+}
+
+.lit-source-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--tag-bg);
+  color: var(--fg-secondary);
+}
+
+.lit-source-pill.preprint {
+  background: color-mix(in srgb, var(--warn, #d97706) 16%, transparent);
+  color: var(--warn, #d97706);
+}
+
+.lit-source-pill.oa {
+  background: color-mix(in srgb, var(--up) 14%, transparent);
+  color: var(--up);
+}
+
+.lit-abstract {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-left: 2px solid var(--border);
+}
+
+.lit-rigor-drawer {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elevated, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lit-rigor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.lit-rigor-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.lit-tri-group {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.lit-tri-btn {
+  background: transparent;
+  border: 0;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.lit-tri-btn.yes {
+  background: color-mix(in srgb, var(--up) 18%, transparent);
+  color: var(--up);
+}
+
+.lit-tri-btn.no {
+  background: color-mix(in srgb, var(--down) 18%, transparent);
+  color: var(--down);
+}
+
+.lit-tri-btn.unset {
+  background: var(--tag-bg);
+  color: var(--fg);
+}
+
+.lit-flags {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--down);
+}
+
+.ot-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ot-hit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg);
+  font-size: 12px;
+}

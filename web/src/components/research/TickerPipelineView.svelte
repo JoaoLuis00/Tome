@@ -11,11 +11,14 @@
     PipelineValuationSummary,
     ProgramStage,
     ProgramValuation,
+    TargetActionType,
   } from '../../lib/researchTypes';
+  import { TARGET_ACTION_LABELS } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
   import { assetSymbol } from '../../lib/format';
   import TrialDetailDrawer from './TrialDetailDrawer.svelte';
   import ProgramLandscapeModal from './ProgramLandscapeModal.svelte';
+  import LiteraturePanel from './LiteraturePanel.svelte';
 
   interface Props {
     asset: Asset;
@@ -64,6 +67,65 @@
   let inspectedTrialId = $state<string | null>(null);
   let inspectedTrialInitialTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
   let landscapeProgram = $state<DrugProgram | null>(null);
+
+  // Phase 7B: Many-to-many Program <-> Target linking & Literature section
+  const TARGET_ACTIONS = Object.entries(TARGET_ACTION_LABELS) as [TargetActionType, string][];
+  let linkingTargetProgramId = $state<string | null>(null);
+  let targetSymbolInput = $state('');
+  let targetActionInput = $state<TargetActionType>('inhibitor');
+  let targetNotesInput = $state('');
+  let savingTargetLink = $state(false);
+  let litProgramFilter = $state<string>('');
+
+  function openLinkTargetForm(programId: string) {
+    if (linkingTargetProgramId === programId) {
+      linkingTargetProgramId = null;
+      return;
+    }
+    linkingTargetProgramId = programId;
+    targetSymbolInput = '';
+    targetActionInput = 'inhibitor';
+    targetNotesInput = '';
+  }
+
+  async function submitLinkTarget(e: SubmitEvent, program: DrugProgram) {
+    e.preventDefault();
+    const symInput = targetSymbolInput.trim();
+    if (!symInput) return;
+    savingTargetLink = true;
+    programError = null;
+    try {
+      const badges = await researchApi.linkProgramTarget(program.id, {
+        hgnc_symbol: symInput,
+        action_type: targetActionInput,
+        notes: targetNotesInput.trim(),
+      });
+      programs = programs.map((p) => (p.id === program.id ? { ...p, targets: badges } : p));
+      linkingTargetProgramId = null;
+      targetSymbolInput = '';
+      targetNotesInput = '';
+      onToast?.(`Linked ${symInput.toUpperCase()} to ${program.name}`);
+    } catch (err) {
+      programError = err instanceof Error ? err.message : 'Failed to link target';
+    } finally {
+      savingTargetLink = false;
+    }
+  }
+
+  async function handleUnlinkTarget(program: DrugProgram, targetId: string, hgnc: string) {
+    programError = null;
+    try {
+      await researchApi.unlinkProgramTarget(program.id, targetId);
+      programs = programs.map((p) =>
+        p.id === program.id
+          ? { ...p, targets: (p.targets ?? []).filter((t) => t.target_id !== targetId) }
+          : p,
+      );
+      onToast?.(`Unlinked ${hgnc} from ${program.name}`);
+    } catch (err) {
+      programError = err instanceof Error ? err.message : 'Failed to unlink target';
+    }
+  }
 
   function openTrialDrawer(trialId: string, tab: 'protocol' | 'outcomes' | 'revisions' = 'protocol') {
     inspectedTrialInitialTab = tab;
@@ -1007,6 +1069,65 @@
                 {#if p.notes}
                   <div class="field-hint" style="margin-top:3px">{p.notes}</div>
                 {/if}
+                <div class="prog-targets-row">
+                  {#each p.targets ?? [] as tgt (tgt.target_id)}
+                    <span class="target-chip" title="{tgt.name} ({TARGET_ACTION_LABELS[tgt.action_type]})">
+                      <span class="mono">{tgt.hgnc_symbol}</span>
+                      <span class="target-chip-action">· {TARGET_ACTION_LABELS[tgt.action_type]}</span>
+                      <button
+                        type="button"
+                        class="target-chip-rm"
+                        title="Unlink {tgt.hgnc_symbol}"
+                        aria-label="Unlink {tgt.hgnc_symbol}"
+                        onclick={() => handleUnlinkTarget(p, tgt.target_id, tgt.hgnc_symbol)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  {/each}
+                  <button
+                    type="button"
+                    class="btn sm"
+                    style="padding:1px 7px;font-size:11px"
+                    onclick={() => openLinkTargetForm(p.id)}
+                  >
+                    {linkingTargetProgramId === p.id ? 'Close' : '+ Target'}
+                  </button>
+                </div>
+                {#if linkingTargetProgramId === p.id}
+                  <form class="target-link-form" onsubmit={(e) => submitLinkTarget(e, p)}>
+                    <input
+                      class="input mono"
+                      style="max-width:120px;padding:4px 8px;font-size:12px"
+                      placeholder="HGNC (KRAS)"
+                      bind:value={targetSymbolInput}
+                      required
+                    />
+                    <select
+                      class="input"
+                      style="max-width:170px;padding:4px 8px;font-size:12px"
+                      bind:value={targetActionInput}
+                      aria-label="Target action type"
+                    >
+                      {#each TARGET_ACTIONS as [val, label]}
+                        <option value={val}>{label}</option>
+                      {/each}
+                    </select>
+                    <input
+                      class="input"
+                      style="max-width:160px;padding:4px 8px;font-size:12px"
+                      placeholder="Notes (optional)"
+                      bind:value={targetNotesInput}
+                    />
+                    <button
+                      type="submit"
+                      class="btn sm btn-primary"
+                      disabled={savingTargetLink || !targetSymbolInput.trim()}
+                    >
+                      {savingTargetLink ? 'Linking…' : 'Link Target'}
+                    </button>
+                  </form>
+                {/if}
               </div>
 
               <div class="program-card-metrics">
@@ -1112,6 +1233,35 @@
       </div>
     {/if}
   {/if}
+</section>
+
+<!-- 3. LITERATURE & PRECLINICAL RIGOR (EUROPE PMC) -->
+<section class="res-card">
+  {#if programs.length > 0}
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-bottom:8px">
+      <span class="micro-label">Scope</span>
+      <select
+        class="input"
+        style="max-width:220px;padding:4px 8px;font-size:12px"
+        bind:value={litProgramFilter}
+        aria-label="Filter literature by drug program"
+      >
+        <option value="">All {sym} Literature</option>
+        {#each programs as p (p.id)}
+          <option value={p.id}>Program: {p.name}</option>
+        {/each}
+      </select>
+    </div>
+  {/if}
+  <LiteraturePanel
+    assetId={asset.id}
+    programId={litProgramFilter || undefined}
+    defaultQuery={litProgramFilter
+      ? (programs.find((p) => p.id === litProgramFilter)?.name ?? sym)
+      : (programs[0]?.name ?? asset.name)}
+    heading={`Literature & Preclinical Rigor — ${sym}`}
+    {onToast}
+  />
 </section>
 
 <!-- CLINICALTRIALS.GOV DISCOVERY MODAL -->

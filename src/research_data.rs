@@ -16,6 +16,9 @@ use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
+use crate::domain::target_biology::{
+    LiteratureSearchHit, OpenTargetsSearchHit, TargetBiologyProfile,
+};
 use crate::ids::AssetId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -389,8 +392,83 @@ impl PressReleaseProvider for NoopPressReleaseProvider {
     }
 }
 
+/// Target biology provider (Phase 7B — Open Targets Platform GraphQL v4).
+pub trait TargetBiologyProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn search_targets<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenTargetsSearchHit>, ResearchDataError>>;
+
+    fn fetch_target_profile<'a>(
+        &'a self,
+        ensembl_id: &'a str,
+    ) -> BoxFuture<'a, Result<TargetBiologyProfile, ResearchDataError>>;
+}
+
+/// Default no-op target biology provider returning empty search results.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTargetBiologyProvider;
+
+impl TargetBiologyProvider for NoopTargetBiologyProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn search_targets<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenTargetsSearchHit>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch_target_profile<'a>(
+        &'a self,
+        _ensembl_id: &'a str,
+    ) -> BoxFuture<'a, Result<TargetBiologyProfile, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no target biology provider is configured".into(),
+            ))
+        })
+    }
+}
+
+/// Scientific literature provider (Phase 7B — Europe PMC REST API).
+pub trait LiteratureProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn search_papers<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>>;
+}
+
+/// Default no-op literature provider returning empty results.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopLiteratureProvider;
+
+impl LiteratureProvider for NoopLiteratureProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn search_papers<'a>(
+        &'a self,
+        _query: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
 /// Offline in-memory mock implementing `FilingsProvider`, `XbrlFinancialsProvider`,
-/// `ClinicalTrialsProvider`, `InstitutionalHoldingsProvider`, and `PressReleaseProvider`.
+/// `ClinicalTrialsProvider`, `InstitutionalHoldingsProvider`, `PressReleaseProvider`,
+/// `TargetBiologyProvider`, and `LiteratureProvider`.
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
@@ -402,6 +480,9 @@ pub struct MockResearchProvider {
     cusip_error: Option<String>,
     manager_hits: Vec<FundSearchHit>,
     press_releases: HashMap<AssetId, Vec<PressRelease>>,
+    target_searches: HashMap<String, Vec<OpenTargetsSearchHit>>,
+    target_profiles: HashMap<String, TargetBiologyProfile>,
+    literature_searches: HashMap<String, Vec<LiteratureSearchHit>>,
     require_user_agent: bool,
 }
 
@@ -469,6 +550,32 @@ impl MockResearchProvider {
 
     pub fn with_press_releases(mut self, asset_id: AssetId, prs: Vec<PressRelease>) -> Self {
         self.press_releases.insert(asset_id, prs);
+        self
+    }
+
+    pub fn with_target_search(
+        mut self,
+        query: impl Into<String>,
+        hits: Vec<OpenTargetsSearchHit>,
+    ) -> Self {
+        self.target_searches
+            .insert(query.into().to_ascii_lowercase(), hits);
+        self
+    }
+
+    pub fn with_target_profile(mut self, profile: TargetBiologyProfile) -> Self {
+        self.target_profiles
+            .insert(profile.ensembl_id.to_ascii_uppercase(), profile);
+        self
+    }
+
+    pub fn with_literature_search(
+        mut self,
+        query: impl Into<String>,
+        hits: Vec<LiteratureSearchHit>,
+    ) -> Self {
+        self.literature_searches
+            .insert(query.into().to_ascii_lowercase(), hits);
         self
     }
 }
@@ -783,6 +890,87 @@ impl PressReleaseProvider for MockResearchProvider {
             .cloned()
             .unwrap_or_default();
         Box::pin(async move { Ok(rows) })
+    }
+}
+
+impl TargetBiologyProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_open_targets"
+    }
+
+    fn search_targets<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<OpenTargetsSearchHit>, ResearchDataError>> {
+        let key = query.trim().to_ascii_lowercase();
+        let hits: Vec<OpenTargetsSearchHit> = self
+            .target_searches
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.target_profiles
+                    .values()
+                    .filter(|p| {
+                        p.approved_symbol.to_ascii_lowercase().contains(&key)
+                            || p.approved_name.to_ascii_lowercase().contains(&key)
+                            || p.ensembl_id.to_ascii_lowercase() == key
+                    })
+                    .map(|p| OpenTargetsSearchHit {
+                        ensembl_id: p.ensembl_id.clone(),
+                        approved_symbol: p.approved_symbol.clone(),
+                        approved_name: p.approved_name.clone(),
+                        description: p.function_descriptions.first().cloned(),
+                    })
+                    .collect()
+            })
+            .into_iter()
+            .take(limit)
+            .collect();
+        Box::pin(async move { Ok(hits) })
+    }
+
+    fn fetch_target_profile<'a>(
+        &'a self,
+        ensembl_id: &'a str,
+    ) -> BoxFuture<'a, Result<TargetBiologyProfile, ResearchDataError>> {
+        let key = ensembl_id.trim().to_ascii_uppercase();
+        let profile = self.target_profiles.get(&key).cloned();
+        Box::pin(async move {
+            profile.ok_or_else(|| ResearchDataError::NotFound {
+                provider: "mock_open_targets".into(),
+                resource: key,
+            })
+        })
+    }
+}
+
+impl LiteratureProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_europe_pmc"
+    }
+
+    fn search_papers<'a>(
+        &'a self,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>> {
+        let key = query.trim().to_ascii_lowercase();
+        let hits: Vec<LiteratureSearchHit> = self
+            .literature_searches
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.literature_searches
+                    .iter()
+                    .filter(|(k, _)| key.contains(k.as_str()) || k.contains(key.as_str()))
+                    .flat_map(|(_, v)| v.iter().cloned())
+                    .collect()
+            })
+            .into_iter()
+            .take(limit)
+            .collect();
+        Box::pin(async move { Ok(hits) })
     }
 }
 
