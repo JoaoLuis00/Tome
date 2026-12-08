@@ -285,6 +285,100 @@ export interface AssetProgramsResponse {
   valuation: PipelineValuationSummary;
 }
 
+export interface TrialArmGroup {
+  label: string;
+  arm_type?: string | null;
+  description?: string | null;
+  intervention_names: string[];
+}
+
+export interface TrialOutcome {
+  measure: string;
+  time_frame?: string | null;
+  description?: string | null;
+}
+
+export type EndpointHardness =
+  | 'hard_clinical'
+  | 'validated_surrogate'
+  | 'exploratory_biomarker'
+  | 'safety_pk'
+  | 'unknown';
+
+export interface TrialProtocolDetails {
+  acronym?: string | null;
+  sponsor?: string | null;
+  sponsor_class?: string | null;
+  collaborators: string[];
+  study_type?: string | null;
+  allocation?: string | null;
+  intervention_model?: string | null;
+  masking?: string | null;
+  masked_roles: string[];
+  primary_purpose?: string | null;
+  enrollment_type?: string | null;
+  start_date?: string | null;
+  last_update_post_date?: string | null;
+  why_stopped?: string | null;
+  has_results: boolean;
+  site_count?: number | null;
+  countries: string[];
+  arm_groups: TrialArmGroup[];
+  primary_outcomes: TrialOutcome[];
+  secondary_outcomes: TrialOutcome[];
+  eligibility_sex?: string | null;
+  eligibility_min_age?: string | null;
+  eligibility_max_age?: string | null;
+  healthy_volunteers?: boolean | null;
+  eligibility_criteria?: string | null;
+}
+
+export interface TrialRigorDimension {
+  key: string;
+  label: string;
+  score: string;
+  max_score: string;
+  detail: string;
+}
+
+export interface TrialRigorScore {
+  total: string;
+  grade: string;
+  endpoint_hardness: EndpointHardness;
+  endpoint_hardness_is_override: boolean;
+  flags: string[];
+  dimensions: TrialRigorDimension[];
+}
+
+export type TrialAmendmentKind =
+  | 'status_changed'
+  | 'primary_completion_changed'
+  | 'enrollment_changed'
+  | 'primary_endpoint_changed'
+  | 'arms_changed'
+  | 'results_posted'
+  | 'why_stopped_added';
+
+export type TrialAmendmentSeverity = 'info' | 'warning' | 'critical';
+
+export interface TrialAmendment {
+  kind: TrialAmendmentKind;
+  field: string;
+  old_value?: string | null;
+  new_value?: string | null;
+  severity: TrialAmendmentSeverity;
+  summary: string;
+}
+
+export interface TrialRevision {
+  id: string;
+  trial_id: string;
+  nct_id: string;
+  detected_at: string;
+  summary: string;
+  amendments: TrialAmendment[];
+}
+
 export interface ClinicalTrial {
   id: string;
   asset_id: string;
@@ -301,6 +395,10 @@ export interface ClinicalTrial {
   completion_date?: string | null;
   prev_status?: string | null;
   prev_primary_completion_date?: string | null;
+  protocol?: TrialProtocolDetails | null;
+  endpoint_hardness_override?: EndpointHardness | null;
+  rigor?: TrialRigorScore | null;
+  revision_count?: number;
   source: string;
   external_id?: string | null;
   last_synced_at?: string | null;
@@ -321,6 +419,7 @@ export interface ClinicalTrialSearchHit {
   primary_completion_date?: string | null;
   primary_completion_precision?: DatePrecision | null;
   completion_date?: string | null;
+  protocol?: TrialProtocolDetails | null;
 }
 
 export interface TrialDiff {
@@ -332,6 +431,53 @@ export interface TrialDiff {
   primary_completion_changed: boolean;
   old_primary_completion_date?: string | null;
   new_primary_completion_date?: string | null;
+  amendments?: TrialAmendment[];
+}
+
+export interface LandscapeQuery {
+  condition: string;
+  terms: string;
+  statuses: string[];
+  phases: string[];
+  limit: number;
+}
+
+export type StopReasonCategory =
+  | 'efficacy_futility'
+  | 'safety_toxicity'
+  | 'enrollment_operational'
+  | 'business_strategic'
+  | 'other';
+
+export interface StopReasonCount {
+  category: StopReasonCategory;
+  label: string;
+  count: number;
+}
+
+export interface PhaseCount {
+  phase: string;
+  count: number;
+}
+
+export interface LandscapeSummary {
+  total_hits: number;
+  active_count: number;
+  completed_count: number;
+  graveyard_count: number;
+  industry_count: number;
+  with_results_count: number;
+  earliest_active_completion?: string | null;
+  by_phase: PhaseCount[];
+  stop_reasons: StopReasonCount[];
+}
+
+export interface ProgramLandscapeResponse {
+  query: LandscapeQuery;
+  summary: LandscapeSummary;
+  active_rivals: ClinicalTrialSearchHit[];
+  graveyard: ClinicalTrialSearchHit[];
+  completed: ClinicalTrialSearchHit[];
 }
 
 export interface TrialsSyncResponse {
@@ -415,6 +561,8 @@ export interface BiotechMatrixRow {
   lead_stage?: ProgramStage | null;
   program_count: number;
   trial_count: number;
+  lead_trial_rigor_score?: string | null;
+  lead_trial_rigor_grade?: string | null;
   total_pipeline_value_usd?: string | null;
   enterprise_value_usd?: string | null;
   pipeline_to_ev_ratio?: string | null;

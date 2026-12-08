@@ -14,6 +14,8 @@
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
   import { assetSymbol } from '../../lib/format';
+  import TrialDetailDrawer from './TrialDetailDrawer.svelte';
+  import ProgramLandscapeModal from './ProgramLandscapeModal.svelte';
 
   interface Props {
     asset: Asset;
@@ -57,6 +59,31 @@
   let editingProgramId = $state<string | null>(null);
   let savingProgram = $state(false);
   let programError = $state<string | null>(null);
+
+  // Phase 7A: Protocol Detail Drawer & Competitive Landscape Modal
+  let inspectedTrialId = $state<string | null>(null);
+  let inspectedTrialInitialTab = $state<'protocol' | 'outcomes' | 'revisions'>('protocol');
+  let landscapeProgram = $state<DrugProgram | null>(null);
+
+  function openTrialDrawer(trialId: string, tab: 'protocol' | 'outcomes' | 'revisions' = 'protocol') {
+    inspectedTrialInitialTab = tab;
+    inspectedTrialId = trialId;
+  }
+
+  function rigorGradeClass(grade: string | undefined): string {
+    switch ((grade ?? '').toUpperCase()) {
+      case 'A':
+        return 'grade-a';
+      case 'B':
+        return 'grade-b';
+      case 'C':
+        return 'grade-c';
+      case 'D':
+        return 'grade-d';
+      default:
+        return 'grade-f';
+    }
+  }
 
   let pName = $state('');
   let pModality = $state<DrugModality>('small_molecule');
@@ -111,6 +138,9 @@
   });
 
   const trackedNctSet = $derived(new Set(trials.map((t) => t.nct_id.toUpperCase())));
+  const inspectedTrial = $derived(
+    inspectedTrialId ? (trials.find((t) => t.id === inspectedTrialId) ?? null) : null,
+  );
 
   const trialsByProgram = $derived.by(() => {
     const validIds = new Set(programs.map((p) => p.id));
@@ -452,6 +482,7 @@
         primary_completion_date: hit.primary_completion_date ?? null,
         primary_completion_precision: hit.primary_completion_precision ?? null,
         completion_date: hit.completion_date ?? null,
+        protocol: hit.protocol ?? null,
       });
       trials = [...trials, created];
       onToast?.(`Tracked ${created.nct_id}`);
@@ -460,6 +491,25 @@
     } finally {
       trackingHitNct = null;
     }
+  }
+
+  async function trackHitFromLandscape(hit: ClinicalTrialSearchHit, programId: string) {
+    const created = await researchApi.trackTrial(asset.id, {
+      nct_id: hit.nct_id,
+      program_id: programId || null,
+      brief_title: hit.brief_title,
+      phase: hit.phase,
+      overall_status: hit.overall_status,
+      conditions: hit.conditions,
+      interventions: hit.interventions,
+      enrollment: hit.enrollment ?? null,
+      primary_completion_date: hit.primary_completion_date ?? null,
+      primary_completion_precision: hit.primary_completion_precision ?? null,
+      completion_date: hit.completion_date ?? null,
+      protocol: hit.protocol ?? null,
+    });
+    trials = [...trials, created];
+    onToast?.(`Tracked ${created.nct_id}`);
   }
 
   function inferCatalystTypeFromPhase(phase: string): CatalystType {
@@ -608,6 +658,7 @@
           <th>NCT ID &amp; Study</th>
           <th>Program</th>
           <th>Phase / N</th>
+          <th>Rigor</th>
           <th>Status</th>
           <th>Primary Completion</th>
           <th></th>
@@ -631,6 +682,27 @@
                 >
                   {t.nct_id} ↗
                 </a>
+                {#if t.protocol?.has_results}
+                  <span class="trial-meta-chip results" title="ClinicalTrials.gov results posted">
+                    Results
+                  </span>
+                {/if}
+                {#if t.protocol?.why_stopped}
+                  <span class="trial-meta-chip stopped" title={t.protocol.why_stopped}>
+                    Stopped
+                  </span>
+                {/if}
+                {#if (t.revision_count ?? 0) > 0}
+                  <button
+                    type="button"
+                    class="trial-meta-chip amended"
+                    style="border:none;cursor:pointer"
+                    title={`${t.revision_count} protocol amendment(s) recorded — click to view changelog`}
+                    onclick={() => openTrialDrawer(t.id, 'revisions')}
+                  >
+                    {t.revision_count} rev
+                  </button>
+                {/if}
               </div>
               <div style="font-size:12.5px;margin-top:2px">{t.brief_title || '—'}</div>
               {#if t.conditions.length > 0}
@@ -658,6 +730,28 @@
               <div>{t.phase || '—'}</div>
               {#if t.enrollment}
                 <div class="field-hint mono">N = {t.enrollment.toLocaleString()}</div>
+              {/if}
+            </td>
+            <td style="white-space:nowrap">
+              {#if t.rigor}
+                <button
+                  type="button"
+                  class="rigor-pill {rigorGradeClass(t.rigor.grade)}"
+                  title={`Design Rigor ${Number(t.rigor.total).toFixed(0)}/100 — click to inspect protocol & endpoints`}
+                  onclick={() => openTrialDrawer(t.id, 'protocol')}
+                >
+                  {t.rigor.grade}
+                  <span class="mono" style="font-weight:500">{Number(t.rigor.total).toFixed(0)}</span>
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn sm"
+                  title="Sync trials to score protocol rigor"
+                  onclick={() => openTrialDrawer(t.id, 'protocol')}
+                >
+                  Inspect
+                </button>
               {/if}
             </td>
             <td>
@@ -945,6 +1039,14 @@
                   <button
                     type="button"
                     class="btn sm"
+                    title="View active rivals and historical trial graveyard for {p.name}"
+                    onclick={() => (landscapeProgram = p)}
+                  >
+                    Landscape
+                  </button>
+                  <button
+                    type="button"
+                    class="btn sm"
                     title="Discover & attach trials to {p.name}"
                     onclick={() => openDiscoverModal(p.id)}
                   >
@@ -1145,4 +1247,25 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if inspectedTrial}
+  <TrialDetailDrawer
+    trial={inspectedTrial}
+    initialTab={inspectedTrialInitialTab}
+    onClose={() => (inspectedTrialId = null)}
+    onTrialUpdated={(updated) => {
+      trials = trials.map((t) => (t.id === updated.id ? updated : t));
+    }}
+    {onToast}
+  />
+{/if}
+
+{#if landscapeProgram}
+  <ProgramLandscapeModal
+    program={landscapeProgram}
+    trackedNcts={trackedNctSet}
+    onClose={() => (landscapeProgram = null)}
+    onTrackHit={trackHitFromLandscape}
+  />
 {/if}

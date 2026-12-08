@@ -679,14 +679,36 @@
 
               <td style="white-space:nowrap">
                 {#if row.lead_stage}
-                  <span class="stage-pill {row.lead_stage}">{stageShort(row.lead_stage)}</span>
+                  <div style="display:flex;align-items:center;gap:5px">
+                    <span class="stage-pill {row.lead_stage}">{stageShort(row.lead_stage)}</span>
+                    {#if row.lead_trial_rigor_grade}
+                      <span
+                        class="rigor-pill grade-{row.lead_trial_rigor_grade.toLowerCase()}"
+                        style="cursor:default;padding:1px 5px;font-size:10px"
+                        title={`Lead trial design rigor: ${row.lead_trial_rigor_grade} (${row.lead_trial_rigor_score ?? '—'}/100)`}
+                      >
+                        {row.lead_trial_rigor_grade}
+                      </span>
+                    {/if}
+                  </div>
                   {#if row.program_count > 1 || row.trial_count > 0}
                     <div class="dim mono" style="font-size:10.5px;margin-top:2px">
                       {row.program_count}p · {row.trial_count}t
                     </div>
                   {/if}
                 {:else if row.trial_count > 0}
-                  <span class="dim mono" style="font-size:11px">{row.trial_count} trial{row.trial_count === 1 ? '' : 's'}</span>
+                  <div style="display:flex;align-items:center;gap:5px">
+                    <span class="dim mono" style="font-size:11px">{row.trial_count} trial{row.trial_count === 1 ? '' : 's'}</span>
+                    {#if row.lead_trial_rigor_grade}
+                      <span
+                        class="rigor-pill grade-{row.lead_trial_rigor_grade.toLowerCase()}"
+                        style="cursor:default;padding:1px 5px;font-size:10px"
+                        title={`Lead trial design rigor: ${row.lead_trial_rigor_grade} (${row.lead_trial_rigor_score ?? '—'}/100)`}
+                      >
+                        {row.lead_trial_rigor_grade}
+                      </span>
+                    {/if}
+                  </div>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

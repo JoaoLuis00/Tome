@@ -498,8 +498,16 @@ where
             patch(pipeline::update_program::<P>).delete(pipeline::delete_program::<P>),
         )
         .route(
+            "/api/programs/{program_id}/landscape",
+            get(pipeline::get_program_landscape::<P>),
+        )
+        .route(
             "/api/clinicaltrials/search",
             get(pipeline::search_clinical_trials::<P>),
+        )
+        .route(
+            "/api/clinicaltrials/landscape",
+            get(pipeline::search_clinical_landscape::<P>),
         )
         .route(
             "/api/assets/{id}/trials",
@@ -512,6 +520,10 @@ where
         .route(
             "/api/trials/{trial_id}",
             patch(pipeline::update_trial::<P>).delete(pipeline::delete_trial::<P>),
+        )
+        .route(
+            "/api/trials/{trial_id}/revisions",
+            get(pipeline::list_trial_revisions::<P>),
         )
         .route(
             "/api/catalysts",

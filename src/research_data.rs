@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
-use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, SecFiling};
+use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
 use crate::ids::AssetId;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -210,6 +210,11 @@ pub trait ClinicalTrialsProvider: Send + Sync {
         &'a self,
         nct_id: &'a str,
     ) -> BoxFuture<'a, Result<ClinicalTrialSearchHit, ResearchDataError>>;
+
+    fn search_landscape<'a>(
+        &'a self,
+        query: &'a LandscapeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>>;
 }
 
 /// Default no-op clinical trials provider used when no live trials source is wired.
@@ -238,6 +243,17 @@ impl ClinicalTrialsProvider for NoopClinicalTrialsProvider {
         &'a self,
         _nct_id: &'a str,
     ) -> BoxFuture<'a, Result<ClinicalTrialSearchHit, ResearchDataError>> {
+        Box::pin(async {
+            Err(ResearchDataError::NotConfigured(
+                "no clinical trials provider is configured".into(),
+            ))
+        })
+    }
+
+    fn search_landscape<'a>(
+        &'a self,
+        _query: &'a LandscapeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
         Box::pin(async {
             Err(ResearchDataError::NotConfigured(
                 "no clinical trials provider is configured".into(),
@@ -597,6 +613,65 @@ impl ClinicalTrialsProvider for MockResearchProvider {
                 resource: key,
             })
         })
+    }
+
+    fn search_landscape<'a>(
+        &'a self,
+        query: &'a LandscapeQuery,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        let cond = query.condition.trim().to_ascii_lowercase();
+        let terms = query.terms.trim().to_ascii_lowercase();
+        let statuses: Vec<String> = query
+            .statuses
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let phases: Vec<String> = query
+            .phases
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase().replace([' ', '_'], ""))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let limit = if query.limit == 0 { 40 } else { query.limit };
+
+        let mut matched: Vec<ClinicalTrialSearchHit> = self
+            .trials
+            .values()
+            .filter(|hit| {
+                let cond_ok = cond.is_empty()
+                    || hit
+                        .conditions
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&cond))
+                    || hit.brief_title.to_ascii_lowercase().contains(&cond);
+                let terms_ok = terms.is_empty()
+                    || hit.brief_title.to_ascii_lowercase().contains(&terms)
+                    || hit
+                        .interventions
+                        .iter()
+                        .any(|i| i.to_ascii_lowercase().contains(&terms))
+                    || hit
+                        .conditions
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(&terms))
+                    || hit.sponsor.to_ascii_lowercase().contains(&terms);
+                let status_ok = statuses.is_empty()
+                    || statuses
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(hit.overall_status.trim()));
+                let normalized_phase = hit.phase.to_ascii_lowercase().replace([' ', '_'], "");
+                let phase_ok =
+                    phases.is_empty() || phases.iter().any(|p| normalized_phase.contains(p));
+                cond_ok && terms_ok && status_ok && phase_ok
+            })
+            .cloned()
+            .collect();
+        matched.sort_by(|a, b| a.nct_id.cmp(&b.nct_id));
+        if matched.len() > limit {
+            matched.truncate(limit);
+        }
+        Box::pin(async move { Ok(matched) })
     }
 }
 

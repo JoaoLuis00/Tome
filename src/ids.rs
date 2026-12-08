@@ -139,6 +139,7 @@ define_uuid_id!(TrackedFundId);
 define_uuid_id!(FundFilingId);
 define_uuid_id!(NotificationChannelId);
 define_uuid_id!(ResearchAlertId);
+define_uuid_id!(TrialRevisionId);
 
 #[cfg(test)]
 mod tests {

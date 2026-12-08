@@ -587,5 +587,28 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 12 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE clinical_trials ADD COLUMN protocol_json TEXT;
+            ALTER TABLE clinical_trials ADD COLUMN endpoint_hardness_override TEXT;
+
+            CREATE TABLE clinical_trial_revisions (
+                id TEXT PRIMARY KEY,
+                trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                nct_id TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                amendments_json TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_trial_revisions_trial_detected
+                ON clinical_trial_revisions(trial_id, detected_at DESC);
+
+            PRAGMA user_version = 12;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

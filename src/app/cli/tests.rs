@@ -692,6 +692,8 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
             completion_date: None,
             prev_status: None,
             prev_primary_completion_date: None,
+            protocol: None,
+            endpoint_hardness_override: None,
             source: "clinicaltrials_gov".into(),
             external_id: Some("NCT06068946".into()),
             last_synced_at: None,
@@ -714,6 +716,7 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
             primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
             primary_completion_precision: Some(DatePrecision::Month),
             completion_date: NaiveDate::from_ymd_opt(2026, 12, 31),
+            protocol: None,
         }),
     );
     let services = ResearchServices {
@@ -864,6 +867,8 @@ async fn catalysts_and_trials_only_sync_cli_commands() {
             completion_date: None,
             prev_status: None,
             prev_primary_completion_date: None,
+            protocol: None,
+            endpoint_hardness_override: None,
             source: "clinicaltrials_gov".into(),
             external_id: None,
             last_synced_at: None,
@@ -1449,6 +1454,8 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
         completion_date: None,
         prev_status: None,
         prev_primary_completion_date: None,
+        protocol: None,
+        endpoint_hardness_override: None,
         last_synced_at: Some(now),
         source: "clinicaltrials_gov".into(),
         external_id: Some("NCT06068946".into()),
@@ -1509,6 +1516,7 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
                 primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
                 primary_completion_precision: Some(DatePrecision::Exact),
                 completion_date: None,
+                protocol: None,
             })
             .with_press_releases(
                 vktx.id(),
@@ -1610,6 +1618,7 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
                 primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
                 primary_completion_precision: Some(DatePrecision::Exact),
                 completion_date: None,
+                protocol: None,
             })
             .with_press_releases(
                 vktx.id(),

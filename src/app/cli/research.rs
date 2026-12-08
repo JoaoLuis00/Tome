@@ -22,7 +22,8 @@ use crate::engine::alerts::{
     evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::dossier::render_dossier_markdown;
-use crate::engine::research::{compute_runway, diff_clinical_trial};
+use crate::engine::research::compute_runway;
+use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
 use crate::research_data::ResearchDataError;
 
@@ -287,35 +288,16 @@ pub(super) async fn handle_research<W: Write>(
                 let existing = store.list_clinical_trials(asset.id())?;
                 if !existing.is_empty() || trials_only {
                     let mut updated = Vec::with_capacity(existing.len());
+                    let mut revisions = Vec::new();
                     for trial in existing {
                         match services.clinical_trials.fetch_study(&trial.nct_id).await {
                             Ok(hit) => {
-                                let diff = diff_clinical_trial(&trial, &hit);
-                                let mut next = trial.clone();
-                                if diff.status_changed {
-                                    next.prev_status =
-                                        Some(trial.overall_status.trim().to_string());
-                                }
-                                if diff.primary_completion_changed {
-                                    next.prev_primary_completion_date =
-                                        trial.primary_completion_date;
-                                }
-                                next.brief_title = hit.brief_title;
-                                next.phase = hit.phase;
-                                if !hit.overall_status.trim().is_empty() {
-                                    next.overall_status = hit.overall_status.trim().to_string();
-                                }
-                                next.conditions = hit.conditions;
-                                next.interventions = hit.interventions;
-                                next.enrollment = hit.enrollment;
-                                next.primary_completion_date = hit.primary_completion_date;
-                                next.primary_completion_precision =
-                                    hit.primary_completion_precision;
-                                next.completion_date = hit.completion_date;
-                                next.last_synced_at = Some(now);
-                                next.updated_at = now;
+                                let (next, diff, rev) = apply_trial_hit(&trial, &hit, now);
                                 if diff.has_changes() {
                                     trial_diffs.push(diff);
+                                }
+                                if let Some(r) = rev {
+                                    revisions.push(r);
                                 }
                                 updated.push(next);
                             }
@@ -329,6 +311,13 @@ pub(super) async fn handle_research<W: Write>(
                     } else {
                         std::collections::HashSet::new()
                     };
+                    let persisted_revs: Vec<_> = revisions
+                        .into_iter()
+                        .filter(|r| updated_ids.contains(&r.trial_id))
+                        .collect();
+                    if !persisted_revs.is_empty() {
+                        store.insert_trial_revisions(&persisted_revs)?;
+                    }
                     trial_diffs.retain(|d| updated_ids.contains(&d.trial_id));
                     if !trial_diffs.is_empty()
                         && let Some(scope) = asset_scope

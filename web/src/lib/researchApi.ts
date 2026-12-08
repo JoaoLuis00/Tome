@@ -30,6 +30,7 @@ import type {
   DatePrecision,
   DrugModality,
   DrugProgram,
+  EndpointHardness,
   FilingCategory,
   FilingsSyncResponse,
   FundCategory,
@@ -40,6 +41,7 @@ import type {
   NotificationChannel,
   NotificationChannelKind,
   PressReleaseSyncReport,
+  ProgramLandscapeResponse,
   ProgramStage,
   ResearchNote,
   ResearchOverviewRow,
@@ -49,6 +51,8 @@ import type {
   TickerFundOwnershipSummary,
   TrackedFund,
   TrackedFundSummary,
+  TrialProtocolDetails,
+  TrialRevision,
   TrialsSyncResponse,
   WatchlistSummary,
   WeeklyDigestReport,
@@ -318,6 +322,7 @@ export const researchApi = {
       primary_completion_date?: string | null;
       primary_completion_precision?: DatePrecision | null;
       completion_date?: string | null;
+      protocol?: TrialProtocolDetails | null;
       notes?: string;
     },
   ) =>
@@ -328,12 +333,55 @@ export const researchApi = {
 
   updateTrial: (
     trialId: string,
-    payload: { program_id?: string | null; notes?: string },
+    payload: {
+      program_id?: string | null;
+      endpoint_hardness_override?: EndpointHardness | null;
+      notes?: string;
+    },
   ) =>
     request<ClinicalTrial>(`/api/trials/${trialId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  listTrialRevisions: (trialId: string, limit = 50) =>
+    request<TrialRevision[]>(`/api/trials/${trialId}/revisions?limit=${limit}`),
+
+  getProgramLandscape: (
+    programId: string,
+    opts: {
+      condition?: string;
+      terms?: string;
+      statuses?: string[];
+      phases?: string[];
+      limit?: number;
+    } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.condition !== undefined) qs.set('condition', opts.condition.trim());
+    if (opts.terms !== undefined) qs.set('terms', opts.terms.trim());
+    if (opts.statuses && opts.statuses.length > 0) qs.set('statuses', opts.statuses.join(','));
+    if (opts.phases && opts.phases.length > 0) qs.set('phases', opts.phases.join(','));
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+    const suffix = qs.toString() ? `?${qs}` : '';
+    return request<ProgramLandscapeResponse>(`/api/programs/${programId}/landscape${suffix}`);
+  },
+
+  searchClinicalLandscape: (opts: {
+    condition?: string;
+    terms?: string;
+    statuses?: string[];
+    phases?: string[];
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (opts.condition?.trim()) qs.set('condition', opts.condition.trim());
+    if (opts.terms?.trim()) qs.set('terms', opts.terms.trim());
+    if (opts.statuses && opts.statuses.length > 0) qs.set('statuses', opts.statuses.join(','));
+    if (opts.phases && opts.phases.length > 0) qs.set('phases', opts.phases.join(','));
+    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
+    return request<ProgramLandscapeResponse>(`/api/clinicaltrials/landscape?${qs}`);
+  },
 
   syncTrials: (assetId: string) =>
     request<TrialsSyncResponse>(`/api/assets/${assetId}/trials/sync`, {
