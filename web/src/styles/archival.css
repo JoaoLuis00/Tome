@@ -1346,6 +1346,28 @@ body {
   display: none;
 }
 
+.dock-body .notes-wrap {
+  padding: 12px var(--page-margin);
+  min-height: 0;
+}
+
+.dock-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.dock-body .notes-wrap .data-table tbody td:first-child {
+  padding-left: 0;
+}
+
+.dock-body .notes-wrap .data-table tbody td:last-child {
+  padding-right: 0;
+}
+
 .inspector {
   background: var(--bg-low);
   border-left: 1px solid var(--border-subtle);
@@ -1367,7 +1389,8 @@ body {
 
   .ta-header-primary,
   .ta-toolbar,
-  .dock-tabs {
+  .dock-tabs,
+  .dock-body .notes-wrap {
     padding-left: var(--gutter-md);
     padding-right: var(--gutter-md);
   }
