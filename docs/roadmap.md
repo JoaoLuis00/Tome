@@ -82,7 +82,7 @@ Separate module(s) keyed by `AssetId` behind swappable provider traits (free pub
 
 ## Phase 7 — Scientific & Clinical Intelligence (Done)
 
-Deepen the biotech research hub from financial/event tracking into clinical rigor, biological target validation, and translational analysis (details in [phase_7_plan.md](phase_7_plan.md)).
+Deepen the biotech research hub from financial/event tracking into clinical rigor, biological target validation, statistical readout auditing, and translational PoS calibration.
 
 - [x] **7A — Deep ClinicalTrials.gov, Trial Rigor, Protocol Drift & Competitive Graveyard:** Full CT.gov v2 protocol ingestion (design, masking, arms, primary/secondary endpoints, eligibility, site footprint, `whyStopped`, `hasResults`), pure 0–100 Trial Design Rigor Scorecard, protocol-amendment revision history & drift alerts, and per-program Competitive Landscape & Trial Graveyard analysis
 - [x] **7B — Target Biology (Open Targets), Literature (Europe PMC) & Class Read-Through Alerts:** Structured `BiologicalTarget` graph linked to `DrugProgram`, human genetic validation/tractability/safety liabilities via Open Targets, PubMed/PMC/bioRxiv evidence feed via Europe PMC, Target Hub view, and cross-ticker `ClassReadThrough` alerts
