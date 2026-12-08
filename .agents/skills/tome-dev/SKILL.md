@@ -42,15 +42,19 @@ description: >-
 ## Module Layout & Large-File Grep Landmarks
 
 - `src/app/server.rs` + `src/app/server/`:
-  - Routes & `WebAssets` embed: `src/app/server.rs` (`grep -n "\.route(" src/app/server.rs`)
-  - Resource handlers: `portfolios.rs`, `assets.rs`, `transactions.rs`, `snapshot.rs`, `performance.rs`, `market.rs`, `watchlist.rs`, `tests.rs`
+  - Routes, `ResearchServices` & `WebAssets` embed: `src/app/server.rs` (`grep -n "\.route(" src/app/server.rs`)
+  - Core handlers: `portfolios.rs`, `assets.rs`, `transactions.rs`, `snapshot.rs`, `performance.rs`, `market.rs`, `watchlist.rs`, `command_palette.rs`, `tests.rs`
+  - Research / 7A–7C handlers: `research.rs`, `filings.rs`, `pipeline.rs`, `funds.rs`, `alerts.rs`, `target_biology.rs`, `clinical_evidence.rs`
 - `src/app/cli.rs` + `src/app/cli/`:
   - Dispatch & resolvers: `src/app/cli.rs`
-  - Submodules: `args.rs`, `manage.rs`, `reports.rs`, `format.rs`, `tests.rs`
+  - Submodules: `args.rs`, `manage.rs`, `reports.rs`, `research.rs`, `funds.rs`, `alerts.rs`, `format.rs`, `tests.rs`
 - `src/app/storage.rs` + `src/app/storage/`:
   - `Store` & error/cache types: `src/app/storage.rs`
-  - Submodules: `migrations.rs` (v1–v5), `portfolio.rs`, `cache.rs`, `tests.rs`
-- `web/src/styles.css` (~1,770 lines):
-  - Section headers: `grep -n "^/\*" web/src/styles.css`
+  - Submodules: `migrations.rs` (v1–v14), `portfolio.rs`, `cache.rs`, `research.rs`, `filings.rs`, `pipeline.rs`, `funds.rs`, `alerts.rs`, `target_biology.rs`, `clinical_evidence.rs`, `tests.rs`
+- `src/app/research_providers/`:
+  - `sec_edgar.rs`, `sec_13f.rs`, `clinical_trials.rs`, `press_releases.rs`, `open_targets.rs`, `europe_pmc.rs`, `openfda.rs`
+- `web/src/styles.css` + `web/src/styles/`:
+  - Base sections: `grep -n "^/\*" web/src/styles.css`
+  - Modular styles: `tokens.css`, `workspace.css`, `archival.css`, `research.css`, `trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `command-palette.css`
 - `web/src/components/TickerView.svelte` (~1,015 lines):
   - Script vs template vs style split: `grep -n "^<script\|^</script>\|^<style" web/src/components/TickerView.svelte`
