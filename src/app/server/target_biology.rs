@@ -243,7 +243,7 @@ fn to_literature_view(paper: LiteraturePaper) -> LiteraturePaperView {
     let rigor_summary = paper
         .preclinical_rigor
         .as_ref()
-        .and_then(|c| score_preclinical_rigor(c, paper.is_preprint));
+        .and_then(|c| score_preclinical_rigor(c, paper.effective_is_preprint()));
     LiteraturePaperView {
         paper,
         rigor_summary,
@@ -253,19 +253,22 @@ fn to_literature_view(paper: LiteraturePaper) -> LiteraturePaperView {
 fn load_held_and_watchlisted_sets(
     store: &Store,
 ) -> Result<(HashSet<AssetId>, HashSet<AssetId>), ApiError> {
-    let mut held = HashSet::new();
-    for p in store.list_portfolios()? {
-        for tx in store.list_transactions(Some(p.id()), None)? {
-            held.insert(tx.asset_id());
-        }
-    }
-    let mut watchlisted = HashSet::new();
-    for wl in store.list_watchlists()? {
-        for m in store.list_watchlist_members(wl.id)? {
-            watchlisted.insert(m.id());
-        }
-    }
+    let held = store.list_held_asset_ids()?;
+    let watchlisted = store.list_all_watchlisted_asset_ids()?;
     Ok((held, watchlisted))
+}
+
+fn validate_optional_http_url(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(ApiError::BadRequest(
+            "url must start with http:// or https://".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn build_linked_program_rows_by_target(
@@ -809,11 +812,17 @@ pub(super) async fn list_literature<P: MarketDataProvider>(
     Query(params): Query<ListLiteratureQuery>,
 ) -> Result<Json<Vec<LiteraturePaperView>>, ApiError> {
     let store = state.lock_store()?;
+    let nct_id = params
+        .nct_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let papers = store.list_literature_papers(&LiteratureFilter {
         asset_id: params.asset_id,
         program_id: params.program_id,
         target_id: params.target_id,
-        nct_id: params.nct_id,
+        nct_id,
         limit: params.limit.or(Some(100)),
     })?;
     Ok(Json(papers.into_iter().map(to_literature_view).collect()))
@@ -827,54 +836,120 @@ pub(super) async fn save_literature<P: MarketDataProvider>(
     if title.is_empty() {
         return Err(ApiError::BadRequest("paper title cannot be empty".into()));
     }
+    let url = validate_optional_http_url(req.url.as_deref())?;
+    let pmid = req
+        .pmid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pmcid = req
+        .pmcid
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let doi = req
+        .doi
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let nct_id = req
+        .nct_id
+        .as_deref()
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let journal = req
+        .journal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let abstract_text = req
+        .abstract_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query_tag = req
+        .query_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let now = Utc::now();
     let external_key = req
         .external_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| req.pmid.as_deref().map(|p| format!("pmid:{}", p.trim())))
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| pmid.as_deref().map(|p| format!("pmid:{p}")))
+        .or_else(|| doi.as_deref().map(|d| format!("doi:{d}")))
         .or_else(|| {
-            req.doi
+            pmcid
                 .as_deref()
-                .map(|d| format!("doi:{}", d.trim().to_ascii_lowercase()))
+                .map(|c| format!("pmcid:{}", c.to_ascii_lowercase()))
         })
         .unwrap_or_else(|| format!("manual:{}", LiteraturePaperId::new()));
 
-    let is_preprint = req.is_preprint.unwrap_or_else(|| req.source.is_preprint());
+    let store = state.lock_store()?;
+    let mut asset_id = req.asset_id;
+    if let Some(aid) = asset_id
+        && store.get_asset(aid)?.is_none()
+    {
+        return Err(ApiError::NotFound(format!("asset {aid} not found")));
+    }
+    if let Some(pid) = req.program_id {
+        let prog = store
+            .get_drug_program(pid)?
+            .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
+        if let Some(aid) = asset_id {
+            if aid != prog.asset_id {
+                return Err(ApiError::BadRequest(
+                    "program_id does not belong to asset_id".into(),
+                ));
+            }
+        } else {
+            asset_id = Some(prog.asset_id);
+        }
+    }
+    if let Some(tid) = req.target_id
+        && store.get_biological_target(tid)?.is_none()
+    {
+        return Err(ApiError::NotFound(format!(
+            "biological target {tid} not found"
+        )));
+    }
+
+    let is_preprint = req.is_preprint.unwrap_or(false) || req.source.is_preprint();
     let paper = LiteraturePaper {
         id: LiteraturePaperId::new(),
         external_key,
-        asset_id: req.asset_id,
+        asset_id,
         program_id: req.program_id,
         target_id: req.target_id,
-        nct_id: req
-            .nct_id
-            .as_deref()
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty()),
-        pmid: req.pmid.filter(|s| !s.trim().is_empty()),
-        pmcid: req.pmcid.filter(|s| !s.trim().is_empty()),
-        doi: req.doi.filter(|s| !s.trim().is_empty()),
+        nct_id,
+        pmid,
+        pmcid,
+        doi,
         source: req.source,
         title,
         authors: req.authors.trim().to_string(),
-        journal: req.journal.filter(|s| !s.trim().is_empty()),
+        journal,
         pub_year: req.pub_year,
         published_date: req.published_date,
-        abstract_text: req.abstract_text.filter(|s| !s.trim().is_empty()),
+        abstract_text,
         cited_by_count: req.cited_by_count,
         is_open_access: req.is_open_access,
         is_preprint,
-        url: req.url.filter(|s| !s.trim().is_empty()),
-        query_tag: req.query_tag.filter(|s| !s.trim().is_empty()),
+        url,
+        query_tag,
         preclinical_rigor: req.preclinical_rigor,
         created_at: now,
         updated_at: now,
     };
 
-    let store = state.lock_store()?;
     let saved = store.upsert_literature_paper(&paper)?;
     Ok((StatusCode::CREATED, Json(to_literature_view(saved))))
 }
@@ -897,12 +972,24 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|s| !s.is_empty());
 
+        if let Some(aid) = asset_id
+            && store.get_asset(aid)?.is_none()
+        {
+            return Err(ApiError::NotFound(format!("asset {aid} not found")));
+        }
+
         let program = match program_id {
             Some(pid) => {
                 let p = store
                     .get_drug_program(pid)?
                     .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-                if asset_id.is_none() {
+                if let Some(aid) = asset_id {
+                    if aid != p.asset_id {
+                        return Err(ApiError::BadRequest(
+                            "program_id does not belong to asset_id".into(),
+                        ));
+                    }
+                } else {
                     asset_id = Some(p.asset_id);
                 }
                 Some(p)
@@ -994,7 +1081,7 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
     }
 
     let now = Utc::now();
-    let mut synced = 0usize;
+    let mut synced_ids: HashSet<LiteraturePaperId> = HashSet::new();
     let papers = {
         let store = state.lock_store()?;
         for (tag, hit) in collected {
@@ -1027,8 +1114,8 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
                 created_at: now,
                 updated_at: now,
             };
-            store.upsert_literature_paper(&paper)?;
-            synced += 1;
+            let saved = store.upsert_literature_paper(&paper)?;
+            synced_ids.insert(saved.id);
         }
 
         store
@@ -1045,7 +1132,7 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
     };
 
     Ok(Json(SyncLiteratureResponse {
-        synced,
+        synced: synced_ids.len(),
         queries_run,
         errors,
         papers,
@@ -1259,7 +1346,7 @@ mod tests {
         };
         let state = AppState::new(store, MockProvider::new(), chrono::Duration::seconds(60))
             .with_research_services(services);
-        let app = router(state);
+        let app = router(state.clone());
 
         // 1. Create KRAS target & sync Open Targets profile
         let (st, created) = json_req(
@@ -1364,8 +1451,7 @@ mod tests {
                 "nct_id": "NCT05559999",
                 "program_id": rival_prog_id,
                 "brief_title": "RIVL Phase 2 KRAS Trial",
-                "overall_status": "RECRUITING",
-                "fetch_from_provider": false
+                "overall_status": "RECRUITING"
             })),
         )
         .await;
@@ -1422,5 +1508,253 @@ mod tests {
             .unwrap();
         assert_eq!(kras_row["linked_programs"].as_array().unwrap().len(), 2);
         assert_eq!(kras_row["literature_count"], 1);
+
+        // 7. Verify Asset Dossier JSON includes linked targets and literature
+        let (st, dossier_json) = json_req(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{}/dossier?format=json", my_asset.id()),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let dossier_targets = dossier_json["targets"].as_array().unwrap();
+        assert_eq!(dossier_targets.len(), 2);
+        assert!(dossier_targets.iter().any(|t| t["hgnc_symbol"] == "KRAS"));
+
+        // 8. Save literature validation: empty pmid/doi don't collide, invalid URL -> 400, bad asset -> 404, cross-asset -> 400
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            "/api/literature",
+            Some(json!({
+                "title": "Bad URL paper",
+                "url": "javascript:alert(1)"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            "/api/literature",
+            Some(json!({
+                "title": "Unknown asset",
+                "asset_id": crate::ids::AssetId::new().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            "/api/literature",
+            Some(json!({
+                "title": "Cross-asset mismatch",
+                "asset_id": my_asset.id().to_string(),
+                "program_id": rival_prog_id
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, p1) = json_req(
+            &app,
+            Method::POST,
+            "/api/literature",
+            Some(json!({
+                "title": "Manual paper 1",
+                "asset_id": my_asset.id().to_string(),
+                "pmid": "   ",
+                "doi": " "
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, p2) = json_req(
+            &app,
+            Method::POST,
+            "/api/literature",
+            Some(json!({
+                "title": "Manual paper 2",
+                "asset_id": my_asset.id().to_string(),
+                "pmid": "",
+                "doi": ""
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_ne!(p1["id"], p2["id"]);
+
+        // 9. PATCH catalyst transition Upcoming -> Miss fires once; editing notes on already-Miss does NOT fire for newly watchlisted peer
+        let (st, upcoming_cat) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{}/catalysts", rival_asset.id()),
+            Some(json!({
+                "title": "RIVL Phase 3 Interim",
+                "program_id": rival_prog_id,
+                "date_precision": "exact",
+                "target_date": "2027-01-15",
+                "outcome": "upcoming"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let cat_id = upcoming_cat["id"].as_str().unwrap().to_string();
+
+        let (st, _) = json_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/catalysts/{cat_id}"),
+            Some(json!({
+                "outcome": "miss",
+                "outcome_notes": "Interim futility stop"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, alerts_after_patch) = json_req(&app, Method::GET, "/api/alerts", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let rt_count_after_miss = alerts_after_patch["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "class_read_through")
+            .count();
+        assert_eq!(rt_count_after_miss, 3);
+
+        // Add a brand-new peer sharing KRAS and edit notes on the already-Miss catalyst -> must NOT emit a new alert
+        let late_peer = Asset::new(
+            Ticker::new("LATE"),
+            "Late Peer Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        {
+            let store = state.lock_store().unwrap();
+            store.upsert_asset(&late_peer).unwrap();
+            let wl = store.list_watchlists().unwrap().into_iter().next().unwrap();
+            store.add_watchlist_member(wl.id, late_peer.id()).unwrap();
+        }
+        let (st, late_prog) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{}/programs", late_peer.id()),
+            Some(json!({
+                "name": "LATE-1",
+                "stage": "phase1",
+                "indication": "NSCLC"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let late_prog_id = late_prog["id"].as_str().unwrap();
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/programs/{late_prog_id}/targets"),
+            Some(json!({ "hgnc_symbol": "KRAS", "action_type": "inhibitor" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, _) = json_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/catalysts/{cat_id}"),
+            Some(json!({ "notes": "Added post-hoc commentary" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, alerts_after_note_edit) = json_req(&app, Method::GET, "/api/alerts", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let late_peer_alerts = alerts_after_note_edit["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                a["kind"] == "class_read_through" && a["asset_id"] == late_peer.id().to_string()
+            })
+            .count();
+        assert_eq!(late_peer_alerts, 0);
+    }
+
+    #[tokio::test]
+    async fn target_hub_does_not_flag_closed_positions_as_held() {
+        use chrono::NaiveDate;
+
+        use crate::domain::portfolio::Portfolio;
+        use crate::domain::transaction::{Transaction, TransactionType};
+
+        let store = Store::open_in_memory().unwrap();
+        let portfolio = Portfolio::new("Main");
+        store.upsert_portfolio(&portfolio).unwrap();
+
+        let sold_asset = Asset::new(
+            Ticker::new("SOLD"),
+            "Sold Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        store.upsert_asset(&sold_asset).unwrap();
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+        let buy = Transaction::new(
+            portfolio.id(),
+            sold_asset.id(),
+            d1,
+            TransactionType::buy(dec!(100), dec!(10)).unwrap(),
+            None,
+        )
+        .unwrap();
+        let sell = Transaction::new(
+            portfolio.id(),
+            sold_asset.id(),
+            d2,
+            TransactionType::sell(dec!(100), dec!(15)).unwrap(),
+            None,
+        )
+        .unwrap();
+        store.upsert_transaction(&buy).unwrap();
+        store.upsert_transaction(&sell).unwrap();
+
+        let state = AppState::new(store, MockProvider::new(), chrono::Duration::minutes(15));
+        let app = router(state);
+
+        let (st, prog) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{}/programs", sold_asset.id()),
+            Some(json!({ "name": "SOLD-1", "stage": "phase2", "indication": "NSCLC" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let prog_id = prog["id"].as_str().unwrap();
+
+        let (st, _) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/programs/{prog_id}/targets"),
+            Some(json!({ "hgnc_symbol": "EGFR", "action_type": "inhibitor" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, hub) = json_req(&app, Method::GET, "/api/targets", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let egfr = hub["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["target"]["hgnc_symbol"] == "EGFR")
+            .unwrap();
+        assert_eq!(egfr["linked_programs"][0]["is_held"], false);
     }
 }

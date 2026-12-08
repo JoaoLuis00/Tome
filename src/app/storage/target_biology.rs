@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::{StorageError, Store, invalid};
 use crate::domain::research::DrugProgram;
@@ -238,10 +238,65 @@ impl Store {
     }
 
     pub fn delete_biological_target(&self, id: BiologicalTargetId) -> Result<bool, StorageError> {
-        let affected = self.conn.execute(
-            "DELETE FROM biological_targets WHERE id = ?1",
-            params![id.to_string()],
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let id_str = id.to_string();
+
+        // Remove papers scoped solely to this target so they don't become unlinked orphans
+        // (and collide on idx_literature_scope_ext when another target is deleted later).
+        tx.execute(
+            "DELETE FROM literature_papers
+              WHERE target_id = ?1
+                AND asset_id IS NULL
+                AND program_id IS NULL",
+            params![id_str],
         )?;
+
+        // If any remaining paper on this target already exists at the same (asset, program)
+        // scope with target_id IS NULL, preserve its rigor checklist on the surviving row
+        // before removing the duplicate so ON DELETE SET NULL cannot violate the unique index.
+        tx.execute(
+            "UPDATE literature_papers
+                SET preclinical_rigor_json = COALESCE(
+                        preclinical_rigor_json,
+                        (SELECT src.preclinical_rigor_json
+                           FROM literature_papers src
+                          WHERE src.target_id = ?1
+                            AND LOWER(src.external_key) = LOWER(literature_papers.external_key)
+                            AND COALESCE(src.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                            AND COALESCE(src.program_id, '') = COALESCE(literature_papers.program_id, '')
+                            AND src.preclinical_rigor_json IS NOT NULL
+                          LIMIT 1)
+                    )
+              WHERE target_id IS NULL
+                AND preclinical_rigor_json IS NULL
+                AND EXISTS (
+                    SELECT 1 FROM literature_papers src
+                     WHERE src.target_id = ?1
+                       AND LOWER(src.external_key) = LOWER(literature_papers.external_key)
+                       AND COALESCE(src.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                       AND COALESCE(src.program_id, '') = COALESCE(literature_papers.program_id, '')
+                )",
+            params![id_str],
+        )?;
+
+        tx.execute(
+            "DELETE FROM literature_papers
+              WHERE target_id = ?1
+                AND EXISTS (
+                    SELECT 1 FROM literature_papers dst
+                     WHERE dst.target_id IS NULL
+                       AND LOWER(dst.external_key) = LOWER(literature_papers.external_key)
+                       AND COALESCE(dst.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                       AND COALESCE(dst.program_id, '') = COALESCE(literature_papers.program_id, '')
+                )",
+            params![id_str],
+        )?;
+
+        let affected = tx.execute(
+            "DELETE FROM biological_targets WHERE id = ?1",
+            params![id_str],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -381,7 +436,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT program_id, target_id, action_type, notes, created_at
                FROM drug_program_targets
-              ORDER BY created_at ASC",
+              ORDER BY created_at ASC, program_id ASC, target_id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -421,7 +476,8 @@ impl Store {
                JOIN drug_program_targets l_peer ON l_peer.target_id = l_src.target_id
                JOIN drug_programs p_peer ON p_peer.id = l_peer.program_id
               WHERE l_src.program_id = ?1
-                AND p_peer.asset_id != ?2",
+                AND p_peer.asset_id != ?2
+              ORDER BY l_peer.target_id ASC, l_peer.program_id ASC",
         )?;
         let rows = stmt.query_map(
             params![
@@ -444,6 +500,44 @@ impl Store {
             }
         }
         Ok(pairs)
+    }
+
+    /// Return distinct asset IDs of competitor programs that share at least one
+    /// [`BiologicalTarget`] with any asset in `scoped_asset_ids`, excluding assets
+    /// already in `scoped_asset_ids`.
+    pub fn list_unscoped_competitor_asset_ids(
+        &self,
+        scoped_asset_ids: &std::collections::HashSet<AssetId>,
+    ) -> Result<Vec<AssetId>, StorageError> {
+        if scoped_asset_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT p_peer.asset_id, p_src.asset_id
+               FROM drug_program_targets l_src
+               JOIN drug_programs p_src ON p_src.id = l_src.program_id
+               JOIN drug_program_targets l_peer ON l_peer.target_id = l_src.target_id
+               JOIN drug_programs p_peer ON p_peer.id = l_peer.program_id
+              WHERE p_peer.asset_id != p_src.asset_id
+              ORDER BY p_peer.asset_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for r in rows {
+            let (peer_s, src_s) = r?;
+            let peer_id = AssetId::from_str(&peer_s).map_err(invalid)?;
+            let src_id = AssetId::from_str(&src_s).map_err(invalid)?;
+            if scoped_asset_ids.contains(&src_id)
+                && !scoped_asset_ids.contains(&peer_id)
+                && seen.insert(peer_id)
+            {
+                out.push(peer_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Return all distinct [`BiologicalTarget`]s linked to any program of `asset_id`,
@@ -525,7 +619,7 @@ impl Store {
             sql.push_str(&clauses.join(" AND "));
         }
         sql.push_str(
-            " ORDER BY COALESCE(published_date, CAST(pub_year AS TEXT) || '-01-01', '') DESC, cited_by_count DESC, created_at DESC",
+            " ORDER BY COALESCE(published_date, CAST(pub_year AS TEXT) || '-01-01', '') DESC, cited_by_count DESC, created_at DESC, id DESC",
         );
         if let Some(limit) = filter.limit {
             sql.push_str(&format!(" LIMIT {}", limit.clamp(1, 500)));
@@ -557,26 +651,60 @@ impl Store {
         row.transpose()
     }
 
-    /// Upsert a literature paper deduplicated by `(external_key, asset_id, program_id, target_id)`.
+    /// Upsert a literature paper deduplicated within `(asset_id, program_id, target_id)` by
+    /// case-insensitive `external_key` or matching `pmid` / `pmcid` / `doi`.
     /// Preserves any existing `preclinical_rigor` checklist when the incoming paper has `None`.
     pub fn upsert_literature_paper(
         &self,
         paper: &LiteraturePaper,
     ) -> Result<LiteraturePaper, StorageError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let asset_s = paper.asset_id.map(|id| id.to_string());
         let prog_s = paper.program_id.map(|id| id.to_string());
         let tgt_s = paper.target_id.map(|id| id.to_string());
 
-        let existing_id: Option<String> = self
-            .conn
+        let norm_key = paper.external_key.trim().to_ascii_lowercase();
+        let norm_nct = paper
+            .nct_id
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let norm_pmid = paper
+            .pmid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let norm_pmcid = paper
+            .pmcid
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let norm_doi = paper
+            .doi
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let effective_preprint = paper.effective_is_preprint();
+
+        let existing: Option<(String, String)> = tx
             .query_row(
-                "SELECT id FROM literature_papers
-                  WHERE external_key = ?1
-                    AND COALESCE(asset_id, '') = COALESCE(?2, '')
+                "SELECT id, external_key FROM literature_papers
+                  WHERE COALESCE(asset_id, '') = COALESCE(?2, '')
                     AND COALESCE(program_id, '') = COALESCE(?3, '')
-                    AND COALESCE(target_id, '') = COALESCE(?4, '')",
-                params![paper.external_key, asset_s, prog_s, tgt_s],
-                |row| row.get(0),
+                    AND COALESCE(target_id, '') = COALESCE(?4, '')
+                    AND (
+                        LOWER(external_key) = ?1
+                        OR (?5 IS NOT NULL AND pmid = ?5)
+                        OR (?6 IS NOT NULL AND UPPER(pmcid) = ?6)
+                        OR (?7 IS NOT NULL AND LOWER(doi) = ?7)
+                    )
+                  ORDER BY CASE WHEN LOWER(external_key) = ?1 THEN 0 ELSE 1 END, created_at ASC
+                  LIMIT 1",
+                params![
+                    norm_key, asset_s, prog_s, tgt_s, norm_pmid, norm_pmcid, norm_doi
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
@@ -587,35 +715,63 @@ impl Store {
             .transpose()
             .map_err(invalid)?;
 
-        if let Some(id_str) = existing_id {
+        if let Some((id_str, existing_key)) = existing {
             let id = LiteraturePaperId::from_str(&id_str).map_err(invalid)?;
-            self.conn.execute(
+            let next_key = if existing_key.eq_ignore_ascii_case(&norm_key) {
+                existing_key
+            } else if norm_key.starts_with("pmid:")
+                || (existing_key.starts_with("manual:") && !norm_key.starts_with("manual:"))
+            {
+                let key_taken: bool = tx.query_row(
+                    "SELECT EXISTS(
+                            SELECT 1 FROM literature_papers
+                             WHERE LOWER(external_key) = ?1
+                               AND COALESCE(asset_id, '') = COALESCE(?2, '')
+                               AND COALESCE(program_id, '') = COALESCE(?3, '')
+                               AND COALESCE(target_id, '') = COALESCE(?4, '')
+                               AND id != ?5
+                        )",
+                    params![norm_key, asset_s, prog_s, tgt_s, id_str],
+                    |r| r.get(0),
+                )?;
+                if key_taken {
+                    existing_key
+                } else {
+                    norm_key.clone()
+                }
+            } else {
+                existing_key
+            };
+
+            tx.execute(
                 "UPDATE literature_papers
-                    SET nct_id = COALESCE(?2, nct_id),
-                        pmid = COALESCE(?3, pmid),
-                        pmcid = COALESCE(?4, pmcid),
-                        doi = COALESCE(?5, doi),
-                        source = ?6,
-                        title = ?7,
-                        authors = ?8,
-                        journal = COALESCE(?9, journal),
-                        pub_year = COALESCE(?10, pub_year),
-                        published_date = COALESCE(?11, published_date),
-                        abstract_text = COALESCE(?12, abstract_text),
-                        cited_by_count = ?13,
-                        is_open_access = ?14,
-                        is_preprint = ?15,
-                        url = COALESCE(?16, url),
-                        query_tag = COALESCE(?17, query_tag),
-                        preclinical_rigor_json = COALESCE(?18, preclinical_rigor_json),
-                        updated_at = ?19
+                    SET external_key = ?2,
+                        nct_id = COALESCE(?3, nct_id),
+                        pmid = COALESCE(?4, pmid),
+                        pmcid = COALESCE(?5, pmcid),
+                        doi = COALESCE(?6, doi),
+                        source = ?7,
+                        title = ?8,
+                        authors = CASE WHEN ?9 != '' THEN ?9 ELSE authors END,
+                        journal = COALESCE(?10, journal),
+                        pub_year = COALESCE(?11, pub_year),
+                        published_date = COALESCE(?12, published_date),
+                        abstract_text = COALESCE(?13, abstract_text),
+                        cited_by_count = MAX(cited_by_count, ?14),
+                        is_open_access = ?15,
+                        is_preprint = ?16,
+                        url = COALESCE(?17, url),
+                        query_tag = COALESCE(?18, query_tag),
+                        preclinical_rigor_json = COALESCE(?19, preclinical_rigor_json),
+                        updated_at = ?20
                   WHERE id = ?1",
                 params![
                     id_str,
-                    paper.nct_id,
-                    paper.pmid,
-                    paper.pmcid,
-                    paper.doi,
+                    next_key,
+                    norm_nct,
+                    norm_pmid,
+                    norm_pmcid,
+                    norm_doi,
                     paper.source.as_str(),
                     paper.title,
                     paper.authors,
@@ -627,19 +783,20 @@ impl Store {
                     paper.abstract_text,
                     i64::from(paper.cited_by_count),
                     if paper.is_open_access { 1i64 } else { 0i64 },
-                    if paper.is_preprint { 1i64 } else { 0i64 },
+                    if effective_preprint { 1i64 } else { 0i64 },
                     paper.url,
                     paper.query_tag,
                     rigor_json,
                     paper.updated_at.to_rfc3339(),
                 ],
             )?;
+            tx.commit()?;
             return self
                 .get_literature_paper(id)?
                 .ok_or_else(|| StorageError::InvalidData("missing updated paper".into()));
         }
 
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO literature_papers (
                 id, external_key, asset_id, program_id, target_id, nct_id,
                 pmid, pmcid, doi, source, title, authors, journal, pub_year,
@@ -655,14 +812,14 @@ impl Store {
             )",
             params![
                 paper.id.to_string(),
-                paper.external_key,
+                norm_key,
                 asset_s,
                 prog_s,
                 tgt_s,
-                paper.nct_id,
-                paper.pmid,
-                paper.pmcid,
-                paper.doi,
+                norm_nct,
+                norm_pmid,
+                norm_pmcid,
+                norm_doi,
                 paper.source.as_str(),
                 paper.title,
                 paper.authors,
@@ -674,7 +831,7 @@ impl Store {
                 paper.abstract_text,
                 i64::from(paper.cited_by_count),
                 if paper.is_open_access { 1i64 } else { 0i64 },
-                if paper.is_preprint { 1i64 } else { 0i64 },
+                if effective_preprint { 1i64 } else { 0i64 },
                 paper.url,
                 paper.query_tag,
                 rigor_json,
@@ -682,7 +839,9 @@ impl Store {
                 paper.updated_at.to_rfc3339(),
             ],
         )?;
-        Ok(paper.clone())
+        tx.commit()?;
+        self.get_literature_paper(paper.id)?
+            .ok_or_else(|| StorageError::InvalidData("missing inserted paper".into()))
     }
 
     pub fn update_literature_paper_rigor(
@@ -923,6 +1082,83 @@ mod tests {
         let after = store.upsert_literature_paper(&resynced).unwrap();
         assert_eq!(after.id, saved.id);
         assert_eq!(after.cited_by_count, 12);
-        assert_eq!(after.preclinical_rigor, Some(checklist));
+        assert_eq!(after.preclinical_rigor, Some(checklist.clone()));
+
+        // DOI -> PMID identity upgrade within same scope deduplicates and preserves rigor + authors + max citations
+        let mut doi_first = paper.clone();
+        doi_first.id = LiteraturePaperId::new();
+        doi_first.external_key = "doi:10.1038/upgrade-test".into();
+        doi_first.pmid = None;
+        doi_first.doi = Some("10.1038/UPGRADE-TEST".into());
+        doi_first.asset_id = Some(asset_a.id());
+        doi_first.program_id = None;
+        doi_first.target_id = None;
+        doi_first.cited_by_count = 9;
+        let saved_doi = store.upsert_literature_paper(&doi_first).unwrap();
+        store
+            .update_literature_paper_rigor(saved_doi.id, Some(&checklist), now)
+            .unwrap();
+
+        let mut pmid_upgrade = doi_first.clone();
+        pmid_upgrade.id = LiteraturePaperId::new();
+        pmid_upgrade.external_key = "pmid:99887766".into();
+        pmid_upgrade.pmid = Some("99887766".into());
+        pmid_upgrade.authors = String::new();
+        pmid_upgrade.cited_by_count = 2;
+        let upgraded = store.upsert_literature_paper(&pmid_upgrade).unwrap();
+        assert_eq!(upgraded.id, saved_doi.id);
+        assert_eq!(upgraded.external_key, "pmid:99887766");
+        assert_eq!(upgraded.authors, "Smith J");
+        assert_eq!(upgraded.cited_by_count, 9);
+        assert_eq!(upgraded.preclinical_rigor, Some(checklist.clone()));
+
+        // Overlapping asset-level and program-level paper: deleting program succeeds & preserves rigor
+        let mut asset_paper = paper.clone();
+        asset_paper.id = LiteraturePaperId::new();
+        asset_paper.program_id = None;
+        asset_paper.target_id = Some(egfr.id);
+        asset_paper.preclinical_rigor = None;
+        let saved_asset_paper = store.upsert_literature_paper(&asset_paper).unwrap();
+        assert!(saved_asset_paper.preclinical_rigor.is_none());
+
+        assert!(store.delete_drug_program(prog_a.id).unwrap());
+        let surviving = store
+            .get_literature_paper(saved_asset_paper.id)
+            .unwrap()
+            .expect("asset-scoped paper survives");
+        assert_eq!(surviving.preclinical_rigor, Some(checklist));
+
+        // Shared paper across two target-only scopes: deleting both targets succeeds without UNIQUE error
+        for tid in [egfr.id, met.id] {
+            let target_only = LiteraturePaper {
+                id: LiteraturePaperId::new(),
+                external_key: "pmid:77777777".into(),
+                asset_id: None,
+                program_id: None,
+                target_id: Some(tid),
+                nct_id: None,
+                pmid: Some("77777777".into()),
+                pmcid: None,
+                doi: None,
+                source: PublicationSource::PubMed,
+                title: "Shared target paper".into(),
+                authors: "Lee K".into(),
+                journal: None,
+                pub_year: Some(2026),
+                published_date: None,
+                abstract_text: None,
+                cited_by_count: 1,
+                is_open_access: false,
+                is_preprint: false,
+                url: None,
+                query_tag: None,
+                preclinical_rigor: None,
+                created_at: now,
+                updated_at: now,
+            };
+            store.upsert_literature_paper(&target_only).unwrap();
+        }
+        assert!(store.delete_biological_target(egfr.id).unwrap());
+        assert!(store.delete_biological_target(met.id).unwrap());
     }
 }

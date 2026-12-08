@@ -77,7 +77,13 @@
   let savingTargetLink = $state(false);
   let litProgramFilter = $state<string>('');
 
+  let targetLinkError = $state<string | null>(null);
+  let targetLinkErrorProgramId = $state<string | null>(null);
+  let unlinkingKeys = $state<Set<string>>(new Set());
+
   function openLinkTargetForm(programId: string) {
+    targetLinkError = null;
+    targetLinkErrorProgramId = null;
     if (linkingTargetProgramId === programId) {
       linkingTargetProgramId = null;
       return;
@@ -93,7 +99,8 @@
     const symInput = targetSymbolInput.trim();
     if (!symInput) return;
     savingTargetLink = true;
-    programError = null;
+    targetLinkError = null;
+    targetLinkErrorProgramId = null;
     try {
       const badges = await researchApi.linkProgramTarget(program.id, {
         hgnc_symbol: symInput,
@@ -101,19 +108,28 @@
         notes: targetNotesInput.trim(),
       });
       programs = programs.map((p) => (p.id === program.id ? { ...p, targets: badges } : p));
-      linkingTargetProgramId = null;
-      targetSymbolInput = '';
-      targetNotesInput = '';
+      if (linkingTargetProgramId === program.id) {
+        linkingTargetProgramId = null;
+        targetSymbolInput = '';
+        targetNotesInput = '';
+      }
       onToast?.(`Linked ${symInput.toUpperCase()} to ${program.name}`);
     } catch (err) {
-      programError = err instanceof Error ? err.message : 'Failed to link target';
+      targetLinkError = err instanceof Error ? err.message : 'Failed to link target';
+      targetLinkErrorProgramId = program.id;
     } finally {
       savingTargetLink = false;
     }
   }
 
   async function handleUnlinkTarget(program: DrugProgram, targetId: string, hgnc: string) {
-    programError = null;
+    const key = `${program.id}:${targetId}`;
+    if (unlinkingKeys.has(key)) return;
+    const nextUnlinking = new Set(unlinkingKeys);
+    nextUnlinking.add(key);
+    unlinkingKeys = nextUnlinking;
+    targetLinkError = null;
+    targetLinkErrorProgramId = null;
     try {
       await researchApi.unlinkProgramTarget(program.id, targetId);
       programs = programs.map((p) =>
@@ -123,7 +139,12 @@
       );
       onToast?.(`Unlinked ${hgnc} from ${program.name}`);
     } catch (err) {
-      programError = err instanceof Error ? err.message : 'Failed to unlink target';
+      targetLinkError = err instanceof Error ? err.message : 'Failed to unlink target';
+      targetLinkErrorProgramId = program.id;
+    } finally {
+      const done = new Set(unlinkingKeys);
+      done.delete(key);
+      unlinkingKeys = done;
     }
   }
 
@@ -232,6 +253,10 @@
         resetProgramForm();
         quickNct = '';
         quickNctProgramId = '';
+        litProgramFilter = '';
+        linkingTargetProgramId = null;
+        targetLinkError = null;
+        targetLinkErrorProgramId = null;
         discoverOpen = false;
         discoverLoading = false;
         discoverHits = [];
@@ -387,6 +412,12 @@
       }
       if (quickNctProgramId === p.id) {
         quickNctProgramId = '';
+      }
+      if (litProgramFilter === p.id) {
+        litProgramFilter = '';
+      }
+      if (linkingTargetProgramId === p.id) {
+        linkingTargetProgramId = null;
       }
       onToast?.(`Removed program ${p.name}`);
       await Promise.all([
@@ -1079,6 +1110,7 @@
                         class="target-chip-rm"
                         title="Unlink {tgt.hgnc_symbol}"
                         aria-label="Unlink {tgt.hgnc_symbol}"
+                        disabled={unlinkingKeys.has(`${p.id}:${tgt.target_id}`)}
                         onclick={() => handleUnlinkTarget(p, tgt.target_id, tgt.hgnc_symbol)}
                       >
                         ×
@@ -1127,6 +1159,9 @@
                       {savingTargetLink ? 'Linking…' : 'Link Target'}
                     </button>
                   </form>
+                {/if}
+                {#if targetLinkError && targetLinkErrorProgramId === p.id}
+                  <div class="form-error" style="margin-top:6px">{targetLinkError}</div>
                 {/if}
               </div>
 

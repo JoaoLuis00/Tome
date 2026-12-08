@@ -50,7 +50,8 @@
   let searching = $state(false);
   let searchHits = $state<LiteratureSearchHit[]>([]);
   let searchError = $state<string | null>(null);
-  let savingKey = $state<string | null>(null);
+  let savingKeys = $state<Set<string>>(new Set());
+  let searchSeq = 0;
 
   // Manual paper form state
   let manualOpen = $state(false);
@@ -68,16 +69,51 @@
   let editingRigorId = $state<string | null>(null);
   let rigorDraft = $state<PreclinicalRigorChecklist>({ notes: '' });
   let savingRigor = $state(false);
-  let deletingId = $state<string | null>(null);
+  let deletingIds = $state<Set<string>>(new Set());
 
-  const savedKeys = $derived(new Set(papers.map((p) => p.external_key)));
+  const savedKeys = $derived(new Set(papers.map((p) => p.external_key.toLowerCase())));
 
+  function currentScopeKey(): string {
+    return `${assetId ?? ''}|${programId ?? ''}|${targetId ?? ''}`;
+  }
+
+  function safeHttpUrl(raw?: string | null): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  let lastScopeKey: string | null = null;
   $effect(() => {
     const _a = assetId;
     const _p = programId;
     const _t = targetId;
+    const scopeKey = `${_a ?? ''}|${_p ?? ''}|${_t ?? ''}`;
+
+    if (scopeKey !== lastScopeKey) {
+      lastScopeKey = scopeKey;
+      searchSeq += 1;
+      searching = false;
+      searchQuery = '';
+      searchHits = [];
+      searchError = null;
+      editingRigorId = null;
+      expandedAbstracts = {};
+      error = null;
+    }
+
     if (initialPapers !== null) {
       papers = initialPapers;
+      loading = false;
       return;
     }
     let cancelled = false;
@@ -122,6 +158,7 @@
   }
 
   async function handleAutoSync() {
+    const scopeKey = currentScopeKey();
     syncing = true;
     error = null;
     try {
@@ -131,6 +168,7 @@
         target_id: targetId,
         limit: 10,
       });
+      if (currentScopeKey() !== scopeKey) return;
       papers = resp.papers;
       onPapersChanged?.(resp.papers);
       if (resp.errors.length > 0 && resp.synced === 0) {
@@ -139,9 +177,13 @@
         onToast?.(`Synced ${resp.synced} paper${resp.synced === 1 ? '' : 's'} from Europe PMC`);
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Europe PMC sync failed';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Europe PMC sync failed';
+      }
     } finally {
-      syncing = false;
+      if (currentScopeKey() === scopeKey) {
+        syncing = false;
+      }
     }
   }
 
@@ -149,20 +191,29 @@
     e?.preventDefault();
     const q = searchQuery.trim();
     if (!q) return;
+    const seq = ++searchSeq;
     searching = true;
     searchError = null;
     try {
-      searchHits = await researchApi.searchLiterature(q, 15);
+      const hits = await researchApi.searchLiterature(q, 15);
+      if (seq !== searchSeq) return;
+      searchHits = hits;
     } catch (err) {
+      if (seq !== searchSeq) return;
       searchError = err instanceof Error ? err.message : 'Europe PMC search failed';
       searchHits = [];
     } finally {
-      searching = false;
+      if (seq === searchSeq) {
+        searching = false;
+      }
     }
   }
 
   async function saveSearchHit(hit: LiteratureSearchHit) {
-    savingKey = hit.external_key;
+    const scopeKey = currentScopeKey();
+    const nextSaving = new Set(savingKeys);
+    nextSaving.add(hit.external_key);
+    savingKeys = nextSaving;
     try {
       const saved = await researchApi.saveLiterature({
         ...hit,
@@ -171,24 +222,45 @@
         target_id: targetId ?? null,
         query_tag: 'manual_search',
       });
+      if (currentScopeKey() !== scopeKey) return;
       const next = [saved, ...papers.filter((p) => p.id !== saved.id)];
       papers = next;
       onPapersChanged?.(next);
       onToast?.('Saved paper to research library');
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to save paper';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Failed to save paper';
+      }
     } finally {
-      savingKey = null;
+      const done = new Set(savingKeys);
+      done.delete(hit.external_key);
+      savingKeys = done;
     }
   }
 
   async function handleSaveManual(e: SubmitEvent) {
     e.preventDefault();
     if (!manualTitle.trim()) return;
+    const scopeKey = currentScopeKey();
+    const rawYear = String(manualYear ?? '').trim();
+    let parsedYear: number | null = null;
+    if (rawYear) {
+      const n = Number(rawYear);
+      if (!Number.isInteger(n) || n < 1800 || n > 2200) {
+        error = 'Publication year must be a valid 4-digit integer (e.g. 2026).';
+        return;
+      }
+      parsedYear = n;
+    }
+    const rawUrl = manualUrl.trim();
+    if (rawUrl && !safeHttpUrl(rawUrl)) {
+      error = 'URL must start with http:// or https://';
+      return;
+    }
+
     savingManual = true;
     error = null;
     try {
-      const yearNum = manualYear.trim() ? Number(manualYear.trim()) : null;
       const saved = await researchApi.saveLiterature({
         asset_id: assetId ?? null,
         program_id: programId ?? null,
@@ -196,13 +268,14 @@
         title: manualTitle.trim(),
         authors: manualAuthors.trim(),
         journal: manualJournal.trim() || null,
-        pub_year: yearNum && Number.isFinite(yearNum) ? yearNum : null,
+        pub_year: parsedYear,
         doi: manualDoi.trim() || null,
-        url: manualUrl.trim() || null,
+        url: rawUrl || null,
         source: manualPreprint ? 'bio_rxiv' : 'pub_med',
         is_preprint: manualPreprint,
         query_tag: 'manual',
       });
+      if (currentScopeKey() !== scopeKey) return;
       const next = [saved, ...papers.filter((p) => p.id !== saved.id)];
       papers = next;
       onPapersChanged?.(next);
@@ -216,7 +289,9 @@
       manualOpen = false;
       onToast?.('Added paper');
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to add paper';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Failed to add paper';
+      }
     } finally {
       savingManual = false;
     }
@@ -228,6 +303,7 @@
       return;
     }
     editingRigorId = paper.id;
+    const hasExisting = paper.preclinical_rigor != null;
     rigorDraft = {
       sample_size_justified: paper.preclinical_rigor?.sample_size_justified ?? null,
       randomized: paper.preclinical_rigor?.randomized ?? null,
@@ -235,8 +311,9 @@
       independent_replication: paper.preclinical_rigor?.independent_replication ?? null,
       human_primary_cells_or_pdx: paper.preclinical_rigor?.human_primary_cells_or_pdx ?? null,
       dose_response_and_pk_pd: paper.preclinical_rigor?.dose_response_and_pk_pd ?? null,
-      peer_reviewed:
-        paper.preclinical_rigor?.peer_reviewed ?? (paper.is_preprint ? false : true),
+      peer_reviewed: hasExisting
+        ? (paper.preclinical_rigor?.peer_reviewed ?? null)
+        : (paper.is_preprint ? false : true),
       notes: paper.preclinical_rigor?.notes ?? '',
     };
   }
@@ -249,47 +326,67 @@
   }
 
   async function saveRigor(paper: LiteraturePaper) {
+    const scopeKey = currentScopeKey();
     savingRigor = true;
     try {
       const updated = await researchApi.updateLiteratureRigor(paper.id, rigorDraft);
+      if (currentScopeKey() !== scopeKey) return;
       const next = papers.map((p) => (p.id === updated.id ? updated : p));
       papers = next;
       onPapersChanged?.(next);
-      editingRigorId = null;
+      if (editingRigorId === paper.id) {
+        editingRigorId = null;
+      }
       onToast?.('Saved preclinical rigor checklist');
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to save checklist';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Failed to save checklist';
+      }
     } finally {
       savingRigor = false;
     }
   }
 
   async function clearRigor(paper: LiteraturePaper) {
+    const scopeKey = currentScopeKey();
     savingRigor = true;
     try {
       const updated = await researchApi.updateLiteratureRigor(paper.id, null);
+      if (currentScopeKey() !== scopeKey) return;
       const next = papers.map((p) => (p.id === updated.id ? updated : p));
       papers = next;
       onPapersChanged?.(next);
-      editingRigorId = null;
+      if (editingRigorId === paper.id) {
+        editingRigorId = null;
+      }
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to clear checklist';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Failed to clear checklist';
+      }
     } finally {
       savingRigor = false;
     }
   }
 
   async function removePaper(paper: LiteraturePaper) {
-    deletingId = paper.id;
+    const scopeKey = currentScopeKey();
+    const nextDel = new Set(deletingIds);
+    nextDel.add(paper.id);
+    deletingIds = nextDel;
     try {
       await researchApi.deleteLiterature(paper.id);
+      if (currentScopeKey() !== scopeKey) return;
       const next = papers.filter((p) => p.id !== paper.id);
       papers = next;
       onPapersChanged?.(next);
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to remove paper';
+      if (currentScopeKey() === scopeKey) {
+        error = err instanceof Error ? err.message : 'Failed to remove paper';
+      }
     } finally {
-      deletingId = null;
+      const done = new Set(deletingIds);
+      done.delete(paper.id);
+      deletingIds = done;
     }
   }
 
@@ -341,7 +438,8 @@
     {#if searchHits.length > 0}
       <div class="ot-search-results">
         {#each searchHits as hit (hit.external_key)}
-          {@const already = savedKeys.has(hit.external_key)}
+          {@const already = savedKeys.has(hit.external_key.toLowerCase())}
+          {@const isSaving = savingKeys.has(hit.external_key)}
           <div class="ot-hit-row">
             <div style="min-width:0;flex:1">
               <div style="font-weight:600;color:var(--fg)">{hit.title}</div>
@@ -357,10 +455,10 @@
             <button
               type="button"
               class="btn sm"
-              disabled={already || savingKey === hit.external_key}
+              disabled={already || isSaving}
               onclick={() => saveSearchHit(hit)}
             >
-              {already ? 'Saved' : savingKey === hit.external_key ? 'Saving…' : 'Save'}
+              {already ? 'Saved' : isSaving ? 'Saving…' : 'Save'}
             </button>
           </div>
         {/each}
@@ -387,7 +485,7 @@
         </label>
         <label class="res-field">
           <span class="micro-label">Year</span>
-          <input class="input mono" type="number" placeholder="2026" bind:value={manualYear} />
+          <input class="input mono" type="text" inputmode="numeric" placeholder="2026" bind:value={manualYear} />
         </label>
         <label class="res-field">
           <span class="micro-label">DOI</span>
@@ -418,12 +516,13 @@
     </div>
   {:else}
     {#each papers as paper (paper.id)}
+      {@const safeUrl = safeHttpUrl(paper.url)}
       <article class="lit-card">
         <div class="lit-card-head">
           <div style="min-width:0;flex:1">
             <div class="lit-title">
-              {#if paper.url}
-                <a href={paper.url} target="_blank" rel="noreferrer" class="insp-link">
+              {#if safeUrl}
+                <a href={safeUrl} target="_blank" rel="noopener noreferrer" class="insp-link">
                   {paper.title} ↗
                 </a>
               {:else}
@@ -483,7 +582,7 @@
               class="icon-btn sm"
               title="Remove paper"
               aria-label="Remove paper"
-              disabled={deletingId === paper.id}
+              disabled={deletingIds.has(paper.id)}
               onclick={() => removePaper(paper)}
             >
               ×

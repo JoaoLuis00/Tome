@@ -324,6 +324,44 @@ impl Store {
             "UPDATE research_notes SET program_id = NULL WHERE program_id = ?1",
             params![id_str],
         )?;
+        // Before ON DELETE SET NULL clears literature_papers.program_id, merge rigor checklists
+        // and remove rows that would collide with an existing program_id IS NULL row.
+        tx.execute(
+            "UPDATE literature_papers
+                SET preclinical_rigor_json = COALESCE(
+                        preclinical_rigor_json,
+                        (SELECT src.preclinical_rigor_json
+                           FROM literature_papers src
+                          WHERE src.program_id = ?1
+                            AND LOWER(src.external_key) = LOWER(literature_papers.external_key)
+                            AND COALESCE(src.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                            AND COALESCE(src.target_id, '') = COALESCE(literature_papers.target_id, '')
+                            AND src.preclinical_rigor_json IS NOT NULL
+                          LIMIT 1)
+                    )
+              WHERE program_id IS NULL
+                AND preclinical_rigor_json IS NULL
+                AND EXISTS (
+                    SELECT 1 FROM literature_papers src
+                     WHERE src.program_id = ?1
+                       AND LOWER(src.external_key) = LOWER(literature_papers.external_key)
+                       AND COALESCE(src.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                       AND COALESCE(src.target_id, '') = COALESCE(literature_papers.target_id, '')
+                )",
+            params![id_str],
+        )?;
+        tx.execute(
+            "DELETE FROM literature_papers
+              WHERE program_id = ?1
+                AND EXISTS (
+                    SELECT 1 FROM literature_papers dst
+                     WHERE dst.program_id IS NULL
+                       AND LOWER(dst.external_key) = LOWER(literature_papers.external_key)
+                       AND COALESCE(dst.asset_id, '') = COALESCE(literature_papers.asset_id, '')
+                       AND COALESCE(dst.target_id, '') = COALESCE(literature_papers.target_id, '')
+                )",
+            params![id_str],
+        )?;
         let changed = tx.execute("DELETE FROM drug_programs WHERE id = ?1", params![id_str])?;
         tx.commit()?;
         Ok(changed > 0)

@@ -47,12 +47,51 @@
   let manualPathway = $state('');
   let manualSummary = $state('');
   let creating = $state(false);
+  let hubLoadSeq = 0;
+  let otSearchSeq = 0;
+
+  const STAGE_LABELS: Record<string, string> = {
+    preclinical: 'Preclinical',
+    phase1: 'Phase 1',
+    phase1_2: 'Phase 1/2',
+    phase2: 'Phase 2',
+    phase2_3: 'Phase 2/3',
+    phase3: 'Phase 3',
+    filed: 'Filed',
+    approved: 'Approved',
+    discontinued: 'Discontinued',
+  };
+
+  function formatStage(stage: string): string {
+    return STAGE_LABELS[stage] ?? stage;
+  }
+
+  function safeHttpUrl(raw?: string | null): string | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isNumericPmid(raw?: string | null): boolean {
+    return Boolean(raw && /^\d+$/.test(raw.trim()));
+  }
 
   async function loadHub() {
+    const seq = ++hubLoadSeq;
     loading = true;
     error = null;
     try {
       const data = await researchApi.listTargets();
+      if (seq !== hubLoadSeq) return;
       hub = data;
       if (data.targets.length > 0) {
         const stillExists = data.targets.some((t) => t.target.id === selectedTargetId);
@@ -64,9 +103,12 @@
         detail = null;
       }
     } catch (err) {
+      if (seq !== hubLoadSeq) return;
       error = err instanceof Error ? err.message : 'Failed to load Target Hub';
     } finally {
-      loading = false;
+      if (seq === hubLoadSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -79,10 +121,12 @@
     const id = selectedTargetId;
     if (!id) {
       detail = null;
+      loadingDetail = false;
       return;
     }
     let cancelled = false;
     loadingDetail = true;
+    error = null;
     researchApi
       .getTarget(id)
       .then((d) => {
@@ -90,6 +134,7 @@
       })
       .catch((err) => {
         if (!cancelled) {
+          detail = null;
           error = err instanceof Error ? err.message : 'Failed to load target details';
         }
       })
@@ -148,15 +193,21 @@
   async function runOpenTargetsSearch(e?: SubmitEvent) {
     e?.preventDefault();
     if (!otQuery.trim()) return;
+    const seq = ++otSearchSeq;
     otSearching = true;
     otError = null;
     try {
-      otHits = await researchApi.searchOpenTargets(otQuery.trim(), 10);
+      const hits = await researchApi.searchOpenTargets(otQuery.trim(), 10);
+      if (seq !== otSearchSeq) return;
+      otHits = hits;
     } catch (err) {
+      if (seq !== otSearchSeq) return;
       otError = err instanceof Error ? err.message : 'Open Targets search failed';
       otHits = [];
     } finally {
-      otSearching = false;
+      if (seq === otSearchSeq) {
+        otSearching = false;
+      }
     }
   }
 
@@ -220,19 +271,30 @@
     error = null;
     try {
       const updated = await researchApi.syncTarget(targetId);
-      detail = updated;
+      if (selectedTargetId === targetId) {
+        detail = updated;
+      }
       await loadHub();
       onToast?.(`Synced ${updated.target.hgnc_symbol} from Open Targets`);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Open Targets sync failed';
     } finally {
-      syncingTargetId = null;
+      if (syncingTargetId === targetId) {
+        syncingTargetId = null;
+      }
     }
   }
 
   async function handleDeleteTarget(row: TargetHubRow | TargetDetailResponse) {
     const id = row.target.id;
     const sym = row.target.hgnc_symbol;
+    if (
+      !confirm(
+        `Delete target "${sym}"? This will unlink all drug programs attached to ${sym} and remove target-only literature.`,
+      )
+    ) {
+      return;
+    }
     deletingTargetId = id;
     try {
       await researchApi.deleteTarget(id);
@@ -245,19 +307,24 @@
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete target';
     } finally {
-      deletingTargetId = null;
+      if (deletingTargetId === id) {
+        deletingTargetId = null;
+      }
     }
   }
 
-  function handleLiteratureUpdated(nextPapers: LiteraturePaper[]) {
-    if (detail) {
+  function handleLiteratureUpdated(targetId: string, nextPapers: LiteraturePaper[]) {
+    if (detail && detail.target.id === targetId) {
       detail = { ...detail, literature: nextPapers };
     }
-    if (hub && selectedTargetId) {
+    if (hub) {
+      const prevRow = hub.targets.find((r) => r.target.id === targetId);
+      const delta = prevRow ? nextPapers.length - prevRow.literature_count : 0;
       hub = {
         ...hub,
+        total_papers: Math.max(0, hub.total_papers + delta),
         targets: hub.targets.map((r) =>
-          r.target.id === selectedTargetId ? { ...r, literature_count: nextPapers.length } : r,
+          r.target.id === targetId ? { ...r, literature_count: nextPapers.length } : r,
         ),
       };
     }
@@ -414,10 +481,27 @@
 
   {#if loading && !hub}
     <div class="muted">Loading Target &amp; Pathway Hub…</div>
-  {:else if filteredTargets.length === 0}
+  {:else if (hub?.targets.length ?? 0) === 0}
     <section class="res-card">
       <div class="dim" style="padding:18px 8px;text-align:center">
         No biological targets tracked yet. Add a target above (e.g. <strong>KRAS</strong>, <strong>GLP1R</strong>, <strong>EGFR</strong>) or link targets directly on any Drug Program in a ticker's Pipeline view to unlock Open Targets biology profiles and Class Read-Through alerts.
+      </div>
+    </section>
+  {:else if filteredTargets.length === 0}
+    <section class="res-card">
+      <div class="dim" style="padding:18px 8px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px">
+        <span>No targets match your current search or filter criteria.</span>
+        <button
+          type="button"
+          class="btn sm"
+          onclick={() => {
+            searchFilter = '';
+            pathwayFilter = '';
+            heldOnly = false;
+          }}
+        >
+          Clear Filters
+        </button>
       </div>
     </section>
   {:else}
@@ -463,9 +547,9 @@
       </div>
 
       <div class="tb-detail-card">
-        {#if loadingDetail && !detail}
+        {#if loadingDetail && (!detail || detail.target.id !== selectedTargetId)}
           <div class="muted">Loading target biology profile…</div>
-        {:else if detail}
+        {:else if detail && detail.target.id === selectedTargetId}
           {@const t = detail.target}
           {@const prof = t.open_targets_profile}
           {@const sum = detail.biology_summary}
@@ -490,9 +574,9 @@
               <div class="tb-meta-row" style="margin-top:6px">
                 {#if t.ensembl_id}
                   <a
-                    href="https://platform.opentargets.org/target/{t.ensembl_id}"
+                    href="https://platform.opentargets.org/target/{encodeURIComponent(t.ensembl_id)}"
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     class="insp-link mono"
                   >
                     {t.ensembl_id} ↗
@@ -500,9 +584,9 @@
                 {/if}
                 {#if t.uniprot_id}
                   <a
-                    href="https://www.uniprot.org/uniprotkb/{t.uniprot_id}"
+                    href="https://www.uniprot.org/uniprotkb/{encodeURIComponent(t.uniprot_id)}"
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     class="insp-link mono"
                   >
                     UniProt:{t.uniprot_id} ↗
@@ -600,7 +684,7 @@
                         </td>
                         <td>{TARGET_ACTION_LABELS[p.action_type]}</td>
                         <td>{p.indication || '—'}</td>
-                        <td><span class="stage-pill {p.stage}">{p.stage}</span></td>
+                        <td><span class="stage-pill {p.stage}">{formatStage(p.stage)}</span></td>
                         <td>
                           {#if p.lead_trial_rigor_grade}
                             <span class="rigor-pill grade-{p.lead_trial_rigor_grade.toLowerCase()}">
@@ -798,15 +882,26 @@
                           {#each liab.tissues as tis}
                             <span class="trial-meta-chip">{tis}</span>
                           {/each}
-                          {#if liab.literature}
+                          {#if liab.literature && isNumericPmid(liab.literature)}
                             <a
-                              href="https://pubmed.ncbi.nlm.nih.gov/{liab.literature}/"
+                              href="https://pubmed.ncbi.nlm.nih.gov/{encodeURIComponent(liab.literature.trim())}/"
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               class="insp-link mono"
                             >
-                              PMID:{liab.literature} ↗
+                              PMID:{liab.literature.trim()} ↗
                             </a>
+                          {:else if safeHttpUrl(liab.url)}
+                            <a
+                              href={safeHttpUrl(liab.url)!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="insp-link mono"
+                            >
+                              {liab.literature ? `${liab.literature} ↗` : 'Reference ↗'}
+                            </a>
+                          {:else if liab.literature}
+                            <span class="trial-meta-chip mono">{liab.literature}</span>
                           {/if}
                         </div>
                       </div>
@@ -820,7 +915,7 @@
               targetId={t.id}
               defaultQuery={`${t.hgnc_symbol} therapeutic`}
               initialPapers={detail.literature}
-              onPapersChanged={handleLiteratureUpdated}
+              onPapersChanged={(next) => handleLiteratureUpdated(t.id, next)}
               {onToast}
             />
           {/if}

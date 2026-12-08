@@ -1307,7 +1307,8 @@ pub(super) async fn create_catalyst<P: MarketDataProvider>(
         };
 
         store.create_catalyst(&catalyst)?;
-        let (alerts, channels) = collect_catalyst_read_through_alerts(&store, &catalyst, now)?;
+        let (alerts, channels) =
+            collect_catalyst_read_through_alerts(&store, &catalyst, None, now)?;
         (catalyst, alerts, channels)
     };
 
@@ -1324,9 +1325,23 @@ pub(super) async fn create_catalyst<P: MarketDataProvider>(
     Ok((StatusCode::CREATED, Json(catalyst)))
 }
 
+fn resolve_catalyst_program_id(
+    store: &Store,
+    catalyst: &Catalyst,
+) -> Result<Option<DrugProgramId>, ApiError> {
+    if catalyst.program_id.is_some() {
+        return Ok(catalyst.program_id);
+    }
+    if let Some(tid) = catalyst.trial_id {
+        return Ok(store.get_clinical_trial(tid)?.and_then(|t| t.program_id));
+    }
+    Ok(None)
+}
+
 fn collect_catalyst_read_through_alerts(
     store: &Store,
     catalyst: &Catalyst,
+    previous_outcome: Option<CatalystOutcome>,
     now: chrono::DateTime<Utc>,
 ) -> Result<
     (
@@ -1335,10 +1350,11 @@ fn collect_catalyst_read_through_alerts(
     ),
     ApiError,
 > {
-    if catalyst.outcome != CatalystOutcome::Miss {
+    if catalyst.outcome != CatalystOutcome::Miss || previous_outcome == Some(CatalystOutcome::Miss)
+    {
         return Ok((Vec::new(), Vec::new()));
     }
-    let Some(pid) = catalyst.program_id else {
+    let Some(pid) = resolve_catalyst_program_id(store, catalyst)? else {
         return Ok((Vec::new(), Vec::new()));
     };
     let Some(asset) = store.get_asset(catalyst.asset_id)? else {
@@ -1354,6 +1370,7 @@ fn collect_catalyst_read_through_alerts(
         &asset,
         prog_name.as_deref(),
         catalyst,
+        previous_outcome,
         &peers,
         &policies,
         now,
@@ -1384,6 +1401,8 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
         let mut cat = store
             .get_catalyst(catalyst_id)?
             .ok_or_else(|| ApiError::NotFound(format!("catalyst {catalyst_id} not found")))?;
+        let prev_outcome = cat.outcome;
+        let prev_effective_program_id = resolve_catalyst_program_id(&store, &cat)?;
 
         if let Some(title) = req.title {
             if title.trim().is_empty() {
@@ -1464,7 +1483,14 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
         let now = Utc::now();
         cat.updated_at = now;
         store.update_catalyst(&cat)?;
-        let (alerts, channels) = collect_catalyst_read_through_alerts(&store, &cat, now)?;
+        let next_effective_program_id = resolve_catalyst_program_id(&store, &cat)?;
+        let effective_prev_outcome = if prev_effective_program_id != next_effective_program_id {
+            None
+        } else {
+            Some(prev_outcome)
+        };
+        let (alerts, channels) =
+            collect_catalyst_read_through_alerts(&store, &cat, effective_prev_outcome, now)?;
         (cat, alerts, channels)
     };
 

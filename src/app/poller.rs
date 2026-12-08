@@ -887,10 +887,19 @@ pub fn build_asset_dossier(
         .and_then(|f| f.shares_outstanding);
     let fund_ownership = compute_cached_fund_ownership(store, &asset, shares_outstanding)?;
 
+    let indication_by_prog_name: HashMap<&str, &str> = programs
+        .iter()
+        .filter(|p| !p.indication.trim().is_empty())
+        .map(|p| (p.name.as_str(), p.indication.as_str()))
+        .collect();
+
     let targets: Vec<DossierTargetSummary> = store
         .list_targets_linked_to_asset(asset_id)?
         .into_iter()
         .map(|(target, progs)| {
+            let indication_hint = progs
+                .iter()
+                .find_map(|(pname, _)| indication_by_prog_name.get(pname.as_str()).copied());
             let linked_programs = progs
                 .into_iter()
                 .map(|(pname, action)| format!("{pname} ({})", action.label()))
@@ -898,7 +907,7 @@ pub fn build_asset_dossier(
             let biology_summary = target
                 .open_targets_profile
                 .as_ref()
-                .map(|p| summarize_target_biology(p, None));
+                .map(|p| summarize_target_biology(p, indication_hint));
             DossierTargetSummary {
                 target_id: target.id,
                 hgnc_symbol: target.hgnc_symbol,
@@ -1295,7 +1304,7 @@ pub fn spawn_background_poller<P: MarketDataProvider + Send + 'static>(
 }
 
 async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) {
-    let (scoped, policies) = {
+    let (sync_targets, policies) = {
         let Ok(guard) = state.store_arc().lock() else {
             return;
         };
@@ -1305,10 +1314,24 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
         let Ok(pols) = guard.list_alert_policies() else {
             return;
         };
-        (scoped, policy_map(&pols))
+        let scoped_ids: HashSet<AssetId> = scoped.iter().map(|(a, _)| a.id()).collect();
+        let mut targets: Vec<(Asset, Option<AlertScope>)> = scoped
+            .into_iter()
+            .map(|(asset, scope)| (asset, Some(scope)))
+            .collect();
+        // Also sync unscoped competitor assets sharing a biological target with a
+        // held/watchlisted asset so automatic ClassReadThrough alerts fire on trial halts.
+        if let Ok(rival_ids) = guard.list_unscoped_competitor_asset_ids(&scoped_ids) {
+            for rival_id in rival_ids {
+                if let Ok(Some(rival_asset)) = guard.get_asset(rival_id) {
+                    targets.push((rival_asset, None));
+                }
+            }
+        }
+        (targets, policy_map(&pols))
     };
 
-    for (asset, scope) in scoped {
+    for (asset, scope_opt) in sync_targets {
         let trials = {
             let Ok(guard) = state.store_arc().lock() else {
                 break;
@@ -1339,13 +1362,14 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             };
             let prev_status = existing.overall_status.clone();
             let (next, diff, rev) = apply_trial_hit(&existing, &hit, now);
-            if let Some(alert) =
-                evaluate_trial_shift_alert(&asset, scope, &next, &diff, &policies, now)
+            if let Some(scope) = scope_opt
+                && let Some(alert) =
+                    evaluate_trial_shift_alert(&asset, scope, &next, &diff, &policies, now)
             {
                 alert_candidates.push((next.id, alert));
             }
             if diff.status_changed {
-                status_transitions.push((next.clone(), prev_status));
+                status_transitions.push((next.id, prev_status));
             }
             if let Some(r) = rev {
                 revisions.push(r);
@@ -1374,10 +1398,20 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
                 .collect();
 
             // Emit ClassReadThrough alerts for peers sharing targets with any halted trial
-            for (next_trial, prev_status) in &status_transitions {
-                if !updated_ids.contains(&next_trial.id) {
+            // (reload each persisted trial so current program_id linkage is authoritative).
+            let current_trials: HashMap<_, _> = guard
+                .list_clinical_trials(asset.id())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| (t.id, t))
+                .collect();
+            for (trial_id, prev_status) in &status_transitions {
+                if !updated_ids.contains(trial_id) {
                     continue;
                 }
+                let Some(next_trial) = current_trials.get(trial_id) else {
+                    continue;
+                };
                 if let Some(pid) = next_trial.program_id
                     && let Ok(peers) = load_class_read_through_peers(&guard, pid)
                     && !peers.is_empty()
@@ -1663,5 +1697,179 @@ mod tests {
             "baseline cached PRs (sync_feeds=false) and stale >24h quotes must not emit alerts"
         );
         assert!(Arc::strong_count(state.store_arc()) >= 1);
+    }
+
+    #[tokio::test]
+    async fn background_trials_sync_emits_class_read_through_for_unscoped_rival() {
+        use crate::app::storage::AlertFilter;
+        use crate::domain::research::{
+            ClinicalTrial, ClinicalTrialSearchHit, DrugModality, DrugProgram, ProgramStage,
+        };
+        use crate::domain::target_biology::{
+            BiologicalTarget, ProgramTargetLink, TargetActionType,
+        };
+        use crate::ids::{BiologicalTargetId, ClinicalTrialId, DrugProgramId};
+        use crate::research_data::MockResearchProvider;
+
+        let store = Store::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let my_asset = Asset::new(
+            Ticker::new("MYCO"),
+            "My Biotech",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let rival_asset = Asset::new(
+            Ticker::new("RIVL"),
+            "Unscoped Rival",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        store.upsert_asset(&my_asset).unwrap();
+        store.upsert_asset(&rival_asset).unwrap();
+
+        // Watchlist MYCO only; leave RIVL completely unscoped
+        let wl = store.create_watchlist("Biotech").unwrap();
+        store.add_watchlist_member(wl.id, my_asset.id()).unwrap();
+
+        let target = BiologicalTarget {
+            id: BiologicalTargetId::new(),
+            hgnc_symbol: "KRAS".into(),
+            name: "KRAS".into(),
+            ensembl_id: Some("ENSG00000133703".into()),
+            uniprot_id: None,
+            biotype: None,
+            pathway: None,
+            biology_summary: String::new(),
+            open_targets_profile: None,
+            synced_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_biological_target(&target).unwrap();
+
+        let my_prog = DrugProgram {
+            id: DrugProgramId::new(),
+            asset_id: my_asset.id(),
+            name: "MYCO-101".into(),
+            modality: DrugModality::SmallMolecule,
+            mechanism_of_action: "KRAS inhibitor".into(),
+            indication: "NSCLC".into(),
+            stage: ProgramStage::Phase2,
+            is_lead: true,
+            partner_name: None,
+            peak_sales_usd: None,
+            probability_of_success: None,
+            ownership_pct: None,
+            peak_sales_multiple: None,
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            position: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let rival_prog = DrugProgram {
+            id: DrugProgramId::new(),
+            asset_id: rival_asset.id(),
+            name: "RIVL-99".into(),
+            modality: DrugModality::SmallMolecule,
+            mechanism_of_action: "KRAS inhibitor".into(),
+            indication: "NSCLC".into(),
+            stage: ProgramStage::Phase2,
+            is_lead: true,
+            partner_name: None,
+            peak_sales_usd: None,
+            probability_of_success: None,
+            ownership_pct: None,
+            peak_sales_multiple: None,
+            source: "manual".into(),
+            external_id: None,
+            notes: String::new(),
+            position: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_drug_program(&my_prog).unwrap();
+        store.create_drug_program(&rival_prog).unwrap();
+
+        for pid in [my_prog.id, rival_prog.id] {
+            store
+                .upsert_program_target_link(&ProgramTargetLink {
+                    program_id: pid,
+                    target_id: target.id,
+                    action_type: TargetActionType::Inhibitor,
+                    notes: String::new(),
+                    created_at: now,
+                })
+                .unwrap();
+        }
+
+        let rival_trial = ClinicalTrial {
+            id: ClinicalTrialId::new(),
+            asset_id: rival_asset.id(),
+            program_id: Some(rival_prog.id),
+            nct_id: "NCT07770001".into(),
+            brief_title: "RIVL Phase 2 KRAS".into(),
+            phase: "PHASE2".into(),
+            overall_status: "RECRUITING".into(),
+            enrollment: Some(120),
+            conditions: vec!["NSCLC".into()],
+            interventions: vec!["RIVL-99".into()],
+            primary_completion_date: None,
+            primary_completion_precision: None,
+            completion_date: None,
+            prev_status: None,
+            prev_primary_completion_date: None,
+            last_synced_at: None,
+            source: "clinicaltrials_gov".into(),
+            external_id: Some("NCT07770001".into()),
+            protocol: None,
+            endpoint_hardness_override: None,
+            notes: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_clinical_trial(&rival_trial).unwrap();
+
+        let mock_research = Arc::new(MockResearchProvider::new().with_trial(
+            ClinicalTrialSearchHit {
+                nct_id: "NCT07770001".into(),
+                brief_title: "RIVL Phase 2 KRAS".into(),
+                phase: "PHASE2".into(),
+                overall_status: "TERMINATED".into(),
+                enrollment: Some(45),
+                conditions: vec!["NSCLC".into()],
+                interventions: vec!["RIVL-99".into()],
+                primary_completion_date: None,
+                primary_completion_precision: None,
+                completion_date: None,
+                sponsor: "Unscoped Rival".into(),
+                protocol: None,
+            },
+        ));
+        let research = ResearchServices {
+            clinical_trials: Arc::clone(&mock_research) as _,
+            target_biology: Arc::clone(&mock_research) as _,
+            literature: mock_research as _,
+            ..ResearchServices::default()
+        };
+
+        let state = AppState::new(store, MockProvider::new(), Duration::minutes(15))
+            .with_research_services(research);
+
+        run_background_trials_sync(&state).await;
+
+        let alerts = {
+            let guard = state.store_arc().lock().unwrap();
+            guard.list_research_alerts(&AlertFilter::default()).unwrap()
+        };
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, AlertKind::ClassReadThrough);
+        assert_eq!(alerts[0].asset_id, Some(my_asset.id()));
+        assert!(alerts[0].title.contains("KRAS"));
     }
 }

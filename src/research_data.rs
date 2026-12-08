@@ -559,13 +559,13 @@ impl MockResearchProvider {
         hits: Vec<OpenTargetsSearchHit>,
     ) -> Self {
         self.target_searches
-            .insert(query.into().to_ascii_lowercase(), hits);
+            .insert(query.into().trim().to_ascii_lowercase(), hits);
         self
     }
 
     pub fn with_target_profile(mut self, profile: TargetBiologyProfile) -> Self {
         self.target_profiles
-            .insert(profile.ensembl_id.to_ascii_uppercase(), profile);
+            .insert(profile.ensembl_id.trim().to_ascii_uppercase(), profile);
         self
     }
 
@@ -575,7 +575,7 @@ impl MockResearchProvider {
         hits: Vec<LiteratureSearchHit>,
     ) -> Self {
         self.literature_searches
-            .insert(query.into().to_ascii_lowercase(), hits);
+            .insert(query.into().trim().to_ascii_lowercase(), hits);
         self
     }
 }
@@ -904,12 +904,16 @@ impl TargetBiologyProvider for MockResearchProvider {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<OpenTargetsSearchHit>, ResearchDataError>> {
         let key = query.trim().to_ascii_lowercase();
+        if key.is_empty() || limit == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
         let hits: Vec<OpenTargetsSearchHit> = self
             .target_searches
             .get(&key)
             .cloned()
             .unwrap_or_else(|| {
-                self.target_profiles
+                let mut matched: Vec<OpenTargetsSearchHit> = self
+                    .target_profiles
                     .values()
                     .filter(|p| {
                         p.approved_symbol.to_ascii_lowercase().contains(&key)
@@ -922,7 +926,9 @@ impl TargetBiologyProvider for MockResearchProvider {
                         approved_name: p.approved_name.clone(),
                         description: p.function_descriptions.first().cloned(),
                     })
-                    .collect()
+                    .collect();
+                matched.sort_by(|a, b| a.ensembl_id.cmp(&b.ensembl_id));
+                matched
             })
             .into_iter()
             .take(limit)
@@ -956,16 +962,24 @@ impl LiteratureProvider for MockResearchProvider {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>> {
         let key = query.trim().to_ascii_lowercase();
+        if key.is_empty() || limit == 0 {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
         let hits: Vec<LiteratureSearchHit> = self
             .literature_searches
             .get(&key)
             .cloned()
             .unwrap_or_else(|| {
-                self.literature_searches
+                let mut seen = std::collections::HashSet::new();
+                let mut matched: Vec<LiteratureSearchHit> = self
+                    .literature_searches
                     .iter()
                     .filter(|(k, _)| key.contains(k.as_str()) || k.contains(key.as_str()))
                     .flat_map(|(_, v)| v.iter().cloned())
-                    .collect()
+                    .filter(|h| seen.insert(h.external_key.to_ascii_lowercase()))
+                    .collect();
+                matched.sort_by(|a, b| a.external_key.cmp(&b.external_key));
+                matched
             })
             .into_iter()
             .take(limit)

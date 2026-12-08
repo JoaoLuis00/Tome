@@ -598,6 +598,15 @@ pub struct LiteraturePaper {
     pub updated_at: DateTime<Utc>,
 }
 
+impl LiteraturePaper {
+    /// Returns `true` if either the explicit `is_preprint` flag is set or the
+    /// paper's [`PublicationSource`] is a preprint server (`bioRxiv`, `medRxiv`, `Preprint`).
+    #[must_use]
+    pub fn effective_is_preprint(&self) -> bool {
+        self.is_preprint || self.source.is_preprint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

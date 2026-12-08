@@ -11,7 +11,7 @@
 
 .tb-kpi-card {
   border: 1px solid var(--border);
-  background: var(--bg-elevated, var(--surface));
+  background: var(--bg-elev);
   border-radius: 4px;
   padding: 10px 12px;
   display: flex;
@@ -69,7 +69,7 @@
   text-align: left;
   width: 100%;
   border: 1px solid var(--border);
-  background: var(--bg-elevated, var(--surface));
+  background: var(--bg-elev);
   border-radius: 4px;
   padding: 10px 12px;
   cursor: pointer;
@@ -85,7 +85,7 @@
 
 .tb-target-row.selected {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated, var(--surface)));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elev));
 }
 
 .tb-target-row-head {
@@ -116,7 +116,7 @@
   gap: 6px;
   flex-wrap: wrap;
   font-size: 11px;
-  color: var(--muted);
+  color: var(--fg-muted);
 }
 
 .tb-tier-pill {
@@ -152,12 +152,12 @@
 
 .tb-tier-pill.none {
   background: var(--tag-bg);
-  color: var(--muted);
+  color: var(--fg-muted);
 }
 
 .tb-detail-card {
   border: 1px solid var(--border);
-  background: var(--bg-elevated, var(--surface));
+  background: var(--bg-elev);
   border-radius: 4px;
   padding: 14px 16px;
   display: flex;
@@ -321,7 +321,7 @@
 .target-chip-rm {
   background: none;
   border: 0;
-  color: var(--muted);
+  color: var(--fg-muted);
   cursor: pointer;
   padding: 0 2px;
   font-size: 12px;
@@ -409,7 +409,7 @@
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: var(--bg-elevated, var(--surface));
+  background: var(--bg-elev);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -445,7 +445,7 @@
   padding: 2px 7px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--muted);
+  color: var(--fg-muted);
   cursor: pointer;
 }
 

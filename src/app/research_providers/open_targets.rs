@@ -73,7 +73,7 @@ query TargetProfile($ensemblId: String!) {
         tissueLabel
       }
     }
-    baselineExpression(page: { index: 0, size: 100 }) {
+    baselineExpression(page: { index: 0, size: 500 }) {
       count
       rows {
         datatypeId
@@ -200,10 +200,16 @@ impl OpenTargetsProvider {
 
         if let Some(errors) = body.get("errors").and_then(Value::as_array)
             && !errors.is_empty()
+            && body.get("data").is_none_or(Value::is_null)
         {
             let msg = errors
                 .iter()
-                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .map(|e| {
+                    e.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| e.to_string())
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             return Err(ResearchDataError::FetchFailed {
@@ -490,12 +496,15 @@ pub(crate) fn parse_target_profile_response(
                     let tissue_name = tissue_obj
                         .and_then(|t| t.get("biosampleName"))
                         .and_then(Value::as_str)
-                        .or_else(|| r.get("tissueBiosampleFromSource").and_then(Value::as_str))?
-                        .trim()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            r.get("tissueBiosampleFromSource")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })?
                         .to_string();
-                    if tissue_name.is_empty() {
-                        return None;
-                    }
                     let tissue_id = tissue_obj
                         .and_then(|t| t.get("biosampleId"))
                         .and_then(Value::as_str)
@@ -542,7 +551,36 @@ pub(crate) fn parse_target_profile_response(
             .filter(|e| e.datasource.eq_ignore_ascii_case("gtex"))
             .collect()
     } else {
-        raw_exprs
+        // Keep a single consistent (datasource, unit) group so incomparable units
+        // (e.g. proteomics PPB vs RNA-seq TPM/CPM) are never ranked together.
+        let mut counts: HashMap<(String, String), (u8, usize)> = HashMap::new();
+        for e in &raw_exprs {
+            let ds = e.datasource.to_ascii_lowercase();
+            let unit = e.unit.to_ascii_lowercase();
+            let unit_priority = match unit.as_str() {
+                "tpm" => 3,
+                "cpm" | "fpkm" | "rpkm" => 2,
+                _ if e.datatype.to_ascii_lowercase().contains("rna") => 1,
+                _ => 0,
+            };
+            let entry = counts.entry((ds, unit)).or_insert((unit_priority, 0));
+            entry.1 += 1;
+        }
+        let best_group = counts
+            .into_iter()
+            .max_by(|(k1, v1), (k2, v2)| v1.cmp(v2).then_with(|| k2.cmp(k1)))
+            .map(|(k, _)| k);
+        if let Some((best_ds, best_unit)) = best_group {
+            raw_exprs
+                .into_iter()
+                .filter(|e| {
+                    e.datasource.eq_ignore_ascii_case(&best_ds)
+                        && e.unit.eq_ignore_ascii_case(&best_unit)
+                })
+                .collect()
+        } else {
+            raw_exprs
+        }
     };
 
     let mut by_tissue: HashMap<String, TargetBaselineExpression> = HashMap::new();

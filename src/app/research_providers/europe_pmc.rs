@@ -164,22 +164,11 @@ pub(crate) fn parse_europe_pmc_response(
         let pmcid = non_empty_str(item.get("pmcid"));
         let doi = non_empty_str(item.get("doi"));
 
-        let publisher = item
-            .pointer("/bookOrReportDetails/publisher")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                item.pointer("/journalInfo/journal/title")
-                    .and_then(Value::as_str)
-            })
-            .or_else(|| {
-                item.pointer("/journalInfo/journal/medlineAbbreviation")
-                    .and_then(Value::as_str)
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let publisher = non_empty_str(item.pointer("/bookOrReportDetails/publisher"))
+            .or_else(|| non_empty_str(item.pointer("/journalInfo/journal/title")))
+            .or_else(|| non_empty_str(item.pointer("/journalInfo/journal/medlineAbbreviation")));
 
-        let source = classify_source(raw_source, publisher.as_deref(), doi.as_deref());
+        let source = classify_source(item, raw_source, publisher.as_deref(), doi.as_deref());
         let is_preprint = source.is_preprint();
 
         let external_key = if let Some(ref p) = pmid {
@@ -187,9 +176,15 @@ pub(crate) fn parse_europe_pmc_response(
         } else if let Some(ref d) = doi {
             format!("doi:{}", d.to_ascii_lowercase())
         } else if let Some(ref c) = pmcid {
-            format!("pmcid:{c}")
+            format!("pmcid:{}", c.to_ascii_uppercase())
+        } else if !raw_source.is_empty() && !raw_id.is_empty() {
+            format!(
+                "epmc:{}:{}",
+                raw_source.to_ascii_lowercase(),
+                raw_id.to_ascii_lowercase()
+            )
         } else {
-            format!("epmc:{raw_source}:{raw_id}")
+            continue;
         };
 
         let authors = item
@@ -205,11 +200,8 @@ pub(crate) fn parse_europe_pmc_response(
                 .or_else(|| v.as_i64().and_then(|n| i32::try_from(n).ok()))
         });
 
-        let published_date = item
-            .get("firstPublicationDate")
-            .or_else(|| item.get("electronicPublicationDate"))
-            .and_then(Value::as_str)
-            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+        let published_date = parse_epmc_date(item.get("firstPublicationDate"))
+            .or_else(|| parse_epmc_date(item.get("electronicPublicationDate")));
 
         let abstract_text = item
             .get("abstractText")
@@ -260,13 +252,20 @@ pub(crate) fn parse_europe_pmc_response(
     Ok(out)
 }
 
+fn parse_epmc_date(val: Option<&Value>) -> Option<NaiveDate> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+}
+
 fn classify_source(
+    item: &Value,
     raw_source: &str,
     publisher: Option<&str>,
-    doi: Option<&str>,
+    _doi: Option<&str>,
 ) -> PublicationSource {
     let pub_lower = publisher.unwrap_or_default().to_ascii_lowercase();
-    let doi_lower = doi.unwrap_or_default().to_ascii_lowercase();
 
     if pub_lower.contains("biorxiv") {
         return PublicationSource::BioRxiv;
@@ -274,11 +273,23 @@ fn classify_source(
     if pub_lower.contains("medrxiv") {
         return PublicationSource::MedRxiv;
     }
-    if raw_source.eq_ignore_ascii_case("PPR") {
-        if doi_lower.contains("10.1101/") {
-            // 10.1101 is Cold Spring Harbor (bioRxiv / medRxiv); fallback to Preprint if publisher unclear
-            return PublicationSource::Preprint;
+    if let Some(urls) = item
+        .pointer("/fullTextUrlList/fullTextUrl")
+        .and_then(Value::as_array)
+    {
+        for u in urls {
+            if let Some(url) = u.get("url").and_then(Value::as_str) {
+                let lower = url.to_ascii_lowercase();
+                if lower.contains("biorxiv.org") {
+                    return PublicationSource::BioRxiv;
+                }
+                if lower.contains("medrxiv.org") {
+                    return PublicationSource::MedRxiv;
+                }
+            }
         }
+    }
+    if raw_source.eq_ignore_ascii_case("PPR") {
         return PublicationSource::Preprint;
     }
     match raw_source.to_ascii_uppercase().as_str() {
@@ -341,20 +352,77 @@ fn non_empty_str(val: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Strip simple inline HTML tags Europe PMC occasionally returns in titles/abstracts
-/// (e.g. `<i>`, `<sub>`, `<h4>`) without pulling in an HTML parser crate.
+/// Strip inline HTML tags Europe PMC occasionally returns in titles/abstracts
+/// (e.g. `<i>`, `<sub>`, `<h4>`) while preserving scientific `<` / `>` inequalities
+/// such as `p < 0.001` or `IC50 < 10 nM and > 90%`.
 fn strip_inline_html(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let after_lt = i + 1;
+            let starts_tag = if after_lt < bytes.len() {
+                if bytes[after_lt] == b'/' {
+                    after_lt + 1 < bytes.len() && bytes[after_lt + 1].is_ascii_alphabetic()
+                } else {
+                    bytes[after_lt].is_ascii_alphabetic()
+                }
+            } else {
+                false
+            };
+
+            if starts_tag && let Some(rel_end) = raw[after_lt..].find('>') {
+                let tag_body = &raw[after_lt..after_lt + rel_end];
+                // Make sure this looks like a real tag (no nested '<' before '>')
+                if !tag_body.contains('<') {
+                    let tag_name = tag_body
+                        .trim_start_matches('/')
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if matches!(
+                        tag_name.as_str(),
+                        "h1" | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "p"
+                            | "br"
+                            | "div"
+                            | "li"
+                            | "tr"
+                            | "td"
+                            | "th"
+                            | "sec"
+                            | "title"
+                    ) {
+                        out.push(' ');
+                    }
+                    i = after_lt + rel_end + 1;
+                    continue;
+                }
+            }
         }
+
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+
+    let decoded = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -440,6 +508,52 @@ mod tests {
             hits[1].url.as_deref(),
             Some("https://doi.org/10.1101/2026.04.01.123456")
         );
+    }
+
+    #[test]
+    fn strip_inline_html_preserves_inequalities_and_spacing() {
+        assert_eq!(
+            strip_inline_html("<h4>Background</h4>Significant PFS gain (p < 0.001, HR 0.42)."),
+            "Background Significant PFS gain (p < 0.001, HR 0.42)."
+        );
+        assert_eq!(
+            strip_inline_html("Potency <i>IC<sub>50</sub></i> < 10 nM &amp; > 90% inhibition."),
+            "Potency IC50 < 10 nM & > 90% inhibition."
+        );
+        assert_eq!(
+            strip_inline_html("p &lt; 0.05 &gt; baseline"),
+            "p < 0.05 > baseline"
+        );
+    }
+
+    #[test]
+    fn parses_date_and_publisher_fallbacks_when_primary_blank() {
+        let payload = json!({
+            "resultList": {
+                "result": [
+                    {
+                        "id": "PPR999",
+                        "source": "PPR",
+                        "doi": "10.1101/2026.05.05.000001",
+                        "title": "Fallback test",
+                        "bookOrReportDetails": {"publisher": "  "},
+                        "journalInfo": {"journal": {"title": "Journal of Testing"}},
+                        "firstPublicationDate": "",
+                        "electronicPublicationDate": "2026-05-06",
+                        "fullTextUrlList": {
+                            "fullTextUrl": [
+                                {"availabilityCode": "OA", "url": "https://www.medrxiv.org/content/10.1101/2026.05.05.000001"}
+                            ]
+                        }
+                    }
+                ]
+            }
+        });
+        let hits = parse_europe_pmc_response(&payload).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].journal.as_deref(), Some("Journal of Testing"));
+        assert_eq!(hits[0].published_date, NaiveDate::from_ymd_opt(2026, 5, 6));
+        assert_eq!(hits[0].source, PublicationSource::MedRxiv);
     }
 
     #[tokio::test]
