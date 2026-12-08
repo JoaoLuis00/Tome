@@ -1290,6 +1290,18 @@ export const THERAPEUTIC_AREA_LABELS: Record<TherapeuticArea, string> = {
   other: 'Other / All-Indication',
 };
 
+export const PROGRAM_STAGE_LABELS: Record<ProgramStage, string> = {
+  preclinical: 'Preclinical',
+  phase1: 'Phase 1',
+  phase1_2: 'Phase 1/2',
+  phase2: 'Phase 2',
+  phase2_3: 'Phase 2/3',
+  phase3: 'Phase 3',
+  filed: 'Filed (NDA/BLA)',
+  approved: 'Approved',
+  discontinued: 'Discontinued',
+};
+
 export type ReadoutSource =
   | 'ctgov_results'
   | 'press_release'

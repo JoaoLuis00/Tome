@@ -258,7 +258,6 @@ pub(super) async fn list_programs<P: MarketDataProvider>(
         .get_asset(asset_id)?
         .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
     let programs = store.list_drug_programs(asset_id)?;
-    let mut targets_by_prog = store.list_targets_for_asset_programs(asset_id)?;
     let mut evidence = assemble_asset_program_evidence(&store, asset_id, &programs)?;
     let fx = load_cached_usd_fx_rates(&store)?;
     let ev_usd = compute_cached_asset_ev_usd(&store, &asset, &fx, today)?;
@@ -268,7 +267,10 @@ pub(super) async fn list_programs<P: MarketDataProvider>(
     let views = programs
         .into_iter()
         .map(|program| {
-            let targets = targets_by_prog.remove(&program.id).unwrap_or_default();
+            let targets = evidence
+                .program_target_badges
+                .remove(&program.id)
+                .unwrap_or_default();
             let translational_summary = evidence.translational_summaries.remove(&program.id);
             let fda_labels = evidence
                 .fda_labels_by_program
@@ -499,10 +501,7 @@ pub(super) async fn list_trials<P: MarketDataProvider>(
     }
     let trials = store.list_clinical_trials(asset_id)?;
     let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
-    let mut readout_counts: HashMap<ClinicalTrialId, usize> = HashMap::new();
-    for r in store.list_asset_readouts(asset_id)? {
-        *readout_counts.entry(r.trial_id).or_insert(0) += 1;
-    }
+    let readout_counts = store.count_trial_readouts_by_asset(asset_id)?;
     let views = trials
         .into_iter()
         .map(|t| {
@@ -699,7 +698,11 @@ pub(super) async fn update_trial<P: MarketDataProvider>(
         .get(&trial.id)
         .copied()
         .unwrap_or(0);
-    let readout_count = store.list_trial_readouts(trial.id)?.len();
+    let readout_count = store
+        .count_trial_readouts_by_asset(trial.asset_id)?
+        .get(&trial.id)
+        .copied()
+        .unwrap_or(0);
     Ok(Json(to_trial_view(trial, rev_count, readout_count)))
 }
 
@@ -1013,10 +1016,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                 }
             }
         }
-        let mut readout_counts: HashMap<ClinicalTrialId, usize> = HashMap::new();
-        for r in store.list_asset_readouts(asset_id)? {
-            *readout_counts.entry(r.trial_id).or_insert(0) += 1;
-        }
+        let readout_counts = store.count_trial_readouts_by_asset(asset_id)?;
         let views = trials
             .into_iter()
             .map(|t| {

@@ -444,7 +444,7 @@ impl Store {
             .transpose()
     }
 
-    fn ensure_program_belongs_to_asset(
+    pub(super) fn ensure_program_belongs_to_asset(
         &self,
         asset_id: AssetId,
         program_id: Option<DrugProgramId>,
@@ -460,7 +460,7 @@ impl Store {
         Ok(())
     }
 
-    fn ensure_trial_belongs_to_asset(
+    pub(super) fn ensure_trial_belongs_to_asset(
         &self,
         asset_id: AssetId,
         trial_id: Option<ClinicalTrialId>,
@@ -542,7 +542,10 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(invalid)?;
-        let changed = self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let trial_id_str = t.id.to_string();
+        let prog_id_str = t.program_id.map(|id| id.to_string());
+        let changed = tx.execute(
             "UPDATE clinical_trials
              SET program_id = ?2, brief_title = ?3, phase = ?4, overall_status = ?5,
                  conditions_json = ?6, interventions_json = ?7, enrollment = ?8,
@@ -552,8 +555,8 @@ impl Store {
                  last_synced_at = ?16, notes = ?17, updated_at = ?18
              WHERE id = ?1",
             params![
-                t.id.to_string(),
-                t.program_id.map(|id| id.to_string()),
+                trial_id_str,
+                prog_id_str,
                 t.brief_title,
                 t.phase,
                 t.overall_status,
@@ -575,6 +578,13 @@ impl Store {
                 t.updated_at.to_rfc3339(),
             ],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "UPDATE trial_readouts SET program_id = ?2 WHERE trial_id = ?1",
+                params![trial_id_str, prog_id_str],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 

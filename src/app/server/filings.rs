@@ -26,7 +26,7 @@ use crate::engine::trial_analysis::compute_lead_trial_rigor;
 use crate::ids::AssetId;
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
-use super::clinical_evidence::assemble_asset_program_evidence;
+use super::clinical_evidence::BulkEvidenceCache;
 use super::pipeline::load_cached_usd_fx_rates;
 use super::{ApiError, AppState};
 
@@ -773,6 +773,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         .collect();
     let quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
     let fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
+    let mut evidence_cache = BulkEvidenceCache::load(&store)?;
 
     let mut rows = Vec::new();
     for asset in assets {
@@ -804,7 +805,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             &fx,
         );
         let evidence_opt = if !programs.is_empty() || trial_count > 0 {
-            Some(assemble_asset_program_evidence(&store, id, &programs)?)
+            Some(evidence_cache.assemble_for_asset(id, &programs, &asset_trials))
         } else {
             None
         };

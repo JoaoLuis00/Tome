@@ -24,7 +24,11 @@
   let loading = $state(false);
   let importing = $state(false);
   let saving = $state(false);
+  let deletingId = $state<string | null>(null);
   let error = $state<string | null>(null);
+
+  let lastTrialId: string | null = null;
+  let loadSeq = 0;
 
   // Form state (create or edit)
   let formOpen = $state(false);
@@ -67,24 +71,33 @@
   }
 
   async function loadReadouts(trialId: string) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
       const res = await researchApi.listTrialReadouts(trialId);
+      if (seq !== loadSeq || trialId !== trial.id) return;
       readouts = res.readouts;
-      onReadoutsChanged?.(readouts.length);
     } catch (e) {
+      if (seq !== loadSeq || trialId !== trial.id) return;
       error = e instanceof ApiClientError ? e.message : 'Failed to load trial readouts';
     } finally {
-      loading = false;
+      if (seq === loadSeq && trialId === trial.id) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
     const id = trial.id;
-    formOpen = false;
-    editingId = null;
-    void loadReadouts(id);
+    if (id !== lastTrialId) {
+      lastTrialId = id;
+      formOpen = false;
+      editingId = null;
+      readouts = [];
+      error = null;
+      void loadReadouts(id);
+    }
   });
 
   function openNewForm() {
@@ -156,23 +169,63 @@
     }
   }
 
+  function parseOptNonNegInt(
+    raw: number | string | null | undefined,
+    label: string,
+  ): number | null {
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+      throw new Error(`${label} must be a non-negative whole number`);
+    }
+    return n;
+  }
+
+  function parseOptDecStr(
+    raw: string | number | null | undefined,
+    label: string,
+    stripPercent = false,
+  ): string | null {
+    if (raw === null || raw === undefined) return null;
+    let s = String(raw).trim();
+    if (stripPercent && s.endsWith('%')) {
+      s = s.slice(0, -1).trim();
+    }
+    if (!s) return null;
+    if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(s)) {
+      throw new Error(`${label} must be a valid decimal number (got "${raw}")`);
+    }
+    return s;
+  }
+
   function cleanArms(raw: ReadoutArmResult[]): ReadoutArmResult[] {
     return raw
       .filter((a) => a.arm_name.trim().length > 0)
-      .map((a) => ({
-        arm_name: a.arm_name.trim(),
-        is_control: !!a.is_control,
-        enrolled_n: a.enrolled_n === null || a.enrolled_n === undefined || String(a.enrolled_n) === '' ? null : Number(a.enrolled_n),
-        analyzed_n: a.analyzed_n === null || a.analyzed_n === undefined || String(a.analyzed_n) === '' ? null : Number(a.analyzed_n),
-        discontinued_n: a.discontinued_n === null || a.discontinued_n === undefined || String(a.discontinued_n) === '' ? null : Number(a.discontinued_n),
-        responder_n: a.responder_n === null || a.responder_n === undefined || String(a.responder_n) === '' ? null : Number(a.responder_n),
-        response_rate_pct: a.response_rate_pct?.toString().trim() || null,
-        mean_change: a.mean_change?.toString().trim() || null,
-        sd: a.sd?.toString().trim() || null,
-        median_tte_months: a.median_tte_months?.toString().trim() || null,
-        sae_rate_pct: a.sae_rate_pct?.toString().trim() || null,
-        ae_discontinuation_pct: a.ae_discontinuation_pct?.toString().trim() || null,
-      }));
+      .map((a) => {
+        const name = a.arm_name.trim();
+        return {
+          arm_name: name,
+          is_control: !!a.is_control,
+          enrolled_n: parseOptNonNegInt(a.enrolled_n, `${name} Enrolled N`),
+          analyzed_n: parseOptNonNegInt(a.analyzed_n, `${name} Analyzed N`),
+          discontinued_n: parseOptNonNegInt(a.discontinued_n, `${name} Dropouts`),
+          responder_n: parseOptNonNegInt(a.responder_n, `${name} Events / Responders N`),
+          response_rate_pct: parseOptDecStr(a.response_rate_pct, `${name} Resp %`, true),
+          mean_change: parseOptDecStr(a.mean_change, `${name} Mean Δ`),
+          sd: parseOptDecStr(a.sd, `${name} SD`),
+          median_tte_months: parseOptDecStr(a.median_tte_months, `${name} Median mo`),
+          sae_rate_pct: parseOptDecStr(a.sae_rate_pct, `${name} SAE %`, true),
+          ae_discontinuation_pct: parseOptDecStr(
+            a.ae_discontinuation_pct,
+            `${name} AE Discont %`,
+            true,
+          ),
+        };
+      });
+  }
+
+  function isSafeHttpUrl(url?: string | null): boolean {
+    return !!url && /^https?:\/\//i.test(url.trim());
   }
 
   async function handleSave(e: SubmitEvent) {
@@ -181,17 +234,22 @@
     saving = true;
     error = null;
     try {
+      const trimmedUrl = fSourceUrl.trim();
+      if (trimmedUrl && !isSafeHttpUrl(trimmedUrl)) {
+        throw new Error('Source URL must start with http:// or https://');
+      }
+      const arms = cleanArms(fArms);
       const payload = {
         title: fTitle.trim(),
         readout_date: fDate.trim() || null,
         source: fSource,
-        source_url: fSourceUrl.trim() || null,
+        source_url: trimmedUrl || null,
         is_interim: fIsInterim,
         primary_endpoint_name: fEndpointName.trim(),
         endpoint_type: fEndpointType,
         analysis_population: fPopulation,
         effect_size_label: fEffectLabel.trim(),
-        hazard_ratio: fHr.trim() || null,
+        hazard_ratio: fEndpointType === 'time_to_event' ? fHr.trim() || null : null,
         ci_lower: fCiLo.trim() || null,
         ci_upper: fCiHi.trim() || null,
         p_value: fPVal.trim() || null,
@@ -199,12 +257,13 @@
         alpha_threshold: fAlpha.trim() || null,
         multiplicity_adjusted: fMultAdj,
         primary_endpoint_met: fEpMet === 'yes' ? true : fEpMet === 'no' ? false : null,
-        arms: cleanArms(fArms),
+        arms,
         raw_notes: fNotes.trim(),
       };
       if (editingId) {
         const updated = await researchApi.updateTrialReadout(editingId, payload);
         readouts = readouts.map((r) => (r.id === updated.id ? updated : r));
+        onReadoutsChanged?.(readouts.length);
         onToast?.('Readout updated & re-audited');
       } else {
         const created = await researchApi.createTrialReadout(trial.id, payload);
@@ -215,20 +274,37 @@
       formOpen = false;
       editingId = null;
     } catch (err) {
-      error = err instanceof ApiClientError ? err.message : 'Failed to save readout';
+      error =
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to save readout';
     } finally {
       saving = false;
     }
   }
 
-  async function handleDelete(id: string) {
+  async function handleDelete(r: TrialReadout) {
+    if (deletingId) return;
+    if (!confirm(`Delete readout "${r.title}"? This will also recalculate Evidence PoS.`)) {
+      return;
+    }
+    deletingId = r.id;
+    error = null;
     try {
-      await researchApi.deleteTrialReadout(id);
-      readouts = readouts.filter((r) => r.id !== id);
+      await researchApi.deleteTrialReadout(r.id);
+      readouts = readouts.filter((item) => item.id !== r.id);
+      if (editingId === r.id) {
+        formOpen = false;
+        editingId = null;
+      }
       onReadoutsChanged?.(readouts.length);
       onToast?.('Readout deleted');
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to delete readout';
+    } finally {
+      deletingId = null;
     }
   }
 
@@ -239,7 +315,7 @@
   function verdictTone(verdict: string): string {
     if (verdict.includes('Robust')) return 'good';
     if (verdict.includes('Failed') || verdict.includes('Nominal')) return 'bad';
-    if (verdict.includes('Borderline')) return 'warn';
+    if (verdict.includes('Borderline') || verdict.includes('Unverified')) return 'warn';
     return '';
   }
 
@@ -292,7 +368,7 @@
     </button>
     <button
       type="button"
-      class="btn sm primary"
+      class="btn sm btn-primary"
       onclick={() => (formOpen ? (formOpen = false) : openNewForm())}
     >
       {formOpen ? 'Cancel' : '+ Log Readout / PR'}
@@ -314,15 +390,15 @@
     <div class="ce-form-grid">
       <label class="field">
         <span>Title *</span>
-        <input type="text" required bind:value={fTitle} placeholder="e.g. Phase 2b Top-Line PR" />
+        <input class="input" type="text" required bind:value={fTitle} placeholder="e.g. Phase 2b Top-Line PR" />
       </label>
       <label class="field">
         <span>Readout Date</span>
-        <input type="date" bind:value={fDate} />
+        <input class="input" type="date" bind:value={fDate} />
       </label>
       <label class="field">
         <span>Source</span>
-        <select bind:value={fSource}>
+        <select class="input" bind:value={fSource}>
           <option value="press_release">Press Release</option>
           <option value="conference_poster">Conference Poster</option>
           <option value="publication">Peer-Reviewed Paper</option>
@@ -332,7 +408,7 @@
       </label>
       <label class="field">
         <span>Endpoint Type</span>
-        <select bind:value={fEndpointType}>
+        <select class="input" bind:value={fEndpointType}>
           <option value="binary">Binary / Proportion (%)</option>
           <option value="continuous">Continuous Mean ± SD</option>
           <option value="time_to_event">Time-to-Event (HR)</option>
@@ -341,7 +417,7 @@
       </label>
       <label class="field">
         <span>Analysis Population</span>
-        <select bind:value={fPopulation}>
+        <select class="input" bind:value={fPopulation}>
           <option value="itt">Intent-to-Treat (ITT)</option>
           <option value="mitt">Modified ITT (mITT)</option>
           <option value="per_protocol">Per-Protocol</option>
@@ -351,7 +427,7 @@
       </label>
       <label class="field">
         <span>Primary Endpoint Met?</span>
-        <select bind:value={fEpMet}>
+        <select class="input" bind:value={fEpMet}>
           <option value="unset">Unspecified</option>
           <option value="yes">Yes — Met</option>
           <option value="no">No — Missed</option>
@@ -359,37 +435,37 @@
       </label>
       <label class="field" style="grid-column: span 2;">
         <span>Primary Endpoint Name</span>
-        <input type="text" bind:value={fEndpointName} placeholder="e.g. ACR50 at Week 24" />
+        <input class="input" type="text" bind:value={fEndpointName} placeholder="e.g. ACR50 at Week 24" />
       </label>
       <label class="field">
         <span>Effect Size Summary</span>
-        <input type="text" bind:value={fEffectLabel} placeholder="e.g. +24% vs PBO or HR 0.68" />
+        <input class="input" type="text" bind:value={fEffectLabel} placeholder="e.g. +24% vs PBO or HR 0.68" />
       </label>
       <label class="field">
         <span>Reported p-value</span>
-        <input type="text" bind:value={fPVal} placeholder="e.g. 0.004" />
+        <input class="input" type="text" bind:value={fPVal} placeholder="e.g. 0.004" />
       </label>
       <label class="field">
         <span>Alpha Threshold</span>
-        <input type="text" bind:value={fAlpha} placeholder="0.05" />
+        <input class="input" type="text" bind:value={fAlpha} placeholder="0.05" />
       </label>
       {#if fEndpointType === 'time_to_event'}
         <label class="field">
           <span>Hazard Ratio (HR)</span>
-          <input type="text" bind:value={fHr} placeholder="e.g. 0.68" />
+          <input class="input" type="text" bind:value={fHr} placeholder="e.g. 0.68" />
         </label>
       {/if}
       <label class="field">
         <span>95% CI Lower</span>
-        <input type="text" bind:value={fCiLo} placeholder="e.g. 0.51" />
+        <input class="input" type="text" bind:value={fCiLo} placeholder="e.g. 0.51" />
       </label>
       <label class="field">
         <span>95% CI Upper</span>
-        <input type="text" bind:value={fCiHi} placeholder="e.g. 0.90" />
+        <input class="input" type="text" bind:value={fCiHi} placeholder="e.g. 0.90" />
       </label>
       <label class="field">
         <span>Source URL</span>
-        <input type="url" bind:value={fSourceUrl} placeholder="https://…" />
+        <input class="input" type="url" bind:value={fSourceUrl} placeholder="https://…" />
       </label>
     </div>
 
@@ -421,26 +497,26 @@
       </div>
       {#each fArms as arm, idx (idx)}
         <div class="ce-arm-row">
-          <input type="text" bind:value={arm.arm_name} placeholder="Arm name" />
+          <input class="input input-sm" type="text" bind:value={arm.arm_name} placeholder="Arm name" />
           <label class="check-row" style="font-size: 0.74rem;">
             <input type="checkbox" bind:checked={arm.is_control} />
             <span>Ctrl</span>
           </label>
-          <input type="number" bind:value={arm.enrolled_n} placeholder="Enrolled N" />
-          <input type="number" bind:value={arm.analyzed_n} placeholder="Analyzed N" />
-          <input type="number" bind:value={arm.discontinued_n} placeholder="Dropouts" />
+          <input class="input input-sm" type="number" min="0" step="1" bind:value={arm.enrolled_n} placeholder="Enrolled N" />
+          <input class="input input-sm" type="number" min="0" step="1" bind:value={arm.analyzed_n} placeholder="Analyzed N" />
+          <input class="input input-sm" type="number" min="0" step="1" bind:value={arm.discontinued_n} placeholder="Dropouts" />
           {#if fEndpointType === 'binary'}
-            <input type="text" bind:value={arm.response_rate_pct} placeholder="Resp %" />
-            <input type="text" bind:value={arm.sae_rate_pct} placeholder="SAE %" />
+            <input class="input input-sm" type="text" bind:value={arm.response_rate_pct} placeholder="Resp %" />
+            <input class="input input-sm" type="text" bind:value={arm.sae_rate_pct} placeholder="SAE %" />
           {:else if fEndpointType === 'continuous'}
-            <input type="text" bind:value={arm.mean_change} placeholder="Mean Δ" />
-            <input type="text" bind:value={arm.sd} placeholder="SD" />
+            <input class="input input-sm" type="text" bind:value={arm.mean_change} placeholder="Mean Δ" />
+            <input class="input input-sm" type="text" bind:value={arm.sd} placeholder="SD" />
           {:else if fEndpointType === 'time_to_event'}
-            <input type="number" bind:value={arm.responder_n} placeholder="Events N" />
-            <input type="text" bind:value={arm.median_tte_months} placeholder="Med. mo" />
+            <input class="input input-sm" type="number" min="0" step="1" bind:value={arm.responder_n} placeholder="Events N" />
+            <input class="input input-sm" type="text" bind:value={arm.median_tte_months} placeholder="Med. mo" />
           {:else}
-            <input type="text" bind:value={arm.mean_change} placeholder="Value" />
-            <input type="text" bind:value={arm.sae_rate_pct} placeholder="SAE %" />
+            <input class="input input-sm" type="text" bind:value={arm.mean_change} placeholder="Value" />
+            <input class="input input-sm" type="text" bind:value={arm.sae_rate_pct} placeholder="SAE %" />
           {/if}
           <button
             type="button"
@@ -457,6 +533,7 @@
     <label class="field" style="margin-bottom: 10px;">
       <span>PR Quotes / Statistical Notes (scanned for post-hoc, nominal p, trend spin)</span>
       <textarea
+        class="input"
         rows="3"
         bind:value={fNotes}
         placeholder="Paste key PR wording, sensitivity analyses, imputation method…"
@@ -464,7 +541,7 @@
     </label>
 
     <div class="ce-toolbar-actions">
-      <button type="submit" class="btn sm primary" disabled={saving}>
+      <button type="submit" class="btn sm btn-primary" disabled={saving}>
         {saving ? 'Saving…' : editingId ? 'Update & Re-Audit' : 'Save & Audit Readout'}
       </button>
       <button type="button" class="btn sm" onclick={() => (formOpen = false)}>Cancel</button>
@@ -473,9 +550,9 @@
 {/if}
 
 {#if loading}
-  <div class="empty-msg">Loading trial readouts…</div>
+  <div class="empty-state">Loading trial readouts…</div>
 {:else if readouts.length === 0}
-  <div class="empty-msg">
+  <div class="empty-state">
     No structured readouts logged for {trial.nct_id} yet.
     {trial.protocol?.has_results
       ? 'Click “Import CT.gov Results” to auto-parse the posted resultsSection.'
@@ -493,7 +570,7 @@
               · <span class="mono">{r.readout_date}</span>
             {/if}
             · {sourceLabel(r.source)}
-            {#if r.source_url}
+            {#if isSafeHttpUrl(r.source_url)}
               · <a href={r.source_url} target="_blank" rel="noopener noreferrer">Source ↗</a>
             {/if}
           </div>
@@ -506,7 +583,15 @@
             {r.audit.statistical_verdict}
           </span>
           <button type="button" class="btn sm" onclick={() => openEditForm(r)}>Edit</button>
-          <button type="button" class="btn sm" onclick={() => handleDelete(r.id)} title="Delete">×</button>
+          <button
+            type="button"
+            class="btn sm"
+            disabled={deletingId === r.id}
+            onclick={() => handleDelete(r)}
+            title="Delete"
+          >
+            ×
+          </button>
         </div>
       </div>
 
@@ -554,8 +639,11 @@
             <div class="ce-stat-cell">
               <span class="ce-stat-label">MDE @ 80% Power</span>
               <span class="ce-stat-val">
-                {r.audit.power_estimate.mde_at_80_power ?? '—'}
-                {r.endpoint_type === 'binary' ? 'pp' : r.endpoint_type === 'time_to_event' ? ' HR' : ''}
+                {#if r.audit.power_estimate.mde_at_80_power}
+                  {r.audit.power_estimate.mde_at_80_power}{r.endpoint_type === 'binary' ? 'pp' : r.endpoint_type === 'time_to_event' ? ' HR' : ''}
+                {:else}
+                  —
+                {/if}
               </span>
             </div>
             <div class="ce-stat-cell">
@@ -612,7 +700,9 @@
                     {:else if arm.mean_change}
                       {arm.mean_change}{#if arm.sd} ± {arm.sd}{/if}
                     {:else if arm.median_tte_months}
-                      {arm.median_tte_months} mo
+                      {arm.median_tte_months} mo{#if arm.responder_n != null} ({arm.responder_n} ev){/if}
+                    {:else if arm.responder_n != null}
+                      {arm.responder_n} {r.endpoint_type === 'time_to_event' ? 'events' : 'resp.'}
                     {:else}
                       —
                     {/if}

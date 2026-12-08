@@ -4,7 +4,7 @@
 //! - openFDA Class Safety & Approved SoC Labels (`/api/openfda/search`, `/api/programs/{id}/fda-labels*`, `/api/fda-labels/{id}`)
 //! - Shared `assemble_asset_program_evidence` used by `pipeline::list_programs`, `filings::get_research_matrix`, and `poller::build_asset_dossier`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use axum::Json;
@@ -14,6 +14,7 @@ use chrono::{NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
 use serde::{Deserialize, Serialize};
 
+use crate::app::server::pipeline::deserialize_double_option;
 use crate::app::server::{ApiError, AppState};
 use crate::app::storage::{LiteratureFilter, StorageError, Store};
 use crate::domain::clinical_evidence::{
@@ -23,48 +24,122 @@ use crate::domain::clinical_evidence::{
 };
 use crate::domain::research::{ClinicalTrial, DrugProgram};
 use crate::domain::target_biology::{
-    BiologicalTarget, PreclinicalRigorSummary, TargetBiologySummary,
+    BiologicalTarget, LiteraturePaper, PreclinicalRigorSummary, ProgramTargetBadge,
+    TargetBiologySummary,
 };
 use crate::engine::clinical_evidence::{
     audit_trial_readout, calibrate_program_pos, score_translational_assessment,
 };
 use crate::engine::target_biology::{score_preclinical_rigor, summarize_target_biology};
-use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
+use crate::ids::{
+    AssetId, BiologicalTargetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId,
+};
 use crate::market_data::MarketDataProvider;
 
 // ── Shared Zero-I/O Evidence Assembly ──────────────────────────────────────
 
 pub(crate) struct AssetProgramEvidence {
+    pub trials: Vec<ClinicalTrial>,
+    pub program_target_badges: HashMap<DrugProgramId, Vec<ProgramTargetBadge>>,
     pub calibrations: HashMap<DrugProgramId, PosCalibration>,
     pub translational_summaries: HashMap<DrugProgramId, TranslationalScoreSummary>,
     pub fda_labels_by_program: HashMap<DrugProgramId, Vec<FdaDrugLabel>>,
     pub readout_audits: Vec<(TrialReadout, ReadoutAuditReport)>,
 }
 
-/// Pure SQLite assembly of 7A/7B/7C evidence for all programs of an asset.
-/// Zero network I/O.
-pub(crate) fn assemble_asset_program_evidence(
-    store: &Store,
-    asset_id: AssetId,
-    programs: &[DrugProgram],
-) -> Result<AssetProgramEvidence, StorageError> {
-    let trials = store.list_clinical_trials(asset_id)?;
-    let readouts = store.list_asset_readouts(asset_id)?;
-    let translational_map = store.list_asset_translational_assessments(asset_id)?;
-    let fda_labels = store.list_asset_fda_labels(asset_id)?;
-    let literature = store.list_literature_papers(&LiteratureFilter {
-        asset_id: Some(asset_id),
-        limit: Some(200),
-        ..Default::default()
-    })?;
+/// Bulk-preloaded Phase 7B/7C cache for `GET /api/research/matrix` so assembling
+/// evidence across all assets performs O(1) SQL queries instead of N+1 scans.
+pub(crate) struct BulkEvidenceCache {
+    readouts_by_asset: HashMap<AssetId, Vec<TrialReadout>>,
+    translational_by_program: HashMap<DrugProgramId, TranslationalAssessment>,
+    fda_labels_by_program: HashMap<DrugProgramId, Vec<FdaDrugLabel>>,
+    targets_by_id: HashMap<BiologicalTargetId, BiologicalTarget>,
+    target_ids_by_program: HashMap<DrugProgramId, Vec<BiologicalTargetId>>,
+    literature_by_asset: HashMap<AssetId, Vec<LiteraturePaper>>,
+}
 
-    let mut targets_by_id: HashMap<crate::ids::BiologicalTargetId, BiologicalTarget> =
-        HashMap::new();
-    for t in store.list_biological_targets()? {
-        targets_by_id.insert(t.id, t);
+impl BulkEvidenceCache {
+    pub(crate) fn load(store: &Store) -> Result<Self, StorageError> {
+        let readouts_by_asset = store.list_all_readouts_grouped()?;
+        let translational_by_program = store.list_all_translational_assessments()?;
+        let fda_labels_by_program = store.list_all_fda_labels_grouped()?;
+
+        let mut targets_by_id = HashMap::new();
+        for t in store.list_biological_targets()? {
+            targets_by_id.insert(t.id, t);
+        }
+
+        let mut target_ids_by_program: HashMap<DrugProgramId, Vec<BiologicalTargetId>> =
+            HashMap::new();
+        for link in store.list_all_program_target_links()? {
+            target_ids_by_program
+                .entry(link.program_id)
+                .or_default()
+                .push(link.target_id);
+        }
+
+        let mut literature_by_asset: HashMap<AssetId, Vec<LiteraturePaper>> = HashMap::new();
+        for paper in store.list_literature_papers(&LiteratureFilter::default())? {
+            if let Some(aid) = paper.asset_id {
+                literature_by_asset.entry(aid).or_default().push(paper);
+            }
+        }
+
+        Ok(Self {
+            readouts_by_asset,
+            translational_by_program,
+            fda_labels_by_program,
+            targets_by_id,
+            target_ids_by_program,
+            literature_by_asset,
+        })
     }
-    let program_target_badges = store.list_targets_for_asset_programs(asset_id)?;
 
+    pub(crate) fn assemble_for_asset(
+        &mut self,
+        asset_id: AssetId,
+        programs: &[DrugProgram],
+        trials: &[ClinicalTrial],
+    ) -> AssetProgramEvidence {
+        let readouts = self.readouts_by_asset.remove(&asset_id).unwrap_or_default();
+        let mut fda_labels_by_program = HashMap::new();
+        for p in programs {
+            if let Some(labels) = self.fda_labels_by_program.remove(&p.id) {
+                fda_labels_by_program.insert(p.id, labels);
+            }
+        }
+        let lit = self
+            .literature_by_asset
+            .get(&asset_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        assemble_asset_program_evidence_from_parts(
+            programs,
+            trials,
+            readouts,
+            &self.translational_by_program,
+            fda_labels_by_program,
+            &self.targets_by_id,
+            &self.target_ids_by_program,
+            lit,
+            HashMap::new(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_asset_program_evidence_from_parts(
+    programs: &[DrugProgram],
+    trials: &[ClinicalTrial],
+    readouts: Vec<TrialReadout>,
+    translational_map: &HashMap<DrugProgramId, TranslationalAssessment>,
+    fda_labels_by_program: HashMap<DrugProgramId, Vec<FdaDrugLabel>>,
+    targets_by_id: &HashMap<BiologicalTargetId, BiologicalTarget>,
+    target_ids_by_program: &HashMap<DrugProgramId, Vec<BiologicalTargetId>>,
+    literature: &[LiteraturePaper],
+    program_target_badges: HashMap<DrugProgramId, Vec<ProgramTargetBadge>>,
+) -> AssetProgramEvidence {
     let readout_audits: Vec<(TrialReadout, ReadoutAuditReport)> = readouts
         .into_iter()
         .map(|r| {
@@ -72,14 +147,6 @@ pub(crate) fn assemble_asset_program_evidence(
             (r, audit)
         })
         .collect();
-
-    let mut fda_labels_by_program: HashMap<DrugProgramId, Vec<FdaDrugLabel>> = HashMap::new();
-    for label in fda_labels {
-        fda_labels_by_program
-            .entry(label.program_id)
-            .or_default()
-            .push(label);
-    }
 
     let mut calibrations = HashMap::with_capacity(programs.len());
     let mut translational_summaries = HashMap::with_capacity(programs.len());
@@ -90,23 +157,23 @@ pub(crate) fn assemble_asset_program_evidence(
             .filter(|t| t.program_id == Some(prog.id))
             .cloned()
             .collect();
-        let prog_trial_ids: std::collections::HashSet<ClinicalTrialId> =
-            prog_trials.iter().map(|t| t.id).collect();
+        let prog_trial_ids: HashSet<ClinicalTrialId> = prog_trials.iter().map(|t| t.id).collect();
 
+        // Match readouts strictly via the trial's current program assignment so reassigning
+        // or unlinking a trial never double-counts readouts across programs.
         let prog_readouts: Vec<(&TrialReadout, &ReadoutAuditReport)> = readout_audits
             .iter()
-            .filter(|(r, _)| r.program_id == Some(prog.id) || prog_trial_ids.contains(&r.trial_id))
+            .filter(|(r, _)| prog_trial_ids.contains(&r.trial_id))
             .map(|(r, a)| (r, a))
             .collect();
 
         let indication_hint =
             (!prog.indication.trim().is_empty()).then_some(prog.indication.as_str());
-        let prog_target_summaries: Vec<TargetBiologySummary> = program_target_badges
+        let prog_target_summaries: Vec<TargetBiologySummary> = target_ids_by_program
             .get(&prog.id)
-            .map(|badges| {
-                badges
-                    .iter()
-                    .filter_map(|b| targets_by_id.get(&b.target_id))
+            .map(|tids| {
+                tids.iter()
+                    .filter_map(|tid| targets_by_id.get(tid))
                     .filter_map(|t| t.open_targets_profile.as_ref())
                     .map(|prof| summarize_target_biology(prof, indication_hint))
                     .collect()
@@ -148,12 +215,72 @@ pub(crate) fn assemble_asset_program_evidence(
         calibrations.insert(prog.id, cal);
     }
 
-    Ok(AssetProgramEvidence {
+    AssetProgramEvidence {
+        trials: trials.to_vec(),
+        program_target_badges,
         calibrations,
         translational_summaries,
         fda_labels_by_program,
         readout_audits,
-    })
+    }
+}
+
+/// Pure SQLite assembly of 7A/7B/7C evidence for all programs of a single asset.
+/// Zero network I/O.
+pub(crate) fn assemble_asset_program_evidence(
+    store: &Store,
+    asset_id: AssetId,
+    programs: &[DrugProgram],
+) -> Result<AssetProgramEvidence, StorageError> {
+    let trials = store.list_clinical_trials(asset_id)?;
+    let readouts = store.list_asset_readouts(asset_id)?;
+    let translational_map = store.list_asset_translational_assessments(asset_id)?;
+    let fda_labels = store.list_asset_fda_labels(asset_id)?;
+    let literature = store.list_literature_papers(&LiteratureFilter {
+        asset_id: Some(asset_id),
+        limit: Some(200),
+        ..Default::default()
+    })?;
+
+    let program_target_badges = store.list_targets_for_asset_programs(asset_id)?;
+    let mut target_ids_by_program: HashMap<DrugProgramId, Vec<BiologicalTargetId>> =
+        HashMap::with_capacity(program_target_badges.len());
+    let mut needed_target_ids: HashSet<BiologicalTargetId> = HashSet::new();
+    for (&pid, badges) in &program_target_badges {
+        let ids: Vec<BiologicalTargetId> = badges.iter().map(|b| b.target_id).collect();
+        for &tid in &ids {
+            needed_target_ids.insert(tid);
+        }
+        target_ids_by_program.insert(pid, ids);
+    }
+
+    let mut targets_by_id: HashMap<BiologicalTargetId, BiologicalTarget> =
+        HashMap::with_capacity(needed_target_ids.len());
+    for tid in needed_target_ids {
+        if let Some(t) = store.get_biological_target(tid)? {
+            targets_by_id.insert(t.id, t);
+        }
+    }
+
+    let mut fda_labels_by_program: HashMap<DrugProgramId, Vec<FdaDrugLabel>> = HashMap::new();
+    for label in fda_labels {
+        fda_labels_by_program
+            .entry(label.program_id)
+            .or_default()
+            .push(label);
+    }
+
+    Ok(assemble_asset_program_evidence_from_parts(
+        programs,
+        &trials,
+        readouts,
+        &translational_map,
+        fda_labels_by_program,
+        &targets_by_id,
+        &target_ids_by_program,
+        &literature,
+        program_target_badges,
+    ))
 }
 
 /// Load linked target biology summaries for a single program (used by `GET/PUT /api/programs/{id}/translational`).
@@ -237,6 +364,181 @@ pub(super) struct ReadoutWriteRequest {
     raw_notes: String,
 }
 
+#[derive(Deserialize)]
+pub(super) struct UpdateReadoutRequest {
+    title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    readout_date: Option<Option<String>>,
+    source: Option<ReadoutSource>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    source_url: Option<Option<String>>,
+    is_interim: Option<bool>,
+    primary_endpoint_name: Option<String>,
+    endpoint_type: Option<ReadoutEndpointType>,
+    analysis_population: Option<ReadoutAnalysisPopulation>,
+    effect_size_label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    hazard_ratio: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    ci_lower: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    ci_upper: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    p_value: Option<Option<String>>,
+    p_value_is_nominal: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    alpha_threshold: Option<Option<String>>,
+    multiplicity_adjusted: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    primary_endpoint_met: Option<Option<bool>>,
+    arms: Option<Vec<ReadoutArmResult>>,
+    raw_notes: Option<String>,
+}
+
+fn sanitize_opt_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn validate_source_url(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(url) = sanitize_opt_string(raw) else {
+        return Ok(None);
+    };
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(ApiError::BadRequest(
+            "source_url must start with http:// or https://".into(),
+        ));
+    }
+    Ok(Some(url))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_readout_fields(
+    title: &str,
+    endpoint_type: ReadoutEndpointType,
+    hazard_ratio: Option<Decimal>,
+    ci_lower: Option<Decimal>,
+    ci_upper: Option<Decimal>,
+    p_value: Option<Decimal>,
+    alpha_threshold: Option<Decimal>,
+    arms: &mut [ReadoutArmResult],
+) -> Result<(), ApiError> {
+    if title.trim().is_empty() {
+        return Err(ApiError::BadRequest("readout title cannot be empty".into()));
+    }
+    if let Some(p) = p_value
+        && !(Decimal::ZERO..=Decimal::ONE).contains(&p)
+    {
+        return Err(ApiError::BadRequest(
+            "p_value must be between 0 and 1".into(),
+        ));
+    }
+    if let Some(a) = alpha_threshold
+        && (a <= Decimal::ZERO || a >= Decimal::ONE)
+    {
+        return Err(ApiError::BadRequest(
+            "alpha_threshold must be strictly between 0 and 1".into(),
+        ));
+    }
+    if let Some(hr) = hazard_ratio
+        && hr <= Decimal::ZERO
+    {
+        return Err(ApiError::BadRequest(
+            "hazard_ratio must be greater than 0".into(),
+        ));
+    }
+    if let (Some(lo), Some(hi)) = (ci_lower, ci_upper) {
+        if lo > hi {
+            return Err(ApiError::BadRequest(
+                "ci_lower cannot exceed ci_upper".into(),
+            ));
+        }
+        if endpoint_type == ReadoutEndpointType::TimeToEvent && lo <= Decimal::ZERO {
+            return Err(ApiError::BadRequest(
+                "time_to_event confidence interval bounds must be > 0".into(),
+            ));
+        }
+    }
+    for (idx, arm) in arms.iter_mut().enumerate() {
+        arm.arm_name = arm.arm_name.trim().to_string();
+        if arm.arm_name.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "arm #{} arm_name cannot be empty",
+                idx + 1
+            )));
+        }
+        for (fname, val) in [
+            ("enrolled_n", arm.enrolled_n),
+            ("analyzed_n", arm.analyzed_n),
+            ("discontinued_n", arm.discontinued_n),
+            ("responder_n", arm.responder_n),
+        ] {
+            if val.is_some_and(|v| v < 0) {
+                return Err(ApiError::BadRequest(format!(
+                    "arm '{}' {fname} cannot be negative",
+                    arm.arm_name
+                )));
+            }
+        }
+        if let (Some(enr), Some(ana)) = (arm.enrolled_n, arm.analyzed_n)
+            && ana > enr
+        {
+            return Err(ApiError::BadRequest(format!(
+                "arm '{}' analyzed_n ({ana}) cannot exceed enrolled_n ({enr})",
+                arm.arm_name
+            )));
+        }
+        if let (Some(enr), Some(disc)) = (arm.enrolled_n, arm.discontinued_n)
+            && disc > enr
+        {
+            return Err(ApiError::BadRequest(format!(
+                "arm '{}' discontinued_n ({disc}) cannot exceed enrolled_n ({enr})",
+                arm.arm_name
+            )));
+        }
+        if let Some(resp) = arm.responder_n
+            && let Some(n) = arm.analyzed_n.or(arm.enrolled_n)
+            && resp > n
+        {
+            return Err(ApiError::BadRequest(format!(
+                "arm '{}' responder_n ({resp}) cannot exceed sample size ({n})",
+                arm.arm_name
+            )));
+        }
+        for (fname, pct) in [
+            ("response_rate_pct", arm.response_rate_pct),
+            ("sae_rate_pct", arm.sae_rate_pct),
+            ("ae_discontinuation_pct", arm.ae_discontinuation_pct),
+        ] {
+            if let Some(v) = pct
+                && !(Decimal::ZERO..=dec!(100)).contains(&v)
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "arm '{}' {fname} must be between 0 and 100",
+                    arm.arm_name
+                )));
+            }
+        }
+        if let Some(sd) = arm.sd
+            && sd < Decimal::ZERO
+        {
+            return Err(ApiError::BadRequest(format!(
+                "arm '{}' sd cannot be negative",
+                arm.arm_name
+            )));
+        }
+        if let Some(med) = arm.median_tte_months
+            && med < Decimal::ZERO
+        {
+            return Err(ApiError::BadRequest(format!(
+                "arm '{}' median_tte_months cannot be negative",
+                arm.arm_name
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_opt_dec_field(raw: Option<String>, name: &str) -> Result<Option<Decimal>, ApiError> {
     match raw {
         None => Ok(None),
@@ -313,18 +615,27 @@ pub(super) async fn list_asset_readouts<P: MarketDataProvider>(
 pub(super) async fn create_trial_readout<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(trial_id): Path<ClinicalTrialId>,
-    Json(req): Json<ReadoutWriteRequest>,
+    Json(mut req): Json<ReadoutWriteRequest>,
 ) -> Result<(StatusCode, Json<TrialReadoutView>), ApiError> {
-    let title = req.title.trim();
-    if title.is_empty() {
-        return Err(ApiError::BadRequest("readout title cannot be empty".into()));
-    }
+    let title = req.title.trim().to_string();
     let readout_date = parse_opt_date_field(req.readout_date, "readout_date")?;
+    let source_url = validate_source_url(req.source_url)?;
     let hazard_ratio = parse_opt_dec_field(req.hazard_ratio, "hazard_ratio")?;
     let ci_lower = parse_opt_dec_field(req.ci_lower, "ci_lower")?;
     let ci_upper = parse_opt_dec_field(req.ci_upper, "ci_upper")?;
     let p_value = parse_opt_dec_field(req.p_value, "p_value")?;
     let alpha_threshold = parse_opt_dec_field(req.alpha_threshold, "alpha_threshold")?;
+
+    validate_readout_fields(
+        &title,
+        req.endpoint_type,
+        hazard_ratio,
+        ci_lower,
+        ci_upper,
+        p_value,
+        alpha_threshold,
+        &mut req.arms,
+    )?;
 
     let store = state.lock_store()?;
     let trial = store
@@ -337,13 +648,10 @@ pub(super) async fn create_trial_readout<P: MarketDataProvider>(
         trial_id,
         asset_id: trial.asset_id,
         program_id: trial.program_id,
-        title: title.to_string(),
+        title,
         readout_date,
         source: req.source,
-        source_url: req
-            .source_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        source_url,
         is_interim: req.is_interim,
         primary_endpoint_name: req.primary_endpoint_name.trim().to_string(),
         endpoint_type: req.endpoint_type,
@@ -369,48 +677,112 @@ pub(super) async fn create_trial_readout<P: MarketDataProvider>(
 pub(super) async fn update_trial_readout<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(readout_id): Path<TrialReadoutId>,
-    Json(req): Json<ReadoutWriteRequest>,
+    Json(req): Json<UpdateReadoutRequest>,
 ) -> Result<Json<TrialReadoutView>, ApiError> {
-    let title = req.title.trim();
-    if title.is_empty() {
-        return Err(ApiError::BadRequest("readout title cannot be empty".into()));
-    }
-    let readout_date = parse_opt_date_field(req.readout_date, "readout_date")?;
-    let hazard_ratio = parse_opt_dec_field(req.hazard_ratio, "hazard_ratio")?;
-    let ci_lower = parse_opt_dec_field(req.ci_lower, "ci_lower")?;
-    let ci_upper = parse_opt_dec_field(req.ci_upper, "ci_upper")?;
-    let p_value = parse_opt_dec_field(req.p_value, "p_value")?;
-    let alpha_threshold = parse_opt_dec_field(req.alpha_threshold, "alpha_threshold")?;
+    let parsed_date = match req.readout_date {
+        None => None,
+        Some(opt) => Some(parse_opt_date_field(opt, "readout_date")?),
+    };
+    let parsed_url = match req.source_url {
+        None => None,
+        Some(opt) => Some(validate_source_url(opt)?),
+    };
+    let parsed_hr = match req.hazard_ratio {
+        None => None,
+        Some(opt) => Some(parse_opt_dec_field(opt, "hazard_ratio")?),
+    };
+    let parsed_ci_lo = match req.ci_lower {
+        None => None,
+        Some(opt) => Some(parse_opt_dec_field(opt, "ci_lower")?),
+    };
+    let parsed_ci_hi = match req.ci_upper {
+        None => None,
+        Some(opt) => Some(parse_opt_dec_field(opt, "ci_upper")?),
+    };
+    let parsed_p = match req.p_value {
+        None => None,
+        Some(opt) => Some(parse_opt_dec_field(opt, "p_value")?),
+    };
+    let parsed_alpha = match req.alpha_threshold {
+        None => None,
+        Some(opt) => Some(parse_opt_dec_field(opt, "alpha_threshold")?),
+    };
 
     let store = state.lock_store()?;
     let mut existing = store
         .get_trial_readout(readout_id)?
         .ok_or_else(|| ApiError::NotFound(format!("trial readout {readout_id} not found")))?;
 
-    existing.title = title.to_string();
-    existing.readout_date = readout_date;
-    existing.source = req.source;
-    existing.source_url = req
-        .source_url
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    existing.is_interim = req.is_interim;
-    existing.primary_endpoint_name = req.primary_endpoint_name.trim().to_string();
-    existing.endpoint_type = req.endpoint_type;
-    existing.analysis_population = req.analysis_population;
-    existing.effect_size_label = req.effect_size_label.trim().to_string();
-    existing.hazard_ratio = hazard_ratio;
-    existing.ci_lower = ci_lower;
-    existing.ci_upper = ci_upper;
-    existing.p_value = p_value;
-    existing.p_value_is_nominal = req.p_value_is_nominal;
-    existing.alpha_threshold = alpha_threshold;
-    existing.multiplicity_adjusted = req.multiplicity_adjusted;
-    existing.primary_endpoint_met = req.primary_endpoint_met;
-    existing.arms = req.arms;
-    existing.raw_notes = req.raw_notes.trim().to_string();
-    existing.updated_at = Utc::now();
+    if let Some(title) = req.title {
+        existing.title = title.trim().to_string();
+    }
+    if let Some(d) = parsed_date {
+        existing.readout_date = d;
+    }
+    if let Some(src) = req.source {
+        existing.source = src;
+    }
+    if let Some(url) = parsed_url {
+        existing.source_url = url;
+    }
+    if let Some(interim) = req.is_interim {
+        existing.is_interim = interim;
+    }
+    if let Some(ep) = req.primary_endpoint_name {
+        existing.primary_endpoint_name = ep.trim().to_string();
+    }
+    if let Some(et) = req.endpoint_type {
+        existing.endpoint_type = et;
+    }
+    if let Some(pop) = req.analysis_population {
+        existing.analysis_population = pop;
+    }
+    if let Some(eff) = req.effect_size_label {
+        existing.effect_size_label = eff.trim().to_string();
+    }
+    if let Some(hr) = parsed_hr {
+        existing.hazard_ratio = hr;
+    }
+    if let Some(lo) = parsed_ci_lo {
+        existing.ci_lower = lo;
+    }
+    if let Some(hi) = parsed_ci_hi {
+        existing.ci_upper = hi;
+    }
+    if let Some(p) = parsed_p {
+        existing.p_value = p;
+    }
+    if let Some(nom) = req.p_value_is_nominal {
+        existing.p_value_is_nominal = nom;
+    }
+    if let Some(alpha) = parsed_alpha {
+        existing.alpha_threshold = alpha;
+    }
+    if let Some(mult) = req.multiplicity_adjusted {
+        existing.multiplicity_adjusted = mult;
+    }
+    if let Some(met) = req.primary_endpoint_met {
+        existing.primary_endpoint_met = met;
+    }
+    if let Some(arms) = req.arms {
+        existing.arms = arms;
+    }
+    if let Some(notes) = req.raw_notes {
+        existing.raw_notes = notes.trim().to_string();
+    }
 
+    validate_readout_fields(
+        &existing.title,
+        existing.endpoint_type,
+        existing.hazard_ratio,
+        existing.ci_lower,
+        existing.ci_upper,
+        existing.p_value,
+        existing.alpha_threshold,
+        &mut existing.arms,
+    )?;
+
+    existing.updated_at = Utc::now();
     store.update_trial_readout(&existing)?;
     Ok(Json(to_readout_view(existing)))
 }
@@ -432,13 +804,15 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(trial_id): Path<ClinicalTrialId>,
 ) -> Result<Json<ImportCtGovReadoutsResponse>, ApiError> {
-    let (nct_id, asset_id, program_id) = {
+    let (nct_id, asset_id) = {
         let store = state.lock_store()?;
         let trial = store
             .get_clinical_trial(trial_id)?
             .ok_or_else(|| ApiError::NotFound(format!("clinical trial {trial_id} not found")))?;
-        (trial.nct_id, trial.asset_id, trial.program_id)
+        (trial.nct_id, trial.asset_id)
     };
+
+    let _guard = state.try_begin_sync(asset_id, "ctgov_readouts")?;
 
     let fetched = state
         .research
@@ -447,21 +821,31 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
         .await?;
 
     let store = state.lock_store()?;
-    let existing = store.list_trial_readouts(trial_id)?;
+    let trial = store
+        .get_clinical_trial(trial_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("clinical trial {trial_id} not found")))?;
+    let program_id = trial.program_id;
+    let mut existing = store.list_trial_readouts(trial_id)?;
     let now = Utc::now();
     let mut imported = 0usize;
 
     for raw in fetched {
         let ep_key = raw.primary_endpoint_name.trim().to_ascii_lowercase();
-        let existing_match = existing.iter().find(|r| {
+        let existing_idx = existing.iter().position(|r| {
             r.source == ReadoutSource::CtgovResults
                 && r.primary_endpoint_name.trim().to_ascii_lowercase() == ep_key
         });
         let ctgov_url = Some(format!(
             "https://clinicaltrials.gov/study/{nct_id}?tab=results"
         ));
-        if let Some(prev) = existing_match {
-            let mut updated = prev.clone();
+        let inferred_met = raw.p_value.map(|p| {
+            let hr_unfavorable = raw.endpoint_type == ReadoutEndpointType::TimeToEvent
+                && raw.hazard_ratio.is_some_and(|hr| hr > Decimal::ONE);
+            p < dec!(0.05) && !hr_unfavorable
+        });
+        if let Some(idx) = existing_idx {
+            let mut updated = existing[idx].clone();
+            updated.program_id = program_id;
             updated.title = raw.title;
             updated.readout_date = raw.readout_date;
             updated.source_url = ctgov_url;
@@ -471,14 +855,15 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
             updated.ci_lower = raw.ci_lower;
             updated.ci_upper = raw.ci_upper;
             updated.p_value = raw.p_value;
+            updated.primary_endpoint_met = inferred_met;
             updated.arms = raw.arms;
             if updated.raw_notes.trim().is_empty() {
                 updated.raw_notes = raw.raw_notes;
             }
             updated.updated_at = now;
             store.update_trial_readout(&updated)?;
+            existing[idx] = updated;
         } else {
-            let primary_endpoint_met = raw.p_value.map(|p| p < dec!(0.05));
             let readout = TrialReadout {
                 id: TrialReadoutId::new(),
                 trial_id,
@@ -500,13 +885,14 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
                 p_value_is_nominal: false,
                 alpha_threshold: Some(dec!(0.05)),
                 multiplicity_adjusted: false,
-                primary_endpoint_met,
+                primary_endpoint_met: inferred_met,
                 arms: raw.arms,
                 raw_notes: raw.raw_notes,
                 created_at: now,
                 updated_at: now,
             };
             store.create_trial_readout(&readout)?;
+            existing.push(readout);
             imported += 1;
         }
     }
@@ -735,29 +1121,36 @@ pub(super) async fn pin_program_fda_label<P: MarketDataProvider>(
         .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?;
 
     let now = Utc::now();
-    let boxed_warning = req
-        .boxed_warning
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let boxed_warning = sanitize_opt_string(req.boxed_warning);
     let has_boxed_warning = req.has_boxed_warning || boxed_warning.is_some();
 
     let label = FdaDrugLabel {
         id: FdaLabelId::new(),
         program_id,
         asset_id: program.asset_id,
-        set_id: req.set_id.trim().to_string(),
+        set_id: req.set_id.trim().to_ascii_lowercase(),
         brand_name: req.brand_name.trim().to_string(),
         generic_name: req.generic_name.trim().to_string(),
-        manufacturer: req.manufacturer,
-        application_number: req.application_number,
-        pharm_class: req.pharm_class,
-        route: req.route,
-        indications_and_usage: req.indications_and_usage,
+        manufacturer: sanitize_opt_string(req.manufacturer),
+        application_number: sanitize_opt_string(req.application_number),
+        pharm_class: req
+            .pharm_class
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        route: req
+            .route
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        indications_and_usage: sanitize_opt_string(req.indications_and_usage),
         boxed_warning,
         has_boxed_warning,
-        warnings_and_cautions: req.warnings_and_cautions,
-        adverse_reactions_summary: req.adverse_reactions_summary,
-        effective_time: req.effective_time,
+        warnings_and_cautions: sanitize_opt_string(req.warnings_and_cautions),
+        adverse_reactions_summary: sanitize_opt_string(req.adverse_reactions_summary),
+        effective_time: sanitize_opt_string(req.effective_time),
         is_soc_benchmark: req.is_soc_benchmark,
         notes: req.notes.trim().to_string(),
         fetched_at: now,
@@ -1137,5 +1530,215 @@ mod tests {
         assert!(md.contains("## Translational Fidelity Matrix"));
         assert!(md.contains("## FDA Class Safety & Standard of Care Labels"));
         assert!(md.contains("RINVOQ"));
+    }
+
+    async fn setup_app() -> (axum::Router, crate::ids::AssetId, String, String) {
+        let store = Store::open_in_memory().unwrap();
+        let asset = Asset::new(
+            Ticker::new("EVID"),
+            "Evidence Bio",
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        );
+        let asset_id = asset.id();
+        store.upsert_asset(&asset).unwrap();
+        let state = AppState::new(store, MockProvider::new(), chrono::Duration::minutes(5));
+        let app = router(state);
+        let (st, prog_val) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{asset_id}/programs"),
+            Some(json!({
+                "name": "EVID-101",
+                "modality": "small_molecule",
+                "indication": "Rheumatoid Arthritis",
+                "stage": "phase2"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let prog_a = prog_val["id"].as_str().unwrap().to_string();
+        let (st, trial_val) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{asset_id}/trials"),
+            Some(json!({
+                "nct_id": "NCT05559999",
+                "program_id": prog_a,
+                "brief_title": "Phase 2b Study",
+                "phase": "PHASE2",
+                "overall_status": "COMPLETED"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let trial_id = trial_val["id"].as_str().unwrap().to_string();
+        (app, asset_id, prog_a, trial_id)
+    }
+
+    #[tokio::test]
+    async fn patch_readout_preserves_fields_validates_bounds_and_syncs_trial_reassign() {
+        let (app, asset_id, prog_a, trial_id) = setup_app().await;
+
+        // Create second program B
+        let (st, prog_b_json) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/assets/{asset_id}/programs"),
+            Some(json!({
+                "name": "BTEC-202",
+                "modality": "antibody",
+                "indication": "Rheumatoid Arthritis",
+                "stage": "phase2"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let prog_b = prog_b_json["id"].as_str().unwrap().to_string();
+
+        // Reject javascript: XSS source_url and out-of-range p_value
+        let (st_xss, _) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/trials/{trial_id}/readouts"),
+            Some(json!({
+                "title": "Bad URL",
+                "source_url": "javascript:alert(1)"
+            })),
+        )
+        .await;
+        assert_eq!(st_xss, StatusCode::BAD_REQUEST);
+
+        let (st_neg_p, _) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/trials/{trial_id}/readouts"),
+            Some(json!({
+                "title": "Negative p",
+                "p_value": "-0.05"
+            })),
+        )
+        .await;
+        assert_eq!(st_neg_p, StatusCode::BAD_REQUEST);
+
+        // Create valid controlled readout
+        let (st_create, created) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/trials/{trial_id}/readouts"),
+            Some(json!({
+                "title": "Original Title",
+                "readout_date": "2026-03-01",
+                "source": "press_release",
+                "source_url": "https://example.com/pr",
+                "primary_endpoint_name": "ACR50",
+                "endpoint_type": "binary",
+                "analysis_population": "itt",
+                "p_value": "0.002",
+                "multiplicity_adjusted": true,
+                "primary_endpoint_met": true,
+                "arms": [
+                    { "arm_name": "Drug", "is_control": false, "enrolled_n": 100, "analyzed_n": 98, "discontinued_n": 2, "response_rate_pct": "55.0" },
+                    { "arm_name": "Placebo", "is_control": true, "enrolled_n": 100, "analyzed_n": 97, "discontinued_n": 3, "response_rate_pct": "22.0" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::CREATED);
+        let readout_id = created["id"].as_str().unwrap();
+
+        // Partial PATCH with only title preserves p_value, arms, readout_date, source_url
+        let (st_patch, patched) = json_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/readouts/{readout_id}"),
+            Some(json!({ "title": "Renamed Title" })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK);
+        assert_eq!(patched["title"], "Renamed Title");
+        assert_eq!(patched["p_value"], "0.002");
+        assert_eq!(patched["readout_date"], "2026-03-01");
+        assert_eq!(patched["source_url"], "https://example.com/pr");
+        assert_eq!(patched["arms"].as_array().unwrap().len(), 2);
+
+        // Reassign trial from Program A to Program B; readout PoS must move strictly to Program B
+        let (st_move, _) = json_req(
+            &app,
+            Method::PATCH,
+            &format!("/api/trials/{trial_id}"),
+            Some(json!({ "program_id": prog_b })),
+        )
+        .await;
+        assert_eq!(st_move, StatusCode::OK);
+
+        let (st_progs, progs_res) = json_req(
+            &app,
+            Method::GET,
+            &format!("/api/assets/{asset_id}/programs"),
+            None,
+        )
+        .await;
+        assert_eq!(st_progs, StatusCode::OK);
+        let vals = progs_res["valuation"]["programs"].as_array().unwrap();
+        let val_a = vals
+            .iter()
+            .find(|v| v["program_id"] == prog_a.as_str())
+            .unwrap();
+        let val_b = vals
+            .iter()
+            .find(|v| v["program_id"] == prog_b.as_str())
+            .unwrap();
+        assert!(
+            !val_a["pos_calibration"]["adjustments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["source"] == "readout_audit"),
+            "Program A must not retain readout credit after trial reassignment"
+        );
+        assert!(
+            val_b["pos_calibration"]["adjustments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["source"] == "readout_audit"),
+            "Program B must receive readout credit after trial reassignment"
+        );
+
+        // Pin FDA label as SoC, then re-pin with is_soc_benchmark=false -> must preserve SoC=true
+        let (st_pin1, pin1) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/programs/{prog_a}/fda-labels"),
+            Some(json!({
+                "set_id": "SET-MIXED-CASE",
+                "brand_name": "RINVOQ",
+                "generic_name": "UPADACITINIB",
+                "is_soc_benchmark": true,
+                "notes": "Key SoC"
+            })),
+        )
+        .await;
+        assert_eq!(st_pin1, StatusCode::CREATED);
+        assert_eq!(pin1["is_soc_benchmark"], true);
+
+        let (st_pin2, pin2) = json_req(
+            &app,
+            Method::POST,
+            &format!("/api/programs/{prog_a}/fda-labels"),
+            Some(json!({
+                "set_id": "set-mixed-case",
+                "brand_name": "RINVOQ",
+                "generic_name": "UPADACITINIB",
+                "is_soc_benchmark": false
+            })),
+        )
+        .await;
+        assert_eq!(st_pin2, StatusCode::CREATED);
+        assert_eq!(pin2["id"], pin1["id"]);
+        assert_eq!(pin2["is_soc_benchmark"], true);
+        assert_eq!(pin2["notes"], "Key SoC");
     }
 }

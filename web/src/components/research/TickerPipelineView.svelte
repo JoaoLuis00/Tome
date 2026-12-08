@@ -120,6 +120,7 @@
         targetNotesInput = '';
       }
       onToast?.(`Linked ${symInput.toUpperCase()} to ${program.name}`);
+      void refreshPrograms();
     } catch (err) {
       targetLinkError = err instanceof Error ? err.message : 'Failed to link target';
       targetLinkErrorProgramId = program.id;
@@ -144,6 +145,7 @@
           : p,
       );
       onToast?.(`Unlinked ${hgnc} from ${program.name}`);
+      void refreshPrograms();
     } catch (err) {
       targetLinkError = err instanceof Error ? err.message : 'Failed to unlink target';
       targetLinkErrorProgramId = program.id;
@@ -277,6 +279,9 @@
         discoverOpen = false;
         discoverLoading = false;
         discoverHits = [];
+        inspectedTrialId = null;
+        landscapeProgram = null;
+        evidenceProgramId = null;
         void loadAll(id);
       });
     }
@@ -484,6 +489,7 @@
       onToast?.(
         `Synced ${res.synced} trial${res.synced === 1 ? '' : 's'}${res.changed > 0 ? ` (${res.changed} changed!)` : ''}`,
       );
+      void refreshPrograms();
     } catch (err) {
       trialsError = err instanceof Error ? err.message : 'ClinicalTrials.gov sync failed';
     } finally {
@@ -502,6 +508,7 @@
         program_id: programId || null,
       });
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
+      void refreshPrograms();
     } catch (err) {
       if (selectEl) {
         selectEl.value = prevValue;
@@ -520,6 +527,7 @@
       await researchApi.deleteTrial(trial.id);
       trials = trials.filter((t) => t.id !== trial.id);
       onToast?.(`Untracked ${trial.nct_id}`);
+      void refreshPrograms();
     } catch (err) {
       onToast?.(err instanceof Error ? err.message : 'Failed to untrack trial');
     } finally {
@@ -1518,10 +1526,14 @@
     initialTab={inspectedTrialInitialTab}
     onClose={() => (inspectedTrialId = null)}
     onTrialUpdated={(updated) => {
+      const prev = trials.find((t) => t.id === updated.id);
       trials = trials.map((t) => (t.id === updated.id ? updated : t));
+      if (prev && prev.endpoint_hardness_override !== updated.endpoint_hardness_override) {
+        void refreshPrograms();
+      }
     }}
     onReadoutsChanged={() => {
-      void loadAll(asset.id);
+      void refreshPrograms();
     }}
     {onToast}
   />
@@ -1542,7 +1554,7 @@
     valuation={valuationMap.get(evidenceProgram.id) ?? null}
     initialTab={evidenceInitialTab}
     onClose={() => (evidenceProgramId = null)}
-    onProgramUpdated={() => loadAll(asset.id)}
+    onProgramUpdated={refreshPrograms}
     {onToast}
   />
 {/if}

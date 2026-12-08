@@ -279,8 +279,8 @@
           break;
         case 'rnpv':
           cmp = compareNullableNum(
-            parseOptionalNum(a.pipeline_to_ev_ratio),
-            parseOptionalNum(b.pipeline_to_ev_ratio),
+            parseOptionalNum(a.pipeline_to_ev_ratio ?? a.evidence_pipeline_to_ev_ratio),
+            parseOptionalNum(b.pipeline_to_ev_ratio ?? b.evidence_pipeline_to_ev_ratio),
             dir,
           );
           break;
@@ -851,6 +851,8 @@
                   </button>
                 {:else if row.total_pipeline_value_usd}
                   <span>{fmtCompactMoney(row.total_pipeline_value_usd, 'USD')}</span>
+                {:else if row.evidence_pipeline_value_usd}
+                  <span class="muted">Ev {fmtCompactMoney(row.evidence_pipeline_value_usd, 'USD')}</span>
                 {:else}
                   <span class="dim">—</span>
                 {/if}

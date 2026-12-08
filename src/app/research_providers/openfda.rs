@@ -33,7 +33,7 @@ impl OpenFdaApiProvider {
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .expect("failed to build reqwest client for openFDA");
         Self {
             client,
             endpoint: OPENFDA_LABEL_ENDPOINT.to_string(),
@@ -64,18 +64,19 @@ pub(crate) fn build_openfda_search_expr(query: &str) -> Option<String> {
             }
         })
         .collect();
-    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.is_empty() {
+    let mut trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.len() > 120 {
+        trimmed.truncate(120);
+        trimmed = trimmed.trim().to_string();
+    }
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    // Quote multi-word queries so Lucene matches brand, generic, pharmacologic class, or indication.
-    let term = if trimmed.contains(' ') {
-        format!("\"{trimmed}\"")
-    } else {
-        trimmed
-    };
+    // Always quote and URL-encode so hyphens (PD-1, GLP-1), spaces, and Lucene
+    // keywords (OR/AND/NOT) are treated as literal search terms.
+    let encoded_term = format!("%22{}%22", trimmed.replace(' ', "+"));
     Some(format!(
-        "openfda.brand_name:{term}+OR+openfda.generic_name:{term}+OR+openfda.pharm_class_epc:{term}+OR+openfda.pharm_class_moa:{term}+OR+indications_and_usage:{term}"
+        "openfda.brand_name:{encoded_term}+OR+openfda.generic_name:{encoded_term}+OR+openfda.pharm_class_epc:{encoded_term}+OR+openfda.pharm_class_moa:{encoded_term}+OR+indications_and_usage:{encoded_term}"
     ))
 }
 
@@ -110,6 +111,12 @@ impl OpenFdaProvider for OpenFdaApiProvider {
             // openFDA returns HTTP 404 when a valid search matches zero labels.
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
+            }
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(ResearchDataError::FetchFailed {
+                    provider: "openfda".into(),
+                    reason: "openFDA rate limit exceeded (HTTP 429); retry shortly".into(),
+                });
             }
             if !resp.status().is_success() {
                 return Err(ResearchDataError::FetchFailed {
@@ -148,6 +155,20 @@ fn first_string_in_array(val: Option<&Value>) -> Option<String> {
         .iter()
         .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .map(String::from)
+}
+
+fn join_strings_in_array(val: Option<&Value>) -> Option<String> {
+    let joined = val?
+        .as_array()?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
 }
 
 fn all_strings_in_array(val: Option<&Value>) -> Vec<String> {
@@ -215,18 +236,18 @@ pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
         }
         let route = all_strings_in_array(openfda.and_then(|o| o.get("route")));
 
-        let boxed_raw = first_string_in_array(entry.get("boxed_warning"));
+        let boxed_raw = join_strings_in_array(entry.get("boxed_warning"));
         let boxed_warning = clean_excerpt(boxed_raw.as_deref(), MAX_EXCERPT_CHARS);
         let has_boxed_warning = boxed_warning.is_some();
 
-        let indications_raw = first_string_in_array(entry.get("indications_and_usage"));
+        let indications_raw = join_strings_in_array(entry.get("indications_and_usage"));
         let indications_and_usage = clean_excerpt(indications_raw.as_deref(), MAX_EXCERPT_CHARS);
 
-        let warnings_raw = first_string_in_array(entry.get("warnings_and_cautions"))
-            .or_else(|| first_string_in_array(entry.get("warnings")));
+        let warnings_raw = join_strings_in_array(entry.get("warnings_and_cautions"))
+            .or_else(|| join_strings_in_array(entry.get("warnings")));
         let warnings_and_cautions = clean_excerpt(warnings_raw.as_deref(), MAX_EXCERPT_CHARS);
 
-        let ae_raw = first_string_in_array(entry.get("adverse_reactions"));
+        let ae_raw = join_strings_in_array(entry.get("adverse_reactions"));
         let adverse_reactions_summary = clean_excerpt(ae_raw.as_deref(), MAX_EXCERPT_CHARS);
 
         let effective_time = entry
@@ -309,9 +330,12 @@ mod tests {
     #[test]
     fn builds_clean_lucene_query_expression() {
         assert_eq!(build_openfda_search_expr("   "), None);
+        assert_eq!(build_openfda_search_expr("---"), None);
         let single = build_openfda_search_expr("upadacitinib").unwrap();
-        assert!(single.contains("openfda.generic_name:upadacitinib"));
+        assert!(single.contains("openfda.generic_name:%22upadacitinib%22"));
+        let hyphenated = build_openfda_search_expr("PD-1").unwrap();
+        assert!(hyphenated.contains("openfda.brand_name:%22PD-1%22"));
         let multi = build_openfda_search_expr("GLP-1 agonist").unwrap();
-        assert!(multi.contains("\"GLP-1 agonist\""));
+        assert!(multi.contains("%22GLP-1+agonist%22"));
     }
 }

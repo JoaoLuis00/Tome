@@ -2,6 +2,7 @@
   import { ApiClientError } from '../../lib/api';
   import { researchApi } from '../../lib/researchApi';
   import {
+    PROGRAM_STAGE_LABELS,
     THERAPEUTIC_AREA_LABELS,
     type DrugProgram,
     type FdaDrugLabel,
@@ -56,6 +57,7 @@
   let fdaLoading = $state(false);
   let fdaSearching = $state(false);
   let fdaPinning = $state<string | null>(null);
+  let busyLabelId = $state<string | null>(null);
   let fdaLabels = $state<FdaDrugLabel[]>([]);
   let fdaQuery = $state('');
   let fdaHits = $state<OpenFdaSearchHit[]>([]);
@@ -64,35 +66,60 @@
   const ALL_TAS = Object.keys(THERAPEUTIC_AREA_LABELS) as TherapeuticArea[];
   const SCORE_STEPS = [0, 1, 2, 3, 4, 5];
 
+  let lastProgramId: string | null = null;
+  let loadSeq = 0;
+  let fdaSearchSeq = 0;
+
   $effect(() => {
-    activeTab = initialTab;
-    selectedTa = program.therapeutic_area ?? '';
-    fdaQuery = program.mechanism_of_action || program.indication || program.name;
-    fdaHits = [];
-    fdaSearched = false;
-    void loadTranslational(program.id);
-    void loadFdaLabels(program.id);
+    const id = program.id;
+    if (id !== lastProgramId) {
+      lastProgramId = id;
+      loadSeq += 1;
+      fdaSearchSeq += 1;
+      activeTab = initialTab;
+      selectedTa = program.therapeutic_area ?? '';
+      fdaQuery = program.mechanism_of_action || program.indication || program.name;
+      fdaHits = [];
+      fdaSearched = false;
+      trSummary = null;
+      fdaLabels = [];
+      error = null;
+      void loadTranslational(id, loadSeq);
+      void loadFdaLabels(id, loadSeq);
+    }
   });
 
-  async function loadTranslational(programId: string) {
-    trLoading = true;
+  $effect(() => {
+    selectedTa = program.therapeutic_area ?? '';
+  });
+
+  async function loadTranslational(programId: string, seq: number, summaryOnly = false) {
+    if (!summaryOnly) trLoading = true;
     try {
       const res = await researchApi.getProgramTranslational(programId);
+      if (seq !== loadSeq || programId !== program.id) return;
       trSummary = res.summary;
-      speciesScore = res.assessment?.species_homology_score ?? null;
-      speciesNotes = res.assessment?.species_homology_notes ?? '';
-      pkPdScore = res.assessment?.pk_pd_engagement_score ?? null;
-      pkPdNotes = res.assessment?.pk_pd_engagement_notes ?? '';
-      bioScore = res.assessment?.biomarker_bridge_score ?? null;
-      bioNotes = res.assessment?.biomarker_bridge_notes ?? '';
-      genScore = res.assessment?.human_genetics_score ?? null;
-      genNotes = res.assessment?.human_genetics_notes ?? '';
-      safetyScore = res.assessment?.safety_margin_score ?? null;
-      safetyNotes = res.assessment?.safety_margin_notes ?? '';
+      if (!summaryOnly) {
+        speciesScore = res.assessment?.species_homology_score ?? null;
+        speciesNotes = res.assessment?.species_homology_notes ?? '';
+        pkPdScore = res.assessment?.pk_pd_engagement_score ?? null;
+        pkPdNotes = res.assessment?.pk_pd_engagement_notes ?? '';
+        bioScore = res.assessment?.biomarker_bridge_score ?? null;
+        bioNotes = res.assessment?.biomarker_bridge_notes ?? '';
+        genScore = res.assessment?.human_genetics_score ?? null;
+        genNotes = res.assessment?.human_genetics_notes ?? '';
+        safetyScore = res.assessment?.safety_margin_score ?? null;
+        safetyNotes = res.assessment?.safety_margin_notes ?? '';
+      }
     } catch (e) {
-      error = e instanceof ApiClientError ? e.message : 'Failed to load translational matrix';
+      if (seq !== loadSeq || programId !== program.id) return;
+      if (!summaryOnly) {
+        error = e instanceof ApiClientError ? e.message : 'Failed to load translational matrix';
+      }
     } finally {
-      trLoading = false;
+      if (!summaryOnly && seq === loadSeq && programId === program.id) {
+        trLoading = false;
+      }
     }
   }
 
@@ -122,41 +149,55 @@
     }
   }
 
-  async function loadFdaLabels(programId: string) {
+  async function loadFdaLabels(programId: string, seq: number) {
     fdaLoading = true;
     try {
       const res = await researchApi.listProgramFdaLabels(programId);
+      if (seq !== loadSeq || programId !== program.id) return;
       fdaLabels = res.labels;
     } catch (e) {
+      if (seq !== loadSeq || programId !== program.id) return;
       error = e instanceof ApiClientError ? e.message : 'Failed to load FDA labels';
     } finally {
-      fdaLoading = false;
+      if (seq === loadSeq && programId === program.id) {
+        fdaLoading = false;
+      }
     }
   }
 
   async function handleFdaSearch(e?: SubmitEvent) {
     e?.preventDefault();
     if (!fdaQuery.trim()) return;
+    const seq = ++fdaSearchSeq;
+    const pid = program.id;
     fdaSearching = true;
     error = null;
     try {
       const res = await researchApi.searchOpenFda(fdaQuery.trim(), 10);
+      if (seq !== fdaSearchSeq || pid !== program.id) return;
       fdaHits = res.hits;
       fdaSearched = true;
     } catch (err) {
+      if (seq !== fdaSearchSeq || pid !== program.id) return;
       error = err instanceof ApiClientError ? err.message : 'openFDA search failed';
     } finally {
-      fdaSearching = false;
+      if (seq === fdaSearchSeq && pid === program.id) {
+        fdaSearching = false;
+      }
     }
   }
 
   async function handlePinFda(hit: OpenFdaSearchHit, isSoc: boolean) {
     fdaPinning = hit.set_id;
     error = null;
+    const existing = fdaLabels.find(
+      (l) => l.set_id.toLowerCase() === hit.set_id.toLowerCase(),
+    );
     try {
       const saved = await researchApi.pinProgramFdaLabel(program.id, {
         ...hit,
-        is_soc_benchmark: isSoc,
+        is_soc_benchmark: isSoc || (existing?.is_soc_benchmark ?? false),
+        notes: existing?.notes ?? '',
       });
       const exists = fdaLabels.some((l) => l.id === saved.id);
       fdaLabels = exists
@@ -164,6 +205,7 @@
         : [saved, ...fdaLabels];
       onToast?.(`Pinned ${saved.brand_name} FDA label`);
       await onProgramUpdated?.();
+      void loadTranslational(program.id, loadSeq, true);
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to pin FDA label';
     } finally {
@@ -172,25 +214,40 @@
   }
 
   async function handleToggleSoc(label: FdaDrugLabel) {
+    if (busyLabelId) return;
+    busyLabelId = label.id;
+    error = null;
     try {
       const updated = await researchApi.updateFdaLabel(label.id, {
         is_soc_benchmark: !label.is_soc_benchmark,
       });
       fdaLabels = fdaLabels.map((l) => (l.id === updated.id ? updated : l));
       await onProgramUpdated?.();
+      void loadTranslational(program.id, loadSeq, true);
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to update FDA label';
+    } finally {
+      busyLabelId = null;
     }
   }
 
-  async function handleDeleteFda(labelId: string) {
+  async function handleDeleteFda(label: FdaDrugLabel) {
+    if (busyLabelId) return;
+    if (!confirm(`Unpin FDA label "${label.brand_name}" from ${program.name}?`)) {
+      return;
+    }
+    busyLabelId = label.id;
+    error = null;
     try {
-      await researchApi.deleteFdaLabel(labelId);
-      fdaLabels = fdaLabels.filter((l) => l.id !== labelId);
+      await researchApi.deleteFdaLabel(label.id);
+      fdaLabels = fdaLabels.filter((l) => l.id !== label.id);
       onToast?.('Removed FDA label');
       await onProgramUpdated?.();
+      void loadTranslational(program.id, loadSeq, true);
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to remove FDA label';
+    } finally {
+      busyLabelId = null;
     }
   }
 
@@ -205,6 +262,7 @@
       onToast?.('Therapeutic area updated');
       await onProgramUpdated?.();
     } catch (err) {
+      selectedTa = program.therapeutic_area ?? '';
       error = err instanceof ApiClientError ? err.message : 'Failed to update therapeutic area';
     } finally {
       taSaving = false;
@@ -247,6 +305,15 @@
   let pinnedSetIds = $derived(new Set(fdaLabels.map((l) => l.set_id.toLowerCase())));
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    }
+  }}
+/>
+
 <div
   class="modal-backdrop"
   role="presentation"
@@ -259,7 +326,7 @@
       <div>
         <div class="ce-pill-row">
           <h3 style="margin: 0;">{program.name}</h3>
-          <span class="stage-pill">{program.stage}</span>
+          <span class="stage-pill {program.stage}">{PROGRAM_STAGE_LABELS[program.stage] ?? program.stage}</span>
           {#if cal}
             <span class="ce-badge accent mono">Ev. PoS {cal.evidence_pos_pct}%</span>
           {/if}
@@ -279,16 +346,17 @@
       <button type="button" class="btn sm" onclick={onClose}>Close</button>
     </div>
 
-    <div class="modal-body">
+    <div class="modal-body ti-modal-body">
       {#if error}
         <div class="ce-flag critical" style="margin-bottom: 10px;">
           <div class="ce-flag-detail">{error}</div>
         </div>
       {/if}
 
-      <div class="mode-seg compact" style="margin-bottom: 14px;">
+      <div class="mode-seg compact" style="align-self: flex-start; margin-bottom: 14px;">
         <button
           type="button"
+          class="mode-seg-btn"
           class:active={activeTab === 'pos'}
           onclick={() => (activeTab = 'pos')}
         >
@@ -296,6 +364,7 @@
         </button>
         <button
           type="button"
+          class="mode-seg-btn"
           class:active={activeTab === 'translational'}
           onclick={() => (activeTab = 'translational')}
         >
@@ -303,6 +372,7 @@
         </button>
         <button
           type="button"
+          class="mode-seg-btn"
           class:active={activeTab === 'fda'}
           onclick={() => (activeTab = 'fda')}
         >
@@ -315,6 +385,7 @@
           <label class="field" style="min-width: 240px;">
             <span>Therapeutic Area (for historical base rate)</span>
             <select
+              class="input"
               value={selectedTa}
               disabled={taSaving}
               onchange={(e) => handleTaChange((e.currentTarget as HTMLSelectElement).value)}
@@ -330,7 +401,7 @@
           {#if cal}
             <button
               type="button"
-              class="btn sm primary"
+              class="btn sm btn-primary"
               disabled={applyingPos}
               onclick={handleApplyEvidencePos}
             >
@@ -345,7 +416,7 @@
               <div class="ce-stat-label">Historical Base Rate</div>
               <div class="ce-pos-num">{cal.base_rate_pct}%</div>
               <div class="field-hint">
-                {THERAPEUTIC_AREA_LABELS[cal.therapeutic_area]} · {cal.stage}
+                {THERAPEUTIC_AREA_LABELS[cal.therapeutic_area]} · {PROGRAM_STAGE_LABELS[cal.stage] ?? cal.stage}
               </div>
             </div>
             <div class="ce-pos-kpi">
@@ -370,9 +441,9 @@
 
           <div class="micro-label" style="margin-bottom: 8px;">Evidence Calibration Waterfall</div>
           {#if cal.adjustments.length === 0}
-            <div class="empty-msg">
+            <div class="empty-state">
               No 7A/7B/7C scientific evidence signals attached yet — Evidence PoS equals the
-              historical {THERAPEUTIC_AREA_LABELS[cal.therapeutic_area]} × {cal.stage} base rate.
+              historical {THERAPEUTIC_AREA_LABELS[cal.therapeutic_area]} × {PROGRAM_STAGE_LABELS[cal.stage] ?? cal.stage} base rate.
               Link targets (7B), score trial rigor (7A), log readouts, complete the translational
               matrix, or pin FDA class labels to calibrate.
             </div>
@@ -389,7 +460,7 @@
             </div>
           {/if}
         {:else}
-          <div class="empty-msg">PoS calibration is unavailable for this program.</div>
+          <div class="empty-state">PoS calibration is unavailable for this program.</div>
         {/if}
 
       {:else if activeTab === 'translational'}
@@ -403,17 +474,17 @@
           <div class="ce-pill-row">
             {#if trSummary?.total_score}
               <span class="ce-grade-box {gradeClass(trSummary.grade)}">
-                Grade {trSummary.grade} · {trSummary.total_score}/100
+                {#if trSummary.grade}Grade {trSummary.grade} · {/if}{trSummary.total_score}/100
               </span>
             {/if}
-            <button type="button" class="btn sm primary" disabled={trSaving} onclick={saveTranslational}>
+            <button type="button" class="btn sm btn-primary" disabled={trSaving} onclick={saveTranslational}>
               {trSaving ? 'Saving…' : 'Save Matrix'}
             </button>
           </div>
         </div>
 
         {#if trLoading}
-          <div class="empty-msg">Loading translational matrix…</div>
+          <div class="empty-state">Loading translational matrix…</div>
         {:else}
           {#if trSummary && trSummary.flags.length > 0}
             <div class="ce-flag-list" style="margin-bottom: 10px;">
@@ -438,7 +509,7 @@
                 {/each}
               </div>
             </div>
-            <input type="text" bind:value={speciesNotes} placeholder="Rationale: e.g. 98% NHP homology, human primary organoid confirmation…" />
+            <input class="input" type="text" bind:value={speciesNotes} placeholder="Rationale: e.g. 98% NHP homology, human primary organoid confirmation…" />
           </div>
 
           <div class="ce-pillar-card">
@@ -454,7 +525,7 @@
                 {/each}
               </div>
             </div>
-            <input type="text" bind:value={pkPdNotes} placeholder="Rationale: e.g. >90% target occupancy at trough in human MAD…" />
+            <input class="input" type="text" bind:value={pkPdNotes} placeholder="Rationale: e.g. >90% target occupancy at trough in human MAD…" />
           </div>
 
           <div class="ce-pillar-card">
@@ -470,7 +541,7 @@
                 {/each}
               </div>
             </div>
-            <input type="text" bind:value={bioNotes} placeholder="Rationale: e.g. pSTAT4 inhibition tracks PASI75 across prior class drugs…" />
+            <input class="input" type="text" bind:value={bioNotes} placeholder="Rationale: e.g. pSTAT4 inhibition tracks PASI75 across prior class drugs…" />
           </div>
 
           <div class="ce-pillar-card">
@@ -492,6 +563,7 @@
               </div>
             </div>
             <input
+              class="input"
               type="text"
               bind:value={genNotes}
               placeholder={geneticsAutoHint ? geneticsAutoHint.notes : 'Rationale: human protective variants or somatic driver evidence…'}
@@ -511,19 +583,20 @@
                 {/each}
               </div>
             </div>
-            <input type="text" bind:value={safetyNotes} placeholder="Rationale: e.g. 12× NOAEL margin in 28-day NHP GLP tox…" />
+            <input class="input" type="text" bind:value={safetyNotes} placeholder="Rationale: e.g. 12× NOAEL margin in 28-day NHP GLP tox…" />
           </div>
         {/if}
 
       {:else}
         <form class="ce-toolbar" onsubmit={handleFdaSearch}>
           <input
+            class="input"
             type="text"
             bind:value={fdaQuery}
             placeholder="Search openFDA by brand, generic, pharmacologic class, or indication…"
             style="flex: 1; min-width: 240px;"
           />
-          <button type="submit" class="btn sm primary" disabled={fdaSearching}>
+          <button type="submit" class="btn sm btn-primary" disabled={fdaSearching}>
             {fdaSearching ? 'Searching openFDA…' : 'Search FDA Labels'}
           </button>
         </form>
@@ -561,7 +634,7 @@
                   </button>
                   <button
                     type="button"
-                    class="btn sm primary"
+                    class="btn sm btn-primary"
                     disabled={fdaPinning === hit.set_id}
                     onclick={() => handlePinFda(hit, true)}
                   >
@@ -581,7 +654,7 @@
             </div>
           {/each}
         {:else if fdaSearched}
-          <div class="empty-msg" style="margin-bottom: 12px;">
+          <div class="empty-state" style="margin-bottom: 12px;">
             No FDA drug labels matched “{fdaQuery}”. Try a generic drug name or approved class comparator.
           </div>
         {/if}
@@ -590,9 +663,9 @@
           Pinned FDA Class &amp; SoC Labels ({fdaLabels.length})
         </div>
         {#if fdaLoading}
-          <div class="empty-msg">Loading pinned FDA labels…</div>
+          <div class="empty-state">Loading pinned FDA labels…</div>
         {:else if fdaLabels.length === 0}
-          <div class="empty-msg">
+          <div class="empty-state">
             No FDA labels pinned to {program.name} yet. Search openFDA above to benchmark approved
             Standard of Care drugs and check for class Boxed Warnings.
           </div>
@@ -603,7 +676,7 @@
                 <div>
                   <div class="ce-card-title">
                     {lbl.brand_name}
-                    {#if lbl.generic_name}
+                    {#if lbl.generic_name && lbl.generic_name.toLowerCase() !== lbl.brand_name.toLowerCase()}
                       <span class="field-hint">({lbl.generic_name})</span>
                     {/if}
                   </div>
@@ -622,10 +695,21 @@
                   {:else}
                     <span class="ce-badge good">No Boxed Warning</span>
                   {/if}
-                  <button type="button" class="btn sm" onclick={() => handleToggleSoc(lbl)}>
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={busyLabelId === lbl.id}
+                    onclick={() => handleToggleSoc(lbl)}
+                  >
                     {lbl.is_soc_benchmark ? 'Unmark SoC' : 'Mark SoC'}
                   </button>
-                  <button type="button" class="btn sm" onclick={() => handleDeleteFda(lbl.id)} title="Unpin">
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={busyLabelId === lbl.id}
+                    onclick={() => handleDeleteFda(lbl)}
+                    title="Unpin"
+                  >
                     ×
                   </button>
                 </div>

@@ -372,18 +372,16 @@ pub fn compute_pipeline_valuation_with_evidence(
         let valid_params =
             (Decimal::ZERO..=dec!(100)).contains(&ownership) && multiple >= Decimal::ZERO;
 
-        let (eff_own, eff_mult, risk_adj, est_val) =
-            match (p.peak_sales_usd, p.probability_of_success) {
-                (Some(peak), Some(pos))
-                    if peak >= Decimal::ZERO
-                        && (Decimal::ZERO..=dec!(100)).contains(&pos)
-                        && valid_params =>
-                {
-                    let (ra, val) = compute_val(peak, pos, ownership, multiple);
-                    (Some(ownership), Some(multiple), ra, val)
-                }
-                _ => (None, None, None, None),
-            };
+        let (risk_adj, est_val) = match (p.peak_sales_usd, p.probability_of_success) {
+            (Some(peak), Some(pos))
+                if peak >= Decimal::ZERO
+                    && (Decimal::ZERO..=dec!(100)).contains(&pos)
+                    && valid_params =>
+            {
+                compute_val(peak, pos, ownership, multiple)
+            }
+            _ => (None, None),
+        };
 
         let calibration = calibrations.get(&p.id).cloned();
         let evidence_pos_pct = calibration.as_ref().map(|c| c.evidence_pos_pct);
@@ -392,6 +390,12 @@ pub fn compute_pipeline_valuation_with_evidence(
                 compute_val(peak, pos, ownership, multiple)
             }
             _ => (None, None),
+        };
+
+        let (eff_own, eff_mult) = if valid_params && (est_val.is_some() || ev_est_val.is_some()) {
+            (Some(ownership), Some(multiple))
+        } else {
+            (None, None)
         };
 
         let included = active && est_val.is_some();

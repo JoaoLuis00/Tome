@@ -203,6 +203,22 @@
   margin-bottom: 10px;
 }
 
+.ce-card .field > span,
+.ce-toolbar .field > span {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
 .ce-arm-editor {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -217,6 +233,15 @@
   gap: 6px;
   align-items: center;
   margin-top: 6px;
+}
+
+.ce-arm-row .input {
+  min-width: 0;
+  width: 100%;
+}
+
+.ce-pillar-card .input {
+  width: 100%;
 }
 
 @media (max-width: 780px) {
@@ -263,6 +288,15 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   font-size: 0.82rem;
+}
+
+@media (max-width: 640px) {
+  .ce-wf-row {
+    grid-template-columns: 1fr auto;
+  }
+  .ce-wf-row > :last-child {
+    grid-column: 1 / -1;
+  }
 }
 
 .ce-wf-delta {
@@ -323,7 +357,7 @@
 .ce-score-pill.active {
   background: var(--accent);
   border-color: var(--accent);
-  color: var(--btn-primary-fg, #fff);
+  color: var(--accent-fg, #fff);
 }
 
 /* openFDA Boxed Warning Callout */

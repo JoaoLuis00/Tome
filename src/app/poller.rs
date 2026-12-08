@@ -883,22 +883,28 @@ pub fn build_asset_dossier(
         None
     };
 
-    let trials = store.list_clinical_trials(asset_id)?;
+    let trials = evidence.trials;
     let trial_nct_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t.nct_id.clone())).collect();
+    let trial_prog_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t.program_id)).collect();
     let prog_name_by_id: HashMap<_, _> = programs.iter().map(|p| (p.id, p.name.clone())).collect();
     let readouts: Vec<DossierReadoutSummary> = evidence
         .readout_audits
         .into_iter()
-        .map(|(readout, audit)| DossierReadoutSummary {
-            nct_id: trial_nct_by_id
+        .map(|(readout, audit)| {
+            let resolved_prog_id = trial_prog_by_id
                 .get(&readout.trial_id)
-                .cloned()
-                .unwrap_or_default(),
-            program_name: readout
-                .program_id
-                .and_then(|pid| prog_name_by_id.get(&pid).cloned()),
-            readout,
-            audit,
+                .copied()
+                .flatten()
+                .or(readout.program_id);
+            DossierReadoutSummary {
+                nct_id: trial_nct_by_id
+                    .get(&readout.trial_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                program_name: resolved_prog_id.and_then(|pid| prog_name_by_id.get(&pid).cloned()),
+                readout,
+                audit,
+            }
         })
         .collect();
     let translational_assessments: Vec<DossierTranslationalSummary> = programs
@@ -915,11 +921,12 @@ pub fn build_asset_dossier(
             })
         })
         .collect();
-    let fda_labels: Vec<_> = evidence
-        .fda_labels_by_program
-        .into_values()
-        .flatten()
-        .collect();
+    let mut fda_labels = Vec::new();
+    for p in &programs {
+        if let Some(labels) = evidence.fda_labels_by_program.get(&p.id) {
+            fda_labels.extend(labels.iter().cloned());
+        }
+    }
     let catalysts = store.list_asset_catalysts(asset_id)?;
     let filings = store.list_sec_filings(asset_id, None, Some(50))?;
     let press_releases = store.list_press_releases(asset_id, 50)?;

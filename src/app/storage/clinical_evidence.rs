@@ -224,7 +224,7 @@ impl Store {
         let sql = format!(
             "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
              WHERE trial_id = ?1 \
-             ORDER BY COALESCE(readout_date, created_at) DESC, created_at DESC"
+             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![trial_id.to_string()], parse_readout_row)?;
@@ -238,11 +238,32 @@ impl Store {
         let sql = format!(
             "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
              WHERE asset_id = ?1 \
-             ORDER BY COALESCE(readout_date, created_at) DESC, created_at DESC"
+             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![asset_id.to_string()], parse_readout_row)?;
         rows.map(|r| r?).collect()
+    }
+
+    pub fn count_trial_readouts_by_asset(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<HashMap<ClinicalTrialId, usize>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT trial_id, COUNT(*) FROM trial_readouts WHERE asset_id = ?1 GROUP BY trial_id",
+        )?;
+        let rows = stmt.query_map(params![asset_id.to_string()], |row| {
+            let tid_s: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((tid_s, count))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (tid_s, count) = row?;
+            let tid = ClinicalTrialId::from_str(&tid_s).map_err(invalid)?;
+            out.insert(tid, count.max(0) as usize);
+        }
+        Ok(out)
     }
 
     pub fn list_all_readouts_grouped(
@@ -250,7 +271,7 @@ impl Store {
     ) -> Result<HashMap<AssetId, Vec<TrialReadout>>, StorageError> {
         let sql = format!(
             "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
-             ORDER BY COALESCE(readout_date, created_at) DESC, created_at DESC"
+             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], parse_readout_row)?;
@@ -274,6 +295,8 @@ impl Store {
     }
 
     pub fn create_trial_readout(&self, r: &TrialReadout) -> Result<(), StorageError> {
+        self.ensure_trial_belongs_to_asset(r.asset_id, Some(r.trial_id))?;
+        self.ensure_program_belongs_to_asset(r.asset_id, r.program_id)?;
         let arms_json = serde_json::to_string(&r.arms).map_err(invalid)?;
         self.conn.execute(
             "INSERT INTO trial_readouts (
@@ -321,6 +344,8 @@ impl Store {
     }
 
     pub fn update_trial_readout(&self, r: &TrialReadout) -> Result<bool, StorageError> {
+        self.ensure_trial_belongs_to_asset(r.asset_id, Some(r.trial_id))?;
+        self.ensure_program_belongs_to_asset(r.asset_id, r.program_id)?;
         let arms_json = serde_json::to_string(&r.arms).map_err(invalid)?;
         let changed = self.conn.execute(
             "UPDATE trial_readouts
@@ -423,6 +448,7 @@ impl Store {
         &self,
         a: &TranslationalAssessment,
     ) -> Result<(), StorageError> {
+        self.ensure_program_belongs_to_asset(a.asset_id, Some(a.program_id))?;
         self.conn.execute(
             "INSERT INTO program_translational_matrix (
                 program_id, asset_id,
@@ -520,6 +546,8 @@ impl Store {
 
     /// Upsert by `(program_id, set_id)` and return the persisted row (preserving original `id` on conflict).
     pub fn upsert_fda_label(&self, l: &FdaDrugLabel) -> Result<FdaDrugLabel, StorageError> {
+        self.ensure_program_belongs_to_asset(l.asset_id, Some(l.program_id))?;
+        let set_id_norm = l.set_id.trim().to_ascii_lowercase();
         let pharm_json = serde_json::to_string(&l.pharm_class).map_err(invalid)?;
         let route_json = serde_json::to_string(&l.route).map_err(invalid)?;
         self.conn.execute(
@@ -549,7 +577,7 @@ impl Store {
                 warnings_and_cautions = excluded.warnings_and_cautions,
                 adverse_reactions_summary = excluded.adverse_reactions_summary,
                 effective_time = excluded.effective_time,
-                is_soc_benchmark = excluded.is_soc_benchmark,
+                is_soc_benchmark = CASE WHEN fda_drug_labels.is_soc_benchmark = 1 OR excluded.is_soc_benchmark = 1 THEN 1 ELSE 0 END,
                 notes = CASE WHEN excluded.notes = '' THEN fda_drug_labels.notes ELSE excluded.notes END,
                 fetched_at = excluded.fetched_at,
                 updated_at = excluded.updated_at",
@@ -557,7 +585,7 @@ impl Store {
                 l.id.to_string(),
                 l.program_id.to_string(),
                 l.asset_id.to_string(),
-                l.set_id,
+                set_id_norm,
                 l.brand_name,
                 l.generic_name,
                 l.manufacturer,
@@ -583,7 +611,7 @@ impl Store {
         );
         self.conn.query_row(
             &sql,
-            params![l.program_id.to_string(), l.set_id],
+            params![l.program_id.to_string(), set_id_norm],
             parse_fda_label_row,
         )?
     }
