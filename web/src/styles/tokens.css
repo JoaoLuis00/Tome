@@ -7,6 +7,7 @@
 
 :root,
 [data-theme='dark'] {
+  color-scheme: dark;
   /* Surfaces (tonal slate hierarchy, zero box-inside-box clutter) */
   --bg: #11151b;
   --bg-low: #131820;
@@ -119,6 +120,7 @@
 }
 
 [data-theme='light'] {
+  color-scheme: light;
   /* Surfaces — Cool Archival Rag Paper */
   --bg: #f4f5f3;
   --bg-low: #eceee9;

@@ -384,7 +384,7 @@
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
       <button
         type="button"
-        class="btn"
+        class="btn btn-ghost"
         onclick={() => {
           editingCik = !editingCik;
           cikDraft = activeCik ?? '';
@@ -394,7 +394,7 @@
       </button>
       <button
         type="button"
-        class="btn"
+        class="btn btn-ghost"
         onclick={() => {
           showOverrides = !showOverrides;
           confirmClearOverrides = false;
@@ -521,7 +521,12 @@
           <span class="micro-label" style="font-size:10.5px">Est. Runway</span>
           <span class="runway-pill {summary.tier}">{tierLabel(summary.tier)}</span>
         </div>
-        <div class="runway-kpi-val mono">
+        <div
+          class="runway-kpi-val mono {summary.status === 'cash_flow_positive' ||
+          summary.runway_months
+            ? summary.tier
+            : ''}"
+        >
           {#if summary.status === 'cash_flow_positive'}
             Self-Funded
           {:else if summary.runway_months}
