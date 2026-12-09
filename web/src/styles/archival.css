@@ -1645,14 +1645,6 @@ textarea.input {
   background: var(--bg-high);
 }
 
-.catalyst-actions .btn {
-  background: transparent;
-}
-
-.catalyst-actions .btn:hover:not(:disabled) {
-  background: var(--bg-high);
-}
-
 /* Borderless filter chip strips (Filings, Catalysts, Matrix, Hedge Funds) */
 .chip-bar {
   gap: 4px;

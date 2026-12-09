@@ -624,7 +624,7 @@
                 <option value={o.value}>{o.label}</option>
               {/each}
             </select>
-            <button type="button" class="btn" onclick={() => openEdit(c)}>Edit</button>
+            <button type="button" class="btn btn-ghost" onclick={() => openEdit(c)}>Edit</button>
             <button
               type="button"
               class="icon-btn"
