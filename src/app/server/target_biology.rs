@@ -18,8 +18,8 @@ use crate::domain::research::{ClinicalTrial, DrugModality, DrugProgram, ProgramS
 use crate::domain::target_biology::{
     BiologicalTarget, LiteraturePaper, LiteratureSearchHit, OpenTargetsSearchHit,
     PreclinicalRigorChecklist, PreclinicalRigorSummary, ProgramTargetBadge, ProgramTargetLink,
-    PublicationSource, TargetActionType, TargetBiologySummary, normalize_ensembl_id,
-    normalize_hgnc_symbol,
+    PublicationSource, TargetActionType, TargetBiologyProfile, TargetBiologySummary,
+    normalize_ensembl_id, normalize_hgnc_symbol,
 };
 use crate::engine::alerts::is_trial_halt_status;
 use crate::engine::target_biology::{
@@ -51,6 +51,8 @@ pub(super) struct TargetLinkedProgramRow {
     lead_trial_rigor_grade: Option<String>,
     active_trial_count: usize,
     halted_trial_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indication_summary: Option<TargetBiologySummary>,
 }
 
 #[derive(Serialize)]
@@ -353,6 +355,7 @@ fn build_linked_program_rows_by_target(
                 lead_trial_rigor_grade: lead_rigor,
                 active_trial_count,
                 halted_trial_count,
+                indication_summary: None,
             });
     }
 
@@ -368,20 +371,55 @@ fn build_linked_program_rows_by_target(
     Ok(out)
 }
 
+fn evaluate_target_across_programs(
+    profile: Option<&TargetBiologyProfile>,
+    linked_programs: &mut [TargetLinkedProgramRow],
+) -> Option<TargetBiologySummary> {
+    let profile = profile?;
+    let mut best: Option<TargetBiologySummary> = None;
+
+    for row in linked_programs.iter_mut() {
+        let hint = row.indication.trim();
+        if hint.is_empty() {
+            continue;
+        }
+        let summary = summarize_target_biology(profile, Some(hint));
+        let is_better = match &best {
+            None => true,
+            Some(prev) => {
+                let rank = |s: &TargetBiologySummary| {
+                    let tier_r = match s.genetic_validation_tier {
+                        crate::domain::target_biology::GeneticValidationTier::Strong => 4u8,
+                        crate::domain::target_biology::GeneticValidationTier::Moderate => 3,
+                        crate::domain::target_biology::GeneticValidationTier::Weak => 2,
+                        crate::domain::target_biology::GeneticValidationTier::None => 1,
+                    };
+                    (
+                        s.matched_disease.is_some(),
+                        tier_r,
+                        s.genetic_validation_score,
+                    )
+                };
+                rank(&summary) > rank(prev)
+            }
+        };
+        if is_better {
+            best = Some(summary.clone());
+        }
+        row.indication_summary = Some(summary);
+    }
+
+    best.or_else(|| Some(summarize_target_biology(profile, None)))
+}
+
 fn build_target_detail(
     store: &Store,
     target: BiologicalTarget,
 ) -> Result<TargetDetailResponse, ApiError> {
     let mut by_target = build_linked_program_rows_by_target(store)?;
-    let linked_programs = by_target.remove(&target.id).unwrap_or_default();
-    let indication_hint = linked_programs
-        .iter()
-        .find(|p| !p.indication.trim().is_empty())
-        .map(|p| p.indication.as_str());
-    let biology_summary = target
-        .open_targets_profile
-        .as_ref()
-        .map(|p| summarize_target_biology(p, indication_hint));
+    let mut linked_programs = by_target.remove(&target.id).unwrap_or_default();
+    let biology_summary =
+        evaluate_target_across_programs(target.open_targets_profile.as_ref(), &mut linked_programs);
     let literature = store
         .list_literature_papers(&LiteratureFilter {
             target_id: Some(target.id),
@@ -423,16 +461,10 @@ pub(super) async fn list_targets<P: MarketDataProvider>(
         {
             pathways_set.insert(p.trim().to_string());
         }
-        let linked = by_target.remove(&target.id).unwrap_or_default();
+        let mut linked = by_target.remove(&target.id).unwrap_or_default();
         total_programs_linked += linked.len();
-        let indication_hint = linked
-            .iter()
-            .find(|p| !p.indication.trim().is_empty())
-            .map(|p| p.indication.as_str());
-        let biology_summary = target
-            .open_targets_profile
-            .as_ref()
-            .map(|p| summarize_target_biology(p, indication_hint));
+        let biology_summary =
+            evaluate_target_across_programs(target.open_targets_profile.as_ref(), &mut linked);
         let literature_count = lit_counts.get(&target.id).copied().unwrap_or(0);
         total_papers += literature_count;
 

@@ -500,6 +500,7 @@ async fn research_sync_and_runway_cli_commands_work_offline() {
                         description: Some("Form 10-Q".into()),
                         sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000010/q1.htm".into(),
                         source: "mock_sec".into(),
+                        items: Vec::new(),
                     }],
                 },
             )
@@ -1316,6 +1317,7 @@ async fn cli_pr6_regressions_validate_digest_days_pr_error_and_filings_baseline(
         sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000099/vktx-8k.htm"
             .into(),
         source: "sec_edgar".into(),
+        items: vec!["8.01".into()],
     };
     let mock_research = Arc::new(
         MockResearchProvider::new()
@@ -1484,6 +1486,7 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
                         description: Some("Baseline 8-K".into()),
                         sec_url: "https://www.sec.gov/base".into(),
                         source: "sec_edgar".into(),
+                        items: Vec::new(),
                     }],
                 },
             )
@@ -1573,6 +1576,7 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
                             description: Some("Baseline 8-K".into()),
                             sec_url: "https://www.sec.gov/base".into(),
                             source: "sec_edgar".into(),
+                            items: Vec::new(),
                         },
                         SecFiling {
                             asset_id: vktx.id(),
@@ -1585,6 +1589,7 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
                             description: Some("Shelf registration".into()),
                             sec_url: "https://www.sec.gov/s3".into(),
                             source: "sec_edgar".into(),
+                            items: Vec::new(),
                         },
                     ],
                 },
@@ -1808,4 +1813,39 @@ fn demo_subcommand_parses_defaults_and_flags() {
 
     // `--reset` without `--persist` must be rejected by clap.
     assert!(Cli::try_parse_from(["tome", "demo", "--reset"]).is_err());
+}
+
+#[tokio::test]
+async fn phase_8a_cli_risk_moa_exposure_and_forensics_commands_json() {
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
+
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "NASDAQ",
+        "Viking",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+
+    for argv in [
+        vec!["tome", "research", "risk", "VKTX", "--json"],
+        vec!["tome", "research", "moa-exposure", "--json"],
+        vec!["tome", "research", "forensics", "VKTX", "--json"],
+    ] {
+        let mut buf = Vec::new();
+        execute_with_research(
+            Cli::try_parse_from(argv).unwrap(),
+            &store,
+            &MockProvider::new(),
+            &ResearchServices::default(),
+            &mut buf,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid JSON");
+        assert!(parsed.is_object());
+    }
 }

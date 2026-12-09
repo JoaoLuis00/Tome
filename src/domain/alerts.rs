@@ -9,10 +9,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::asset::{Asset, Currency};
+use crate::domain::catalyst_rubric::DossierRubricSummary;
 use crate::domain::clinical_evidence::{
     DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
 };
 use crate::domain::funds::TickerFundOwnershipSummary;
+use crate::domain::operational_forensics::OperationalConvergenceCluster;
 use crate::domain::research::{
     AnalystRating, AssetThesis, BiotechFinancials, Catalyst, ClinicalTrial, DrugProgram,
     PipelineValuationSummary, ResearchNote, RunwaySummary, SecFiling,
@@ -239,7 +241,7 @@ fn is_valid_http_header_value(val: &str) -> bool {
 // Alert Enums & Policies
 // ---------------------------------------------------------------------------
 
-/// The 11 research alert categories configurable in the Held vs Watchlist matrix.
+/// The 12 research alert categories configurable in the Held vs Watchlist matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
@@ -250,6 +252,7 @@ pub enum AlertKind {
     SecDilution,
     TrialShift,
     ClassReadThrough,
+    OperationalConvergence,
     PriceSpike,
     LowRunway,
     SecFinancial,
@@ -259,13 +262,14 @@ pub enum AlertKind {
 }
 
 impl AlertKind {
-    pub const ALL: [AlertKind; 11] = [
+    pub const ALL: [AlertKind; 12] = [
         AlertKind::CatalystUpcoming,
         AlertKind::PressRelease,
         AlertKind::SecMaterial8K,
         AlertKind::SecDilution,
         AlertKind::TrialShift,
         AlertKind::ClassReadThrough,
+        AlertKind::OperationalConvergence,
         AlertKind::PriceSpike,
         AlertKind::LowRunway,
         AlertKind::SecFinancial,
@@ -281,6 +285,7 @@ impl AlertKind {
             AlertKind::SecDilution => "sec_dilution",
             AlertKind::TrialShift => "trial_shift",
             AlertKind::ClassReadThrough => "class_read_through",
+            AlertKind::OperationalConvergence => "operational_convergence",
             AlertKind::PriceSpike => "price_spike",
             AlertKind::LowRunway => "low_runway",
             AlertKind::SecFinancial => "sec_financial",
@@ -297,6 +302,7 @@ impl AlertKind {
             AlertKind::SecDilution => "SEC Dilution Filing (S-3 / 424B5 / S-1)",
             AlertKind::TrialShift => "Clinical Trial Status / Date Shift",
             AlertKind::ClassReadThrough => "Class Read-Through (Shared Target)",
+            AlertKind::OperationalConvergence => "Operational Distress Convergence",
             AlertKind::PriceSpike => "Intraday Price Spike",
             AlertKind::LowRunway => "Low Cash Runway",
             AlertKind::SecFinancial => "SEC Financial Filing (10-K / 10-Q)",
@@ -323,6 +329,7 @@ impl FromStr for AlertKind {
             "sec_dilution" => Ok(AlertKind::SecDilution),
             "trial_shift" => Ok(AlertKind::TrialShift),
             "class_read_through" => Ok(AlertKind::ClassReadThrough),
+            "operational_convergence" => Ok(AlertKind::OperationalConvergence),
             "price_spike" => Ok(AlertKind::PriceSpike),
             "low_runway" => Ok(AlertKind::LowRunway),
             "sec_financial" => Ok(AlertKind::SecFinancial),
@@ -496,6 +503,11 @@ pub fn default_alert_policies() -> Vec<AlertPolicy> {
         },
         AlertPolicy {
             alert_kind: ClassReadThrough,
+            held_mode: InstantPush,
+            watchlist_mode: InApp,
+        },
+        AlertPolicy {
+            alert_kind: OperationalConvergence,
             held_mode: InstantPush,
             watchlist_mode: InApp,
         },
@@ -1035,6 +1047,10 @@ pub struct AssetDossier {
     pub translational_assessments: Vec<DossierTranslationalSummary>,
     #[serde(default)]
     pub fda_labels: Vec<FdaDrugLabel>,
+    #[serde(default)]
+    pub catalyst_rubrics: Vec<DossierRubricSummary>,
+    #[serde(default)]
+    pub operational_convergence: Vec<OperationalConvergenceCluster>,
 }
 
 #[cfg(test)]

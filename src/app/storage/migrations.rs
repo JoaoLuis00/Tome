@@ -780,5 +780,60 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 15 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE sec_filings ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]';
+
+            CREATE TABLE catalyst_rubrics (
+                id TEXT PRIMARY KEY,
+                catalyst_id TEXT NOT NULL UNIQUE REFERENCES catalysts(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                trial_id TEXT REFERENCES clinical_trials(id) ON DELETE SET NULL,
+                min_delta_pp TEXT,
+                max_hr TEXT,
+                max_p_value TEXT,
+                require_itt INTEGER NOT NULL DEFAULT 1,
+                max_sae_rate_pct TEXT,
+                max_ae_discontinuation_pct TEXT,
+                max_dropout_imbalance_pp TEXT,
+                action_on_hit TEXT NOT NULL DEFAULT '',
+                action_on_mixed TEXT NOT NULL DEFAULT '',
+                action_on_kill TEXT NOT NULL DEFAULT '',
+                locked_manual_pos_pct TEXT,
+                locked_evidence_pos_pct TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                locked_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_catalyst_rubrics_asset ON catalyst_rubrics(asset_id);
+            CREATE INDEX idx_catalyst_rubrics_catalyst ON catalyst_rubrics(catalyst_id);
+
+            CREATE TABLE catalyst_rubric_revisions (
+                id TEXT PRIMARY KEY,
+                rubric_id TEXT NOT NULL REFERENCES catalyst_rubrics(id) ON DELETE CASCADE,
+                catalyst_id TEXT NOT NULL REFERENCES catalysts(id) ON DELETE CASCADE,
+                changed_at TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                softened_threshold INTEGER NOT NULL DEFAULT 0,
+                days_before_catalyst INTEGER,
+                post_readout INTEGER NOT NULL DEFAULT 0,
+                diff_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE INDEX idx_rubric_revisions_rubric
+                ON catalyst_rubric_revisions(rubric_id, changed_at DESC);
+
+            INSERT OR IGNORE INTO alert_policies (alert_kind, held_mode, watchlist_mode)
+                VALUES ('operational_convergence', 'instant_push', 'in_app');
+
+            PRAGMA user_version = 15;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

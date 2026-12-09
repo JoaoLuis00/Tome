@@ -7,11 +7,14 @@
 
 mod alerts;
 mod assets;
+mod catalyst_sizing;
 mod clinical_evidence;
 mod command_palette;
 mod filings;
+mod forensics;
 mod funds;
 mod market;
+mod moa_exposure;
 mod performance;
 mod pipeline;
 mod portfolios;
@@ -23,9 +26,12 @@ mod tests;
 mod transactions;
 mod watchlist;
 
+pub(crate) use catalyst_sizing::build_asset_catalyst_risk;
 pub(crate) use clinical_evidence::assemble_asset_program_evidence;
 pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
+pub(crate) use forensics::build_asset_forensics;
 pub(crate) use funds::sync_fund_inner;
+pub(crate) use moa_exposure::build_portfolio_moa_exposure;
 pub(crate) use pipeline::load_cached_usd_fx_rates;
 
 use std::collections::HashSet;
@@ -718,6 +724,9 @@ where
             "/api/settings",
             get(research::get_settings::<P>).put(research::put_settings::<P>),
         )
+        .merge(catalyst_sizing::routes::<P>())
+        .merge(moa_exposure::routes::<P>())
+        .merge(forensics::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)

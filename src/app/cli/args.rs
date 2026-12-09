@@ -386,6 +386,37 @@ pub enum ResearchCommand {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Reverse-implied MoA valuation, financing traps, and binary catalyst sizing (offline).
+    Risk {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Portfolio MoA concentration, effective independent bets, and structural overlap (offline).
+    MoaExposure {
+        /// Portfolio name (defaults to `Default`).
+        #[arg(long, default_value = "Default")]
+        portfolio: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// 120-day multi-source operational distress convergence and 8-K item forensics (offline).
+    Forensics {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

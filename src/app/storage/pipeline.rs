@@ -730,6 +730,80 @@ impl Store {
         Ok(out)
     }
 
+    pub fn list_trial_revisions_for_asset(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<Vec<TrialRevision>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.trial_id, r.nct_id, r.detected_at, r.summary, r.amendments_json
+             FROM clinical_trial_revisions r
+             INNER JOIN clinical_trials t ON t.id = r.trial_id
+             WHERE t.asset_id = ?1
+             ORDER BY r.detected_at DESC, r.id DESC",
+        )?;
+        let rows = stmt.query_map(params![asset_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_s, tid_s, nct_id, dt_s, summary, amends_s) = row?;
+            out.push(TrialRevision {
+                id: TrialRevisionId::from_str(&id_s).map_err(invalid)?,
+                trial_id: ClinicalTrialId::from_str(&tid_s).map_err(invalid)?,
+                nct_id,
+                detected_at: parse_dt(&dt_s)?,
+                summary,
+                amendments: serde_json::from_str::<Vec<TrialAmendment>>(&amends_s)
+                    .map_err(invalid)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_trial_revisions_grouped(
+        &self,
+    ) -> Result<HashMap<AssetId, Vec<TrialRevision>>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.asset_id, r.id, r.trial_id, r.nct_id, r.detected_at, r.summary, r.amendments_json
+             FROM clinical_trial_revisions r
+             INNER JOIN clinical_trials t ON t.id = r.trial_id
+             ORDER BY r.detected_at DESC, r.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut map: HashMap<AssetId, Vec<TrialRevision>> = HashMap::new();
+        for row in rows {
+            let (aid_s, id_s, tid_s, nct_id, dt_s, summary, amends_s) = row?;
+            let aid = AssetId::from_str(&aid_s).map_err(invalid)?;
+            map.entry(aid).or_default().push(TrialRevision {
+                id: TrialRevisionId::from_str(&id_s).map_err(invalid)?,
+                trial_id: ClinicalTrialId::from_str(&tid_s).map_err(invalid)?,
+                nct_id,
+                detected_at: parse_dt(&dt_s)?,
+                summary,
+                amendments: serde_json::from_str::<Vec<TrialAmendment>>(&amends_s)
+                    .map_err(invalid)?,
+            });
+        }
+        Ok(map)
+    }
+
     pub fn count_trial_revisions_by_asset(
         &self,
         asset_id: AssetId,

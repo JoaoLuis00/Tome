@@ -7,9 +7,13 @@
 
 pub mod alerts;
 pub mod asset;
+pub mod catalyst_rubric;
+pub mod catalyst_valuation;
 pub mod clinical_evidence;
 pub mod errors;
 pub mod funds;
+pub mod moa_exposure;
+pub mod operational_forensics;
 pub mod performance;
 pub mod portfolio;
 pub mod position;

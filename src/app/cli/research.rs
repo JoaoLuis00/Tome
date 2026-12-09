@@ -10,7 +10,10 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
-use crate::app::server::ResearchServices;
+use crate::app::server::{
+    ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
+    build_portfolio_moa_exposure,
+};
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::NewResearchAlert;
 use crate::domain::research::{
@@ -27,7 +30,7 @@ use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
 use crate::research_data::ResearchDataError;
 
-use super::{CliError, ResearchCommand, require_existing_asset};
+use super::{CliError, ResearchCommand, require_existing_asset, resolve_portfolio};
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
 const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
@@ -541,6 +544,180 @@ pub(super) async fn handle_research<W: Write>(
                 write!(out, "{rendered}")?;
                 if !rendered.ends_with('\n') {
                     writeln!(out)?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::Risk {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let today = Utc::now().date_naive();
+            let report = build_asset_catalyst_risk(store, asset.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            let iv = &report.implied_valuation;
+            writeln!(
+                out,
+                "Catalyst Risk & Reverse-Implied Valuation — {} ({})",
+                asset.ticker(),
+                asset.name()
+            )?;
+            writeln!(
+                out,
+                "  Implied PoS (Bear / Base / Bull): {} / {} / {}",
+                iv.bear_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+                iv.base_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+                iv.bull_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+            )?;
+            if let Some(ev_pos) = iv.evidence_pos_pct {
+                let edge = iv
+                    .pos_edge_pp
+                    .map(|e| format!(" (Edge: {:+}pp)", e))
+                    .unwrap_or_default();
+                writeln!(out, "  Evidence PoS                    : {ev_pos}%{edge}")?;
+            }
+            if let Some(peak) = iv.implied_peak_sales_usd {
+                writeln!(
+                    out,
+                    "  Implied Peak Sales              : {} USD",
+                    format_compact(peak)
+                )?;
+            }
+            if !report.mispricing_signals.is_empty() {
+                let sigs: Vec<_> = report
+                    .mispricing_signals
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                writeln!(
+                    out,
+                    "  Mispricing Signals              : {}",
+                    sigs.join(", ")
+                )?;
+            }
+            for payoff in &report.catalyst_payoffs {
+                writeln!(
+                    out,
+                    "  Catalyst {} [{}]: Hit {:+}% | Miss -{}% | EV {:+}% | Skew {}x | Max Wt {}%",
+                    payoff.catalyst_id,
+                    payoff.program_name.as_deref().unwrap_or("Lead"),
+                    payoff.hit_upside_pct.unwrap_or(Decimal::ZERO),
+                    payoff.miss_downside_pct.unwrap_or(Decimal::ZERO),
+                    payoff.expected_value_pct.unwrap_or(Decimal::ZERO),
+                    payoff.up_down_skew.unwrap_or(Decimal::ZERO),
+                    payoff.recommended_max_weight_pct.unwrap_or(Decimal::ZERO),
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::MoaExposure {
+            portfolio: portfolio_name,
+            json: as_json,
+        } => {
+            let portfolio = resolve_portfolio(store, &portfolio_name)?;
+            let today = Utc::now().date_naive();
+            let report = build_portfolio_moa_exposure(store, portfolio.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(out, "Portfolio MoA Exposure — {}", portfolio.name())?;
+            writeln!(
+                out,
+                "  Total NAV: {} USD | Biotech NAV: {} USD ({}%) | N_eff: {} (of {} biotech)",
+                format_compact(report.total_nav_usd),
+                format_compact(report.biotech_nav_usd),
+                report.biotech_nav_pct,
+                report.effective_independent_bets,
+                report.nominal_biotech_count,
+            )?;
+            if !report.by_target.is_empty() {
+                writeln!(out, "  Top Targets:")?;
+                for b in report.by_target.iter().take(8) {
+                    writeln!(
+                        out,
+                        "    {:12} {:>6}% NAV ({})",
+                        b.key,
+                        b.nav_pct,
+                        b.tickers.join(", ")
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "  Catalyst Windows: 30d={}% direct / {}% rival | 90d={}% / {}% | 180d={}% / {}%",
+                report.catalyst_windows.days_30.direct_nav_pct,
+                report.catalyst_windows.days_30.indirect_rival_nav_pct,
+                report.catalyst_windows.days_90.direct_nav_pct,
+                report.catalyst_windows.days_90.indirect_rival_nav_pct,
+                report.catalyst_windows.days_180.direct_nav_pct,
+                report.catalyst_windows.days_180.indirect_rival_nav_pct,
+            )?;
+            Ok(())
+        }
+        ResearchCommand::Forensics {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let today = Utc::now().date_naive();
+            let report = build_asset_forensics(store, asset.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Operational Forensics — {} ({})",
+                asset.ticker(),
+                asset.name()
+            )?;
+            writeln!(
+                out,
+                "  Distress Level: {}",
+                report.distress_level.map(|l| l.as_str()).unwrap_or("none")
+            )?;
+            if report.clusters.is_empty() {
+                writeln!(
+                    out,
+                    "  No 120-day operational convergence clusters detected."
+                )?;
+            } else {
+                for c in &report.clusters {
+                    writeln!(
+                        out,
+                        "  [{}] {} ({}..{}): {}",
+                        c.severity.as_str().to_uppercase(),
+                        c.title,
+                        c.window_start,
+                        c.window_end,
+                        c.summary
+                    )?;
+                }
+            }
+            if !report.recent_material_8k_items.is_empty() {
+                writeln!(out, "  Recent Material 8-K Items:")?;
+                for item in report.recent_material_8k_items.iter().take(10) {
+                    writeln!(
+                        out,
+                        "    {} | Item {} — {}",
+                        item.filing_date, item.item_code, item.item_label
+                    )?;
                 }
             }
             Ok(())

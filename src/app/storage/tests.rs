@@ -530,6 +530,7 @@ fn migration_v7_external_ids_filings_and_biotech_financials_merge() {
             "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000010/vktx-20260331.htm"
                 .into(),
         source: "sec_edgar".into(),
+        items: Vec::new(),
     };
     let f2 = SecFiling {
         asset_id: vktx.id(),
@@ -543,6 +544,7 @@ fn migration_v7_external_ids_filings_and_biotech_financials_merge() {
         sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000160767826000015/s3asr.htm"
             .into(),
         source: "sec_edgar".into(),
+        items: Vec::new(),
     };
 
     assert_eq!(
@@ -1240,4 +1242,121 @@ fn deleting_program_or_catalyst_clears_note_links_and_bulk_cache_lookup_works() 
     let funds = store.list_cached_fundamentals_by_symbols(&syms).unwrap();
     assert_eq!(funds.len(), 1);
     assert_eq!(funds["VKTX"].market_cap, Some(5_500_000_000));
+}
+
+#[test]
+fn phase_8a_v15_migration_persists_sec_items_and_catalyst_rubrics() {
+    use crate::domain::alerts::AlertKind;
+    use crate::domain::catalyst_rubric::{CatalystKillSwitchRubric, RubricRevision};
+    use crate::domain::research::{
+        Catalyst, CatalystImpact, CatalystOutcome, CatalystType, DatePrecision, FilingCategory,
+        SecFiling,
+    };
+    use crate::ids::{CatalystId, CatalystRubricId, RubricRevisionId};
+
+    let store = Store::open_in_memory().unwrap();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "NASDAQ",
+        "Viking",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+
+    // v15 seeds operational_convergence alert policy
+    let policies = store.list_alert_policies().unwrap();
+    assert!(
+        policies
+            .iter()
+            .any(|p| p.alert_kind == AlertKind::OperationalConvergence)
+    );
+
+    // sec_filings.items_json round-trip
+    let f = SecFiling {
+        asset_id: vktx.id(),
+        accession_number: "0001607678-26-000777".into(),
+        form_type: "8-K".into(),
+        category: FilingCategory::Material,
+        filing_date: NaiveDate::from_ymd_opt(2026, 5, 10).unwrap(),
+        report_date: None,
+        primary_document: Some("f8k.htm".into()),
+        description: Some("8-K".into()),
+        sec_url: "https://www.sec.gov/example".into(),
+        source: "sec_edgar".into(),
+        items: vec!["5.02".into(), "1.02".into()],
+    };
+    store.upsert_sec_filings_batch(&[f]).unwrap();
+    let loaded = store.list_sec_filings(vktx.id(), None, None).unwrap();
+    assert_eq!(loaded[0].items, vec!["5.02", "1.02"]);
+
+    // catalyst_rubrics + append-only catalyst_rubric_revisions
+    let now = Utc::now();
+    let cat = Catalyst {
+        id: CatalystId::new(),
+        asset_id: vktx.id(),
+        program_id: None,
+        trial_id: None,
+        title: "Phase 3 topline".into(),
+        catalyst_type: CatalystType::Phase3Readout,
+        date_precision: DatePrecision::Exact,
+        target_date: NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
+        date_label: "2026-09-01".into(),
+        impact: CatalystImpact::Binary,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_catalyst(&cat).unwrap();
+
+    let rubric = CatalystKillSwitchRubric {
+        id: CatalystRubricId::new(),
+        catalyst_id: cat.id,
+        asset_id: vktx.id(),
+        program_id: None,
+        trial_id: None,
+        min_delta_pp: Some(dec!(12.5)),
+        max_hr: Some(dec!(0.75)),
+        max_p_value: Some(dec!(0.05)),
+        require_itt: true,
+        max_sae_rate_pct: Some(dec!(10)),
+        max_ae_discontinuation_pct: Some(dec!(12)),
+        max_dropout_imbalance_pp: Some(dec!(8)),
+        action_on_hit: "Add".into(),
+        action_on_mixed: "Hold".into(),
+        action_on_kill: "Exit".into(),
+        locked_manual_pos_pct: Some(dec!(45)),
+        locked_evidence_pos_pct: Some(dec!(42.5)),
+        notes: "Pre-registered".into(),
+        locked_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+    store.insert_catalyst_rubric(&rubric).unwrap();
+    let fetched = store
+        .get_catalyst_rubric_by_catalyst(cat.id)
+        .unwrap()
+        .expect("rubric exists");
+    assert_eq!(fetched.max_hr, Some(dec!(0.75)));
+    assert_eq!(fetched.locked_evidence_pos_pct, Some(dec!(42.5)));
+
+    let rev = RubricRevision {
+        id: RubricRevisionId::new(),
+        rubric_id: rubric.id,
+        catalyst_id: cat.id,
+        changed_at: now,
+        summary: "max_hr: 0.75 -> 0.85 (softened)".into(),
+        softened_threshold: true,
+        days_before_catalyst: Some(14),
+        post_readout: false,
+        diff_json: "[]".into(),
+    };
+    store.insert_rubric_revision(&rev).unwrap();
+    let revs = store.list_rubric_revisions(rubric.id).unwrap();
+    assert_eq!(revs.len(), 1);
+    assert!(revs[0].softened_threshold);
 }

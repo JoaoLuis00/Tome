@@ -5,6 +5,7 @@
 
 mod alerts;
 mod cache;
+mod catalyst_rubrics;
 mod clinical_evidence;
 mod filings;
 mod funds;

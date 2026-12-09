@@ -738,6 +738,53 @@ pub fn evaluate_class_read_through_catalyst_alerts(
     out
 }
 
+/// Evaluate [`AlertKind::OperationalConvergence`] alerts for 120-day multi-source
+/// operational distress clusters (deduped by deterministic cluster fingerprint).
+pub fn evaluate_operational_convergence_alerts(
+    asset: &Asset,
+    scope: AlertScope,
+    clusters: &[crate::domain::operational_forensics::OperationalConvergenceCluster],
+    policies: &HashMap<AlertKind, AlertPolicy>,
+    now: DateTime<Utc>,
+) -> Vec<NewResearchAlert> {
+    let mode = resolve_delivery_mode(policies, AlertKind::OperationalConvergence, scope);
+    if mode == AlertDeliveryMode::Off || clusters.is_empty() {
+        return Vec::new();
+    }
+
+    clusters
+        .iter()
+        .map(|cluster| {
+            let severity = match cluster.severity {
+                crate::domain::operational_forensics::DistressLevel::High => {
+                    AlertSeverity::Critical
+                }
+                crate::domain::operational_forensics::DistressLevel::Medium => {
+                    AlertSeverity::Warning
+                }
+            };
+            NewResearchAlert {
+                asset_id: Some(asset.id()),
+                fund_id: None,
+                scope,
+                dedupe_key: format!("op_convergence:{}:{}", asset.id(), cluster.fingerprint),
+                kind: AlertKind::OperationalConvergence,
+                delivery_mode: mode,
+                severity,
+                title: format!(
+                    "{} Operational distress ({}): {}",
+                    scope.tag(),
+                    asset.ticker(),
+                    cluster.title
+                ),
+                body: cluster.summary.clone(),
+                link_target: Some(format!("ticker:{}:filings", asset.id())),
+                triggered_at: now,
+            }
+        })
+        .collect()
+}
+
 fn fnv1a64_hex(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in input.as_bytes() {

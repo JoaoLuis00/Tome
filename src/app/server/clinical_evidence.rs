@@ -95,6 +95,20 @@ impl BulkEvidenceCache {
         })
     }
 
+    pub(crate) fn target_symbols_for_programs(&self, programs: &[DrugProgram]) -> Vec<String> {
+        let mut syms = std::collections::BTreeSet::new();
+        for p in programs {
+            if let Some(tids) = self.target_ids_by_program.get(&p.id) {
+                for tid in tids {
+                    if let Some(t) = self.targets_by_id.get(tid) {
+                        syms.insert(t.hgnc_symbol.clone());
+                    }
+                }
+            }
+        }
+        syms.into_iter().collect()
+    }
+
     pub(crate) fn assemble_for_asset(
         &mut self,
         asset_id: AssetId,
