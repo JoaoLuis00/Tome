@@ -17,12 +17,14 @@ use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
+use crate::domain::safety_forensics::{FaersReactionCount, TrialSafetyProfile};
 use crate::domain::target_biology::{
     LiteratureSearchHit, OpenTargetsSearchHit, TargetBiologyProfile,
 };
-use crate::ids::AssetId;
+use crate::ids::{AssetId, ClinicalTrialId};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type StudyResultsBundle = (Vec<CtGovResultReadout>, Option<TrialSafetyProfile>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ResearchDataError {
@@ -225,6 +227,19 @@ pub trait ClinicalTrialsProvider: Send + Sync {
         _nct_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<CtGovResultReadout>, ResearchDataError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetch both structured efficacy readouts and arm-level safety/disposition profile
+    /// from ClinicalTrials.gov `resultsSection` in a single request.
+    fn fetch_study_results_bundle<'a>(
+        &'a self,
+        _trial_id: ClinicalTrialId,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<StudyResultsBundle, ResearchDataError>> {
+        Box::pin(async move {
+            let readouts = self.fetch_study_results(nct_id).await?;
+            Ok((readouts, None))
+        })
     }
 }
 
@@ -483,6 +498,15 @@ pub trait OpenFdaProvider: Send + Sync {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>>;
+
+    /// Lightweight single-call openFDA FAERS top adverse reaction count query.
+    fn fetch_faers_top_reactions<'a>(
+        &'a self,
+        _generic_name: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op openFDA provider returning empty results.
@@ -512,6 +536,7 @@ pub struct MockResearchProvider {
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
     trial_results: HashMap<String, Vec<CtGovResultReadout>>,
+    trial_safety_profiles: HashMap<String, TrialSafetyProfile>,
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
     fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
     cusip_mappings: HashMap<String, CusipTickerMapping>,
@@ -522,6 +547,7 @@ pub struct MockResearchProvider {
     target_profiles: HashMap<String, TargetBiologyProfile>,
     literature_searches: HashMap<String, Vec<LiteratureSearchHit>>,
     fda_searches: HashMap<String, Vec<OpenFdaSearchHit>>,
+    faers_reactions: HashMap<String, Vec<FaersReactionCount>>,
     require_user_agent: bool,
 }
 
@@ -560,6 +586,16 @@ impl MockResearchProvider {
         self
     }
 
+    pub fn with_trial_safety_profile(
+        mut self,
+        nct_id: impl Into<String>,
+        profile: TrialSafetyProfile,
+    ) -> Self {
+        self.trial_safety_profiles
+            .insert(nct_id.into().trim().to_ascii_uppercase(), profile);
+        self
+    }
+
     pub fn with_fda_search(
         mut self,
         query: impl Into<String>,
@@ -567,6 +603,16 @@ impl MockResearchProvider {
     ) -> Self {
         self.fda_searches
             .insert(query.into().trim().to_ascii_lowercase(), hits);
+        self
+    }
+
+    pub fn with_faers_reactions(
+        mut self,
+        generic_name: impl Into<String>,
+        reactions: Vec<FaersReactionCount>,
+    ) -> Self {
+        self.faers_reactions
+            .insert(generic_name.into().trim().to_ascii_lowercase(), reactions);
         self
     }
 
@@ -848,6 +894,20 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         let res = self.trial_results.get(&key).cloned().unwrap_or_default();
         Box::pin(async move { Ok(res) })
     }
+
+    fn fetch_study_results_bundle<'a>(
+        &'a self,
+        trial_id: ClinicalTrialId,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<StudyResultsBundle, ResearchDataError>> {
+        let key = nct_id.trim().to_ascii_uppercase();
+        let readouts = self.trial_results.get(&key).cloned().unwrap_or_default();
+        let safety = self.trial_safety_profiles.get(&key).cloned().map(|mut p| {
+            p.trial_id = trial_id;
+            p
+        });
+        Box::pin(async move { Ok((readouts, safety)) })
+    }
 }
 
 impl InstitutionalHoldingsProvider for MockResearchProvider {
@@ -1090,6 +1150,23 @@ impl OpenFdaProvider for MockResearchProvider {
             .take(limit)
             .collect();
         Box::pin(async move { Ok(hits) })
+    }
+
+    fn fetch_faers_top_reactions<'a>(
+        &'a self,
+        generic_name: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
+        let key = generic_name.trim().to_ascii_lowercase();
+        let rows: Vec<FaersReactionCount> = self
+            .faers_reactions
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(limit)
+            .collect();
+        Box::pin(async move { Ok(rows) })
     }
 }
 

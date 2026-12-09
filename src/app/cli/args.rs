@@ -417,6 +417,33 @@ pub enum ResearchCommand {
         #[arg(long)]
         json: bool,
     },
+    /// MoA Inflection & White-Space Radar across all tracked biological targets (offline).
+    TargetsRadar {
+        /// Optional therapeutic area filter (e.g. oncology, immunology, neurology_cns).
+        #[arg(long)]
+        ta: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Phase-to-Phase protocol cross-examination between two tracked NCT trials (offline).
+    CrossExam {
+        /// Early-phase or reference ClinicalTrials.gov NCT ID.
+        early_nct: String,
+        /// Pivotal or comparator ClinicalTrials.gov NCT ID.
+        pivotal_nct: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Intra-trial safety, AE-vs-LoE dropout, and curated control forensics for an NCT trial (offline).
+    Safety {
+        /// ClinicalTrials.gov NCT ID (e.g. NCT06068946).
+        nct_id: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

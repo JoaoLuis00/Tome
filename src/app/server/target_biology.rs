@@ -529,6 +529,7 @@ pub(super) async fn create_target<P: MarketDataProvider>(
         biotype: None,
         pathway,
         biology_summary: req.biology_summary.trim().to_string(),
+        directionality_verified: None,
         open_targets_profile: None,
         synced_at: None,
         created_at: now,
@@ -782,6 +783,7 @@ pub(super) async fn link_program_target<P: MarketDataProvider>(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 biology_summary: String::new(),
+                directionality_verified: None,
                 open_targets_profile: None,
                 synced_at: None,
                 created_at: now,
@@ -1316,6 +1318,11 @@ mod tests {
                 effects: vec![],
                 tissues: vec!["liver".into()],
             }],
+            subcellular_locations: vec![],
+            genetic_constraint: None,
+            depmap_essentiality: vec![],
+            interactions: vec![],
+            known_drugs: vec![],
             fetched_at: now,
         };
 

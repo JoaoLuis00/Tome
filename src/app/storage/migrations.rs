@@ -835,5 +835,56 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 16 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE biological_targets ADD COLUMN directionality_verified TEXT;
+
+            CREATE TABLE protocol_comparisons (
+                id TEXT PRIMARY KEY,
+                early_trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                pivotal_trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                translation_risk_score TEXT NOT NULL,
+                risk_tier TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_protocol_comparisons_early
+                ON protocol_comparisons(early_trial_id, created_at DESC);
+            CREATE INDEX idx_protocol_comparisons_pivotal
+                ON protocol_comparisons(pivotal_trial_id, created_at DESC);
+
+            CREATE TABLE trial_safety_profiles (
+                trial_id TEXT PRIMARY KEY REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                nct_id TEXT NOT NULL,
+                profile_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE curated_control_benchmarks (
+                id TEXT PRIMARY KEY,
+                program_id TEXT NOT NULL REFERENCES drug_programs(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                source_citation TEXT NOT NULL DEFAULT '',
+                endpoint_name TEXT NOT NULL,
+                timepoint_weeks TEXT,
+                line_of_therapy TEXT NOT NULL DEFAULT '',
+                control_rate_or_mean TEXT NOT NULL,
+                control_sd TEXT,
+                control_n INTEGER NOT NULL,
+                is_binary_rate INTEGER NOT NULL DEFAULT 1,
+                higher_is_better INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_control_benchmarks_program
+                ON curated_control_benchmarks(program_id, created_at DESC);
+
+            PRAGMA user_version = 16;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

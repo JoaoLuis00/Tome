@@ -889,6 +889,14 @@ pub struct TrialProtocolDetails {
     pub healthy_volunteers: Option<bool>,
     #[serde(default)]
     pub eligibility_criteria: Option<String>,
+    #[serde(default)]
+    pub has_dmc: Option<bool>,
+    #[serde(default)]
+    pub recruiting_site_count: Option<u32>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub us_eu_site_share_pct: Option<Decimal>,
+    #[serde(default)]
+    pub intervention_descriptions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -923,6 +931,10 @@ pub enum TrialAmendmentKind {
     ArmsChanged,
     ResultsPosted,
     WhyStoppedAdded,
+    EligibilityChanged,
+    OutcomeTimeframeChanged,
+    SiteFootprintShrunk,
+    SecondaryOutcomeChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

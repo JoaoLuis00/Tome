@@ -45,7 +45,10 @@ fn fnv1a64_hex(input: &str) -> String {
 
 fn revision_has_material_drift(rev: &TrialRevision) -> bool {
     rev.amendments.iter().any(|a| match a.kind {
-        TrialAmendmentKind::PrimaryEndpointChanged | TrialAmendmentKind::WhyStoppedAdded => true,
+        TrialAmendmentKind::PrimaryEndpointChanged
+        | TrialAmendmentKind::WhyStoppedAdded
+        | TrialAmendmentKind::OutcomeTimeframeChanged
+        | TrialAmendmentKind::SiteFootprintShrunk => true,
         TrialAmendmentKind::StatusChanged => a.new_value.as_deref().is_some_and(|s| {
             matches!(
                 s.trim().to_ascii_uppercase().as_str(),

@@ -9,22 +9,27 @@ use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
+use std::str::FromStr;
+
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
 use crate::app::server::{
     ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
+    build_offline_targets_radar, build_offline_trial_safety_forensics,
     build_portfolio_moa_exposure,
 };
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::NewResearchAlert;
+use crate::domain::clinical_evidence::TherapeuticArea;
 use crate::domain::research::{
-    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, PROVIDER_SEC_CIK, RunwayStatus,
-    RunwaySummary, TrialDiff, normalize_sec_cik,
+    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, ClinicalTrial, PROVIDER_SEC_CIK,
+    RunwayStatus, RunwaySummary, TrialDiff, normalize_nct_id, normalize_sec_cik,
 };
 use crate::engine::alerts::{
     evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_sec_filing_alerts,
     evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::dossier::render_dossier_markdown;
+use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
@@ -722,7 +727,192 @@ pub(super) async fn handle_research<W: Write>(
             }
             Ok(())
         }
+        ResearchCommand::TargetsRadar { ta, json: as_json } => {
+            let ta_filter = ta
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                .map(|raw| {
+                    TherapeuticArea::from_str(raw).map_err(|_| {
+                        CliError::InvalidInput(format!("invalid therapeutic area '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let radar = build_offline_targets_radar(store, ta_filter)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&radar)?)?;
+                return Ok(());
+            }
+            if radar.points.is_empty() {
+                writeln!(out, "No tracked biological targets found.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<10} {:>6} {:>7} {:>7} {:>6} {:<26} {:<6} TICKERS",
+                "TARGET", "BIO", "CROWD", "WSPACE", "UNLOCK", "ARCHETYPE", "DIR"
+            )?;
+            writeln!(out, "{}", "-".repeat(88))?;
+            for p in &radar.points {
+                let dir_tag = if p.directionality_warning {
+                    "UNVER"
+                } else {
+                    "OK"
+                };
+                writeln!(
+                    out,
+                    "{:<10} {:>6} {:>7} {:>7} {:>6} {:<26} {:<6} {}",
+                    p.hgnc_symbol,
+                    p.causal_biology_score,
+                    p.crowding_score,
+                    p.white_space_score,
+                    p.modality_unlock_score,
+                    p.archetype.label(),
+                    dir_tag,
+                    p.linked_tickers.join(",")
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::CrossExam {
+            early_nct,
+            pivotal_nct,
+            json: as_json,
+        } => {
+            let early = find_tracked_trial_by_nct(store, &early_nct)?;
+            let pivotal = find_tracked_trial_by_nct(store, &pivotal_nct)?;
+            let result = cross_examine_protocols(&early, &pivotal, Utc::now());
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Protocol Cross-Exam: {} ({}) -> {} ({})",
+                result.early.nct_id,
+                result.early.phase,
+                result.pivotal.nct_id,
+                result.pivotal.phase
+            )?;
+            writeln!(
+                out,
+                "  Translation Risk: {}/100 ({})",
+                result.translation_risk_score,
+                result.risk_tier.as_str().to_uppercase()
+            )?;
+            writeln!(out, "  {}", result.summary)?;
+            if !result.flags.is_empty() {
+                writeln!(out, "  Drift Flags:")?;
+                for f in &result.flags {
+                    writeln!(
+                        out,
+                        "    [{}] {} — {}",
+                        f.severity.as_str().to_uppercase(),
+                        f.title,
+                        f.detail
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "  {:<20} {:<24} {:<24} SHIFT",
+                "DIMENSION", "EARLY", "PIVOTAL"
+            )?;
+            writeln!(out, "  {}", "-".repeat(84))?;
+            for d in &result.predicate_diffs {
+                writeln!(
+                    out,
+                    "  {:<20} {:<24} {:<24} {}",
+                    d.dimension, d.early_value, d.pivotal_value, d.shift_label
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::Safety {
+            nct_id,
+            json: as_json,
+        } => {
+            let trial = find_tracked_trial_by_nct(store, &nct_id)?;
+            let report = build_offline_trial_safety_forensics(store, trial.id)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Trial Safety Forensics — {} (Risk: {})",
+                report.nct_id,
+                report.overall_risk_tier.as_str().to_uppercase()
+            )?;
+            writeln!(out, "  {}", report.summary)?;
+            if !report.arms.is_empty() {
+                writeln!(
+                    out,
+                    "  {:<24} {:>5} {:>7} {:>7} {:>7} {:>8}",
+                    "ARM", "N", "SAE%", "AE%", "LOE%", "EFF"
+                )?;
+                writeln!(out, "  {}", "-".repeat(66))?;
+                for arm in &report.arms {
+                    writeln!(
+                        out,
+                        "  {:<24} {:>5} {:>7} {:>7} {:>7} {:>8}",
+                        arm.arm_name,
+                        arm.started_n
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        arm.sae_rate_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.ae_dropout_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.loe_dropout_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.efficacy_value
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    )?;
+                }
+            }
+            if !report.flags.is_empty() {
+                writeln!(out, "  Flags:")?;
+                for f in &report.flags {
+                    writeln!(
+                        out,
+                        "    [{}] {}",
+                        f.severity.as_str().to_uppercase(),
+                        f.title
+                    )?;
+                }
+            }
+            if !report.control_stress_tests.is_empty() {
+                writeln!(out, "  Curated Control Stress Tests:")?;
+                for st in &report.control_stress_tests {
+                    writeln!(out, "    {}", st.summary)?;
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn find_tracked_trial_by_nct(store: &Store, raw_nct: &str) -> Result<ClinicalTrial, CliError> {
+    let normalized = normalize_nct_id(raw_nct).map_err(CliError::InvalidInput)?;
+    let grouped = store.list_all_clinical_trials_grouped()?;
+    for trials in grouped.into_values() {
+        if let Some(found) = trials
+            .into_iter()
+            .find(|t| t.nct_id.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(found);
+        }
+    }
+    Err(CliError::InvalidInput(format!(
+        "tracked clinical trial '{normalized}' not found"
+    )))
 }
 
 fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<(), CliError> {

@@ -501,6 +501,10 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 "Inclusion Criteria:\n- Adults aged 18–75 with BMI ≥ 30 kg/m² (or ≥ 27 kg/m² with ≥ 1 weight-related comorbidity)\n- Stable body weight (<5% change) for 3 months prior to screening\n\nExclusion Criteria:\n- History of type 1 or type 2 diabetes mellitus\n- Personal or family history of medullary thyroid carcinoma (MTC) or MEN 2"
                     .into(),
             ),
+            has_dmc: Some(true),
+            recruiting_site_count: Some(0),
+            us_eu_site_share_pct: Some(dec!(100.0)),
+            intervention_descriptions: Vec::new(),
         }),
         endpoint_hardness_override: Some(EndpointHardness::ValidatedSurrogate),
         source: "manual".into(),
@@ -549,6 +553,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 median_tte_months: None,
                 sae_rate_pct: Some(dec!(1.1)),
                 ae_discontinuation_pct: None,
+                ..Default::default()
             },
             ReadoutArmResult {
                 arm_name: "Placebo".into(),
@@ -563,6 +568,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 median_tte_months: None,
                 sae_rate_pct: Some(dec!(1.2)),
                 ae_discontinuation_pct: None,
+                ..Default::default()
             },
         ],
         raw_notes:

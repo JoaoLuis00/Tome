@@ -828,13 +828,16 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
 
     let _guard = state.try_begin_sync(asset_id, "ctgov_readouts")?;
 
-    let fetched = state
+    let (fetched, safety_profile) = state
         .research
         .clinical_trials
-        .fetch_study_results(&nct_id)
+        .fetch_study_results_bundle(trial_id, &nct_id)
         .await?;
 
     let store = state.lock_store()?;
+    if let Some(ref safety) = safety_profile {
+        store.upsert_trial_safety_profile(safety)?;
+    }
     let trial = store
         .get_clinical_trial(trial_id)?
         .ok_or_else(|| ApiError::NotFound(format!("clinical trial {trial_id} not found")))?;

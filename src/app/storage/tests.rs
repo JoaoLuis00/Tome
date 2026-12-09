@@ -1360,3 +1360,228 @@ fn phase_8a_v15_migration_persists_sec_items_and_catalyst_rubrics() {
     assert_eq!(revs.len(), 1);
     assert!(revs[0].softened_threshold);
 }
+
+#[test]
+fn phase_8b_v16_migration_idempotency_and_protocol_safety_storage() {
+    use crate::domain::clinical_evidence::ReadoutArmResult;
+    use crate::domain::protocol_forensics::ProtocolCrossExamResult;
+    use crate::domain::research::{
+        ClinicalTrial, DrugModality, DrugProgram, ProgramStage, TrialProtocolDetails,
+    };
+    use crate::domain::safety_forensics::{
+        ArmSafetySlice, CuratedControlBenchmark, TrialSafetyProfile,
+    };
+    use crate::domain::target_biology::{
+        BiologicalTarget, GeneticDirectionality, TargetBiologyProfile,
+    };
+    use crate::engine::protocol_forensics::cross_examine_protocols;
+    use crate::ids::{BiologicalTargetId, ClinicalTrialId, ControlBenchmarkId, DrugProgramId};
+
+    let store = Store::open_in_memory().unwrap();
+    // Re-running migrate on a v16 DB must be cleanly idempotent
+    super::migrations::migrate(&store.conn).unwrap();
+    let version: i64 = store
+        .conn
+        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 16);
+
+    let now = Utc::now();
+    let asset = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&asset).unwrap();
+
+    // Directionality round-trip on BiologicalTarget
+    let target = BiologicalTarget {
+        id: BiologicalTargetId::new(),
+        hgnc_symbol: "GLP1R".into(),
+        name: "GLP-1 Receptor".into(),
+        ensembl_id: Some("ENSG00000112164".into()),
+        uniprot_id: None,
+        biotype: None,
+        pathway: Some("Incretin".into()),
+        biology_summary: String::new(),
+        directionality_verified: Some(GeneticDirectionality::LossOfFunctionProtect),
+        open_targets_profile: None,
+        synced_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_biological_target(&target).unwrap();
+    let loaded_target = store.get_biological_target(target.id).unwrap().unwrap();
+    assert_eq!(
+        loaded_target.directionality_verified,
+        Some(GeneticDirectionality::LossOfFunctionProtect)
+    );
+    assert!(
+        store
+            .update_biological_target_directionality(
+                target.id,
+                Some(GeneticDirectionality::GainOfFunctionInhibit),
+                now
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_biological_target(target.id)
+            .unwrap()
+            .unwrap()
+            .directionality_verified,
+        Some(GeneticDirectionality::GainOfFunctionInhibit)
+    );
+
+    // Program + two trials -> protocol_comparisons + trial_safety_profiles + curated_control_benchmarks
+    let prog = DrugProgram {
+        id: DrugProgramId::new(),
+        asset_id: asset.id(),
+        name: "VK-2735".into(),
+        modality: DrugModality::Peptide,
+        mechanism_of_action: "GLP-1/GIP agonist".into(),
+        indication: "Obesity".into(),
+        therapeutic_area: None,
+        stage: ProgramStage::Phase2,
+        is_lead: true,
+        partner_name: None,
+        peak_sales_usd: None,
+        probability_of_success: None,
+        ownership_pct: None,
+        peak_sales_multiple: None,
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        position: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_drug_program(&prog).unwrap();
+
+    let mk_trial = |nct: &str, phase: &str, n: i64| ClinicalTrial {
+        id: ClinicalTrialId::new(),
+        asset_id: asset.id(),
+        program_id: Some(prog.id),
+        nct_id: nct.into(),
+        brief_title: format!("Trial {nct}"),
+        phase: phase.into(),
+        overall_status: "RECRUITING".into(),
+        conditions: vec!["Obesity".into()],
+        interventions: vec!["VK-2735".into()],
+        enrollment: Some(n),
+        primary_completion_date: None,
+        primary_completion_precision: None,
+        completion_date: None,
+        prev_status: None,
+        prev_primary_completion_date: None,
+        protocol: Some(TrialProtocolDetails::default()),
+        endpoint_hardness_override: None,
+        source: "manual".into(),
+        external_id: None,
+        last_synced_at: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    let t_early = mk_trial("NCT06000001", "Phase 2", 45);
+    let t_piv = mk_trial("NCT06000002", "Phase 3", 400);
+    store.create_clinical_trial(&t_early).unwrap();
+    store.create_clinical_trial(&t_piv).unwrap();
+
+    let cmp = cross_examine_protocols(&t_early, &t_piv, now);
+    let cmp_id = store.insert_protocol_comparison(&cmp).unwrap();
+    let cmps: Vec<ProtocolCrossExamResult> =
+        store.list_protocol_comparisons_for_trial(t_piv.id).unwrap();
+    assert_eq!(cmps.len(), 1);
+    assert_eq!(cmps[0].id, Some(cmp_id));
+    assert!(store.delete_protocol_comparison(cmp_id).unwrap());
+
+    let safety = TrialSafetyProfile {
+        trial_id: t_early.id,
+        nct_id: t_early.nct_id.clone(),
+        arms: vec![ArmSafetySlice {
+            arm_name: "VK-2735 15 mg".into(),
+            started_n: Some(60),
+            sae_rate_pct: Some(dec!(3.3)),
+            ..Default::default()
+        }],
+        sae_terms: vec!["Nausea".into()],
+        source: "ctgov_results".into(),
+        fetched_at: now,
+    };
+    store.upsert_trial_safety_profile(&safety).unwrap();
+    let loaded_safety = store.get_trial_safety_profile(t_early.id).unwrap().unwrap();
+    assert_eq!(loaded_safety.arms[0].sae_rate_pct, Some(dec!(3.3)));
+
+    let bench = CuratedControlBenchmark {
+        id: ControlBenchmarkId::new(),
+        program_id: prog.id,
+        label: "SURMOUNT Placebo".into(),
+        source_citation: "NEJM 2022".into(),
+        endpoint_name: "Body Weight Change %".into(),
+        timepoint_weeks: Some(dec!(72)),
+        line_of_therapy: "1L".into(),
+        control_rate_or_mean: dec!(-3.1),
+        control_sd: Some(dec!(4.5)),
+        control_n: 643,
+        is_binary_rate: false,
+        higher_is_better: false,
+        created_at: now,
+    };
+    store.insert_curated_control_benchmark(&bench).unwrap();
+    let benches = store.list_curated_control_benchmarks(prog.id).unwrap();
+    assert_eq!(benches.len(), 1);
+    assert_eq!(benches[0].control_rate_or_mean, dec!(-3.1));
+    assert!(
+        store
+            .delete_curated_control_benchmark(prog.id, bench.id)
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_curated_control_benchmarks(prog.id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Backwards-compat JSON deserialization for pre-Phase-8B cached payloads lacking new fields
+    let legacy_profile_json = r#"{
+        "ensembl_id": "ENSG00000133703",
+        "approved_symbol": "KRAS",
+        "approved_name": "KRAS",
+        "fetched_at": "2026-01-01T00:00:00Z"
+    }"#;
+    let legacy_prof: TargetBiologyProfile = serde_json::from_str(legacy_profile_json).unwrap();
+    assert!(legacy_prof.subcellular_locations.is_empty());
+    assert!(legacy_prof.genetic_constraint.is_none());
+    assert!(legacy_prof.depmap_essentiality.is_empty());
+    assert!(legacy_prof.interactions.is_empty());
+    assert!(legacy_prof.known_drugs.is_empty());
+
+    let legacy_target_json = format!(
+        r#"{{
+            "id": "{}",
+            "hgnc_symbol": "KRAS",
+            "name": "KRAS",
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }}"#,
+        BiologicalTargetId::new()
+    );
+    let legacy_target: BiologicalTarget = serde_json::from_str(&legacy_target_json).unwrap();
+    assert!(legacy_target.directionality_verified.is_none());
+
+    let legacy_proto: TrialProtocolDetails =
+        serde_json::from_str(r#"{"sponsor": "Acme Bio", "has_results": false}"#).unwrap();
+    assert!(legacy_proto.has_dmc.is_none());
+    assert!(legacy_proto.us_eu_site_share_pct.is_none());
+    assert!(legacy_proto.intervention_descriptions.is_empty());
+
+    let legacy_arm: ReadoutArmResult =
+        serde_json::from_str(r#"{"arm_name": "Active", "response_rate_pct": "42.5"}"#).unwrap();
+    assert!(legacy_arm.ae_dropout_n.is_none());
+    assert!(legacy_arm.baseline_age_mean.is_none());
+}

@@ -1849,3 +1849,100 @@ async fn phase_8a_cli_risk_moa_exposure_and_forensics_commands_json() {
         assert!(parsed.is_object());
     }
 }
+
+#[tokio::test]
+async fn phase_8b_cli_targets_radar_cross_exam_and_safety_commands_json() {
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
+    use crate::domain::research::{ClinicalTrial, TrialProtocolDetails};
+    use crate::domain::target_biology::BiologicalTarget;
+    use crate::ids::{BiologicalTargetId, ClinicalTrialId};
+
+    let store = Store::open_in_memory().unwrap();
+    let now = Utc::now();
+    let vktx = Asset::new(
+        Ticker::new("VKTX"),
+        "Viking Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&vktx).unwrap();
+
+    store
+        .create_biological_target(&BiologicalTarget {
+            id: BiologicalTargetId::new(),
+            hgnc_symbol: "GLP1R".into(),
+            name: "GLP-1 Receptor".into(),
+            ensembl_id: None,
+            uniprot_id: None,
+            biotype: None,
+            pathway: Some("Incretin".into()),
+            biology_summary: String::new(),
+            directionality_verified: None,
+            open_targets_profile: None,
+            synced_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    for (nct, phase, n) in [
+        ("NCT08000001", "Phase 2", 45),
+        ("NCT08000002", "Phase 3", 300),
+    ] {
+        store
+            .create_clinical_trial(&ClinicalTrial {
+                id: ClinicalTrialId::new(),
+                asset_id: vktx.id(),
+                program_id: None,
+                nct_id: nct.into(),
+                brief_title: format!("Study {nct}"),
+                phase: phase.into(),
+                overall_status: "RECRUITING".into(),
+                conditions: vec!["Obesity".into()],
+                interventions: vec!["VK-2735".into()],
+                enrollment: Some(n),
+                primary_completion_date: None,
+                primary_completion_precision: None,
+                completion_date: None,
+                prev_status: None,
+                prev_primary_completion_date: None,
+                protocol: Some(TrialProtocolDetails::default()),
+                endpoint_hardness_override: None,
+                source: "manual".into(),
+                external_id: None,
+                last_synced_at: None,
+                notes: String::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+    }
+
+    for argv in [
+        vec!["tome", "research", "targets-radar", "--json"],
+        vec![
+            "tome",
+            "research",
+            "cross-exam",
+            "NCT08000001",
+            "NCT08000002",
+            "--json",
+        ],
+        vec!["tome", "research", "safety", "NCT08000001", "--json"],
+    ] {
+        let mut buf = Vec::new();
+        execute_with_research(
+            Cli::try_parse_from(argv).unwrap(),
+            &store,
+            &MockProvider::new(),
+            &ResearchServices::default(),
+            &mut buf,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid JSON");
+        assert!(parsed.is_object());
+    }
+}

@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::domain::target_biology::{
-    OpenTargetsSearchHit, TargetBaselineExpression, TargetBiologyProfile, TargetDiseaseAssociation,
+    DepMapLineageDependency, OpenTargetsSearchHit, TargetBaselineExpression, TargetBiologyProfile,
+    TargetDiseaseAssociation, TargetGeneticConstraint, TargetInteractionEdge, TargetKnownDrugRef,
     TargetPathwayRef, TargetSafetyEffect, TargetSafetyLiability, TargetTractabilityBucket,
 };
 use crate::research_data::{BoxFuture, ResearchDataError, TargetBiologyProvider};
@@ -49,6 +50,47 @@ query TargetProfile($ensemblId: String!) {
       source
     }
     functionDescriptions
+    subcellularLocations {
+      location
+      source
+    }
+    geneticConstraint {
+      constraintType
+      score
+      oe
+      oeUpper
+    }
+    depMapEssentiality {
+      tissueName
+      screens {
+        geneEffect
+      }
+    }
+    interactions(page: { index: 0, size: 25 }) {
+      rows {
+        sourceDatabase
+        score
+        targetB {
+          id
+          approvedSymbol
+        }
+      }
+    }
+    knownDrugs(size: 50) {
+      rows {
+        phase
+        status
+        drugType
+        mechanismOfAction
+        drug {
+          id
+          name
+        }
+        disease {
+          name
+        }
+      }
+    }
     pathways {
       pathwayId
       pathway
@@ -89,7 +131,89 @@ query TargetProfile($ensemblId: String!) {
         }
       }
     }
-    associatedDiseases(page: { index: 0, size: 20 }) {
+    associatedDiseases(page: { index: 0, size: 50 }) {
+      count
+      rows {
+        score
+        disease {
+          id
+          name
+        }
+        datatypeScores {
+          id
+          score
+        }
+      }
+    }
+  }
+}
+"#;
+
+/// Fallback query if an upstream Open Targets v4 release renames or deprecates
+/// one of the extended Phase 8B fields (e.g. `knownDrugs` / `depMapEssentiality`).
+const TARGET_PROFILE_QUERY_CORE: &str = r#"
+query TargetProfileCore($ensemblId: String!) {
+  target(ensemblId: $ensemblId) {
+    id
+    approvedSymbol
+    approvedName
+    biotype
+    proteinIds {
+      id
+      source
+    }
+    functionDescriptions
+    subcellularLocations {
+      location
+      source
+    }
+    geneticConstraint {
+      constraintType
+      score
+      oe
+      oeUpper
+    }
+    pathways {
+      pathwayId
+      pathway
+      topLevelTerm
+    }
+    tractability {
+      label
+      modality
+      value
+    }
+    safetyLiabilities {
+      event
+      eventId
+      datasource
+      url
+      literature
+      effects {
+        direction
+        dosing
+      }
+      biosamples {
+        tissueLabel
+      }
+    }
+    baselineExpression(page: { index: 0, size: 500 }) {
+      count
+      rows {
+        datatypeId
+        datasourceId
+        unit
+        median
+        max
+        specificity_score
+        tissueBiosampleFromSource
+        tissueBiosample {
+          biosampleId
+          biosampleName
+        }
+      }
+    }
+    associatedDiseases(page: { index: 0, size: 50 }) {
       count
       rows {
         score
@@ -260,9 +384,19 @@ impl TargetBiologyProvider for OpenTargetsProvider {
                     reason: "Ensembl ID cannot be empty".into(),
                 });
             }
-            let body = self
+            let body = match self
                 .post_graphql(TARGET_PROFILE_QUERY, json!({ "ensemblId": eid }))
-                .await?;
+                .await
+            {
+                Ok(b) => b,
+                Err(ResearchDataError::FetchFailed { reason, .. })
+                    if reason.contains("GraphQL error") || reason.contains("HTTP 400") =>
+                {
+                    self.post_graphql(TARGET_PROFILE_QUERY_CORE, json!({ "ensemblId": eid }))
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             parse_target_profile_response(&body, &eid, Utc::now())
         })
     }
@@ -641,6 +775,210 @@ pub(crate) fn parse_target_profile_response(
         })
         .unwrap_or_default();
 
+    let subcellular_locations: Vec<String> = {
+        let mut locs: Vec<String> = obj
+            .get("subcellularLocations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("location")
+                            .and_then(Value::as_str)
+                            .or_else(|| item.as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        locs.sort();
+        locs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        locs.truncate(12);
+        locs
+    };
+
+    let genetic_constraint: Option<TargetGeneticConstraint> = obj
+        .get("geneticConstraint")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            let lof = arr.iter().find(|entry| {
+                entry
+                    .get("constraintType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|ct| ct.eq_ignore_ascii_case("lof"))
+            })?;
+            let pli = json_to_decimal(lof.get("score"));
+            let oe_lof = json_to_decimal(lof.get("oe"));
+            let loeuf = json_to_decimal(lof.get("oeUpper"));
+            if pli.is_none() && oe_lof.is_none() && loeuf.is_none() {
+                None
+            } else {
+                Some(TargetGeneticConstraint { pli, loeuf, oe_lof })
+            }
+        });
+
+    let depmap_essentiality: Vec<DepMapLineageDependency> = obj
+        .get("depMapEssentiality")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut rows: Vec<DepMapLineageDependency> = arr
+                .iter()
+                .filter_map(|entry| {
+                    let lineage = entry
+                        .get("tissueName")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let screens = entry.get("screens").and_then(Value::as_array);
+                    let mut effects: Vec<Decimal> = screens
+                        .map(|sarr| {
+                            sarr.iter()
+                                .filter_map(|s| json_to_decimal(s.get("geneEffect")))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let total = screens.map(|s| s.len() as u32);
+                    let dep_count = if !effects.is_empty() {
+                        Some(
+                            effects
+                                .iter()
+                                .filter(|&&e| e <= Decimal::new(-5, 1))
+                                .count() as u32,
+                        )
+                    } else {
+                        None
+                    };
+                    effects.sort();
+                    let gene_effect = if effects.is_empty() {
+                        None
+                    } else {
+                        // Use median across lineage cell lines (resistant to single-line outliers)
+                        Some(effects[effects.len() / 2])
+                    };
+                    Some(DepMapLineageDependency {
+                        lineage,
+                        gene_effect,
+                        dependent_cell_lines: dep_count,
+                        total_cell_lines: total,
+                    })
+                })
+                .collect();
+            rows.sort_by(|a, b| a.gene_effect.cmp(&b.gene_effect));
+            rows.truncate(16);
+            rows
+        })
+        .unwrap_or_default();
+
+    let interactions: Vec<TargetInteractionEdge> = obj
+        .get("interactions")
+        .and_then(|v| v.get("rows"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut out = Vec::new();
+            for row in arr {
+                let Some(tb) = row.get("targetB") else {
+                    continue;
+                };
+                let Some(target_b_ensembl_id) = tb
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let target_b_symbol = tb
+                    .get("approvedSymbol")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(target_b_ensembl_id)
+                    .to_ascii_uppercase();
+                let source_database = row
+                    .get("sourceDatabase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let score = json_to_decimal(row.get("score"));
+                out.push(TargetInteractionEdge {
+                    target_b_ensembl_id: target_b_ensembl_id.to_string(),
+                    target_b_symbol,
+                    source_database,
+                    score,
+                    interaction_type: None,
+                });
+            }
+            out.truncate(25);
+            out
+        })
+        .unwrap_or_default();
+
+    let known_drugs: Vec<TargetKnownDrugRef> = obj
+        .get("knownDrugs")
+        .and_then(|v| v.get("rows"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| {
+                    let drug = row.get("drug")?;
+                    let drug_id = drug
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let drug_name = drug
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&drug_id)
+                        .to_string();
+                    let phase = row
+                        .get("phase")
+                        .and_then(|p| p.as_u64().or_else(|| p.as_f64().map(|f| f as u64)))
+                        .and_then(|p| u8::try_from(p).ok());
+                    let status = row
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let drug_type = row
+                        .get("drugType")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mechanism_of_action = row
+                        .get("mechanismOfAction")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let disease_name = row
+                        .pointer("/disease/name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    Some(TargetKnownDrugRef {
+                        drug_id,
+                        drug_name,
+                        drug_type,
+                        phase,
+                        status,
+                        disease_name,
+                        mechanism_of_action,
+                    })
+                })
+                .take(50)
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(TargetBiologyProfile {
         ensembl_id,
         approved_symbol,
@@ -653,6 +991,11 @@ pub(crate) fn parse_target_profile_response(
         tractability,
         baseline_expressions,
         safety_liabilities,
+        subcellular_locations,
+        genetic_constraint,
+        depmap_essentiality,
+        interactions,
+        known_drugs,
         fetched_at: now,
     })
 }
@@ -784,6 +1127,73 @@ mod tests {
             Some(dec!(0.91))
         );
         assert_eq!(profile.safety_liabilities[0].tissues, vec!["liver"]);
+    }
+
+    #[test]
+    fn parses_phase_8b_open_targets_v4_extended_fields() {
+        let payload = json!({
+            "data": {
+                "target": {
+                    "id": "ENSG00000165392",
+                    "approvedSymbol": "WRN",
+                    "approvedName": "WRN RecQ like helicase",
+                    "biotype": "protein_coding",
+                    "subcellularLocations": [
+                        {"location": "Nucleoplasm", "source": "HPA_main"},
+                        {"location": "Nucleolus", "source": "HPA_main"}
+                    ],
+                    "geneticConstraint": [
+                        {"constraintType": "syn", "score": 0.1, "oe": 1.0, "oeUpper": 1.1},
+                        {"constraintType": "lof", "score": 0.992, "oe": 0.14, "oeUpper": 0.24}
+                    ],
+                    "depMapEssentiality": [
+                        {
+                            "tissueName": "Bowel",
+                            "screens": [
+                                {"geneEffect": -1.10},
+                                {"geneEffect": -0.82},
+                                {"geneEffect": -0.20}
+                            ]
+                        }
+                    ],
+                    "interactions": {
+                        "rows": [
+                            {
+                                "sourceDatabase": "signor",
+                                "score": 0.85,
+                                "targetB": {"id": "ENSG00000141510", "approvedSymbol": "TP53"}
+                            }
+                        ]
+                    },
+                    "knownDrugs": {
+                        "rows": [
+                            {
+                                "phase": 2,
+                                "status": "Recruiting",
+                                "drugType": "Small molecule",
+                                "mechanismOfAction": "WRN inhibitor",
+                                "drug": {"id": "CHEMBL123", "name": "HRO761"},
+                                "disease": {"name": "colorectal cancer"}
+                            }
+                        ]
+                    },
+                    "associatedDiseases": {"count": 0, "rows": []}
+                }
+            }
+        });
+
+        let prof = parse_target_profile_response(&payload, "ENSG00000165392", Utc::now()).unwrap();
+        assert_eq!(prof.subcellular_locations, vec!["Nucleolus", "Nucleoplasm"]);
+        let gc = prof.genetic_constraint.expect("genetic constraint parsed");
+        assert_eq!(gc.loeuf, Some(dec!(0.24)));
+        assert_eq!(gc.pli, Some(dec!(0.992)));
+        assert_eq!(prof.depmap_essentiality.len(), 1);
+        assert_eq!(prof.depmap_essentiality[0].gene_effect, Some(dec!(-0.82)));
+        assert_eq!(prof.depmap_essentiality[0].dependent_cell_lines, Some(2));
+        assert_eq!(prof.interactions.len(), 1);
+        assert_eq!(prof.interactions[0].target_b_symbol, "TP53");
+        assert_eq!(prof.known_drugs.len(), 1);
+        assert_eq!(prof.known_drugs[0].drug_name, "HRO761");
     }
 
     #[tokio::test]

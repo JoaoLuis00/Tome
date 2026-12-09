@@ -258,6 +258,14 @@ pub struct ReadoutArmResult {
     pub sae_rate_pct: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub ae_discontinuation_pct: Option<Decimal>,
+    #[serde(default)]
+    pub ae_dropout_n: Option<i64>,
+    #[serde(default)]
+    pub lack_of_efficacy_dropout_n: Option<i64>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub baseline_age_mean: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub baseline_female_pct: Option<Decimal>,
 }
 
 /// Persisted structured clinical trial readout (from CT.gov `resultsSection` or PR/poster).

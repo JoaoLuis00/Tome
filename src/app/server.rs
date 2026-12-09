@@ -15,9 +15,11 @@ mod forensics;
 mod funds;
 mod market;
 mod moa_exposure;
+mod moa_radar;
 mod performance;
 mod pipeline;
 mod portfolios;
+mod protocol_forensics;
 mod research;
 mod snapshot;
 mod target_biology;
@@ -32,7 +34,9 @@ pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_fi
 pub(crate) use forensics::build_asset_forensics;
 pub(crate) use funds::sync_fund_inner;
 pub(crate) use moa_exposure::build_portfolio_moa_exposure;
+pub(crate) use moa_radar::build_offline_targets_radar;
 pub(crate) use pipeline::load_cached_usd_fx_rates;
+pub(crate) use protocol_forensics::build_offline_trial_safety_forensics;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -727,6 +731,8 @@ where
         .merge(catalyst_sizing::routes::<P>())
         .merge(moa_exposure::routes::<P>())
         .merge(forensics::routes::<P>())
+        .merge(moa_radar::routes::<P>())
+        .merge(protocol_forensics::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)
