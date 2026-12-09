@@ -4062,6 +4062,50 @@ async fn phase_8a_endpoints_catalyst_risk_moa_exposure_forensics_rubric_and_blin
     assert_eq!(status, StatusCode::OK);
     assert_eq!(shock["affected_holdings"].as_array().unwrap().len(), 1);
 
+    // Rival readout miss accepts a rival catalyst UUID and resolves its linked HGNC target
+    let rival_cat = Catalyst {
+        id: CatalystId::new(),
+        asset_id: rival.id(),
+        program_id: Some(prog_rival.id),
+        trial_id: None,
+        title: "Rival Ph2 readout".into(),
+        catalyst_type: CatalystType::Phase2Readout,
+        date_precision: DatePrecision::Exact,
+        target_date: today + chrono::Duration::days(20),
+        date_label: (today + chrono::Duration::days(20)).to_string(),
+        impact: CatalystImpact::Binary,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .lock_store()
+        .unwrap()
+        .create_catalyst(&rival_cat)
+        .unwrap();
+    let (status, rival_shock) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/portfolios/{}/moa-stress-test", portfolio.id()),
+        Some(json!({ "kind": "rival_readout_miss", "key": rival_cat.id.to_string() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        rival_shock["affected_holdings"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        rival_shock["shock_label"]
+            .as_str()
+            .unwrap()
+            .contains("GLP1R")
+    );
+
     let (status, trade_check) = send_json(
         &app,
         Method::POST,

@@ -550,6 +550,18 @@ pub fn compute_catalyst_payoff(
                 .max(Decimal::ZERO);
             let rec = frac_kelly.min(loss_cap_wt).max(Decimal::ZERO).round_dp(2);
             (Some(raw_kelly), Some(rec))
+        } else if hit_upside_pct > Decimal::ZERO && miss_downside_pct == Decimal::ZERO {
+            // Free option (residual cash floor >= market cap): cap at single-name
+            // fractional-Kelly ceiling rather than collapsing to 0%.
+            let raw_kelly = dec!(100);
+            let mut rec = (raw_kelly * settings.fractional_kelly).min(dec!(25));
+            if low_confidence {
+                rec *= dec!(0.75);
+            }
+            if dilution_adjusted {
+                rec *= dec!(0.75);
+            }
+            (Some(raw_kelly), Some(rec.max(Decimal::ZERO).round_dp(2)))
         } else {
             (Some(Decimal::ZERO), Some(Decimal::ZERO))
         };
@@ -854,5 +866,58 @@ mod tests {
             ],
         };
         assert_eq!(compute_cumulative_slippage_days(&[rev]), 92);
+    }
+
+    #[test]
+    fn free_option_zero_downside_uses_fractional_kelly_ceiling_and_dilution_discount() {
+        let asset_id = AssetId::new();
+        let prog = sample_program(asset_id, 1000, dec!(45), true);
+        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let cat = sample_catalyst(
+            asset_id,
+            prog.id,
+            NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
+        );
+        let settings = BinaryRiskSettings::default(); // 65% haircut, 0.25 Kelly, 3.0% loss cap
+
+        // Net cash = $500M, burn = $2M/mo -> ~$492M residual cash -> 65% floor = ~$320M >= $300M mcap -> miss_downside = 0%
+        let healthy = sample_runway(500, 2, dec!(250));
+        let payoff = compute_catalyst_payoff(
+            &cat,
+            std::slice::from_ref(&prog),
+            &HashMap::new(),
+            Some(dec!(300_000_000)),
+            Some(dec!(-200_000_000)),
+            Some(&healthy),
+            &[],
+            &[],
+            today,
+            &settings,
+        );
+        assert_eq!(payoff.miss_downside_pct, Some(dec!(0.0)));
+        assert_eq!(payoff.up_down_skew, Some(dec!(99.99)));
+        assert_eq!(payoff.raw_kelly_pct, Some(dec!(100)));
+        assert_eq!(payoff.recommended_max_weight_pct, Some(dec!(25.00)));
+        assert!(!payoff.dilution_adjusted);
+
+        // With dilution cliff (runway 8m < 4m + 6m buffer) -> 0.75x dilution discount => 18.75%
+        let tight = sample_runway(500, 62, dec!(8));
+        // Still keep mcap <= 65% * (500 - ~248) = ~163M so miss_downside == 0% while PreCatalystDilutionCliff fires
+        let payoff_dil = compute_catalyst_payoff(
+            &cat,
+            &[prog],
+            &HashMap::new(),
+            Some(dec!(120_000_000)),
+            Some(dec!(-380_000_000)),
+            Some(&tight),
+            &[],
+            &[],
+            today,
+            &settings,
+        );
+        assert_eq!(payoff_dil.miss_downside_pct, Some(dec!(0.0)));
+        assert!(payoff_dil.dilution_adjusted);
+        assert_eq!(payoff_dil.raw_kelly_pct, Some(dec!(100)));
+        assert_eq!(payoff_dil.recommended_max_weight_pct, Some(dec!(18.75)));
     }
 }

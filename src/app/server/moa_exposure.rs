@@ -2,6 +2,7 @@
 //! Biological Shock Stress Testing, and Pre-Trade Overlap Guardrail (Feature #4).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
 
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
@@ -13,7 +14,8 @@ use serde::Deserialize;
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::asset::{Asset, Currency};
 use crate::domain::moa_exposure::{
-    BiologicalShockResult, BiologicalShockSpec, PortfolioMoaExposure, TradeMoaOverlapCheck,
+    BiologicalShockKind, BiologicalShockResult, BiologicalShockSpec, PortfolioMoaExposure,
+    TradeMoaOverlapCheck,
 };
 use crate::domain::research::{CatalystOutcome, ProgramStage};
 use crate::domain::target_biology::BiologicalTarget;
@@ -25,7 +27,7 @@ use crate::engine::moa_exposure::{
 };
 use crate::engine::portfolio_engine::build_holdings;
 use crate::engine::research::{compute_pipeline_valuation_with_evidence, compute_runway};
-use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId, PortfolioId};
+use crate::ids::{AssetId, BiologicalTargetId, CatalystId, DrugProgramId, PortfolioId};
 use crate::market_data::{FxRates, MarketDataProvider};
 
 use super::clinical_evidence::BulkEvidenceCache;
@@ -402,12 +404,54 @@ async fn post_portfolio_moa_stress_test<P: MarketDataProvider>(
     let store = state.lock_store()?;
     let ctx = load_portfolio_moa_context(&store, portfolio_id, today)?;
     let settings = parse_binary_risk_settings(&store.list_settings()?);
-    let res = simulate_biological_shock(
+
+    let mut effective_spec = spec.clone();
+    let mut resolved_label: Option<String> = None;
+
+    // Defense-in-depth: if `rival_readout_miss` receives a catalyst UUID instead of an
+    // HGNC target symbol, resolve that catalyst's linked program target HGNC symbol(s).
+    if spec.kind == BiologicalShockKind::RivalReadoutMiss
+        && let Ok(cat_id) = CatalystId::from_str(spec.key.trim())
+        && let Some(cat) = store.get_catalyst(cat_id)?
+    {
+        let mut symbols = BTreeSet::new();
+        let progs = store.list_drug_programs(cat.asset_id)?;
+        for p in &progs {
+            if cat.program_id.is_some_and(|pid| pid != p.id) {
+                continue;
+            }
+            if let Some(links) = ctx.links_by_program.get(&p.id) {
+                for (tid, _) in links {
+                    if let Some(t) = ctx.targets_by_id.get(tid) {
+                        symbols.insert(t.hgnc_symbol.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        if !symbols.is_empty() {
+            let joined: Vec<String> = symbols.into_iter().collect();
+            effective_spec.key = joined.join(",");
+            let ticker = store
+                .get_asset(cat.asset_id)?
+                .map(|a| a.ticker().as_str().to_string())
+                .unwrap_or_else(|| "Rival".to_string());
+            resolved_label = Some(format!(
+                "Rival readout miss — {ticker}: {} ({})",
+                cat.title,
+                joined.join(", ")
+            ));
+        }
+    }
+
+    let mut res = simulate_biological_shock(
         ctx.total_nav_usd,
         &ctx.holdings,
-        &spec,
+        &effective_spec,
         settings.post_miss_cash_haircut_pct,
     );
+    if let Some(label) = resolved_label {
+        res.shock_label = label;
+    }
     Ok(Json(res))
 }
 

@@ -670,11 +670,17 @@ pub fn simulate_biological_shock(
                 }
             }
             BiologicalShockKind::RivalReadoutMiss => {
+                let target_keys: Vec<&str> = key_upper
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 for (p, w) in &weights {
-                    if p.targets
-                        .iter()
-                        .any(|t| t.hgnc_symbol.eq_ignore_ascii_case(&key_upper))
-                    {
+                    if p.targets.iter().any(|t| {
+                        target_keys
+                            .iter()
+                            .any(|k| t.hgnc_symbol.eq_ignore_ascii_case(k))
+                    }) {
                         hit_share += *w;
                     }
                 }
