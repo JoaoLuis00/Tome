@@ -17,13 +17,12 @@ regenerated from history.
 
 - **Rust (sandboxed)**:
   - Iterate with targeted tests: `cargo test <filter>` (e.g. `cargo test performance`).
-  - Full milestone check: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
+  - Full milestone check (chain in one call, `WaitMsBeforeAsync: 10000`): `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test`.
   - Live Yahoo tests: `cargo test -- --ignored` (requires `BypassSandbox: true`).
 - **Frontend (`web/`)**:
-  - Check & build: `npm --prefix web run check` and `npm --prefix web run build`.
-  - If `npm` is missing in the sandbox PATH (e.g. installed via a user-level Node version manager), run it once via `bash -lc 'npm --prefix web run check && npm --prefix web run build'` with `BypassSandbox: true` — don't waste turns probing directories inside the sandbox.
+  - Check & build: `bash -lc 'npm --prefix web run check && npm --prefix web run build'` — requires `BypassSandbox: true` (Node/npm live in a user-level version manager outside the sandbox PATH; do not waste a failed sandbox attempt first).
   - After rebuilding `web/dist/`, run `touch src/app/server.rs` before `cargo build`/`cargo test` so `rust-embed` refreshes the embedded bundle.
-- **Network / Git**: `cargo fetch`, `git push`, `gh` need `BypassSandbox: true`.
+- **Commands requiring `BypassSandbox: true`**: `npm`/`npx`/`node` (Playwright), `git` write ops (`checkout -b`, `add`, `commit`, `push`, `fetch`), `gh`, `cargo fetch`, and live `--ignored` tests. Pass `BypassSandbox: true` directly for these instead of retrying after a sandbox failure.
 - Never touch `tome.db` in tests (use `Store::open_in_memory()` and `MockProvider`).
 
 ## Core Code Conventions
@@ -39,10 +38,12 @@ regenerated from history.
 ## Token & Usage Hygiene
 
 - **Never front-load the repo**: read files just-in-time for the current step, not every layer upfront.
-- **Avoid whole-file reads on large files** (`styles.css` ~1.8k lines, `TickerView.svelte` ~1.0k, `market_data.rs` ~900, `performance.rs` ~780). Run `grep -n` first, then `read_file` with narrow `StartLine`/`EndLine` windows.
-- **Delegate broad surveys**: for multi-file codebase exploration or external crate/package API lookups (`yahoo_finance_api`, `lightweight-charts`), use a `research` subagent with `Model: "flash"` and ask for a compact summary (signatures + `file:line` anchors) instead of dumping raw files into the main context.
-- **Batch tool calls**: run independent reads, greps, and edits in parallel rather than serial single-tool turns.
+- **Avoid whole-file reads on large files** (`styles.css` ~2.3k lines, `research.css` ~2.0k, `archival.css` ~1.9k, `TickerView.svelte` ~1.5k, `market_data.rs` ~900, `performance.rs` ~780). Run `grep -n` scoped to `src/ web/src/ docs/ tests/` (never `.`), then `read_file` with narrow `StartLine`/`EndLine` windows.
+- **Subagents must be `flash`-only and bounded**: always pass `Model: "flash"` for `research`, codebase survey, and PR-review subagents — never `Model: "inherit"` unless the user explicitly asks. Launch at most 1–2 subagents at a time, and instruct them to `grep -n` / `git diff --stat` first and read narrow line slices (never whole-file sweeps).
+- **Scoped PR reviews (no `output.txt` dumps)**: start reviews with `git diff --stat origin/main...HEAD` and inspect per-directory/file diffs (`git diff origin/main...HEAD -- <path>`). Never dump an unbounded diff and read all of `.system_generated/steps/*/output.txt` into context.
+- **Batch tool calls & ceremony**: run independent reads, greps, and edits in parallel; combine git/PR commands (`git checkout -b ... && git add ... && git commit ...`, then `git push && gh pr create`); use `WaitMsBeforeAsync: 10000` on builds/tests to avoid empty async wait turns.
+- **Screenshots on demand**: use `node web/scripts/capture-ui.mjs` (see `tome-dev` skill) instead of writing throwaway Playwright scripts. Only capture screenshots when visual layout verification is needed or requested.
 - **Keep plans concise**: list target files, types/contracts, and invariants — don't write multi-thousand-token essays or duplicate implementation code in plans. Avoid re-entering plan mode mid-implementation (switching modes/models invalidates prompt cache).
 - **Never decompile minified bundles**: inspect `web/src/` directly (or run `vite build --minify false` if needed); never slice `web/dist/assets/*.js` across turns.
-- **Keep context bounded**: between major stages (e.g., backend done -> frontend next, or after a large phase), recommend `/compact` or a fresh conversation rather than carrying 150k+ tokens forward.
+- **Keep context bounded (<120k)**: recommend `/compact` or a fresh conversation around 100k–120k tokens (never carry sessions past 200k) and at phase boundaries (implement → PR review → docs/screenshots).
 - **Keep new code modular**: avoid growing `server.rs`, `cli.rs`, `storage.rs`, or `styles.css` further — split new endpoints, commands, or styles into focused submodules/files when practical.

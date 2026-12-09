@@ -30,14 +30,50 @@ description: >-
 
 ## Full-Stack Build & Verify Flow
 
-1. Frontend check + build (if `npm` isn't in the sandbox PATH, run in a single bypassed login-shell call):
+1. Frontend check + build (single bypassed login-shell call, `WaitMsBeforeAsync: 10000`):
    ```bash
-   npm --prefix web run check && npm --prefix web run build
+   bash -lc 'npm --prefix web run check && npm --prefix web run build'
    ```
-2. Refresh `rust-embed` + verify Rust (sandboxed):
+2. Refresh `rust-embed` + verify Rust (sandboxed, `WaitMsBeforeAsync: 10000`):
    ```bash
    touch src/app/server.rs && cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
    ```
+
+## Demo Sandbox & UI Screenshot Capture
+
+- **Binary & `demo` flags**: `target/debug/tome demo [--host 127.0.0.1] [--port 3000] [--persist <path> [--reset]] [--live-providers]`
+  - In-memory SQLite + offline deterministic providers by default (never touches `tome.db`).
+  - Seeded demo tickers: `VKTX`, `VRTX`, `ARGX`, `VWCE.DE`.
+- **Reusable Playwright capture script** (single command, `BypassSandbox: true`, boots `tome demo` automatically):
+  ```bash
+  bash -lc 'node web/scripts/capture-ui.mjs --out /tmp/tome-shots \
+    --view overview \
+    --view ticker:VKTX:chart:catalysts \
+    --view ticker:VKTX:research:filings \
+    --view ticker:VKTX:research:catalysts'
+  ```
+  - View specs: `overview`, `ledger`, `hub[:<subtab>]`, `ticker:<SYM>[:chart|research[:<subtab>]]`.
+  - Options: `--viewport 1440x900`, `--full-page`, `--port 18085`, `--url http://...`, `--wait 500`.
+- **PR screenshots without committing images** (`BypassSandbox: true`):
+  1. Upload PNGs to a secret gist: `gh gist create /tmp/tome-shots/*.png` -> raw URLs are `https://gist.githubusercontent.com/<user>/<gist-id>/raw/<filename>`.
+  2. Update an existing PR description via REST API (avoids `gh pr edit`'s Projects Classic GraphQL error):
+     ```bash
+     gh api -X PATCH repos/{owner}/{repo}/pulls/<PR_NUM> -F body=@/tmp/pr_body.md
+     ```
+
+## Frontend CSS & Component Ownership Map
+
+Stylesheet import order in `web/src/main.ts` (**later files override earlier ones** — check `archival.css` first for Archival Desk overrides before editing `styles.css` or `research.css`):
+
+1. `web/src/styles/tokens.css` (~207 lines) — color/font/spacing CSS variables, light & dark themes, semantic tokens (`--pos`, `--neg`, `--warn`).
+2. `web/src/styles.css` (~2.3k lines) — legacy base layout, buttons (`.btn`, `.btn-ghost`), tables (`.data-table`), modals, `OverviewView`, `TransactionsView`, `TickerView` base (`grep -n "^/\*" web/src/styles.css`).
+3. `web/src/styles/research.css` (~2.0k lines) — `TickerResearchView`, `TickerFilingsRunway`, `TickerCatalystsView`, `TickerPipelineView`, `TickerPressReleases`, `TickerFundOwnership`, `ResearchHubView`, `BiotechMatrix`, `CatalystCalendar`, `HedgeFundsView`, `AlertsInbox`.
+4. `web/src/styles/trial-intelligence.css` (~340 lines) — `TrialDetailDrawer`, `ProgramLandscapeModal`.
+5. `web/src/styles/target-biology.css` (~494 lines) — `TargetHubView`, `LiteraturePanel`.
+6. `web/src/styles/clinical-evidence.css` (~429 lines) — `ProgramEvidenceDrawer`, `TrialReadoutsPanel`.
+7. `web/src/styles/workspace.css` (~378 lines) — `TopBar`, `TabBar`, `WatchlistRail`, workspace shell grid.
+8. `web/src/styles/archival.css` (~1.9k lines) — Archival Desk theme overrides across workspace, ticker dock, filings/catalysts/pipeline controls, and hub views.
+9. `web/src/styles/command-palette.css` (~430 lines) — `CommandPalette`.
 
 ## Module Layout & Large-File Grep Landmarks
 
@@ -56,5 +92,5 @@ description: >-
 - `web/src/styles.css` + `web/src/styles/`:
   - Base sections: `grep -n "^/\*" web/src/styles.css`
   - Modular styles: `tokens.css`, `workspace.css`, `archival.css`, `research.css`, `trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `command-palette.css`
-- `web/src/components/TickerView.svelte` (~1,015 lines):
+- `web/src/components/TickerView.svelte` (~1.5k lines):
   - Script vs template vs style split: `grep -n "^<script\|^</script>\|^<style" web/src/components/TickerView.svelte`
