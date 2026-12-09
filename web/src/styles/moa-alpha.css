@@ -29,10 +29,24 @@
 }
 
 /* ---- BiotechMatrix Compact Additions ---- */
+.matrix-table th,
+.matrix-table td {
+  padding: 7px 7px;
+}
+
+.matrix-table th {
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.matrix-runway-cell {
+  line-height: 1.3;
+}
+
 .matrix-moa-sub {
   font-size: 10.5px;
   color: var(--fg-dim);
-  max-width: 200px;
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

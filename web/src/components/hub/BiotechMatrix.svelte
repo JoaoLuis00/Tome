@@ -657,25 +657,16 @@
               Ticker{sortIndicator('ticker')}
             </th>
             <th class="sortable" onclick={() => toggleSort('stance')}>
-              Stance / Conviction{sortIndicator('stance')}
+              Stance{sortIndicator('stance')}
             </th>
             <th class="sortable" onclick={() => toggleSort('stage')}>
-              Lead Stage{sortIndicator('stage')}
+              Stage{sortIndicator('stage')}
             </th>
             <th class="num sortable" onclick={() => toggleSort('price')}>
               Price{sortIndicator('price')}
             </th>
-            <th class="num sortable" onclick={() => toggleSort('cash')}>
-              Cash{sortIndicator('cash')}
-            </th>
-            <th class="num sortable" onclick={() => toggleSort('burn')}>
-              Burn / Q{sortIndicator('burn')}
-            </th>
-            <th class="num sortable" onclick={() => toggleSort('runway')}>
-              Runway{sortIndicator('runway')}
-            </th>
-            <th class="num sortable" onclick={() => toggleSort('dil1y')}>
-              1Y Dil.{sortIndicator('dil1y')}
+            <th class="num sortable" onclick={() => toggleSort('runway')} title="Cash runway, total cash, quarterly burn & 1Y dilution">
+              Runway / Cash{sortIndicator('runway')}
             </th>
             <th class="num sortable" onclick={() => toggleSort('rnpv')}>
               rNPV / EV{sortIndicator('rnpv')}
@@ -691,9 +682,6 @@
             </th>
             <th class="sortable" onclick={() => toggleSort('catalyst')}>
               Next Catalyst{sortIndicator('catalyst')}
-            </th>
-            <th class="num sortable" onclick={() => toggleSort('filings')}>
-              SEC{sortIndicator('filings')}
             </th>
             <th class="num sortable" onclick={() => toggleSort('upside')}>
               FV / Street{sortIndicator('upside')}
@@ -760,7 +748,7 @@
                     ></span>
                   {/if}
                 </div>
-                <div class="muted" style="font-size:11.5px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                <div class="muted" style="font-size:11.5px;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                   {row.asset.name}
                 </div>
                 {#if moaSub}
@@ -830,79 +818,59 @@
                 {/if}
               </td>
 
-              <td class="num mono">
+              <td class="num mono" style="white-space:nowrap">
                 {price ? fmtMoney(price, row.asset.currency) : '—'}
               </td>
 
-              <td class="num mono">
-                {#if runway?.total_cash}
-                  <span>{fmtCompactMoney(runway.total_cash, ccy)}</span>
-                  {#if runway.cash_is_override}
-                    <span class="pf-tag mono" style="margin-left:4px" title="Pro-forma override">
-                      PF
-                    </span>
-                  {/if}
-                {:else}
-                  <span class="dim">—</span>
-                {/if}
-              </td>
-
-              <td class="num mono">
-                {#if runway?.status === 'cash_flow_positive'}
-                  <span class="up">CF+</span>
-                {:else if runway?.effective_quarterly_burn}
-                  <span>{fmtCompactMoney(runway.effective_quarterly_burn, ccy)}</span>
-                  {#if runway.burn_is_override}
-                    <span class="pf-tag mono" style="margin-left:4px" title="Pro-forma override">
-                      PF
-                    </span>
-                  {/if}
-                {:else}
-                  <span class="dim">—</span>
-                {/if}
-              </td>
-
-              <td class="num mono" style="white-space:nowrap">
+              <td class="num mono matrix-runway-cell" style="white-space:nowrap">
                 {#if runway}
-                  {#if runway.status === 'cash_flow_positive'}
-                    <span class="runway-pill cash_flow_positive">CF+</span>
-                  {:else if runway.runway_months}
-                    <button
-                      type="button"
-                      class="cell-jump"
-                      title={runway.reported_runway_months &&
-                      runway.reported_runway_months !== runway.runway_months &&
-                      runway.anchor_date
-                        ? `${runway.runway_months}m est. remaining today (${runway.reported_runway_months}m as of ${runway.anchor_date}) — open Filings & Runway`
-                        : `Open ${assetSymbol(row.asset)} Filings & Runway`}
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' });
-                      }}
-                    >
-                      <span class="runway-pill {runway.tier}">
-                        {runway.runway_months}m · {tierShort(runway.tier)}
-                      </span>
-                    </button>
-                  {:else}
-                    <span class="dim">—</span>
-                  {/if}
-                {:else}
-                  <span class="dim">—</span>
-                {/if}
-              </td>
-
-              <td class="num mono">
-                {#if runway?.dilution_1y_pct}
-                  <span
-                    class={num(runway.dilution_1y_pct) > 15
-                      ? 'down'
-                      : num(runway.dilution_1y_pct) < 0
-                        ? 'up'
-                        : 'muted'}
+                  {@const rwTooltip = [
+                    runway.reported_runway_months &&
+                    runway.reported_runway_months !== runway.runway_months &&
+                    runway.anchor_date
+                      ? `${runway.runway_months}m est. today (${runway.reported_runway_months}m as of ${runway.anchor_date})`
+                      : runway.runway_months
+                        ? `Runway: ${runway.runway_months}m`
+                        : null,
+                    runway.total_cash
+                      ? `Cash: ${fmtCompactMoney(runway.total_cash, ccy)}${runway.cash_is_override ? ' (PF)' : ''}`
+                      : null,
+                    runway.status === 'cash_flow_positive'
+                      ? 'Cash-flow positive'
+                      : runway.effective_quarterly_burn
+                        ? `Burn/Q: ${fmtCompactMoney(runway.effective_quarterly_burn, ccy)}${runway.burn_is_override ? ' (PF)' : ''}`
+                        : null,
+                    runway.dilution_1y_pct ? `1Y Dil.: ${fmtPct(runway.dilution_1y_pct, true, 1)}` : null,
+                    row.filing_count > 0 ? `${row.filing_count} SEC filings` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  <button
+                    type="button"
+                    class="cell-jump num"
+                    title={rwTooltip || `Open ${assetSymbol(row.asset)} Filings & Runway`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'filings' });
+                    }}
                   >
-                    {fmtPct(runway.dilution_1y_pct, true, 1)}
-                  </span>
+                    <div>
+                      {#if runway.status === 'cash_flow_positive'}
+                        <span class="runway-pill cash_flow_positive">CF+</span>
+                      {:else if runway.runway_months}
+                        <span class="runway-pill {runway.tier}">
+                          {runway.runway_months}m · {tierShort(runway.tier)}
+                        </span>
+                      {:else}
+                        <span class="dim">—</span>
+                      {/if}
+                    </div>
+                    {#if runway.total_cash || runway.effective_quarterly_burn || runway.dilution_1y_pct}
+                      <div class="matrix-imp-sub">
+                        {#if runway.total_cash}{fmtCompactMoney(runway.total_cash, ccy)}{/if}{#if runway.status !== 'cash_flow_positive' && runway.effective_quarterly_burn} · -{fmtCompactMoney(runway.effective_quarterly_burn, ccy)}/Q{/if}{#if runway.dilution_1y_pct && num(runway.dilution_1y_pct) > 15} · <span class="down">{fmtPct(runway.dilution_1y_pct, true, 0)}</span>{/if}
+                      </div>
+                    {/if}
+                  </button>
                 {:else}
                   <span class="dim">—</span>
                 {/if}
@@ -1014,7 +982,7 @@
                 {/if}
               </td>
 
-              <td style="max-width:190px">
+              <td style="max-width:152px">
                 {#if row.next_catalyst}
                   <button
                     type="button"
@@ -1053,7 +1021,7 @@
                     </div>
                     <div
                       class="muted"
-                      style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:175px"
+                      style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:142px"
                       title={row.next_catalyst.title}
                     >
                       {row.next_catalyst.title}
@@ -1064,18 +1032,7 @@
                 {/if}
               </td>
 
-              <td class="num mono">
-                {#if row.filing_count > 0}
-                  <span>{row.filing_count}</span>
-                  {#if row.latest_filing_date}
-                    <div class="dim" style="font-size:10.5px">{row.latest_filing_date}</div>
-                  {/if}
-                {:else}
-                  <span class="dim">0</span>
-                {/if}
-              </td>
-
-              <td class="num mono" style="font-size:12px;white-space:nowrap">
+              <td class="num mono" style="font-size:11.5px;white-space:nowrap">
                 {#if row.thesis?.fair_value}
                   <div>
                     FV {fmtMoney(row.thesis.fair_value, row.asset.currency)}

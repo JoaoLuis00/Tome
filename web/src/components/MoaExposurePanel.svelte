@@ -93,12 +93,21 @@
     const seen = new Set<string>();
     const out: { key: string; label: string }[] = [];
     for (const ev of events) {
-      if (seen.has(ev.catalyst_id)) continue;
-      seen.add(ev.catalyst_id);
-      out.push({ key: ev.catalyst_id, label: `${ev.ticker}: ${ev.title}` });
+      for (const sym of ev.shared_targets ?? []) {
+        const key = sym.trim().toUpperCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          key,
+          label: ev.ticker ? `${key} · ${ev.ticker} rival miss` : `${key} · Rival readout`,
+        });
+      }
     }
-    if (out.length === 0) {
-      return exposure.by_target.map((b) => ({ key: b.key, label: `${b.label} rival miss` }));
+    for (const b of exposure.by_target) {
+      const key = b.key.trim().toUpperCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key, label: `${b.label} · Rival readout` });
     }
     return out;
   });

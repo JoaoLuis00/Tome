@@ -132,7 +132,7 @@ export interface BiologicalShockRequest {
 export interface ShockAffectedHolding {
   asset_id: string;
   ticker: string;
-  nav_before_usd?: string;
+  current_value_usd?: string;
   drawdown_usd: string;
   drawdown_pct: string;
   reason?: string;
