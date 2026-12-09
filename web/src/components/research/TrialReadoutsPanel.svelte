@@ -1,5 +1,11 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import type {
+    ControlStressTestVerdict,
+    CuratedControlBenchmark,
+    TrialSafetyForensicsResponse,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import type {
     ClinicalTrial,
@@ -29,6 +35,26 @@
 
   let lastTrialId: string | null = null;
   let loadSeq = 0;
+
+  // Phase 8B: Safety forensics & curated control stress-test state
+  let safetyForensics = $state<TrialSafetyForensicsResponse | null>(null);
+  let forensicsSeq = 0;
+  let stressOpen = $state(false);
+  let pinFormOpen = $state(false);
+  let savingBm = $state(false);
+  let deletingBmId = $state<string | null>(null);
+  let bmError = $state<string | null>(null);
+
+  let bmLabel = $state('');
+  let bmSource = $state('');
+  let bmEndpoint = $state('');
+  let bmTimepoint = $state('');
+  let bmLine = $state('');
+  let bmControlVal = $state('');
+  let bmControlSd = $state('');
+  let bmControlN = $state('');
+  let bmIsBinary = $state(true);
+  let bmHigherBetter = $state(true);
 
   // Form state (create or edit)
   let formOpen = $state(false);
@@ -88,6 +114,21 @@
     }
   }
 
+  async function loadSafetyForensics(trialId: string) {
+    const seq = ++forensicsSeq;
+    try {
+      const res = await forensicsApi.getTrialSafetyForensics(trialId);
+      if (seq !== forensicsSeq || trialId !== trial.id) return;
+      safetyForensics = res;
+      if (res.control_stress_tests.some((t) => t.flips_significance)) {
+        stressOpen = true;
+      }
+    } catch {
+      if (seq !== forensicsSeq || trialId !== trial.id) return;
+      safetyForensics = null;
+    }
+  }
+
   $effect(() => {
     const id = trial.id;
     if (id !== lastTrialId) {
@@ -96,7 +137,12 @@
       editingId = null;
       readouts = [];
       error = null;
+      safetyForensics = null;
+      stressOpen = false;
+      pinFormOpen = false;
+      bmError = null;
       void loadReadouts(id);
+      void loadSafetyForensics(id);
     }
   });
 
@@ -155,6 +201,7 @@
       const res = await researchApi.importCtGovReadouts(trial.id);
       readouts = res.readouts;
       onReadoutsChanged?.(readouts.length);
+      void loadSafetyForensics(trial.id);
       if (res.imported > 0) {
         onToast?.(`Imported ${res.imported} CT.gov result readout(s)`);
       } else if (res.readouts.length > 0) {
@@ -273,6 +320,7 @@
       }
       formOpen = false;
       editingId = null;
+      void loadSafetyForensics(trial.id);
     } catch (err) {
       error =
         err instanceof ApiClientError
@@ -301,6 +349,7 @@
       }
       onReadoutsChanged?.(readouts.length);
       onToast?.('Readout deleted');
+      void loadSafetyForensics(trial.id);
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to delete readout';
     } finally {
@@ -346,6 +395,130 @@
         return 'Post-Hoc Subgroup';
       default:
         return 'Pop. Unspecified';
+    }
+  }
+
+  const effectiveProgramId = $derived(safetyForensics?.program_id ?? trial.program_id ?? null);
+
+  const hasSafetyForensicsContent = $derived.by(() => {
+    const sf = safetyForensics;
+    if (!sf) return false;
+    return (
+      sf.arms.length > 0 ||
+      sf.flags.length > 0 ||
+      sf.overlapping_organs.length > 0 ||
+      sf.faers_top_reactions.length > 0
+    );
+  });
+
+  const hasStressSection = $derived.by(() => {
+    const sf = safetyForensics;
+    if (!sf) return false;
+    return (
+      sf.control_stress_tests.length > 0 ||
+      sf.curated_benchmarks.length > 0 ||
+      Boolean(effectiveProgramId)
+    );
+  });
+
+  function fmtPctOpt(raw: string | null | undefined): string {
+    if (raw === null || raw === undefined || raw === '') return '—';
+    const n = Number(raw);
+    return Number.isFinite(n) ? `${n.toFixed(1)}%` : '—';
+  }
+
+  function fmtSigned(raw: string | null | undefined): string {
+    if (raw === null || raw === undefined || raw === '') return '—';
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return raw;
+    const sign = n > 0 ? '+' : '';
+    return `${sign}${n.toFixed(1)}`;
+  }
+
+  function stressVerdictLabel(verdict: ControlStressTestVerdict): string {
+    switch (verdict) {
+      case 'holds':
+        return 'Holds';
+      case 'weakens':
+        return 'Weakens';
+      case 'flips_negative':
+        return 'Flips neg.';
+      default:
+        return 'Insufficient';
+    }
+  }
+
+  function openPinBenchmarkForm() {
+    stressOpen = true;
+    bmError = null;
+    bmLabel = '';
+    bmSource = '';
+    bmEndpoint =
+      readouts[0]?.primary_endpoint_name ||
+      trial.protocol?.primary_outcomes?.[0]?.measure ||
+      '';
+    bmTimepoint = '';
+    bmLine = '';
+    bmControlVal = '';
+    bmControlSd = '';
+    bmControlN = '';
+    bmIsBinary = readouts[0]?.endpoint_type !== 'continuous';
+    bmHigherBetter = true;
+    pinFormOpen = true;
+  }
+
+  async function handlePinBenchmark(e: SubmitEvent) {
+    e.preventDefault();
+    if (!effectiveProgramId || savingBm) return;
+    bmError = null;
+    savingBm = true;
+    try {
+      const controlVal = parseOptDecStr(bmControlVal, 'Control rate/mean', true);
+      if (!controlVal) throw new Error('Control rate or mean is required');
+      const controlN = parseOptNonNegInt(bmControlN, 'Control N');
+      if (!controlN || controlN <= 0) throw new Error('Control N must be > 0');
+      const controlSd = bmIsBinary ? null : parseOptDecStr(bmControlSd, 'Control SD');
+      const timepointWeeks = parseOptNonNegInt(bmTimepoint, 'Timepoint (weeks)');
+
+      await forensicsApi.createProgramControlBenchmark(effectiveProgramId, {
+        label: bmLabel.trim(),
+        source_citation: bmSource.trim(),
+        endpoint_name: bmEndpoint.trim(),
+        timepoint_weeks: timepointWeeks,
+        line_of_therapy: bmLine.trim() || null,
+        control_rate_or_mean: controlVal,
+        control_sd: controlSd,
+        control_n: controlN,
+        is_binary_rate: bmIsBinary,
+        higher_is_better: bmHigherBetter,
+      });
+      pinFormOpen = false;
+      await loadSafetyForensics(trial.id);
+      onToast?.('Pinned historical control benchmark');
+    } catch (err) {
+      bmError =
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to save benchmark';
+    } finally {
+      savingBm = false;
+    }
+  }
+
+  async function handleDeleteBenchmark(bm: CuratedControlBenchmark) {
+    if (!effectiveProgramId || deletingBmId) return;
+    deletingBmId = bm.id;
+    bmError = null;
+    try {
+      await forensicsApi.deleteProgramControlBenchmark(effectiveProgramId, bm.id);
+      await loadSafetyForensics(trial.id);
+      onToast?.(`Removed benchmark "${bm.label}"`);
+    } catch (err) {
+      bmError = err instanceof ApiClientError ? err.message : 'Failed to delete benchmark';
+    } finally {
+      deletingBmId = null;
     }
   }
 </script>
@@ -739,4 +912,271 @@
       </div>
     </div>
   {/each}
+{/if}
+
+{#if hasSafetyForensicsContent && safetyForensics}
+  <section class="fr-forensics-section">
+    <div class="fr-section-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="micro-label">Safety &amp; Dropout Forensics</span>
+        <span class="fr-tier-text {safetyForensics.overall_risk_tier}">
+          {safetyForensics.overall_risk_tier} risk
+        </span>
+      </div>
+      {#if safetyForensics.summary}
+        <span class="fr-section-sub">{safetyForensics.summary}</span>
+      {/if}
+    </div>
+
+    {#if safetyForensics.arms.length > 0}
+      <div class="ti-table-wrap">
+        <table class="data-table compact">
+          <thead>
+            <tr>
+              <th>Arm / Dose</th>
+              <th class="num">N</th>
+              <th class="num">SAE %</th>
+              <th class="num">AE drop %</th>
+              <th class="num">LoE drop %</th>
+              <th class="num">Efficacy</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each safetyForensics.arms as arm, idx (`${arm.arm_name}:${idx}`)}
+              <tr>
+                <td>
+                  <div style="font-weight:500">{arm.arm_name}</div>
+                  {#if arm.dose_label && !arm.arm_name.toLowerCase().includes(arm.dose_label.toLowerCase())}
+                    <div class="field-hint fr-num">{arm.dose_label}</div>
+                  {/if}
+                </td>
+                <td
+                  class="num mono"
+                  title={arm.completed_n != null ? `Completed: ${arm.completed_n}` : undefined}
+                >
+                  {arm.started_n ?? '—'}
+                </td>
+                <td class="num mono">{fmtPctOpt(arm.sae_rate_pct)}</td>
+                <td class="num mono">{fmtPctOpt(arm.ae_dropout_pct)}</td>
+                <td class="num mono">{fmtPctOpt(arm.loe_dropout_pct)}</td>
+                <td class="num mono">
+                  {#if arm.efficacy_value}
+                    {arm.efficacy_value}{#if arm.efficacy_unit}&nbsp;{arm.efficacy_unit}{/if}
+                  {:else}
+                    —
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+
+    {#if safetyForensics.flags.length > 0}
+      <div class="fr-flag-strip">
+        {#each safetyForensics.flags as fl, idx (`${fl.kind}:${idx}`)}
+          <div class="fr-flag-line {fl.severity}">
+            <span class="fr-flag-title">{fl.title}</span>
+            <span class="fr-flag-detail">{fl.detail}</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if safetyForensics.overlapping_organs.length > 0 || safetyForensics.faers_top_reactions.length > 0}
+      <div class="fr-organ-line">
+        {#if safetyForensics.overlapping_organs.length > 0}
+          <span class="fr-organ-warn">
+            Target-organ overlap: {safetyForensics.overlapping_organs.join(', ')}
+          </span>
+        {/if}
+        {#if safetyForensics.faers_top_reactions.length > 0}
+          <span class="fr-num">
+            FAERS top: {safetyForensics.faers_top_reactions
+              .slice(0, 4)
+              .map((rx) => `${rx.term} (${rx.count})`)
+              .join(' · ')}
+          </span>
+        {/if}
+      </div>
+    {/if}
+  </section>
+{/if}
+
+{#if hasStressSection && safetyForensics}
+  {@const flipsCount = safetyForensics.control_stress_tests.filter((t) => t.flips_significance).length}
+  <section class="fr-forensics-section" style={hasSafetyForensicsContent ? 'margin-top:8px;padding-top:4px;border-top:none' : ''}>
+    <div class="fr-disclosure-bar">
+      <button
+        type="button"
+        class="fr-disclosure-toggle"
+        aria-expanded={stressOpen}
+        onclick={() => (stressOpen = !stressOpen)}
+      >
+        <span class="fr-num">{stressOpen ? '▾' : '▸'}</span>
+        <span>Control stress test</span>
+        <span class="fr-disclosure-meta">
+          {safetyForensics.control_stress_tests.length} test{safetyForensics.control_stress_tests.length === 1 ? '' : 's'}
+          · {safetyForensics.curated_benchmarks.length} benchmark{safetyForensics.curated_benchmarks.length === 1 ? '' : 's'}
+          {#if flipsCount > 0}
+            · <span style="color:var(--down)">{flipsCount} flip{flipsCount === 1 ? '' : 's'}</span>
+          {/if}
+        </span>
+      </button>
+
+      {#if effectiveProgramId}
+        <button
+          type="button"
+          class="btn sm btn-ghost"
+          onclick={() => (pinFormOpen ? (pinFormOpen = false) : openPinBenchmarkForm())}
+        >
+          {pinFormOpen ? 'Cancel' : '+ Pin benchmark'}
+        </button>
+      {/if}
+    </div>
+
+    {#if stressOpen}
+      <div class="fr-disclosure-body">
+        {#if bmError}
+          <div class="fr-flag-line critical">
+            <span class="fr-flag-title">Benchmark error</span>
+            <span class="fr-flag-detail">{bmError}</span>
+          </div>
+        {/if}
+
+        {#if pinFormOpen && effectiveProgramId}
+          <form class="fr-bm-form" onsubmit={handlePinBenchmark}>
+            <div class="fr-bm-grid">
+              <label class="fr-bm-field">
+                <span>Label *</span>
+                <input class="input" type="text" required bind:value={bmLabel} placeholder="e.g. Phase 3 SoC PBO" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Source citation *</span>
+                <input class="input" type="text" required bind:value={bmSource} placeholder="e.g. NEJM 2024 / NCT..." />
+              </label>
+              <label class="fr-bm-field">
+                <span>Endpoint *</span>
+                <input class="input" type="text" required bind:value={bmEndpoint} placeholder="e.g. ACR50" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Line of therapy</span>
+                <input class="input" type="text" bind:value={bmLine} placeholder="e.g. 2L+" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Control rate / mean *</span>
+                <input class="input fr-num" type="text" required bind:value={bmControlVal} placeholder={bmIsBinary ? 'e.g. 22.5' : 'e.g. -1.4'} />
+              </label>
+              <label class="fr-bm-field">
+                <span>Control N *</span>
+                <input class="input fr-num" type="number" min="1" step="1" required bind:value={bmControlN} placeholder="e.g. 120" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Control SD</span>
+                <input class="input fr-num" type="text" disabled={bmIsBinary} bind:value={bmControlSd} placeholder="Continuous only" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Timepoint (wks)</span>
+                <input class="input fr-num" type="number" min="0" step="1" bind:value={bmTimepoint} placeholder="e.g. 24" />
+              </label>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:12px;font-size:11.5px">
+                <label class="check-row">
+                  <input type="checkbox" bind:checked={bmIsBinary} />
+                  <span>Binary rate (%)</span>
+                </label>
+                <label class="check-row">
+                  <input type="checkbox" bind:checked={bmHigherBetter} />
+                  <span>Higher is better</span>
+                </label>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px">
+                <button type="submit" class="btn sm btn-primary" disabled={savingBm}>
+                  {savingBm ? 'Saving…' : 'Pin benchmark'}
+                </button>
+                <button type="button" class="btn sm btn-ghost" onclick={() => (pinFormOpen = false)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </form>
+        {/if}
+
+        {#if safetyForensics.control_stress_tests.length > 0}
+          <div class="ti-table-wrap">
+            <table class="data-table compact">
+              <thead>
+                <tr>
+                  <th>Benchmark</th>
+                  <th class="num">Active vs Curated</th>
+                  <th class="num">Delta</th>
+                  <th class="num">Recomputed p</th>
+                  <th>Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each safetyForensics.control_stress_tests as st, idx (`${st.benchmark_id}:${st.readout_id}:${st.active_arm_name}:${idx}`)}
+                  <tr title={st.summary}>
+                    <td>
+                      <div style="font-weight:500">{st.benchmark_label}</div>
+                      <div class="field-hint">{st.active_arm_name} · {st.endpoint_name}</div>
+                    </td>
+                    <td class="num mono">
+                      <div>{st.active_value} vs {st.curated_control_value}</div>
+                      {#if st.trial_control_value}
+                        <div class="field-hint">trial ctrl {st.trial_control_value}</div>
+                      {/if}
+                    </td>
+                    <td class="num mono">{fmtSigned(st.delta_vs_curated)}</td>
+                    <td class="num mono">{st.recomputed_p_value ?? '—'}</td>
+                    <td>
+                      <span class="fr-tier-text {st.verdict}">{stressVerdictLabel(st.verdict)}</span>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {:else if !pinFormOpen}
+          <div class="field-hint">
+            {safetyForensics.curated_benchmarks.length > 0
+              ? 'Log a readout with active arm numbers to stress-test against pinned benchmarks.'
+              : 'Pin an external historical control benchmark to test whether active arm efficacy survives a harder control rate.'}
+          </div>
+        {/if}
+
+        {#if safetyForensics.curated_benchmarks.length > 0}
+          <div class="fr-bm-list">
+            {#each safetyForensics.curated_benchmarks as bm (bm.id)}
+              <div class="fr-bm-row">
+                <div class="fr-bm-row-main">
+                  <span class="fr-bm-label">{bm.label}</span>
+                  <span class="fr-num">
+                    {bm.control_rate_or_mean}{bm.is_binary_rate ? '%' : ''}{#if bm.control_sd} ± {bm.control_sd}{/if} (N={bm.control_n})
+                  </span>
+                  <span class="fr-bm-cite">
+                    {bm.endpoint_name}{#if bm.timepoint_weeks != null} @ W{bm.timepoint_weeks}{/if} · {bm.source_citation}
+                  </span>
+                </div>
+                {#if effectiveProgramId}
+                  <button
+                    type="button"
+                    class="btn sm btn-ghost"
+                    title="Delete curated benchmark"
+                    aria-label={`Delete benchmark ${bm.label}`}
+                    disabled={deletingBmId === bm.id}
+                    onclick={() => handleDeleteBenchmark(bm)}
+                  >
+                    ×
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </section>
 {/if}

@@ -296,3 +296,283 @@ export const MATERIAL_8K_ITEM_LABELS: Record<string, string> = {
   '7.01': 'Reg FD disclosure',
   '8.01': 'Other events',
 };
+
+// ============================================================================
+// Phase 8B — MoA Radar, Protocol Cross-Exam, Safety & Control Stress Tests
+// ============================================================================
+
+export type GeneticDirectionality =
+  | 'gain_of_function_inhibit'
+  | 'loss_of_function_protect'
+  | 'loss_of_function_disease'
+  | 'unverified';
+
+export const GENETIC_DIRECTIONALITY_LABELS: Record<GeneticDirectionality, string> = {
+  unverified: 'Unverified',
+  gain_of_function_inhibit: 'GoF Inhibit',
+  loss_of_function_protect: 'LoF Protect',
+  loss_of_function_disease: 'LoF Disease',
+};
+
+export type MoaArchetype =
+  | 'validated_white_space'
+  | 'modality_unlock_inflection'
+  | 'best_in_class_fast_follower'
+  | 'crowded_me_too';
+
+export const MOA_ARCHETYPE_LABELS: Record<MoaArchetype, string> = {
+  validated_white_space: 'White space',
+  modality_unlock_inflection: 'Modality unlock',
+  best_in_class_fast_follower: 'Fast follower',
+  crowded_me_too: 'Crowded',
+};
+
+export type CrowdingSource =
+  | 'ctgov_industry_live'
+  | 'open_targets_fallback'
+  | 'local_tracked';
+
+export const CROWDING_SOURCE_LABELS: Record<CrowdingSource, string> = {
+  ctgov_industry_live: 'CT.gov live',
+  open_targets_fallback: 'Open Targets',
+  local_tracked: 'Tracked only',
+};
+
+export interface TargetRadarPoint {
+  target_id: string;
+  hgnc_symbol: string;
+  name: string;
+  pathway: string | null;
+  directionality_verified: GeneticDirectionality | null;
+  directionality_warning: string | null;
+  causal_biology_score: string;
+  crowding_score: string;
+  white_space_score: string;
+  modality_unlock_score: string;
+  archetype: MoaArchetype;
+  industry_active_programs: number;
+  crowding_source: CrowdingSource;
+  top_disease_name: string | null;
+  top_genetics_score: string | null;
+  depmap_min_effect: string | null;
+  depmap_gated_out: boolean;
+  gnomad_loeuf: string | null;
+  haploinsufficiency_flag: boolean;
+  subcellular_locations: string[];
+  tractable_modalities: string[];
+  unlock_modalities: string[];
+  tracked_program_count: number;
+  linked_tickers: string[];
+  rationale: string[];
+}
+
+export interface TargetRadarResponse {
+  computed_at: string;
+  therapeutic_area: string | null;
+  points: TargetRadarPoint[];
+}
+
+export interface UpdateDirectionalityResponse {
+  target_id: string;
+  hgnc_symbol: string;
+  directionality_verified: GeneticDirectionality | null;
+}
+
+export type ForensicsRiskTier = 'low' | 'moderate' | 'high';
+export type ForensicsSeverity = 'info' | 'warning' | 'critical';
+
+export interface ProtocolFingerprint {
+  trial_id: string;
+  nct_id: string;
+  phase: string;
+  enrollment: number | null;
+  inclusion_clauses: string[];
+  exclusion_clauses: string[];
+  min_age_years: string | null;
+  max_age_years: string | null;
+  ecog_max: number | null;
+  prior_lines_min: number | null;
+  prior_lines_max: number | null;
+  biomarker_tokens: string[];
+  lab_thresholds: string[];
+  primary_endpoint: string | null;
+  primary_timeframe_weeks: string | null;
+  endpoint_hardness: string;
+  comparator_type: string;
+  us_eu_site_share_pct: string | null;
+  recruiting_site_count: number | null;
+  country_count: number;
+  has_dmc: boolean | null;
+}
+
+export interface ProtocolPredicateDiff {
+  dimension: string;
+  early_value: string;
+  pivotal_value: string;
+  shift_label: string;
+  severity: ForensicsSeverity;
+}
+
+export type ProtocolDriftFlagKind =
+  | 'eligibility_broadening'
+  | 'eligibility_narrowing'
+  | 'endpoint_hardness_jump'
+  | 'timeframe_extension'
+  | 'geo_mix_dilution'
+  | 'comparator_upgrade'
+  | 'biomarker_enrichment_shift'
+  | 'small_n_overfitting_risk';
+
+export interface ProtocolDriftFlag {
+  kind: ProtocolDriftFlagKind;
+  severity: ForensicsSeverity;
+  title: string;
+  detail: string;
+}
+
+export interface ProtocolCrossExamResult {
+  id: string | null;
+  early_trial_id: string;
+  pivotal_trial_id: string;
+  early: ProtocolFingerprint;
+  pivotal: ProtocolFingerprint;
+  translation_risk_score: string;
+  risk_tier: ForensicsRiskTier;
+  predicate_diffs: ProtocolPredicateDiff[];
+  flags: ProtocolDriftFlag[];
+  summary: string;
+  created_at: string;
+}
+
+export interface CrossExamCandidateTrial {
+  id: string;
+  nct_id: string;
+  title: string;
+  phase: string;
+  enrollment: number | null;
+}
+
+export interface TrialCrossExamsResponse {
+  comparisons: ProtocolCrossExamResult[];
+  candidate_trials: CrossExamCandidateTrial[];
+}
+
+export interface CrossExamineTrialsPayload {
+  early_trial_id: string;
+  pivotal_trial_id: string;
+  persist?: boolean;
+}
+
+export interface ArmSafetySlice {
+  arm_name: string;
+  dose_label: string | null;
+  dose_numeric: string | null;
+  dose_unit: string | null;
+  started_n: number | null;
+  completed_n: number | null;
+  ae_dropout_n: number | null;
+  lack_of_efficacy_dropout_n: number | null;
+  other_dropout_n: number | null;
+  ae_dropout_pct: string | null;
+  loe_dropout_pct: string | null;
+  sae_rate_pct: string | null;
+  other_ae_rate_pct: string | null;
+  mortality_rate_pct: string | null;
+  efficacy_value: string | null;
+  efficacy_unit: string | null;
+  baseline_age_mean: string | null;
+  baseline_female_pct: string | null;
+}
+
+export type SafetyForensicsFlagKind =
+  | 'toxicity_cliff'
+  | 'non_monotonic_dose_response'
+  | 'ae_dropout_asymmetry'
+  | 'loe_dropout_surge'
+  | 'baseline_arm_imbalance'
+  | 'target_organ_overlap';
+
+export interface SafetyForensicsFlag {
+  kind: SafetyForensicsFlagKind;
+  severity: ForensicsSeverity;
+  title: string;
+  detail: string;
+}
+
+export interface FaersTopReaction {
+  term: string;
+  count: number;
+}
+
+export interface CuratedControlBenchmark {
+  id: string;
+  program_id: string;
+  label: string;
+  source_citation: string;
+  endpoint_name: string;
+  timepoint_weeks: number | null;
+  line_of_therapy: string | null;
+  control_rate_or_mean: string;
+  control_sd: string | null;
+  control_n: number;
+  is_binary_rate: boolean;
+  higher_is_better: boolean;
+  created_at: string;
+}
+
+export interface CreateControlBenchmarkPayload {
+  label: string;
+  source_citation: string;
+  endpoint_name: string;
+  timepoint_weeks?: number | null;
+  line_of_therapy?: string | null;
+  control_rate_or_mean: string;
+  control_sd?: string | null;
+  control_n: number;
+  is_binary_rate: boolean;
+  higher_is_better: boolean;
+}
+
+export type ControlStressTestMethod =
+  | 'two_proportion_z'
+  | 'welch_t'
+  | 'insufficient_data';
+
+export type ControlStressTestVerdict =
+  | 'holds'
+  | 'weakens'
+  | 'flips_negative'
+  | 'insufficient_data';
+
+export interface ControlStressTestResult {
+  benchmark_id: string;
+  benchmark_label: string;
+  readout_id: string;
+  endpoint_name: string;
+  active_arm_name: string;
+  active_value: string;
+  active_n: number;
+  trial_control_value: string | null;
+  curated_control_value: string;
+  delta_vs_curated: string;
+  recomputed_p_value: string | null;
+  test_method: ControlStressTestMethod;
+  flips_significance: boolean;
+  verdict: ControlStressTestVerdict;
+  summary: string;
+}
+
+export interface TrialSafetyForensicsResponse {
+  trial_id: string;
+  nct_id: string;
+  program_id: string | null;
+  has_structured_safety: boolean;
+  arms: ArmSafetySlice[];
+  flags: SafetyForensicsFlag[];
+  faers_top_reactions: FaersTopReaction[];
+  overlapping_organs: string[];
+  curated_benchmarks: CuratedControlBenchmark[];
+  control_stress_tests: ControlStressTestResult[];
+  overall_risk_tier: ForensicsRiskTier;
+  summary: string;
+}

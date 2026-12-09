@@ -6,6 +6,7 @@ import './styles/trial-intelligence.css';
 import './styles/target-biology.css';
 import './styles/clinical-evidence.css';
 import './styles/moa-alpha.css';
+import './styles/forensics.css';
 import './styles/workspace.css';
 import './styles/archival.css';
 import './styles/command-palette.css';

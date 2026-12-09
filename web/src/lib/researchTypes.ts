@@ -350,6 +350,10 @@ export interface TrialProtocolDetails {
   eligibility_max_age?: string | null;
   healthy_volunteers?: boolean | null;
   eligibility_criteria?: string | null;
+  has_dmc?: boolean | null;
+  recruiting_site_count?: number | null;
+  us_eu_site_share_pct?: string | null;
+  intervention_descriptions?: string[];
 }
 
 export interface TrialRigorDimension {
@@ -376,7 +380,11 @@ export type TrialAmendmentKind =
   | 'primary_endpoint_changed'
   | 'arms_changed'
   | 'results_posted'
-  | 'why_stopped_added';
+  | 'why_stopped_added'
+  | 'eligibility_changed'
+  | 'outcome_timeframe_changed'
+  | 'site_footprint_shrunk'
+  | 'secondary_outcome_changed';
 
 export type TrialAmendmentSeverity = 'info' | 'warning' | 'critical';
 
@@ -1129,6 +1137,9 @@ export interface TargetBiologyProfile {
   tractability: TargetTractabilityBucket[];
   baseline_expressions: TargetBaselineExpression[];
   safety_liabilities: TargetSafetyLiability[];
+  gnomad_loeuf?: string | null;
+  subcellular_locations?: string[];
+  depmap_min_effect?: string | null;
   fetched_at: string;
 }
 
@@ -1141,6 +1152,7 @@ export interface BiologicalTarget {
   biotype?: string | null;
   pathway?: string | null;
   biology_summary: string;
+  directionality_verified?: import('./forensicsTypes').GeneticDirectionality | null;
   open_targets_profile?: TargetBiologyProfile | null;
   synced_at?: string | null;
   created_at: string;

@@ -6,10 +6,19 @@ import type {
   BiologicalShockRequest,
   BiologicalShockResult,
   CatalystRubricResponse,
+  CreateControlBenchmarkPayload,
+  CrossExamineTrialsPayload,
+  CuratedControlBenchmark,
+  GeneticDirectionality,
   PortfolioMoaExposure,
+  ProtocolCrossExamResult,
   SaveCatalystRubricPayload,
+  TargetRadarResponse,
   TradeMoaOverlapCheck,
   TradeMoaOverlapRequest,
+  TrialCrossExamsResponse,
+  TrialSafetyForensicsResponse,
+  UpdateDirectionalityResponse,
 } from './forensicsTypes';
 
 export const forensicsApi = {
@@ -66,4 +75,66 @@ export const forensicsApi = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  // Phase 8B — MoA Radar, Protocol Cross-Exam, Safety Forensics & Control Benchmarks
+  getTargetRadar: (opts?: { ta?: string; refresh_crowding?: boolean }) => {
+    const params = new URLSearchParams();
+    if (opts?.ta?.trim()) params.set('ta', opts.ta.trim());
+    if (opts?.refresh_crowding) params.set('refresh_crowding', 'true');
+    const qs = params.toString();
+    return request<TargetRadarResponse>(`/api/targets/radar${qs ? `?${qs}` : ''}`);
+  },
+
+  updateTargetDirectionality: (
+    targetId: string,
+    directionality_verified: GeneticDirectionality | null,
+  ) =>
+    request<UpdateDirectionalityResponse>(
+      `/api/targets/${encodeURIComponent(targetId)}/directionality`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ directionality_verified }),
+      },
+    ),
+
+  crossExamineTrials: (payload: CrossExamineTrialsPayload) =>
+    request<ProtocolCrossExamResult>('/api/trials/cross-examine', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getTrialCrossExams: (trialId: string) =>
+    request<TrialCrossExamsResponse>(
+      `/api/trials/${encodeURIComponent(trialId)}/cross-exams`,
+    ),
+
+  getTrialSafetyForensics: (trialId: string) =>
+    request<TrialSafetyForensicsResponse>(
+      `/api/trials/${encodeURIComponent(trialId)}/safety-forensics`,
+    ),
+
+  listProgramControlBenchmarks: (programId: string) =>
+    request<CuratedControlBenchmark[]>(
+      `/api/programs/${encodeURIComponent(programId)}/control-benchmarks`,
+    ),
+
+  createProgramControlBenchmark: (
+    programId: string,
+    payload: CreateControlBenchmarkPayload,
+  ) =>
+    request<CuratedControlBenchmark>(
+      `/api/programs/${encodeURIComponent(programId)}/control-benchmarks`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteProgramControlBenchmark: (programId: string, benchmarkId: string) =>
+    request<void>(
+      `/api/programs/${encodeURIComponent(programId)}/control-benchmarks/${encodeURIComponent(benchmarkId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
 };

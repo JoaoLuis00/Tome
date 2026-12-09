@@ -2,14 +2,18 @@
   import type {
     ClinicalTrial,
     EndpointHardness,
+    TrialAmendmentKind,
     TrialRevision,
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
+  import TrialCrossExamTab from './TrialCrossExamTab.svelte';
   import TrialReadoutsPanel from './TrialReadoutsPanel.svelte';
+
+  type DrawerTab = 'protocol' | 'outcomes' | 'readouts' | 'cross_exam' | 'revisions';
 
   interface Props {
     trial: ClinicalTrial;
-    initialTab?: 'protocol' | 'outcomes' | 'readouts' | 'revisions';
+    initialTab?: DrawerTab;
     onClose: () => void;
     onTrialUpdated?: (updated: ClinicalTrial) => void;
     onReadoutsChanged?: () => void;
@@ -34,7 +38,41 @@
     { value: 'unknown', label: 'Unknown (10 pts)' },
   ];
 
-  let activeTab = $state<'protocol' | 'outcomes' | 'readouts' | 'revisions'>('protocol');
+  const AMENDMENT_KIND_LABELS: Record<TrialAmendmentKind, string> = {
+    status_changed: 'Status',
+    primary_completion_changed: 'Primary completion',
+    enrollment_changed: 'Enrollment',
+    primary_endpoint_changed: 'Primary endpoint',
+    arms_changed: 'Arms',
+    results_posted: 'Results',
+    why_stopped_added: 'Stopped',
+    eligibility_changed: 'Eligibility',
+    outcome_timeframe_changed: 'Timeframe',
+    site_footprint_shrunk: 'Site footprint',
+    secondary_outcome_changed: 'Secondary endpoint',
+  };
+
+  function amendmentKindLabel(kind: TrialAmendmentKind): string {
+    return AMENDMENT_KIND_LABELS[kind] ?? fmtEnum(kind);
+  }
+
+  function showAmendmentDiff(kind: TrialAmendmentKind, field: string): boolean {
+    return (
+      field === 'primary_outcomes' ||
+      kind === 'eligibility_changed' ||
+      kind === 'outcome_timeframe_changed' ||
+      kind === 'site_footprint_shrunk' ||
+      kind === 'secondary_outcome_changed'
+    );
+  }
+
+  function fmtPct1(raw: string | null | undefined): string {
+    if (raw === null || raw === undefined || raw === '') return '—';
+    const n = Number(raw);
+    return Number.isFinite(n) ? `${n.toFixed(0)}%` : '—';
+  }
+
+  let activeTab = $state<DrawerTab>('protocol');
   let readoutCount = $state<number>(0);
   $effect(() => {
     readoutCount = trial.readout_count ?? 0;
@@ -227,6 +265,14 @@
         <button
           type="button"
           class="mode-seg-btn"
+          class:active={activeTab === 'cross_exam'}
+          onclick={() => (activeTab = 'cross_exam')}
+        >
+          Cross-exam
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
           class:active={activeTab === 'revisions'}
           onclick={() => (activeTab = 'revisions')}
         >
@@ -339,6 +385,12 @@
                 {proto.site_count != null && proto.site_count > 0
                   ? `${proto.site_count} ${proto.site_count === 1 ? 'site' : 'sites'}`
                   : '—'}
+                {#if proto.recruiting_site_count != null}
+                  <span class="field-hint fr-num"> ({proto.recruiting_site_count} recruiting)</span>
+                {/if}
+                {#if proto.us_eu_site_share_pct != null}
+                  <span class="field-hint fr-num"> · US+EU {fmtPct1(proto.us_eu_site_share_pct)}</span>
+                {/if}
                 {#if proto.countries.length > 0}
                   <span class="field-hint">
                     · {proto.countries.slice(0, 4).join(', ')}{proto.countries.length > 4 ? ` +${proto.countries.length - 4}` : ''}
@@ -346,6 +398,12 @@
                 {/if}
               </div>
             </div>
+            {#if proto.has_dmc !== null && proto.has_dmc !== undefined}
+              <div>
+                <div class="ti-kv-label">Data Monitoring (DMC)</div>
+                <div class="ti-kv-val fr-num">{proto.has_dmc ? 'Yes' : 'No'}</div>
+              </div>
+            {/if}
             <div>
               <div class="ti-kv-label">Start / Last CT.gov Update</div>
               <div class="ti-kv-val mono">
@@ -504,6 +562,8 @@
           }}
           {onToast}
         />
+      {:else if activeTab === 'cross_exam'}
+        <TrialCrossExamTab {trial} {onToast} />
       {:else if activeTab === 'revisions'}
         {#if loadingRevs}
           <div class="field-hint">Loading protocol revision history…</div>
@@ -524,8 +584,9 @@
                 {#each rev.amendments as a}
                   <div class="ti-amend-row">
                     <span class="ti-sev-pill {a.severity}">{a.severity}</span>
+                    <span class="fr-amend-kind">{amendmentKindLabel(a.kind)}</span>
                     <span>{a.summary}</span>
-                    {#if a.old_value && a.new_value && a.field === 'primary_outcomes'}
+                    {#if a.old_value && a.new_value && showAmendmentDiff(a.kind, a.field)}
                       <div class="field-hint" style="width:100%">
                         <strong>Was:</strong> {a.old_value}<br />
                         <strong>Now:</strong> {a.new_value}
