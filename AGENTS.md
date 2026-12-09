@@ -11,6 +11,7 @@ regenerated from history.
 - `docs/roadmap.md` — product milestones and status
 - `docs/domain.md` — domain model and invariants
 - `docs/crate_structure.md` — module layout
+- `docs/design_system.md` — Archival Desk UI design system, color tokens, typography, and borderless control conventions (read before UI changes)
 
 ## Environment & Commands
 

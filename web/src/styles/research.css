@@ -576,6 +576,19 @@
   line-height: 1.25;
 }
 
+.runway-kpi-val.healthy,
+.runway-kpi-val.cash_flow_positive {
+  color: var(--up);
+}
+
+.runway-kpi-val.watch {
+  color: var(--warn);
+}
+
+.runway-kpi-val.critical {
+  color: var(--down);
+}
+
 .runway-kpi-sub {
   font-size: 11.5px;
   color: var(--fg-muted);
