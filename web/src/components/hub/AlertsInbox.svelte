@@ -234,6 +234,35 @@
   function fmtTime(iso: string): string {
     return iso.replace('T', ' ').slice(0, 16) + ' UTC';
   }
+
+  function alertKindShort(kind: AlertKind): string {
+    switch (kind) {
+      case 'operational_convergence':
+        return 'Convergence';
+      case 'class_read_through':
+        return 'Read-through';
+      case 'catalyst_upcoming':
+        return 'Catalyst';
+      case 'sec_material_8k':
+        return '8-K';
+      case 'sec_dilution':
+        return 'Dilution';
+      case 'trial_shift':
+        return 'Trial shift';
+      case 'low_runway':
+        return 'Runway';
+      case 'price_spike':
+        return 'Price';
+      case 'press_release':
+        return 'PR';
+      case 'sec_financial':
+        return '10-K/Q';
+      case 'sec_ownership':
+        return 'Ownership';
+      case 'fund_13f_update':
+        return '13F';
+    }
+  }
 </script>
 
 <div class="alerts-wrap">
@@ -480,6 +509,12 @@
               <div class="alert-badges">
                 <span class="alert-scope-pill {alert.scope}">{alert.scope.toUpperCase()}</span>
                 <span class="alert-sev-pill {alert.severity}">{alert.severity}</span>
+                <span class="ccy-tag" title={ALERT_KIND_LABELS[alert.kind] ?? alert.kind}>
+                  {#if alert.kind === 'operational_convergence'}
+                    <span class="moa-dot {alert.severity === 'critical' ? 'bad' : 'warn'}" style="margin-right:4px"></span>
+                  {/if}
+                  {alertKindShort(alert.kind)}
+                </span>
                 <span class="ccy-tag mono">{alert.delivery_mode.replace('_', ' ')}</span>
                 {#if alert.ticker && alert.asset_id}
                   <button

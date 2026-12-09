@@ -6,9 +6,10 @@
     positions: SnapshotPositionEntry[];
     baseCurrency: Currency;
     onOpenAsset: (asset: Asset) => void;
+    onSwitchToMoa?: () => void;
   }
 
-  let { positions, baseCurrency, onOpenAsset }: Props = $props();
+  let { positions, baseCurrency, onOpenAsset, onSwitchToMoa }: Props = $props();
 
   type GroupMode = 'asset' | 'currency' | 'type';
 
@@ -117,7 +118,24 @@
 
 <div class="pane alloc-pane">
   <div class="pane-header">
-    <span class="pane-title">Allocation</span>
+    {#if onSwitchToMoa}
+      <div class="mode-seg compact" role="tablist" aria-label="Right pane view">
+        <button type="button" role="tab" aria-selected="true" class="mode-seg-btn active">
+          Allocation
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          class="mode-seg-btn"
+          onclick={onSwitchToMoa}
+        >
+          MoA risk
+        </button>
+      </div>
+    {:else}
+      <span class="pane-title">Allocation</span>
+    {/if}
     <div class="mode-seg compact" role="group" aria-label="Allocation grouping">
       <button
         type="button"

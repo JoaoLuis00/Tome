@@ -1,8 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { assetSymbol } from '../../lib/format';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import type {
+    CatalystPayoffProfile,
+    CatalystRubricResponse,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import Icon from '../Icon.svelte';
+  import KillSwitchRubricPopover from '../research/KillSwitchRubricPopover.svelte';
   import type {
     CatalystImpact,
     CatalystOutcome,
@@ -94,6 +100,10 @@
   let savingEdit = $state(false);
   let deletingSelected = $state(false);
   let modalError = $state<string | null>(null);
+  let showTppInModal = $state(false);
+  let payoffByCatalystId = $state<Record<string, CatalystPayoffProfile>>({});
+  let rubricByCatalystId = $state<Record<string, CatalystRubricResponse>>({});
+  let loadedRiskAssetIds = new Set<string>();
 
   const now = new Date();
   let gridYear = $state(now.getFullYear());
@@ -154,6 +164,26 @@
       .then((data) => {
         if (!cancelled) {
           rows = data;
+          const uniqueAssetIds = [...new Set(data.map((r) => r.asset.id))]
+            .filter((aid) => !loadedRiskAssetIds.has(aid))
+            .slice(0, 25);
+          if (uniqueAssetIds.length > 0) {
+            for (const aid of uniqueAssetIds) loadedRiskAssetIds.add(aid);
+            void Promise.all(
+              uniqueAssetIds.map((aid) =>
+                forensicsApi.getAssetCatalystRisk(aid).catch(() => null),
+              ),
+            ).then((results) => {
+              if (cancelled) return;
+              const next: Record<string, CatalystPayoffProfile> = { ...payoffByCatalystId };
+              for (const res of results) {
+                for (const p of res?.catalyst_payoffs ?? []) {
+                  next[p.catalyst_id] = p;
+                }
+              }
+              payoffByCatalystId = next;
+            });
+          }
           if (pendingCatalystId) {
             const match = data.find((r) => r.catalyst.id === pendingCatalystId);
             if (match) {
@@ -323,16 +353,51 @@
     }
   }
 
-  function openDetail(row: CrossPortfolioCatalystRow) {
+  function openDetail(row: CrossPortfolioCatalystRow, expandTpp = false) {
     selectedRow = row;
     editingSelected = false;
     confirmDeleteSelected = false;
     modalError = null;
+    showTppInModal = expandTpp;
     editTitle = row.catalyst.title;
     editImpact = row.catalyst.impact;
     editOutcome = row.catalyst.outcome;
     editNotes = row.catalyst.notes;
     editOutcomeNotes = row.catalyst.outcome_notes;
+    if (!rubricByCatalystId[row.catalyst.id]) {
+      void forensicsApi
+        .getCatalystRubric(row.catalyst.id)
+        .then((res) => {
+          if (res?.rubric) {
+            rubricByCatalystId = { ...rubricByCatalystId, [row.catalyst.id]: res };
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  function rubricDotClass(res?: CatalystRubricResponse | null): string | null {
+    if (!res?.rubric) return null;
+    if (res.evaluation?.goalpost_drift_detected) return 'warn';
+    switch (res.evaluation?.verdict) {
+      case 'thesis_confirmed':
+        return 'good';
+      case 'mixed_boundary':
+        return 'warn';
+      case 'kill_switch_tripped':
+        return 'bad';
+      default:
+        return 'accent';
+    }
+  }
+
+  function payoffTooltip(p: CatalystPayoffProfile): string {
+    const parts: string[] = [];
+    if (p.hit_upside_pct) parts.push(`Hit ${p.hit_upside_pct}%`);
+    if (p.miss_downside_pct) parts.push(`Miss ${p.miss_downside_pct}%`);
+    if (p.expected_value_pct) parts.push(`EV ${p.expected_value_pct}%`);
+    if (p.raw_kelly_pct) parts.push(`Raw Kelly ${p.raw_kelly_pct}%`);
+    return parts.join(' · ');
   }
 
   function beginEdit() {
@@ -568,11 +633,22 @@
             <div class="catalyst-list">
               {#each group.items as row (row.catalyst.id)}
                 {@const c = row.catalyst}
-                <button
-                  type="button"
+                {@const payoff = payoffByCatalystId[c.id]}
+                {@const rubricRes = rubricByCatalystId[c.id]}
+                {@const dotCls = rubricDotClass(rubricRes)}
+                <div
+                  role="button"
+                  tabindex="0"
                   class="catalyst-row clickable"
                   class:resolved={c.outcome !== 'upcoming'}
                   onclick={() => openDetail(row)}
+                  onkeydown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      openDetail(row);
+                    }
+                  }}
                 >
                   <div class="catalyst-date-col">
                     <span class="mono catalyst-date-label">{c.date_label}</span>
@@ -616,7 +692,40 @@
                       </div>
                     {/if}
                   </div>
-                </button>
+
+                  <div class="catalyst-actions" style="margin-left:auto">
+                    {#if payoff && (payoff.up_down_skew || payoff.recommended_max_weight_pct)}
+                      <div class="cat-risk-cells" title={payoffTooltip(payoff)}>
+                        {#if payoff.up_down_skew}
+                          <span class="cat-risk-cell">
+                            <span class="cat-risk-lbl">Skew</span>
+                            <span>{payoff.up_down_skew}×</span>
+                          </span>
+                        {/if}
+                        {#if payoff.recommended_max_weight_pct}
+                          <span class="cat-risk-cell">
+                            <span class="cat-risk-lbl">Max wt</span>
+                            <span>{payoff.recommended_max_weight_pct}%</span>
+                          </span>
+                        {/if}
+                      </div>
+                    {/if}
+                    <button
+                      type="button"
+                      class="tpp-trigger"
+                      class:locked={Boolean(rubricRes?.rubric)}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        openDetail(row, true);
+                      }}
+                    >
+                      {#if dotCls}
+                        <span class="moa-dot {dotCls}"></span>
+                      {/if}
+                      <span>{rubricRes?.rubric ? 'TPP' : 'Lock TPP'}</span>
+                    </button>
+                  </div>
+                </div>
               {/each}
             </div>
           </div>
@@ -841,7 +950,31 @@
           >
             Filings &amp; Runway ↗
           </button>
+          <button
+            type="button"
+            class="tpp-trigger"
+            style="margin-left:auto"
+            class:locked={Boolean(rubricByCatalystId[c.id]?.rubric)}
+            onclick={() => (showTppInModal = !showTppInModal)}
+          >
+            {#if rubricDotClass(rubricByCatalystId[c.id])}
+              <span class="moa-dot {rubricDotClass(rubricByCatalystId[c.id])}"></span>
+            {/if}
+            <span>{showTppInModal ? 'Hide TPP' : rubricByCatalystId[c.id]?.rubric ? 'TPP' : 'Lock TPP'}</span>
+          </button>
         </div>
+
+        {#if showTppInModal}
+          <KillSwitchRubricPopover
+            catalystId={c.id}
+            catalystTitle={c.title}
+            onClose={() => (showTppInModal = false)}
+            onSaved={(res) => {
+              rubricByCatalystId = { ...rubricByCatalystId, [c.id]: res };
+            }}
+            {onToast}
+          />
+        {/if}
 
         {#if editingSelected}
           <form class="override-drawer" onsubmit={saveSelectedEdit}>

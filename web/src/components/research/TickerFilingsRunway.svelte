@@ -1,5 +1,10 @@
 <script lang="ts">
   import { assetSymbol, currencySymbol, fmtCompact, fmtPct, num } from '../../lib/format';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import {
+    MATERIAL_8K_ITEM_LABELS,
+    type AssetForensicsResponse,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import type {
     AssetFilingsResponse,
@@ -20,7 +25,10 @@
 
   let filingsData = $state<AssetFilingsResponse | null>(null);
   let runwayData = $state<AssetRunwayResponse | null>(null);
+  let forensicsData = $state<AssetForensicsResponse | null>(null);
   let loading = $state(true);
+
+  const ALERT_8K_ITEMS = new Set(['1.02', '2.05', '3.01', '5.02']);
   let syncError = $state<string | null>(null);
   let syncingFilings = $state(false);
   let syncingRunway = $state(false);
@@ -77,7 +85,8 @@
         f.form_type.toLowerCase().includes(q) ||
         (f.description?.toLowerCase().includes(q) ?? false) ||
         f.accession_number.toLowerCase().includes(q) ||
-        f.filing_date.includes(q)
+        f.filing_date.includes(q) ||
+        (f.items?.some((it) => it.toLowerCase().includes(q)) ?? false)
       );
     });
   });
@@ -108,11 +117,16 @@
     activeCategory = 'all';
     filingQuery = '';
 
-    Promise.all([researchApi.getFilings(id), researchApi.getRunway(id)])
-      .then(([filings, runway]) => {
+    Promise.all([
+      researchApi.getFilings(id),
+      researchApi.getRunway(id),
+      forensicsApi.getAssetForensics(id).catch(() => null),
+    ])
+      .then(([filings, runway, forensics]) => {
         if (cancelled) return;
         filingsData = filings;
         runwayData = runway;
+        forensicsData = forensics;
         cikDraft = runway.cik ?? filings.cik ?? '';
         populateOverrideDrafts(runway);
       })
@@ -151,6 +165,12 @@
           };
         }
         cikDraft = res.cik;
+        void forensicsApi
+          .getAssetForensics(aid)
+          .then((f) => {
+            if (asset.id === aid) forensicsData = f;
+          })
+          .catch(() => {});
       }
       onToast?.(
         res.new_filings > 0
@@ -850,6 +870,31 @@
     {/each}
   </div>
 
+  {#if forensicsData && forensicsData.clusters.length > 0}
+    <div class="ops-conv-strip" class:high={forensicsData.distress_level === 'high'} role="status">
+      <div class="ops-conv-head">
+        <span class="ops-conv-title">
+          <span class="moa-dot {forensicsData.distress_level === 'high' ? 'bad' : 'warn'}"></span>
+          <span>Operational convergence</span>
+          <span class="dim mono" style="font-weight:400;font-size:11px">
+            ({forensicsData.clusters.length} cluster{forensicsData.clusters.length === 1 ? '' : 's'})
+          </span>
+        </span>
+        <span class="dim mono" style="font-size:10.5px;text-transform:uppercase">
+          {forensicsData.distress_level ?? 'watch'}
+        </span>
+      </div>
+      <div class="ops-conv-list">
+        {#each forensicsData.clusters as cl, idx (cl.id ?? `${cl.kind}-${idx}`)}
+          <div class="ops-conv-item">
+            <strong style="color:var(--fg);white-space:nowrap">{cl.title}:</strong>
+            <span>{cl.summary}</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
   {#if allFilings.length === 0}
     <div class="empty-state" style="padding:20px">
       <div style="color:var(--fg);font-weight:500">No SEC filings cached for {sym}</div>
@@ -886,6 +931,21 @@
               <td class="mono dim" style="white-space:nowrap">{f.report_date ?? '—'}</td>
               <td style="max-width:340px">
                 <span style="color:var(--fg)">{f.description || f.primary_document || '—'}</span>
+                {#if f.items && f.items.length > 0}
+                  <span class="sec-item-tags">
+                    {#each f.items as code (code)}
+                      <span
+                        class="sec-item-tag"
+                        class:material-alert={ALERT_8K_ITEMS.has(code)}
+                        title={MATERIAL_8K_ITEM_LABELS[code]
+                          ? `Item ${code}: ${MATERIAL_8K_ITEM_LABELS[code]}`
+                          : `Item ${code}`}
+                      >
+                        {code}
+                      </span>
+                    {/each}
+                  </span>
+                {/if}
               </td>
               <td class="num" style="white-space:nowrap">
                 <a

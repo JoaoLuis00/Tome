@@ -8,6 +8,11 @@
     num,
     signClass,
   } from '../../lib/format';
+  import {
+    FINANCING_TRAP_LABELS,
+    MISPRICING_SIGNAL_LABELS,
+    MODALITY_SHORT_LABELS,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import type {
     BiotechMatrixRow,
@@ -42,19 +47,22 @@
 
   type ScopeFilter = 'portfolio' | 'watchlist' | 'all';
   type TierFilter = 'all' | 'critical' | 'watch_or_less' | 'healthy_or_cf';
+  type SignalPreset = 'all' | 'free_option' | 'smart_money' | 'dilution_trap';
   type SortKey =
     | 'ticker'
     | 'stance'
     | 'stage'
+    | 'price'
     | 'cash'
     | 'burn'
     | 'runway'
     | 'dil1y'
     | 'rnpv'
+    | 'imp_pos'
+    | 'edge'
     | 'funds'
     | 'catalyst'
     | 'filings'
-    | 'price'
     | 'upside';
 
   let rows = $state<BiotechMatrixRow[]>([]);
@@ -69,6 +77,7 @@
   let watchlistFilterLoading = $state(false);
   let watchlistError = $state<string | null>(null);
   let tierFilter = $state<TierFilter>('all');
+  let signalPreset = $state<SignalPreset>('all');
   let query = $state('');
   let sortKey = $state<SortKey>('runway');
   let sortDir = $state<'asc' | 'desc'>('asc');
@@ -225,11 +234,26 @@
         return false;
       }
 
+      if (signalPreset === 'free_option') {
+        if (!row.mispricing_signals?.includes('free_option_moa')) return false;
+      } else if (signalPreset === 'smart_money') {
+        if (!row.mispricing_signals?.includes('silent_smart_money_accumulation')) return false;
+      } else if (signalPreset === 'dilution_trap') {
+        const flags = row.financing_flags ?? [];
+        if (
+          !flags.includes('pre_catalyst_dilution_cliff') &&
+          !flags.includes('fake_below_cash_mirage')
+        ) {
+          return false;
+        }
+      }
+
       if (!q) return true;
       return (
         row.asset.ticker.toLowerCase().includes(q) ||
         row.asset.name.toLowerCase().includes(q) ||
-        (row.cik?.includes(q) ?? false)
+        (row.cik?.includes(q) ?? false) ||
+        (row.targets?.some((t) => t.toLowerCase().includes(q)) ?? false)
       );
     });
 
@@ -281,6 +305,20 @@
           cmp = compareNullableNum(
             parseOptionalNum(a.pipeline_to_ev_ratio ?? a.evidence_pipeline_to_ev_ratio),
             parseOptionalNum(b.pipeline_to_ev_ratio ?? b.evidence_pipeline_to_ev_ratio),
+            dir,
+          );
+          break;
+        case 'imp_pos':
+          cmp = compareNullableNum(
+            parseOptionalNum(a.implied_pos_base_pct),
+            parseOptionalNum(b.implied_pos_base_pct),
+            dir,
+          );
+          break;
+        case 'edge':
+          cmp = compareNullableNum(
+            parseOptionalNum(a.pos_edge_pp),
+            parseOptionalNum(b.pos_edge_pp),
             dir,
           );
           break;
@@ -526,10 +564,40 @@
       </button>
     </div>
 
+    <div class="chip-bar" style="margin:0" role="group" aria-label="Signal presets">
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={signalPreset === 'free_option'}
+        onclick={() => (signalPreset = signalPreset === 'free_option' ? 'all' : 'free_option')}
+        title="Show assets flagged as Free option MoA"
+      >
+        Free option
+      </button>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={signalPreset === 'smart_money'}
+        onclick={() => (signalPreset = signalPreset === 'smart_money' ? 'all' : 'smart_money')}
+        title="Show assets with silent specialist 13F accumulation"
+      >
+        Smart money
+      </button>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={signalPreset === 'dilution_trap'}
+        onclick={() => (signalPreset = signalPreset === 'dilution_trap' ? 'all' : 'dilution_trap')}
+        title="Show assets with pre-catalyst dilution cliff or below-cash burn mirage"
+      >
+        Dilution trap
+      </button>
+    </div>
+
     <input
       class="input"
       style="width:185px;padding:4px 8px;font-size:12px;margin-left:auto"
-      placeholder="Search ticker or company…"
+      placeholder="Search ticker, target…"
       bind:value={query}
     />
   </div>
@@ -612,6 +680,12 @@
             <th class="num sortable" onclick={() => toggleSort('rnpv')}>
               rNPV / EV{sortIndicator('rnpv')}
             </th>
+            <th class="num sortable" onclick={() => toggleSort('imp_pos')} title="Market-implied PoS (Base, Bear–Bull range)">
+              Imp. PoS{sortIndicator('imp_pos')}
+            </th>
+            <th class="num sortable" onclick={() => toggleSort('edge')} title="Evidence PoS minus Market-Implied PoS (percentage points)">
+              Edge{sortIndicator('edge')}
+            </th>
             <th class="num sortable" onclick={() => toggleSort('funds')}>
               Funds{sortIndicator('funds')}
             </th>
@@ -633,6 +707,30 @@
             {@const ccy = runway?.reporting_currency || row.asset.currency}
             {@const fvUp = calcUpside(row.thesis?.fair_value, price)}
             {@const streetUp = calcUpside(row.fundamentals?.target_mean, price)}
+            {@const moaSub = [
+              row.targets?.slice(0, 3).join(', '),
+              row.lead_modality ? MODALITY_SHORT_LABELS[row.lead_modality] : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            {@const impTooltip = [
+              row.implied_pos_bear_pct && row.implied_pos_bull_pct
+                ? `Bear–Bull: ${row.implied_pos_bear_pct}%–${row.implied_pos_bull_pct}%`
+                : null,
+              row.up_down_skew ? `Skew: ${row.up_down_skew}×` : null,
+              ...(row.mispricing_signals ?? []).map((s) => MISPRICING_SIGNAL_LABELS[s] ?? s),
+              ...(row.financing_flags ?? []).map((f) => FINANCING_TRAP_LABELS[f] ?? f),
+              row.smart_money_filing_age_days != null
+                ? `13F age: ${row.smart_money_filing_age_days}d`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+            {@const edgeVal = parseOptionalNum(row.pos_edge_pp)}
+            {@const hasDilutionTrap = (row.financing_flags ?? []).some(
+              (f) => f === 'pre_catalyst_dilution_cliff' || f === 'fake_below_cash_mirage',
+            )}
+            {@const hasFreeOption = row.mispricing_signals?.includes('free_option_moa') ?? false}
             <tr
               style="cursor:pointer"
               tabindex="0"
@@ -655,10 +753,19 @@
                   {#if row.is_watchlisted}
                     <span class="scope-pill watch">WATCH</span>
                   {/if}
+                  {#if row.operational_distress_level}
+                    <span
+                      class="moa-dot {row.operational_distress_level === 'high' ? 'bad' : 'warn'}"
+                      title={`Operational distress convergence (${row.operational_distress_level})`}
+                    ></span>
+                  {/if}
                 </div>
                 <div class="muted" style="font-size:11.5px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                   {row.asset.name}
                 </div>
+                {#if moaSub}
+                  <div class="matrix-moa-sub" title={moaSub}>{moaSub}</div>
+                {/if}
               </td>
 
               <td>
@@ -855,6 +962,42 @@
                   <span class="muted">Ev {fmtCompactMoney(row.evidence_pipeline_value_usd, 'USD')}</span>
                 {:else}
                   <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono matrix-imp-cell" title={impTooltip || undefined}>
+                {#if row.implied_pos_base_pct}
+                  <div>{row.implied_pos_base_pct}%</div>
+                  {#if row.implied_pos_bear_pct && row.implied_pos_bull_pct}
+                    <div class="matrix-imp-sub">
+                      {row.implied_pos_bear_pct}–{row.implied_pos_bull_pct}%
+                    </div>
+                  {/if}
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td class="num mono matrix-imp-cell" title={impTooltip || undefined}>
+                {#if edgeVal !== null}
+                  <span class={edgeVal >= 10 ? 'up' : edgeVal <= -10 ? 'down' : 'muted'}>
+                    {edgeVal > 0 ? `+${row.pos_edge_pp}` : row.pos_edge_pp}pp
+                  </span>
+                {:else}
+                  <span class="dim">—</span>
+                {/if}
+                {#if hasFreeOption || hasDilutionTrap}
+                  <span class="matrix-signal-dot-row">
+                    {#if hasFreeOption}
+                      <span class="moa-dot good" title="Free option MoA"></span>
+                    {/if}
+                    {#if hasDilutionTrap}
+                      <span class="moa-dot warn" title="Financing / dilution trap"></span>
+                    {/if}
+                  </span>
+                {/if}
+                {#if row.up_down_skew}
+                  <div class="matrix-imp-sub">{row.up_down_skew}× skew</div>
                 {/if}
               </td>
 

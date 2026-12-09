@@ -1,3 +1,4 @@
+import type { FinancingTrapFlag, MispricingSignal } from './forensicsTypes';
 import type { Asset, AssetFundamentals, QuoteSummary } from './types';
 
 export interface WatchlistSummary {
@@ -121,6 +122,7 @@ export interface SecFiling {
   description?: string | null;
   sec_url: string;
   source: string;
+  items?: string[];
 }
 
 export interface AssetFilingsResponse {
@@ -200,11 +202,16 @@ export type DrugModality =
   | 'small_molecule'
   | 'antibody'
   | 'adc'
+  | 'bispecific'
+  | 'degrader'
+  | 'radioligand'
   | 'mrna'
   | 'gene_therapy'
+  | 'gene_editing'
   | 'cell_therapy'
   | 'peptide'
   | 'rnai'
+  | 'aso'
   | 'other';
 
 export type ProgramStage =
@@ -591,6 +598,17 @@ export interface BiotechMatrixRow {
   overdue_catalyst_count?: number;
   tracked_funds_count: number;
   tracked_funds_added_count: number;
+  targets?: string[];
+  lead_modality?: DrugModality | null;
+  implied_pos_bear_pct?: string | null;
+  implied_pos_base_pct?: string | null;
+  implied_pos_bull_pct?: string | null;
+  pos_edge_pp?: string | null;
+  up_down_skew?: string | null;
+  financing_flags?: FinancingTrapFlag[];
+  mispricing_signals?: MispricingSignal[];
+  smart_money_filing_age_days?: number | null;
+  operational_distress_level?: 'high' | 'medium' | null;
 }
 
 // ---- Phase 6D: Specialist Hedge Funds (SEC Form 13F-HR) ----
@@ -819,6 +837,7 @@ export type AlertKind =
   | 'sec_dilution'
   | 'trial_shift'
   | 'class_read_through'
+  | 'operational_convergence'
   | 'price_spike'
   | 'low_runway'
   | 'sec_financial'
@@ -842,6 +861,7 @@ export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   sec_dilution: 'SEC Dilution (S-3 / 424B5 / S-1)',
   trial_shift: 'Clinical Trial Status / Date Shift',
   class_read_through: 'Class Read-Through (Shared Target)',
+  operational_convergence: 'Operational Distress Convergence',
   price_spike: 'Intraday Price Spike',
   low_runway: 'Low Cash Runway',
   sec_financial: 'SEC Financial Filing (10-K / 10-Q)',
