@@ -225,8 +225,16 @@ pub fn score_moa_white_space(input: MoaRadarInput<'_>) -> TargetRadarPoint {
 
     // 3. Genetic directionality verification (+15 pts when verified; warning flag when absent/unverified)
     let directionality_verified = target.directionality_verified;
-    let directionality_warning = !directionality_verified.is_some_and(|d| d.is_verified());
-    let directionality_pts = if !directionality_warning {
+    let is_dir_verified = directionality_verified.is_some_and(|d| d.is_verified());
+    let directionality_warning = if is_dir_verified {
+        None
+    } else {
+        Some(
+            "Directionality unverified — confirm GoF/LoF alignment before relying on genetic score"
+                .to_string(),
+        )
+    };
+    let directionality_pts = if is_dir_verified {
         if let Some(dir) = directionality_verified {
             rationale.push(format!("Directionality verified: {}", dir.label()));
         }
@@ -650,8 +658,8 @@ mod tests {
             linked_tickers: vec![],
         });
 
-        assert!(p_unv.directionality_warning);
-        assert!(!p_ver.directionality_warning);
+        assert!(p_unv.directionality_warning.is_some());
+        assert!(p_ver.directionality_warning.is_none());
         assert_eq!(
             p_ver.causal_biology_score - p_unv.causal_biology_score,
             dec!(15.0)

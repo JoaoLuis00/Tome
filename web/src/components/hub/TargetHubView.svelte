@@ -680,9 +680,19 @@
           {@const prof = t.open_targets_profile}
           {@const sum = detail.biology_summary}
           {@const radarPt = radarPointsById[t.id] ?? null}
-          {@const loeuf = radarPt?.gnomad_loeuf ?? prof?.gnomad_loeuf ?? null}
+          {@const loeuf = radarPt?.gnomad_loeuf ?? prof?.genetic_constraint?.loeuf ?? null}
           {@const subcell = (radarPt?.subcellular_locations?.length ? radarPt.subcellular_locations : prof?.subcellular_locations) ?? []}
-          {@const depmap = radarPt?.depmap_min_effect ?? prof?.depmap_min_effect ?? null}
+          {@const profDepmapMin = (() => {
+            const deps = prof?.depmap_essentiality ?? [];
+            if (deps.length === 0) return null;
+            let best: number | null = null;
+            for (const d of deps) {
+              const v = Number(d.gene_effect);
+              if (Number.isFinite(v) && (best === null || v < best)) best = v;
+            }
+            return best !== null ? String(best) : null;
+          })()}
+          {@const depmap = radarPt?.depmap_min_effect ?? profDepmapMin}
 
           <header class="tb-detail-head">
             <div style="flex:1;min-width:0">

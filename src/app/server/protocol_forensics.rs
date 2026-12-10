@@ -345,12 +345,12 @@ async fn list_control_benchmarks<P: MarketDataProvider>(
 struct CreateControlBenchmarkRequest {
     label: String,
     #[serde(default)]
-    source_citation: String,
+    source_citation: Option<String>,
     endpoint_name: String,
     #[serde(default)]
     timepoint_weeks: Option<Decimal>,
     #[serde(default)]
-    line_of_therapy: String,
+    line_of_therapy: Option<String>,
     control_rate_or_mean: Decimal,
     #[serde(default)]
     control_sd: Option<Decimal>,
@@ -405,10 +405,10 @@ async fn create_control_benchmark<P: MarketDataProvider>(
         id: ControlBenchmarkId::new(),
         program_id,
         label,
-        source_citation: body.source_citation.trim().to_string(),
+        source_citation: body.source_citation.unwrap_or_default().trim().to_string(),
         endpoint_name,
         timepoint_weeks: body.timepoint_weeks,
-        line_of_therapy: body.line_of_therapy.trim().to_string(),
+        line_of_therapy: body.line_of_therapy.unwrap_or_default().trim().to_string(),
         control_rate_or_mean: body.control_rate_or_mean,
         control_sd: body.control_sd,
         control_n: body.control_n,
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(radar_json["points"].as_array().unwrap().len(), 1);
         let pt = &radar_json["points"][0];
         assert_eq!(pt["hgnc_symbol"], "WRN");
-        assert_eq!(pt["directionality_warning"], true);
+        assert!(pt["directionality_warning"].is_string());
         assert_eq!(pt["depmap_gated_out"], false);
         assert_eq!(pt["haploinsufficiency_flag"], true);
         assert_eq!(pt["crowding_source"], "ctgov_industry_live");
@@ -843,7 +843,7 @@ mod tests {
             .await
             .unwrap();
         let radar_after = read_json(resp).await;
-        assert_eq!(radar_after["points"][0]["directionality_warning"], false);
+        assert!(radar_after["points"][0]["directionality_warning"].is_null());
 
         // 3. POST /api/trials/cross-examine + GET /api/trials/{id}/cross-exams
         let resp = app
@@ -905,7 +905,7 @@ mod tests {
                             "source_citation": "FDA Label",
                             "endpoint_name": "Objective Response Rate (ORR)",
                             "timepoint_weeks": "24",
-                            "line_of_therapy": "2L",
+                            "line_of_therapy": null,
                             "control_rate_or_mean": "38.0",
                             "control_n": 100,
                             "is_binary_rate": true,

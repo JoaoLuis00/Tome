@@ -96,6 +96,16 @@
 
 .fr-radar-split > .tb-detail-card {
   min-width: 0;
+  overflow-x: auto;
+}
+
+.fr-radar-split .table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.fr-radar-controls .chip-btn {
+  gap: 5px;
 }
 
 @media (max-width: 1120px) {

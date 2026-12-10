@@ -755,7 +755,7 @@ pub(super) async fn handle_research<W: Write>(
             )?;
             writeln!(out, "{}", "-".repeat(88))?;
             for p in &radar.points {
-                let dir_tag = if p.directionality_warning {
+                let dir_tag = if p.directionality_warning.is_some() {
                     "UNVER"
                 } else {
                     "OK"

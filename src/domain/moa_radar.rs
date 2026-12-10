@@ -98,7 +98,8 @@ pub struct TargetRadarPoint {
     pub pathway: Option<String>,
     #[serde(default)]
     pub directionality_verified: Option<GeneticDirectionality>,
-    pub directionality_warning: bool,
+    #[serde(default)]
+    pub directionality_warning: Option<String>,
     #[serde(with = "rust_decimal::serde::str")]
     pub causal_biology_score: Decimal,
     #[serde(with = "rust_decimal::serde::str")]

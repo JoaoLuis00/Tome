@@ -1125,6 +1125,18 @@ export interface TargetSafetyLiability {
   tissues: string[];
 }
 
+export interface TargetGeneticConstraint {
+  pli?: string | null;
+  loeuf?: string | null;
+  oe_lof?: string | null;
+}
+
+export interface DepMapLineageDependency {
+  lineage: string;
+  gene_effect: string;
+  cell_line_count?: number | null;
+}
+
 export interface TargetBiologyProfile {
   ensembl_id: string;
   approved_symbol: string;
@@ -1137,9 +1149,9 @@ export interface TargetBiologyProfile {
   tractability: TargetTractabilityBucket[];
   baseline_expressions: TargetBaselineExpression[];
   safety_liabilities: TargetSafetyLiability[];
-  gnomad_loeuf?: string | null;
   subcellular_locations?: string[];
-  depmap_min_effect?: string | null;
+  genetic_constraint?: TargetGeneticConstraint | null;
+  depmap_essentiality?: DepMapLineageDependency[];
   fetched_at: string;
 }
 
