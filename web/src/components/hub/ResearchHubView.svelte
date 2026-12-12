@@ -1,5 +1,7 @@
 <script lang="ts">
   import { assetSymbol, fmtMoney, fmtPct, num, signClass } from '../../lib/format';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import type { CalibrationScorecardResponse } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import type {
     ResearchOverviewRow,
@@ -79,6 +81,11 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
 
+  // Phase 8C: Quiet Calibration Scorecard trigger/popover
+  let calibration = $state<CalibrationScorecardResponse | null>(null);
+  let calOpen = $state(false);
+  let calLoading = $state(false);
+
   $effect(() => {
     const _tick = refreshTick;
     let cancelled = false;
@@ -97,10 +104,42 @@
       .finally(() => {
         if (!cancelled) loading = false;
       });
+    calLoading = true;
+    forensicsApi
+      .getCalibrationScorecard()
+      .then((sc) => {
+        if (!cancelled) calibration = sc;
+      })
+      .catch(() => {
+        if (!cancelled) calibration = null;
+      })
+      .finally(() => {
+        if (!cancelled) calLoading = false;
+      });
     return () => {
       cancelled = true;
     };
   });
+
+  function fmtBrier(val: string | null): string {
+    if (val === null || val === undefined || val === '') return '—';
+    const n = Number(val);
+    return Number.isFinite(n) ? n.toFixed(3) : val;
+  }
+
+  function fmtSkillDelta(val: string | null): string {
+    if (val === null || val === undefined || val === '') return '—';
+    const n = Number(val);
+    if (!Number.isFinite(n)) return val;
+    return `${n >= 0 ? '+' : ''}${n.toFixed(3)}`;
+  }
+
+  function skillDeltaClass(val: string | null): string {
+    if (!val) return '';
+    const n = Number(val);
+    if (!Number.isFinite(n) || n === 0) return '';
+    return n > 0 ? 'up' : 'down';
+  }
 
   function stanceClass(stance?: ThesisStance | null): string {
     if (stance === 'bullish') return 'bullish';
@@ -118,9 +157,95 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (calOpen && e.key === 'Escape') {
+      calOpen = false;
+    }
+  }}
+/>
+
 <div class="hub-wrap">
   <header class="hub-header">
-    <h1 class="hub-title">Research Hub</h1>
+    <div class="fr-hub-title-row">
+      <h1 class="hub-title">Research Hub</h1>
+      <div class="fr-cal-anchor">
+        <button
+          type="button"
+          class="btn btn-ghost sm fr-cal-trigger"
+          class:open={calOpen}
+          aria-expanded={calOpen}
+          onclick={() => (calOpen = !calOpen)}
+        >
+          <span>Calibration</span>
+          <span class="fr-num">
+            {#if calLoading && !calibration}
+              …
+            {:else if calibration}
+              {calibration.total_resolved} / {calibration.min_required_n} resolved
+            {:else}
+              0 / 10 resolved
+            {/if}
+          </span>
+        </button>
+
+        {#if calOpen}
+          <div class="fr-cal-popover" role="dialog" aria-label="PoS Brier Calibration Scorecard">
+            <div class="fr-cal-head">
+              <div>
+                <span class="micro-label">PoS Brier Calibration</span>
+                <div class="field-hint" style="margin-top:2px">
+                  {#if calibration?.is_unlocked}
+                    Lower Brier is better · Positive skill delta means Evidence PoS beats Manual.
+                  {:else}
+                    Quiet until {calibration?.min_required_n ?? 10} resolved catalysts ({calibration?.total_resolved ?? 0}/{calibration?.min_required_n ?? 10}).
+                  {/if}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="icon-btn sm"
+                aria-label="Close calibration popover"
+                onclick={() => (calOpen = false)}
+              >
+                ×
+              </button>
+            </div>
+
+            {#if calibration && calibration.buckets.length > 0}
+              <table class="fr-cal-table">
+                <thead>
+                  <tr>
+                    <th>Bucket</th>
+                    <th class="num">N</th>
+                    <th class="num">Manual</th>
+                    <th class="num">Evidence</th>
+                    <th class="num">Skill Δ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each calibration.buckets as b (b.bucket_key)}
+                    <tr>
+                      <td>{b.label}</td>
+                      <td class="num">{b.resolved_count}</td>
+                      <td class="num">{b.is_statistically_valid ? fmtBrier(b.manual_brier) : '—'}</td>
+                      <td class="num">{b.is_statistically_valid ? fmtBrier(b.evidence_brier) : '—'}</td>
+                      <td class="num {b.is_statistically_valid ? skillDeltaClass(b.skill_delta) : 'dim'}">
+                        {b.is_statistically_valid ? fmtSkillDelta(b.skill_delta) : 'n < 10'}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            {:else}
+              <div class="dim" style="font-size:12px">
+                No resolved catalyst outcomes recorded yet.
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </div>
     <div class="hub-tabs" role="tablist" aria-label="Research Hub sections">
       <button
         type="button"

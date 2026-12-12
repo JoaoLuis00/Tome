@@ -5,6 +5,17 @@
     ProgramLandscapeResponse,
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import {
+    ALL_ENGINEERED_FIX_TAGS,
+    ENGINEERED_FIX_LABELS,
+    READ_THROUGH_EVENT_LABELS,
+    RIVAL_ATTRIBUTION_LABELS,
+    SIGNED_READ_THROUGH_LABELS,
+    type EngineeredFixTag,
+    type ReadThroughEventKind,
+    type SignedReadThroughAssessment,
+  } from '../../lib/forensicsTypes';
 
   interface Props {
     program: DrugProgram;
@@ -25,6 +36,88 @@
   let trackingNct = $state<string | null>(null);
   let initializedForId = $state<string | null>(null);
   let searchSeq = 0;
+
+  // Phase 8C: Signed Class Read-Through & MoA Differentiation
+  const RT_EVENT_KINDS: ReadThroughEventKind[] = [
+    'safety_halt',
+    'efficacy_futility',
+    'positive_readout',
+    'trial_design_flaw',
+  ];
+  let rtOpen = $state(false);
+  let rtEventKind = $state<ReadThroughEventKind>('safety_halt');
+  let fixTags = $state<EngineeredFixTag[]>([]);
+  let diffNotes = $state('');
+  let rtAssessments = $state<SignedReadThroughAssessment[]>([]);
+  let rtLoading = $state(false);
+  let rtSaving = $state(false);
+  let rtError = $state<string | null>(null);
+  let rtLoadedForId = $state<string | null>(null);
+  let rtSeq = 0;
+
+  async function loadReadThroughData(programId: string, eventKind: ReadThroughEventKind, loadAttrs: boolean) {
+    const seq = ++rtSeq;
+    rtLoading = true;
+    rtError = null;
+    try {
+      const [attrs, sim] = await Promise.all([
+        loadAttrs ? forensicsApi.getProgramMoaAttributes(programId) : Promise.resolve(null),
+        forensicsApi.getProgramReadThroughSim(programId, eventKind),
+      ]);
+      if (seq !== rtSeq || programId !== program.id) return;
+      if (attrs) {
+        fixTags = attrs.engineered_fix_for ?? [];
+        diffNotes = attrs.differentiation_notes ?? '';
+      }
+      rtAssessments = sim.assessments ?? [];
+      rtLoadedForId = programId;
+    } catch (err) {
+      if (seq !== rtSeq || programId !== program.id) return;
+      rtError = err instanceof Error ? err.message : 'Failed to load signed read-through';
+    } finally {
+      if (seq === rtSeq && programId === program.id) {
+        rtLoading = false;
+      }
+    }
+  }
+
+  function toggleRtStrip() {
+    rtOpen = !rtOpen;
+    if (rtOpen && rtLoadedForId !== program.id) {
+      void loadReadThroughData(program.id, rtEventKind, true);
+    }
+  }
+
+  async function saveMoaAttributes(nextTags: EngineeredFixTag[], nextNotes: string) {
+    rtSaving = true;
+    rtError = null;
+    try {
+      const saved = await forensicsApi.saveProgramMoaAttributes(program.id, {
+        engineered_fix_for: nextTags,
+        differentiation_notes: nextNotes.trim() || null,
+      });
+      fixTags = saved.engineered_fix_for ?? [];
+      diffNotes = saved.differentiation_notes ?? '';
+      await loadReadThroughData(program.id, rtEventKind, false);
+    } catch (err) {
+      rtError = err instanceof Error ? err.message : 'Failed to save differentiation tags';
+    } finally {
+      rtSaving = false;
+    }
+  }
+
+  function toggleFixTag(tag: EngineeredFixTag) {
+    if (rtSaving) return;
+    const exists = fixTags.includes(tag);
+    const nextTags = exists ? fixTags.filter((t) => t !== tag) : [...fixTags, tag];
+    fixTags = nextTags;
+    void saveMoaAttributes(nextTags, diffNotes);
+  }
+
+  function handleRtEventChange(val: string) {
+    rtEventKind = val as ReadThroughEventKind;
+    void loadReadThroughData(program.id, rtEventKind, false);
+  }
 
   async function runSearch(e?: SubmitEvent) {
     e?.preventDefault();
@@ -72,6 +165,15 @@
       data = null;
       error = null;
       loading = false;
+      rtSeq += 1;
+      rtLoadedForId = null;
+      rtAssessments = [];
+      fixTags = [];
+      diffNotes = '';
+      rtError = null;
+      if (rtOpen) {
+        void loadReadThroughData(program.id, rtEventKind, true);
+      }
       if (condition.trim() || terms.trim()) {
         void runSearch();
       }
@@ -158,6 +260,120 @@
     {/if}
 
     <div class="ti-modal-body">
+      <div class="fr-rt-strip">
+        <div class="fr-rt-controls-row">
+          <button
+            type="button"
+            class="fr-disclosure-toggle"
+            aria-expanded={rtOpen}
+            onclick={toggleRtStrip}
+          >
+            <span>{rtOpen ? '▾' : '▸'} Signed Read-Through &amp; Differentiation</span>
+            <span class="fr-disclosure-meta">
+              {#if fixTags.length > 0}
+                {fixTags.length} fix tag{fixTags.length === 1 ? '' : 's'}
+              {:else}
+                {rtAssessments.length > 0 ? `${rtAssessments.length} peer${rtAssessments.length === 1 ? '' : 's'}` : 'Simulate rival event'}
+              {/if}
+            </span>
+          </button>
+
+          {#if rtOpen}
+            <label class="fr-inline-control">
+              <span>Rival event</span>
+              <select
+                class="input fr-inline-select"
+                value={rtEventKind}
+                disabled={rtLoading}
+                onchange={(e) => handleRtEventChange((e.currentTarget as HTMLSelectElement).value)}
+              >
+                {#each RT_EVENT_KINDS as ek (ek)}
+                  <option value={ek}>{READ_THROUGH_EVENT_LABELS[ek]}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+        </div>
+
+        {#if rtOpen}
+          {#if rtError}
+            <div class="form-error" style="margin:0">{rtError}</div>
+          {/if}
+
+          <div class="fr-rt-chip-row" role="group" aria-label="Engineered fix tags">
+            <span class="fr-disclosure-meta" style="margin-right:2px">Engineered fix:</span>
+            {#each ALL_ENGINEERED_FIX_TAGS as tag (tag)}
+              <button
+                type="button"
+                class="chip-btn"
+                class:active={fixTags.includes(tag)}
+                disabled={rtSaving}
+                onclick={() => toggleFixTag(tag)}
+              >
+                {ENGINEERED_FIX_LABELS[tag]}
+              </button>
+            {/each}
+          </div>
+
+          <form
+            class="fr-rt-notes-row"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void saveMoaAttributes(fixTags, diffNotes);
+            }}
+          >
+            <input
+              class="input"
+              type="text"
+              bind:value={diffNotes}
+              placeholder="Differentiation note (e.g. linker stability vs first-gen ADC, selective isoform binding)…"
+            />
+            <button type="submit" class="btn btn-ghost sm" disabled={rtSaving}>
+              {rtSaving ? 'Saving…' : 'Save note'}
+            </button>
+          </form>
+
+          {#if rtLoading}
+            <div class="dim" style="font-size:12px">Simulating signed peer read-through…</div>
+          {:else if rtAssessments.length === 0}
+            <div class="dim" style="font-size:12px">
+              No linked peer programs sharing a target or 1-hop pathway found for {program.name}.
+            </div>
+          {:else}
+            <div class="fr-rt-list">
+              {#each rtAssessments as a (a.peer_program_id)}
+                <div class="fr-rt-row">
+                  <div class="fr-rt-row-main">
+                    <span class="fr-rt-tag {a.outcome}">
+                      {SIGNED_READ_THROUGH_LABELS[a.outcome]}
+                    </span>
+                    <span class="fr-rt-peer">
+                      {a.peer_program_name}
+                      {#if a.peer_ticker}
+                        <span class="fr-num muted">({a.peer_ticker})</span>
+                      {/if}
+                    </span>
+                    {#if a.shared_target_symbol}
+                      <span class="fr-disclosure-meta">
+                        {a.shared_target_symbol}{a.hop_distance > 0 ? ` · ${a.hop_distance}-hop` : ''}
+                      </span>
+                    {/if}
+                    <span class="fr-rt-reason" title={a.rationale}>
+                      {RIVAL_ATTRIBUTION_LABELS[a.attribution]} — {a.summary || a.rationale}
+                    </span>
+                  </div>
+                  {#if a.clearance_guard_triggered}
+                    <span class="fr-rt-guard" title="Grade A/B efficacy futility blocks Competitive Clearance">
+                      Guard: Contagion
+                    </span>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </div>
+
       {#if data}
         <div class="ti-kpi-strip">
           <div class="ti-kpi-box">

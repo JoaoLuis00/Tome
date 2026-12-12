@@ -1,5 +1,9 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import {
+    SIGNED_READ_THROUGH_LABELS,
+    type SignedReadThroughKind,
+  } from '../../lib/forensicsTypes';
   import Icon from '../Icon.svelte';
   import {
     ALERT_KIND_LABELS,
@@ -263,6 +267,36 @@
         return '13F';
     }
   }
+
+  function detectSignedReadThrough(alert: ResearchAlert): SignedReadThroughKind | null {
+    if (alert.kind !== 'class_read_through') return null;
+    const raw = alert as ResearchAlert & {
+      signed_outcome?: string;
+      metadata?: Record<string, unknown> | null;
+    };
+    const metaOutcome =
+      typeof raw.signed_outcome === 'string'
+        ? raw.signed_outcome
+        : typeof raw.metadata?.outcome === 'string'
+          ? raw.metadata.outcome
+          : typeof raw.metadata?.signed_outcome === 'string'
+            ? raw.metadata.signed_outcome
+            : '';
+    const hay = `${metaOutcome} ${alert.title} ${alert.body}`.toLowerCase();
+    if (hay.includes('validation_tailwind') || hay.includes('tailwind')) {
+      return 'validation_tailwind';
+    }
+    if (hay.includes('competitive_clearance') || hay.includes('clearance')) {
+      return 'competitive_clearance';
+    }
+    if (hay.includes('contagion_risk') || hay.includes('contagion')) {
+      return 'contagion_risk';
+    }
+    if (hay.includes('orthogonal_neutral') || hay.includes('orthogonal')) {
+      return 'orthogonal_neutral';
+    }
+    return null;
+  }
 </script>
 
 <div class="alerts-wrap">
@@ -515,6 +549,14 @@
                   {/if}
                   {alertKindShort(alert.kind)}
                 </span>
+                {#if alert.kind === 'class_read_through'}
+                  {@const rtOutcome = detectSignedReadThrough(alert)}
+                  {#if rtOutcome}
+                    <span class="fr-rt-tag {rtOutcome}">
+                      {SIGNED_READ_THROUGH_LABELS[rtOutcome]}
+                    </span>
+                  {/if}
+                {/if}
                 <span class="ccy-tag mono">{alert.delivery_mode.replace('_', ' ')}</span>
                 {#if alert.ticker && alert.asset_id}
                   <button

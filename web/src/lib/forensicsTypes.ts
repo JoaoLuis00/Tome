@@ -576,3 +576,288 @@ export interface TrialSafetyForensicsResponse {
   overall_risk_tier: ForensicsRiskTier;
   summary: string;
 }
+
+// ============================================================================
+// Phase 8C — Signed Class Read-Through, 4-Factor Conviction, PK/PD, CMC & OA Methods
+// ============================================================================
+
+export type EngineeredFixTag =
+  | 'narrow_therapeutic_index'
+  | 'off_target_toxicity'
+  | 'poor_pk_trough'
+  | 'immunogenicity_ada'
+  | 'suboptimal_delivery_cns'
+  | 'payload_linker_instability'
+  | 'biomarker_selection'
+  | 'dosing_schedule';
+
+export const ENGINEERED_FIX_LABELS: Record<EngineeredFixTag, string> = {
+  narrow_therapeutic_index: 'Therapeutic index',
+  off_target_toxicity: 'Off-target tox',
+  poor_pk_trough: 'PK trough',
+  immunogenicity_ada: 'ADA / immuno',
+  suboptimal_delivery_cns: 'CNS delivery',
+  payload_linker_instability: 'Linker stability',
+  biomarker_selection: 'Biomarker',
+  dosing_schedule: 'Dosing schedule',
+};
+
+export const ALL_ENGINEERED_FIX_TAGS: EngineeredFixTag[] = [
+  'narrow_therapeutic_index',
+  'off_target_toxicity',
+  'poor_pk_trough',
+  'immunogenicity_ada',
+  'suboptimal_delivery_cns',
+  'payload_linker_instability',
+  'biomarker_selection',
+  'dosing_schedule',
+];
+
+export type RivalFailureAttribution =
+  | 'biology_refuted'
+  | 'fixable_modality_or_safety_flaw'
+  | 'trial_design_flaw'
+  | 'indeterminate';
+
+export const RIVAL_ATTRIBUTION_LABELS: Record<RivalFailureAttribution, string> = {
+  biology_refuted: 'Biology refuted',
+  fixable_modality_or_safety_flaw: 'Fixable modality / safety',
+  trial_design_flaw: 'Trial design flaw',
+  indeterminate: 'Indeterminate',
+};
+
+export type SignedReadThroughKind =
+  | 'validation_tailwind'
+  | 'competitive_clearance'
+  | 'contagion_risk'
+  | 'orthogonal_neutral';
+
+export const SIGNED_READ_THROUGH_LABELS: Record<SignedReadThroughKind, string> = {
+  validation_tailwind: 'Tailwind',
+  competitive_clearance: 'Clearance',
+  contagion_risk: 'Contagion',
+  orthogonal_neutral: 'Orthogonal',
+};
+
+export type ReadThroughEventKind =
+  | 'positive_readout'
+  | 'safety_halt'
+  | 'efficacy_futility'
+  | 'trial_design_flaw';
+
+export const READ_THROUGH_EVENT_LABELS: Record<ReadThroughEventKind, string> = {
+  safety_halt: 'Safety halt',
+  efficacy_futility: 'Efficacy futility',
+  positive_readout: 'Positive readout',
+  trial_design_flaw: 'Trial design flaw',
+};
+
+export interface ProgramMoaAttributes {
+  program_id: string;
+  engineered_fix_for: EngineeredFixTag[];
+  differentiation_notes: string | null;
+  updated_at: string | null;
+}
+
+export interface SaveProgramMoaAttributesPayload {
+  engineered_fix_for: EngineeredFixTag[];
+  differentiation_notes?: string | null;
+}
+
+export interface SignedReadThroughAssessment {
+  peer_program_id: string;
+  peer_program_name: string;
+  peer_ticker: string | null;
+  shared_target_symbol: string | null;
+  hop_distance: number;
+  attribution: RivalFailureAttribution;
+  outcome: SignedReadThroughKind;
+  confidence: string;
+  summary: string;
+  rationale: string;
+  clearance_guard_triggered: boolean;
+}
+
+export interface ReadThroughSimResponse {
+  program_id: string;
+  event_kind: ReadThroughEventKind;
+  assessments: SignedReadThroughAssessment[];
+}
+
+// Causal 4-Factor Conviction PoS & Coarse Brier Calibration
+export type CausalFactorKey = 'h_bio' | 'h_drug' | 'h_trial' | 'h_reg';
+
+export const CAUSAL_FACTOR_SHORT_LABELS: Record<CausalFactorKey, string> = {
+  h_bio: 'H_bio',
+  h_drug: 'H_drug',
+  h_trial: 'H_trial',
+  h_reg: 'H_reg',
+};
+
+export interface CausalFactorNode {
+  key: CausalFactorKey;
+  label: string;
+  probability_pct: string;
+  base_probability_pct: string;
+  log_odds_delta: string;
+  bottleneck_rnpv_sensitivity: string | null;
+  is_top_bottleneck: boolean;
+  shared_scope: string | null;
+  rationale: string;
+}
+
+export interface HypothesisUpdateRecord {
+  id: string;
+  hypothesis_id: string;
+  factor_key: CausalFactorKey;
+  event_label: string;
+  log_odds_delta: string;
+  prob_before_pct: string;
+  prob_after_pct: string;
+  source: string;
+  created_at: string;
+}
+
+export interface ConvictionTreeResponse {
+  program_id: string;
+  hypothesis_id: string;
+  composite_pos_pct: string;
+  evidence_pos_pct: string | null;
+  manual_pos_pct: string | null;
+  top_bottleneck: CausalFactorKey | null;
+  top_bottleneck_summary: string | null;
+  factors: CausalFactorNode[];
+  recent_updates: HypothesisUpdateRecord[];
+}
+
+export interface HypothesisWhatIfPayload {
+  factor_key: CausalFactorKey;
+  delta_log_odds: string;
+  event_label?: string | null;
+  persist?: boolean;
+}
+
+export interface HypothesisWhatIfResponse {
+  hypothesis_id: string;
+  before_pos_pct: string;
+  after_pos_pct: string;
+  delta_pp: string;
+  factors: CausalFactorNode[];
+  persisted_update: HypothesisUpdateRecord | null;
+}
+
+export interface CalibrationBucket {
+  bucket_key: string;
+  label: string;
+  resolved_count: number;
+  manual_brier: string | null;
+  evidence_brier: string | null;
+  skill_delta: string | null;
+  is_statistically_valid: boolean;
+}
+
+export interface CalibrationScorecardResponse {
+  min_required_n: number;
+  total_resolved: number;
+  is_unlocked: boolean;
+  buckets: CalibrationBucket[];
+}
+
+// Unbound Cmin,u / IC90 PK/PD Bridge, Modality CMC Checklist & OA Methods Hints
+export type PkPdCoverageTier = 'sub_therapeutic' | 'marginal' | 'robust' | 'incomplete';
+
+export const PK_PD_TIER_LABELS: Record<PkPdCoverageTier, string> = {
+  robust: 'Robust',
+  marginal: 'Marginal',
+  sub_therapeutic: 'Sub-therapeutic',
+  incomplete: 'Incomplete',
+};
+
+export interface ProgramPkPdProfile {
+  program_id: string;
+  cmin_total_ng_ml: string | null;
+  cmax_total_ng_ml: string | null;
+  fu_plasma_pct: string | null;
+  ic50_nm: string | null;
+  ic90_nm: string | null;
+  molecular_weight_da: string | null;
+  cmin_unbound_nm: string | null;
+  cmin_u_over_ic50: string | null;
+  cmin_u_over_ic90: string | null;
+  peak_trough_ratio: string | null;
+  coverage_tier: PkPdCoverageTier;
+  notes: string | null;
+  rationale: string | null;
+  updated_at: string | null;
+}
+
+export interface SaveProgramPkPdPayload {
+  cmin_total_ng_ml?: string | null;
+  cmax_total_ng_ml?: string | null;
+  fu_plasma_pct?: string | null;
+  ic50_nm?: string | null;
+  ic90_nm?: string | null;
+  molecular_weight_da?: string | null;
+  notes?: string | null;
+}
+
+export type CmcItemStatus = 'unknown' | 'in_progress' | 'pass' | 'risk' | 'not_applicable';
+
+export const ALL_CMC_STATUSES: CmcItemStatus[] = [
+  'unknown',
+  'in_progress',
+  'pass',
+  'risk',
+  'not_applicable',
+];
+
+export const CMC_STATUS_LABELS: Record<CmcItemStatus, string> = {
+  unknown: 'Unassessed',
+  in_progress: 'In progress',
+  pass: 'Pass',
+  risk: 'Risk',
+  not_applicable: 'N/A',
+};
+
+export interface ProgramCmcItem {
+  key: string;
+  label: string;
+  category?: string;
+  weight?: string;
+  weight_pct?: string;
+  status: CmcItemStatus | string;
+  notes: string | null;
+}
+
+export interface ProgramCmcChecklist {
+  program_id: string;
+  modality: string;
+  readiness_score_pct: string;
+  risk_tier?: ForensicsRiskTier;
+  readiness_tier?: string;
+  items: ProgramCmcItem[];
+  updated_at: string | null;
+}
+
+export interface SaveProgramCmcChecklistPayload {
+  items: Array<{
+    key: string;
+    status: string;
+    notes?: string | null;
+  }>;
+}
+
+export type LiteratureMethodsSource = 'full_text_xml' | 'abstract_fallback' | 'unavailable';
+
+export interface LiteratureMethodHint {
+  category: string;
+  excerpt: string;
+}
+
+export interface LiteratureMethodsHintsResponse {
+  paper_id: string;
+  pmcid: string | null;
+  is_open_access: boolean;
+  source: LiteratureMethodsSource;
+  hints: LiteratureMethodHint[];
+}

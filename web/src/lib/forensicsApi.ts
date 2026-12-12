@@ -5,14 +5,27 @@ import type {
   BinaryRiskSettings,
   BiologicalShockRequest,
   BiologicalShockResult,
+  CalibrationScorecardResponse,
   CatalystRubricResponse,
+  ConvictionTreeResponse,
   CreateControlBenchmarkPayload,
   CrossExamineTrialsPayload,
   CuratedControlBenchmark,
   GeneticDirectionality,
+  HypothesisWhatIfPayload,
+  HypothesisWhatIfResponse,
+  LiteratureMethodsHintsResponse,
   PortfolioMoaExposure,
+  ProgramCmcChecklist,
+  ProgramMoaAttributes,
+  ProgramPkPdProfile,
   ProtocolCrossExamResult,
+  ReadThroughEventKind,
+  ReadThroughSimResponse,
   SaveCatalystRubricPayload,
+  SaveProgramCmcChecklistPayload,
+  SaveProgramMoaAttributesPayload,
+  SaveProgramPkPdPayload,
   TargetRadarResponse,
   TradeMoaOverlapCheck,
   TradeMoaOverlapRequest,
@@ -136,5 +149,72 @@ export const forensicsApi = {
       {
         method: 'DELETE',
       },
+    ),
+
+  // Phase 8C — Signed Class Read-Through, 4-Factor Conviction, PK/PD, CMC & OA Methods
+  getProgramMoaAttributes: (programId: string) =>
+    request<ProgramMoaAttributes>(
+      `/api/programs/${encodeURIComponent(programId)}/moa-attributes`,
+    ),
+
+  saveProgramMoaAttributes: (programId: string, payload: SaveProgramMoaAttributesPayload) =>
+    request<ProgramMoaAttributes>(
+      `/api/programs/${encodeURIComponent(programId)}/moa-attributes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getProgramReadThroughSim: (programId: string, eventKind?: ReadThroughEventKind) => {
+    const qs = eventKind ? `?event_kind=${encodeURIComponent(eventKind)}` : '';
+    return request<ReadThroughSimResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/read-through-sim${qs}`,
+    );
+  },
+
+  getProgramConvictionTree: (programId: string) =>
+    request<ConvictionTreeResponse>(
+      `/api/programs/${encodeURIComponent(programId)}/conviction-tree`,
+    ),
+
+  runHypothesisWhatIf: (hypothesisId: string, payload: HypothesisWhatIfPayload) =>
+    request<HypothesisWhatIfResponse>(
+      `/api/hypotheses/${encodeURIComponent(hypothesisId)}/what-if`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getCalibrationScorecard: () =>
+    request<CalibrationScorecardResponse>('/api/research/calibration-scorecard'),
+
+  getProgramPkPd: (programId: string) =>
+    request<ProgramPkPdProfile>(`/api/programs/${encodeURIComponent(programId)}/pk-pd`),
+
+  saveProgramPkPd: (programId: string, payload: SaveProgramPkPdPayload) =>
+    request<ProgramPkPdProfile>(`/api/programs/${encodeURIComponent(programId)}/pk-pd`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getProgramCmcChecklist: (programId: string) =>
+    request<ProgramCmcChecklist>(
+      `/api/programs/${encodeURIComponent(programId)}/cmc-checklist`,
+    ),
+
+  saveProgramCmcChecklist: (programId: string, payload: SaveProgramCmcChecklistPayload) =>
+    request<ProgramCmcChecklist>(
+      `/api/programs/${encodeURIComponent(programId)}/cmc-checklist`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  getLiteratureMethodsHints: (paperId: string) =>
+    request<LiteratureMethodsHintsResponse>(
+      `/api/literature/${encodeURIComponent(paperId)}/methods-hints`,
     ),
 };
