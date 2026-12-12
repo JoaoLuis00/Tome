@@ -14,7 +14,8 @@ use std::str::FromStr;
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
 use crate::app::server::{
     ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
-    build_offline_targets_radar, build_offline_trial_safety_forensics,
+    build_offline_calibration_scorecard, build_offline_program_conviction_tree,
+    build_offline_program_pk_pd, build_offline_targets_radar, build_offline_trial_safety_forensics,
     build_portfolio_moa_exposure,
 };
 use crate::app::storage::{CatalystFilter, Store};
@@ -893,6 +894,152 @@ pub(super) async fn handle_research<W: Write>(
                 for st in &report.control_stress_tests {
                     writeln!(out, "    {}", st.summary)?;
                 }
+            }
+            Ok(())
+        }
+        ResearchCommand::Conviction {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let programs = store.list_drug_programs(asset.id())?;
+            let mut trees = Vec::new();
+            for prog in &programs {
+                let tree = build_offline_program_conviction_tree(store, prog.id)
+                    .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+                trees.push((prog.name.clone(), tree));
+            }
+            if as_json {
+                let payload: Vec<_> = trees
+                    .into_iter()
+                    .map(|(name, tree)| json!({ "program_name": name, "conviction_tree": tree }))
+                    .collect();
+                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                return Ok(());
+            }
+            if trees.is_empty() {
+                writeln!(out, "No drug programs tracked for {}.", asset.ticker())?;
+                return Ok(());
+            }
+            writeln!(out, "4-Factor Causal Conviction — {}", asset.ticker())?;
+            for (name, tree) in &trees {
+                writeln!(
+                    out,
+                    "  {} — Composite {}% (Evidence {}%, Manual {}) | Bottleneck: {}",
+                    name,
+                    tree.composite_pos_pct,
+                    tree.evidence_pos_pct,
+                    tree.manual_pos_pct
+                        .map(|m| format!("{m}%"))
+                        .unwrap_or_else(|| "-".into()),
+                    tree.top_bottleneck.label(),
+                )?;
+                for f in &tree.factors {
+                    let marker = if f.is_top_bottleneck { "*" } else { " " };
+                    writeln!(
+                        out,
+                        "   {marker} {:<26} {:>5}%  sens={}",
+                        f.label, f.probability_pct, f.bottleneck_rnpv_sensitivity
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::Calibration { json: as_json } => {
+            let scorecard = build_offline_calibration_scorecard(store)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&scorecard)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Brier Calibration Scorecard ({} / {} resolved — {})",
+                scorecard.total_resolved,
+                scorecard.min_required_n,
+                if scorecard.is_unlocked {
+                    "UNLOCKED"
+                } else {
+                    "GATED"
+                }
+            )?;
+            writeln!(
+                out,
+                "  {:<26} {:>4} {:>8} {:>8} {:>8}",
+                "BUCKET", "N", "MANUAL", "EVIDENCE", "SKILL"
+            )?;
+            writeln!(out, "  {}", "-".repeat(60))?;
+            for b in &scorecard.buckets {
+                writeln!(
+                    out,
+                    "  {:<26} {:>4} {:>8} {:>8} {:>8}",
+                    b.label,
+                    b.resolved_count,
+                    b.manual_brier
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    b.evidence_brier
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    b.skill_delta
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::PkPd {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let programs = store.list_drug_programs(asset.id())?;
+            let mut rows = Vec::new();
+            for prog in &programs {
+                let pk_pd = build_offline_program_pk_pd(store, prog.id)
+                    .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+                rows.push((prog.name.clone(), pk_pd));
+            }
+            if as_json {
+                let payload: Vec<_> = rows
+                    .into_iter()
+                    .map(|(name, pk_pd)| json!({ "program_name": name, "pk_pd": pk_pd }))
+                    .collect();
+                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                return Ok(());
+            }
+            if rows.is_empty() {
+                writeln!(out, "No drug programs tracked for {}.", asset.ticker())?;
+                return Ok(());
+            }
+            writeln!(out, "PK/PD Unbound Coverage — {}", asset.ticker())?;
+            writeln!(
+                out,
+                "  {:<24} {:>10} {:>8} {:>8} {:>6} {:<16}",
+                "PROGRAM", "CMIN,U(nM)", "U/IC50", "U/IC90", "P/T", "TIER"
+            )?;
+            writeln!(out, "  {}", "-".repeat(78))?;
+            for (name, p) in &rows {
+                writeln!(
+                    out,
+                    "  {:<24} {:>10} {:>8} {:>8} {:>6} {:<16}",
+                    name,
+                    p.cmin_unbound_nm
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    p.cmin_u_over_ic50
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.cmin_u_over_ic90
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.peak_trough_ratio
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.coverage_tier.label(),
+                )?;
             }
             Ok(())
         }

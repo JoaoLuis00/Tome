@@ -158,6 +158,7 @@ fn parse_translational_row(
 const SELECT_FDA_LABEL_COLS: &str = "id, program_id, asset_id, set_id, brand_name, generic_name, \
     manufacturer, application_number, pharm_class_json, route_json, indications_and_usage, \
     boxed_warning, has_boxed_warning, warnings_and_cautions, adverse_reactions_summary, \
+    clinical_pharmacology, clinical_studies, dosage_and_administration, \
     effective_time, is_soc_benchmark, notes, fetched_at, created_at, updated_at";
 
 fn parse_fda_label_row(
@@ -178,12 +179,15 @@ fn parse_fda_label_row(
     let has_boxed_warning: i64 = row.get(12)?;
     let warnings_and_cautions: Option<String> = row.get(13)?;
     let adverse_reactions_summary: Option<String> = row.get(14)?;
-    let effective_time: Option<String> = row.get(15)?;
-    let is_soc_benchmark: i64 = row.get(16)?;
-    let notes: String = row.get(17)?;
-    let fetched_str: String = row.get(18)?;
-    let created_str: String = row.get(19)?;
-    let updated_str: String = row.get(20)?;
+    let clinical_pharmacology: Option<String> = row.get(15)?;
+    let clinical_studies: Option<String> = row.get(16)?;
+    let dosage_and_administration: Option<String> = row.get(17)?;
+    let effective_time: Option<String> = row.get(18)?;
+    let is_soc_benchmark: i64 = row.get(19)?;
+    let notes: String = row.get(20)?;
+    let fetched_str: String = row.get(21)?;
+    let created_str: String = row.get(22)?;
+    let updated_str: String = row.get(23)?;
 
     Ok((|| {
         let pharm_class: Vec<String> = serde_json::from_str(&pharm_class_json).map_err(invalid)?;
@@ -204,6 +208,9 @@ fn parse_fda_label_row(
             has_boxed_warning: has_boxed_warning != 0,
             warnings_and_cautions,
             adverse_reactions_summary,
+            clinical_pharmacology,
+            clinical_studies,
+            dosage_and_administration,
             effective_time,
             is_soc_benchmark: is_soc_benchmark != 0,
             notes,
@@ -555,14 +562,16 @@ impl Store {
                 id, program_id, asset_id, set_id, brand_name, generic_name, manufacturer,
                 application_number, pharm_class_json, route_json, indications_and_usage,
                 boxed_warning, has_boxed_warning, warnings_and_cautions,
-                adverse_reactions_summary, effective_time, is_soc_benchmark, notes,
+                adverse_reactions_summary, clinical_pharmacology, clinical_studies,
+                dosage_and_administration, effective_time, is_soc_benchmark, notes,
                 fetched_at, created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21
+                ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24
             )
             ON CONFLICT(program_id, set_id) DO UPDATE SET
                 brand_name = excluded.brand_name,
@@ -576,6 +585,9 @@ impl Store {
                 has_boxed_warning = excluded.has_boxed_warning,
                 warnings_and_cautions = excluded.warnings_and_cautions,
                 adverse_reactions_summary = excluded.adverse_reactions_summary,
+                clinical_pharmacology = COALESCE(excluded.clinical_pharmacology, fda_drug_labels.clinical_pharmacology),
+                clinical_studies = COALESCE(excluded.clinical_studies, fda_drug_labels.clinical_studies),
+                dosage_and_administration = COALESCE(excluded.dosage_and_administration, fda_drug_labels.dosage_and_administration),
                 effective_time = excluded.effective_time,
                 is_soc_benchmark = CASE WHEN fda_drug_labels.is_soc_benchmark = 1 OR excluded.is_soc_benchmark = 1 THEN 1 ELSE 0 END,
                 notes = CASE WHEN excluded.notes = '' THEN fda_drug_labels.notes ELSE excluded.notes END,
@@ -597,6 +609,9 @@ impl Store {
                 if l.has_boxed_warning { 1i64 } else { 0i64 },
                 l.warnings_and_cautions,
                 l.adverse_reactions_summary,
+                l.clinical_pharmacology,
+                l.clinical_studies,
+                l.dosage_and_administration,
                 l.effective_time,
                 if l.is_soc_benchmark { 1i64 } else { 0i64 },
                 l.notes,
@@ -813,6 +828,9 @@ mod tests {
             has_boxed_warning: false,
             warnings_and_cautions: Some("Infections".to_string()),
             adverse_reactions_summary: Some("URI".to_string()),
+            clinical_pharmacology: None,
+            clinical_studies: None,
+            dosage_and_administration: None,
             effective_time: Some("20240901".to_string()),
             is_soc_benchmark: true,
             notes: "Approved TYK2 benchmark".to_string(),

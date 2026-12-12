@@ -1065,22 +1065,76 @@ pub fn load_class_read_through_peers(
         .map(|(asset, scope)| (asset.id(), (asset, scope)))
         .collect();
 
-    let mut grouped: HashMap<AssetId, (Vec<String>, Vec<String>)> = HashMap::new();
+    let source_links: HashMap<
+        crate::ids::BiologicalTargetId,
+        crate::domain::target_biology::TargetActionType,
+    > = store
+        .list_targets_for_program(source_program_id)?
+        .into_iter()
+        .map(|badge| (badge.target_id, badge.action_type))
+        .collect();
+
+    let all_links = store.list_all_program_target_links()?;
+    let peer_action_map: HashMap<
+        (crate::ids::DrugProgramId, crate::ids::BiologicalTargetId),
+        crate::domain::target_biology::TargetActionType,
+    > = all_links
+        .into_iter()
+        .map(|l| ((l.program_id, l.target_id), l.action_type))
+        .collect();
+
+    type PeerGroupEntry = (
+        Vec<String>,
+        Vec<String>,
+        Option<crate::domain::read_through::SignedReadThroughKind>,
+        Option<String>,
+    );
+    let mut grouped: HashMap<AssetId, PeerGroupEntry> = HashMap::new();
     for (target, prog) in pairs {
         if !scoped.contains_key(&prog.asset_id) {
             continue;
         }
+        let src_action = source_links.get(&target.id).copied();
+        let peer_action = peer_action_map.get(&(prog.id, target.id)).copied();
+        let is_opposite = match (src_action, peer_action) {
+            (Some(a), Some(b)) => crate::engine::moa_exposure::is_opposite_action(a, b),
+            _ => false,
+        };
         let entry = grouped.entry(prog.asset_id).or_default();
         if !entry.0.contains(&target.hgnc_symbol) {
-            entry.0.push(target.hgnc_symbol);
+            entry.0.push(target.hgnc_symbol.clone());
         }
         if !entry.1.contains(&prog.name) {
-            entry.1.push(prog.name);
+            entry.1.push(prog.name.clone());
+        }
+        if is_opposite {
+            if entry.2.is_none() {
+                entry.2 =
+                    Some(crate::domain::read_through::SignedReadThroughKind::OrthogonalNeutral);
+                entry.3 = Some(format!(
+                    "Opposite action on {} ({} vs {}).",
+                    target.hgnc_symbol,
+                    src_action.map(|a| a.label()).unwrap_or("Unknown"),
+                    peer_action.map(|a| a.label()).unwrap_or("Unknown"),
+                ));
+            }
+        } else {
+            // Aligned action overrides a prior orthogonal flag on another target.
+            if entry.2
+                == Some(crate::domain::read_through::SignedReadThroughKind::OrthogonalNeutral)
+            {
+                entry.2 = None;
+                entry.3 = None;
+            }
         }
     }
 
     let mut out = Vec::new();
-    for (peer_asset_id, (mut shared_targets, mut affected_programs)) in grouped {
+    for (
+        peer_asset_id,
+        (mut shared_targets, mut affected_programs, signed_outcome, attribution_summary),
+    ) in grouped
+    {
         if let Some((asset, scope)) = scoped.get(&peer_asset_id) {
             shared_targets.sort();
             affected_programs.sort();
@@ -1089,6 +1143,8 @@ pub fn load_class_read_through_peers(
                 scope: *scope,
                 shared_targets,
                 affected_programs,
+                signed_outcome,
+                attribution_summary,
             });
         }
     }

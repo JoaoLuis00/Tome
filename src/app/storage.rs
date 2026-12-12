@@ -7,6 +7,7 @@ mod alerts;
 mod cache;
 mod catalyst_rubrics;
 mod clinical_evidence;
+mod conviction;
 mod filings;
 mod funds;
 mod migrations;

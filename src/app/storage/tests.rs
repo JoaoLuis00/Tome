@@ -1384,7 +1384,7 @@ fn phase_8b_v16_migration_idempotency_and_protocol_safety_storage() {
         .conn
         .query_row("PRAGMA user_version;", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert!(version >= 16);
 
     let now = Utc::now();
     let asset = Asset::new(

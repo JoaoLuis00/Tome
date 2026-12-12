@@ -886,5 +886,81 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 17 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE fda_drug_labels ADD COLUMN clinical_pharmacology TEXT;
+            ALTER TABLE fda_drug_labels ADD COLUMN clinical_studies TEXT;
+            ALTER TABLE fda_drug_labels ADD COLUMN dosage_and_administration TEXT;
+
+            CREATE TABLE program_moa_attributes (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                engineered_fix_for_json TEXT NOT NULL DEFAULT '[]',
+                differentiation_notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE chembl_target_cache (
+                hgnc_symbol TEXT PRIMARY KEY,
+                target_chembl_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE moa_hypotheses (
+                id TEXT PRIMARY KEY,
+                program_id TEXT UNIQUE REFERENCES drug_programs(id) ON DELETE CASCADE,
+                target_id TEXT REFERENCES biological_targets(id) ON DELETE SET NULL,
+                action_type TEXT,
+                disease_cluster TEXT NOT NULL DEFAULT '',
+                h_bio_prob TEXT NOT NULL,
+                h_drug_prob TEXT NOT NULL,
+                h_trial_prob TEXT NOT NULL,
+                h_reg_prob TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_moa_hypotheses_shared
+                ON moa_hypotheses(target_id, action_type, disease_cluster);
+
+            CREATE TABLE hypothesis_updates (
+                id TEXT PRIMARY KEY,
+                hypothesis_id TEXT NOT NULL REFERENCES moa_hypotheses(id) ON DELETE CASCADE,
+                factor_key TEXT NOT NULL,
+                delta_log_odds TEXT NOT NULL,
+                prior_prob TEXT NOT NULL,
+                posterior_prob TEXT NOT NULL,
+                event_label TEXT NOT NULL,
+                rationale TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_hypothesis_updates_hyp
+                ON hypothesis_updates(hypothesis_id, created_at DESC);
+
+            CREATE TABLE program_pk_pd_profiles (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                cmin_total_ng_ml TEXT,
+                cmax_total_ng_ml TEXT,
+                fu_plasma TEXT,
+                mw_da TEXT,
+                ic50_nm TEXT,
+                ic90_nm TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_cmc_checklists (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                modality TEXT NOT NULL,
+                items_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 17;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

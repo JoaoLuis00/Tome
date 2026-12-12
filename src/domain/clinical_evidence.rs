@@ -459,6 +459,12 @@ pub struct OpenFdaSearchHit {
     pub has_boxed_warning: bool,
     pub warnings_and_cautions: Option<String>,
     pub adverse_reactions_summary: Option<String>,
+    #[serde(default)]
+    pub clinical_pharmacology: Option<String>,
+    #[serde(default)]
+    pub clinical_studies: Option<String>,
+    #[serde(default)]
+    pub dosage_and_administration: Option<String>,
     pub effective_time: Option<String>,
 }
 
@@ -482,6 +488,12 @@ pub struct FdaDrugLabel {
     pub has_boxed_warning: bool,
     pub warnings_and_cautions: Option<String>,
     pub adverse_reactions_summary: Option<String>,
+    #[serde(default)]
+    pub clinical_pharmacology: Option<String>,
+    #[serde(default)]
+    pub clinical_studies: Option<String>,
+    #[serde(default)]
+    pub dosage_and_administration: Option<String>,
     pub effective_time: Option<String>,
     pub is_soc_benchmark: bool,
     pub notes: String,

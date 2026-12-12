@@ -16,6 +16,7 @@ const OPENFDA_FAERS_ENDPOINT: &str = "https://api.fda.gov/drug/event.json";
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; openFDA Drug Label Client)";
 const MAX_EXCERPT_CHARS: usize = 700;
+const MAX_CLINPHARM_EXCERPT_CHARS: usize = 1_800;
 
 pub struct OpenFdaApiProvider {
     client: Client,
@@ -340,6 +341,17 @@ pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
         let ae_raw = join_strings_in_array(entry.get("adverse_reactions"));
         let adverse_reactions_summary = clean_excerpt(ae_raw.as_deref(), MAX_EXCERPT_CHARS);
 
+        let clinpharm_raw = join_strings_in_array(entry.get("clinical_pharmacology"));
+        let clinical_pharmacology =
+            clean_excerpt(clinpharm_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
+        let studies_raw = join_strings_in_array(entry.get("clinical_studies"));
+        let clinical_studies = clean_excerpt(studies_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
+        let dosage_raw = join_strings_in_array(entry.get("dosage_and_administration"));
+        let dosage_and_administration =
+            clean_excerpt(dosage_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
         let effective_time = entry
             .get("effective_time")
             .and_then(|v| v.as_str())
@@ -360,6 +372,9 @@ pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
             has_boxed_warning,
             warnings_and_cautions,
             adverse_reactions_summary,
+            clinical_pharmacology,
+            clinical_studies,
+            dosage_and_administration,
             effective_time,
         });
     }
@@ -445,6 +460,45 @@ mod tests {
         assert_eq!(
             build_faers_drug_search_expr("upadacitinib").as_deref(),
             Some("patient.drug.medicinalproduct:%22upadacitinib%22")
+        );
+    }
+
+    #[test]
+    fn parses_openfda_clinpharm_studies_and_dosage_sections() {
+        let payload = json!({
+            "results": [{
+                "set_id": "set-pk-01",
+                "openfda": {
+                    "brand_name": ["SOTYKTU"],
+                    "generic_name": ["DEUCRAVACITINIB"]
+                },
+                "clinical_pharmacology": ["Mean steady-state Cmin was 45 ng/mL with 82% plasma protein binding."],
+                "clinical_studies": ["In POETYK PSO-1 (N=666), PASI 75 at Week 16 was 58.4% vs 12.7% placebo."],
+                "dosage_and_administration": ["Recommended dosage is 6 mg taken orally once daily."]
+            }]
+        });
+        let hits = parse_openfda_labels_json(&payload);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0]
+                .clinical_pharmacology
+                .as_deref()
+                .unwrap()
+                .contains("45 ng/mL")
+        );
+        assert!(
+            hits[0]
+                .clinical_studies
+                .as_deref()
+                .unwrap()
+                .contains("POETYK")
+        );
+        assert!(
+            hits[0]
+                .dosage_and_administration
+                .as_deref()
+                .unwrap()
+                .contains("6 mg")
         );
     }
 }

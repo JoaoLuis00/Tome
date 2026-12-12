@@ -444,6 +444,35 @@ pub enum ResearchCommand {
         #[arg(long)]
         json: bool,
     },
+    /// 4-factor causal conviction tree (H_bio * H_drug * H_trial * H_reg) for an asset's programs (offline).
+    Conviction {
+        /// Ticker symbol (e.g. VKTX).
+        ticker: String,
+        /// Optional exchange filter when ticker is ambiguous.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Coarse Brier Calibration Scorecard across resolved catalyst rubrics (N >= 10 gated, offline).
+    Calibration {
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unbound Cmin,u / IC90 PK/PD coverage bridge for an asset's programs (offline).
+    #[command(name = "pk-pd")]
+    PkPd {
+        /// Ticker symbol (e.g. VKTX).
+        ticker: String,
+        /// Optional exchange filter when ticker is ambiguous.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

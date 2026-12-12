@@ -8,6 +8,7 @@
 mod alerts;
 mod assets;
 mod catalyst_sizing;
+mod causal_synthesis;
 mod clinical_evidence;
 mod command_palette;
 mod filings;
@@ -29,6 +30,10 @@ mod transactions;
 mod watchlist;
 
 pub(crate) use catalyst_sizing::build_asset_catalyst_risk;
+pub(crate) use causal_synthesis::{
+    build_offline_calibration_scorecard, build_offline_program_conviction_tree,
+    build_offline_program_pk_pd,
+};
 pub(crate) use clinical_evidence::assemble_asset_program_evidence;
 pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
 pub(crate) use forensics::build_asset_forensics;
@@ -60,8 +65,8 @@ struct WebAssets;
 use crate::app::notifier::Notifier;
 use crate::app::poller::spawn_background_poller;
 use crate::app::research_providers::{
-    ClinicalTrialsGovProvider, EuropePmcProvider, OpenFdaApiProvider, OpenTargetsProvider,
-    RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
+    ClinicalTrialsGovProvider, EbiChEmblProvider, EuropePmcProvider, OpenFdaApiProvider,
+    OpenTargetsProvider, RssPressReleaseProvider, Sec13fProvider, SecEdgarProvider,
 };
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
@@ -70,12 +75,13 @@ use crate::errors::{AssetError, EngineError, Error, MarketDataError, Transaction
 use crate::ids::{AssetId, PortfolioId, TrackedFundId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::{
-    AnalystRatingsProvider, ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider,
-    LiteratureProvider, NoopAnalystRatingsProvider, NoopClinicalTrialsProvider,
-    NoopFilingsProvider, NoopInstitutionalHoldingsProvider, NoopLiteratureProvider,
-    NoopOpenFdaProvider, NoopPressReleaseProvider, NoopTargetBiologyProvider,
-    NoopXbrlFinancialsProvider, OpenFdaProvider, PressReleaseProvider, ResearchDataError,
-    TargetBiologyProvider, XbrlFinancialsProvider,
+    AnalystRatingsProvider, ChEmblProvider, ClinicalTrialsProvider, FilingsProvider,
+    InstitutionalHoldingsProvider, LiteratureProvider, NoopAnalystRatingsProvider,
+    NoopChEmblProvider, NoopClinicalTrialsProvider, NoopFilingsProvider,
+    NoopInstitutionalHoldingsProvider, NoopLiteratureProvider, NoopOpenFdaProvider,
+    NoopPressReleaseProvider, NoopTargetBiologyProvider, NoopXbrlFinancialsProvider,
+    OpenFdaProvider, PressReleaseProvider, ResearchDataError, TargetBiologyProvider,
+    XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
@@ -91,6 +97,7 @@ pub struct ResearchServices {
     pub target_biology: Arc<dyn TargetBiologyProvider>,
     pub literature: Arc<dyn LiteratureProvider>,
     pub open_fda: Arc<dyn OpenFdaProvider>,
+    pub chembl: Arc<dyn ChEmblProvider>,
 }
 
 impl Default for ResearchServices {
@@ -105,6 +112,7 @@ impl Default for ResearchServices {
             target_biology: Arc::new(NoopTargetBiologyProvider),
             literature: Arc::new(NoopLiteratureProvider),
             open_fda: Arc::new(NoopOpenFdaProvider),
+            chembl: Arc::new(NoopChEmblProvider),
         }
     }
 }
@@ -113,7 +121,7 @@ impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
     /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
     /// `ClinicalTrialsGovProvider`, `RssPressReleaseProvider`, `OpenTargetsProvider`,
-    /// `EuropePmcProvider`, and `OpenFdaApiProvider`).
+    /// `EuropePmcProvider`, `OpenFdaApiProvider`, and `EbiChEmblProvider`).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
@@ -127,6 +135,7 @@ impl ResearchServices {
             target_biology: Arc::new(OpenTargetsProvider::new()),
             literature: Arc::new(EuropePmcProvider::new()),
             open_fda: Arc::new(OpenFdaApiProvider::new()),
+            chembl: Arc::new(EbiChEmblProvider::new()),
         }
     }
 }
@@ -733,6 +742,7 @@ where
         .merge(forensics::routes::<P>())
         .merge(moa_radar::routes::<P>())
         .merge(protocol_forensics::routes::<P>())
+        .merge(causal_synthesis::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)

@@ -63,6 +63,21 @@ impl Store {
         rows.map(|r| r?).collect()
     }
 
+    pub fn list_all_catalyst_rubrics(&self) -> Result<Vec<CatalystKillSwitchRubric>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, catalyst_id, asset_id, program_id, trial_id,
+                    min_delta_pp, max_hr, max_p_value, require_itt,
+                    max_sae_rate_pct, max_ae_discontinuation_pct, max_dropout_imbalance_pp,
+                    action_on_hit, action_on_mixed, action_on_kill,
+                    locked_manual_pos_pct, locked_evidence_pos_pct, notes,
+                    locked_at, created_at, updated_at
+             FROM catalyst_rubrics
+             ORDER BY locked_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::read_catalyst_rubric_row)?;
+        rows.map(|r| r?).collect()
+    }
+
     pub fn insert_catalyst_rubric(
         &self,
         rubric: &CatalystKillSwitchRubric,
