@@ -640,16 +640,16 @@ export const SIGNED_READ_THROUGH_LABELS: Record<SignedReadThroughKind, string> =
 };
 
 export type ReadThroughEventKind =
-  | 'positive_readout'
-  | 'safety_halt'
-  | 'efficacy_futility'
-  | 'trial_design_flaw';
+  | 'rival_safety_hold'
+  | 'rival_trial_halt'
+  | 'rival_failure'
+  | 'rival_positive_readout';
 
 export const READ_THROUGH_EVENT_LABELS: Record<ReadThroughEventKind, string> = {
-  safety_halt: 'Safety halt',
-  efficacy_futility: 'Efficacy futility',
-  positive_readout: 'Positive readout',
-  trial_design_flaw: 'Trial design flaw',
+  rival_safety_hold: 'Safety hold',
+  rival_trial_halt: 'Trial halt',
+  rival_failure: 'Efficacy failure',
+  rival_positive_readout: 'Positive readout',
 };
 
 export interface ProgramMoaAttributes {
@@ -667,13 +667,12 @@ export interface SaveProgramMoaAttributesPayload {
 export interface SignedReadThroughAssessment {
   peer_program_id: string;
   peer_program_name: string;
-  peer_ticker: string | null;
-  shared_target_symbol: string | null;
+  peer_asset_ticker: string | null;
+  target_symbol: string | null;
   hop_distance: number;
   attribution: RivalFailureAttribution;
   outcome: SignedReadThroughKind;
-  confidence: string;
-  summary: string;
+  confidence_weight: string;
   rationale: string;
   clearance_guard_triggered: boolean;
 }
@@ -695,15 +694,15 @@ export const CAUSAL_FACTOR_SHORT_LABELS: Record<CausalFactorKey, string> = {
 };
 
 export interface CausalFactorNode {
-  key: CausalFactorKey;
+  factor_key: CausalFactorKey;
   label: string;
   probability_pct: string;
   base_probability_pct: string;
-  log_odds_delta: string;
+  evidence_delta_log_odds: string;
   bottleneck_rnpv_sensitivity: string | null;
   is_top_bottleneck: boolean;
-  shared_scope: string | null;
-  rationale: string;
+  is_shared_biology: boolean;
+  evidence_notes: string[];
 }
 
 export interface HypothesisUpdateRecord {
@@ -711,10 +710,10 @@ export interface HypothesisUpdateRecord {
   hypothesis_id: string;
   factor_key: CausalFactorKey;
   event_label: string;
-  log_odds_delta: string;
-  prob_before_pct: string;
-  prob_after_pct: string;
-  source: string;
+  delta_log_odds: string;
+  prior_prob: string;
+  posterior_prob: string;
+  rationale: string;
   created_at: string;
 }
 
@@ -747,13 +746,14 @@ export interface HypothesisWhatIfResponse {
 }
 
 export interface CalibrationBucket {
-  bucket_key: string;
+  bucket: string;
   label: string;
   resolved_count: number;
   manual_brier: string | null;
   evidence_brier: string | null;
   skill_delta: string | null;
-  is_statistically_valid: boolean;
+  hit_rate_pct?: string | null;
+  is_unlocked: boolean;
 }
 
 export interface CalibrationScorecardResponse {
@@ -777,10 +777,10 @@ export interface ProgramPkPdProfile {
   program_id: string;
   cmin_total_ng_ml: string | null;
   cmax_total_ng_ml: string | null;
-  fu_plasma_pct: string | null;
+  fu_plasma: string | null;
   ic50_nm: string | null;
   ic90_nm: string | null;
-  molecular_weight_da: string | null;
+  mw_da: string | null;
   cmin_unbound_nm: string | null;
   cmin_u_over_ic50: string | null;
   cmin_u_over_ic90: string | null;
@@ -794,10 +794,10 @@ export interface ProgramPkPdProfile {
 export interface SaveProgramPkPdPayload {
   cmin_total_ng_ml?: string | null;
   cmax_total_ng_ml?: string | null;
-  fu_plasma_pct?: string | null;
+  fu_plasma?: string | null;
   ic50_nm?: string | null;
   ic90_nm?: string | null;
-  molecular_weight_da?: string | null;
+  mw_da?: string | null;
   notes?: string | null;
 }
 
@@ -832,7 +832,7 @@ export interface ProgramCmcItem {
 export interface ProgramCmcChecklist {
   program_id: string;
   modality: string;
-  readiness_score_pct: string;
+  readiness_score_pct: string | null;
   risk_tier?: ForensicsRiskTier;
   readiness_tier?: string;
   items: ProgramCmcItem[];

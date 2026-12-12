@@ -39,13 +39,13 @@
 
   // Phase 8C: Signed Class Read-Through & MoA Differentiation
   const RT_EVENT_KINDS: ReadThroughEventKind[] = [
-    'safety_halt',
-    'efficacy_futility',
-    'positive_readout',
-    'trial_design_flaw',
+    'rival_safety_hold',
+    'rival_trial_halt',
+    'rival_failure',
+    'rival_positive_readout',
   ];
   let rtOpen = $state(false);
-  let rtEventKind = $state<ReadThroughEventKind>('safety_halt');
+  let rtEventKind = $state<ReadThroughEventKind>('rival_safety_hold');
   let fixTags = $state<EngineeredFixTag[]>([]);
   let diffNotes = $state('');
   let rtAssessments = $state<SignedReadThroughAssessment[]>([]);
@@ -349,17 +349,17 @@
                     </span>
                     <span class="fr-rt-peer">
                       {a.peer_program_name}
-                      {#if a.peer_ticker}
-                        <span class="fr-num muted">({a.peer_ticker})</span>
+                      {#if a.peer_asset_ticker}
+                        <span class="fr-num muted">({a.peer_asset_ticker})</span>
                       {/if}
                     </span>
-                    {#if a.shared_target_symbol}
+                    {#if a.target_symbol}
                       <span class="fr-disclosure-meta">
-                        {a.shared_target_symbol}{a.hop_distance > 0 ? ` · ${a.hop_distance}-hop` : ''}
+                        {a.target_symbol}{a.hop_distance > 0 ? ` · ${a.hop_distance}-hop` : ''}
                       </span>
                     {/if}
                     <span class="fr-rt-reason" title={a.rationale}>
-                      {RIVAL_ATTRIBUTION_LABELS[a.attribution]} — {a.summary || a.rationale}
+                      {RIVAL_ATTRIBUTION_LABELS[a.attribution]} — {a.rationale}
                     </span>
                   </div>
                   {#if a.clearance_guard_triggered}

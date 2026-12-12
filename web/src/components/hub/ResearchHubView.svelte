@@ -224,14 +224,14 @@
                   </tr>
                 </thead>
                 <tbody>
-                  {#each calibration.buckets as b (b.bucket_key)}
+                  {#each calibration.buckets as b (b.bucket)}
                     <tr>
                       <td>{b.label}</td>
                       <td class="num">{b.resolved_count}</td>
-                      <td class="num">{b.is_statistically_valid ? fmtBrier(b.manual_brier) : '—'}</td>
-                      <td class="num">{b.is_statistically_valid ? fmtBrier(b.evidence_brier) : '—'}</td>
-                      <td class="num {b.is_statistically_valid ? skillDeltaClass(b.skill_delta) : 'dim'}">
-                        {b.is_statistically_valid ? fmtSkillDelta(b.skill_delta) : 'n < 10'}
+                      <td class="num">{b.is_unlocked ? fmtBrier(b.manual_brier) : '—'}</td>
+                      <td class="num">{b.is_unlocked ? fmtBrier(b.evidence_brier) : '—'}</td>
+                      <td class="num {b.is_unlocked ? skillDeltaClass(b.skill_delta) : 'dim'}">
+                        {b.is_unlocked ? fmtSkillDelta(b.skill_delta) : 'n < 10'}
                       </td>
                     </tr>
                   {/each}

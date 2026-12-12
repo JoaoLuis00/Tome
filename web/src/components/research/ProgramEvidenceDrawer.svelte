@@ -402,10 +402,10 @@
       if (pkRes) {
         pkpdCmin = pkRes.cmin_total_ng_ml ?? '';
         pkpdCmax = pkRes.cmax_total_ng_ml ?? '';
-        pkpdFu = pkRes.fu_plasma_pct ?? '';
+        pkpdFu = pkRes.fu_plasma ?? '';
         pkpdIc50 = pkRes.ic50_nm ?? '';
         pkpdIc90 = pkRes.ic90_nm ?? '';
-        pkpdMw = pkRes.molecular_weight_da ?? '';
+        pkpdMw = pkRes.mw_da ?? '';
       }
       cmcChecklist = cmcRes;
     } catch {
@@ -427,10 +427,10 @@
       const saved = await forensicsApi.saveProgramPkPd(program.id, {
         cmin_total_ng_ml: optNumericStr(pkpdCmin),
         cmax_total_ng_ml: optNumericStr(pkpdCmax),
-        fu_plasma_pct: optNumericStr(pkpdFu),
+        fu_plasma: optNumericStr(pkpdFu),
         ic50_nm: optNumericStr(pkpdIc50),
         ic90_nm: optNumericStr(pkpdIc90),
-        molecular_weight_da: optNumericStr(pkpdMw),
+        mw_da: optNumericStr(pkpdMw),
       });
       pkpd = saved;
       onToast?.('PK/PD coverage saved');
@@ -671,10 +671,14 @@
 
             {#if convictionTree && convictionTree.factors.length > 0}
               <div class="fr-conv-bar-grid">
-                {#each convictionTree.factors as f (f.key)}
-                  <div class="fr-conv-factor" class:bottleneck={f.is_top_bottleneck} title={f.rationale}>
+                {#each convictionTree.factors as f (f.factor_key)}
+                  <div
+                    class="fr-conv-factor"
+                    class:bottleneck={f.is_top_bottleneck}
+                    title={f.evidence_notes?.join(' · ') ?? ''}
+                  >
                     <div class="fr-conv-factor-head">
-                      <span class="fr-conv-factor-key">{CAUSAL_FACTOR_SHORT_LABELS[f.key] ?? f.key}</span>
+                      <span class="fr-conv-factor-key">{CAUSAL_FACTOR_SHORT_LABELS[f.factor_key] ?? f.factor_key}</span>
                       <span class="fr-conv-factor-pct">{fmtPctClean(f.probability_pct)}</span>
                     </div>
                     <div class="fr-conv-track">
@@ -922,8 +926,8 @@
                 <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdCmax} placeholder="e.g. 1800" />
               </label>
               <label class="fr-bm-field">
-                <span>fu plasma (%)</span>
-                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdFu} placeholder="e.g. 5.0" />
+                <span>fu (0–1)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdFu} placeholder="e.g. 0.05" />
               </label>
               <label class="fr-bm-field">
                 <span>IC50 (nM)</span>
