@@ -17,6 +17,7 @@ pub mod errors;
 pub mod funds;
 pub mod moa_exposure;
 pub mod moa_radar;
+pub mod modality_fit;
 pub mod operational_forensics;
 pub mod performance;
 pub mod portfolio;
