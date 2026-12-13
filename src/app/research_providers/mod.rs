@@ -8,6 +8,7 @@ pub mod gtex_hpa;
 pub mod open_targets;
 pub mod openfda;
 pub mod press_releases;
+pub mod reactome;
 pub mod sec_13f;
 pub mod sec_edgar;
 
@@ -19,5 +20,6 @@ pub use gtex_hpa::GtexHpaProvider;
 pub use open_targets::OpenTargetsProvider;
 pub use openfda::OpenFdaApiProvider;
 pub use press_releases::RssPressReleaseProvider;
+pub use reactome::ReactomePathwayProvider;
 pub use sec_13f::Sec13fProvider;
 pub use sec_edgar::SecEdgarProvider;
