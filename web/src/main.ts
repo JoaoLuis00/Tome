@@ -8,6 +8,7 @@ import './styles/clinical-evidence.css';
 import './styles/moa-alpha.css';
 import './styles/forensics.css';
 import './styles/phase9a.css';
+import './styles/phase9b.css';
 import './styles/workspace.css';
 import './styles/archival.css';
 import './styles/command-palette.css';

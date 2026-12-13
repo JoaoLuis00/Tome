@@ -26,8 +26,18 @@
   } from '../../lib/researchTypes';
 
   import CommercialIpRnpvPanel from './CommercialIpRnpvPanel.svelte';
+  import ModalityFitPanel from './ModalityFitPanel.svelte';
+  import PkPdWindowPanel from './PkPdWindowPanel.svelte';
+  import TranslationalChainPanel from './TranslationalChainPanel.svelte';
 
-  type EvidenceTab = 'pos' | 'translational' | 'fda' | 'commercial';
+  type EvidenceTab =
+    | 'pos'
+    | 'translational'
+    | 'fda'
+    | 'commercial'
+    | 'pkpd'
+    | 'surrogacy'
+    | 'modality_fit';
 
   let {
     program,
@@ -596,6 +606,30 @@
           onclick={() => (activeTab = 'commercial')}
         >
           Commercial / rNPV
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'pkpd'}
+          onclick={() => (activeTab = 'pkpd')}
+        >
+          PK/PD
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'surrogacy'}
+          onclick={() => (activeTab = 'surrogacy')}
+        >
+          Surrogacy
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'modality_fit'}
+          onclick={() => (activeTab = 'modality_fit')}
+        >
+          Modality Fit
         </button>
       </div>
 
@@ -1205,6 +1239,26 @@
           programName={program.name}
           programStage={PROGRAM_STAGE_LABELS[program.stage] ?? program.stage}
           indication={program.indication ?? ''}
+          {onToast}
+        />
+      {:else if activeTab === 'pkpd'}
+        <PkPdWindowPanel
+          programId={program.id}
+          programModality={program.modality}
+          {onToast}
+        />
+      {:else if activeTab === 'surrogacy'}
+        <TranslationalChainPanel
+          programId={program.id}
+          programName={program.name}
+          {onToast}
+        />
+      {:else if activeTab === 'modality_fit'}
+        <ModalityFitPanel
+          programId={program.id}
+          defaultTargetSymbol={program.targets?.[0]?.hgnc_symbol ?? ''}
+          defaultModality={program.modality}
+          defaultTa={program.therapeutic_area ?? 'oncology'}
           {onToast}
         />
       {/if}
