@@ -7,6 +7,7 @@
 
 pub mod alerts;
 pub mod asset;
+pub mod captable_forensics;
 pub mod catalyst_rubric;
 pub mod catalyst_valuation;
 pub mod clinical_evidence;

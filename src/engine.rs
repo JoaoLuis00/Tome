@@ -1,6 +1,7 @@
 //! Business logic — stateless and deterministic.
 
 pub mod alerts;
+pub mod captable_forensics;
 pub mod catalyst_rubric;
 pub mod catalyst_valuation;
 pub mod clinical_evidence;
