@@ -22,6 +22,7 @@ pub mod regulatory_forensics;
 pub mod research;
 pub mod rnpv;
 pub mod safety_forensics;
+pub mod shockwave_arbitrage;
 pub mod silent_conviction;
 pub mod stat_forensics;
 pub mod surrogacy;

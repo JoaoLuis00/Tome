@@ -13,6 +13,7 @@ pub mod reactome;
 pub mod sec_13f;
 pub mod sec_edgar;
 pub mod sec_filings_alpha;
+pub mod shelf_provenance;
 pub mod silent_signals;
 
 pub use chembl::EbiChEmblProvider;
