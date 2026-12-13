@@ -12,6 +12,7 @@ pub mod pubchem;
 pub mod reactome;
 pub mod sec_13f;
 pub mod sec_edgar;
+pub mod sec_filings_alpha;
 
 pub use chembl::EbiChEmblProvider;
 pub use clinical_trials::ClinicalTrialsGovProvider;
