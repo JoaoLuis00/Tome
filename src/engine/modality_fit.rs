@@ -443,18 +443,18 @@ pub fn evaluate_modality_fit(input: &ModalityFitInput) -> ModalityFitAssessment 
                 });
             }
         }
-        DrugModality::SmallMolecule => {
-            if input.function_class == TargetFunctionClass::ScaffoldingNonEnzymatic {
-                flags.push(ModalityKillSwitchFlag {
-                    category: KillSwitchCategory::TargetFunctionMismatch,
-                    severity: ForensicsSeverity::Warning,
-                    is_kill_switch: false,
-                    title: "Non-enzymatic scaffolding target for small molecule".into(),
-                    detail: format!(
-                        "{symbol} is classified as a non-enzymatic scaffold; occupancy-driven small molecules often fail to ablate scaffolding signaling (consider PROTAC/degrader)."
-                    ),
-                });
-            }
+        DrugModality::SmallMolecule
+            if input.function_class == TargetFunctionClass::ScaffoldingNonEnzymatic =>
+        {
+            flags.push(ModalityKillSwitchFlag {
+                category: KillSwitchCategory::TargetFunctionMismatch,
+                severity: ForensicsSeverity::Warning,
+                is_kill_switch: false,
+                title: "Non-enzymatic scaffolding target for small molecule".into(),
+                detail: format!(
+                    "{symbol} is classified as a non-enzymatic scaffold; occupancy-driven small molecules often fail to ablate scaffolding signaling (consider PROTAC/degrader)."
+                ),
+            });
         }
         _ => {}
     }
