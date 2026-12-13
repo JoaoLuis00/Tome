@@ -1288,6 +1288,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 efficacy_unit: Some("% >=10% WL".into()),
                 baseline_age_mean: Some(dec!(49.1)),
                 baseline_female_pct: Some(dec!(74.3)),
+                ..Default::default()
             },
             ArmSafetySlice {
                 arm_name: "VK-2735 5mg QW".into(),
@@ -1308,6 +1309,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 efficacy_unit: Some("% >=10% WL".into()),
                 baseline_age_mean: Some(dec!(48.6)),
                 baseline_female_pct: Some(dec!(71.4)),
+                ..Default::default()
             },
             ArmSafetySlice {
                 arm_name: "VK-2735 15mg QW".into(),
@@ -1328,6 +1330,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 efficacy_unit: Some("% >=10% WL".into()),
                 baseline_age_mean: Some(dec!(49.4)),
                 baseline_female_pct: Some(dec!(74.0)),
+                ..Default::default()
             },
         ],
         sae_terms: vec!["Dehydration".into(), "Nausea".into()],

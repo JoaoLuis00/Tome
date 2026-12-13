@@ -16,9 +16,12 @@ use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
+use crate::domain::modality_fit::PathwayInteractionEdge;
 use crate::domain::read_through::ChEmblTargetBenchmark;
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
-use crate::domain::safety_forensics::{FaersReactionCount, TrialSafetyProfile};
+use crate::domain::safety_forensics::{
+    FaersReactionCount, NormalTissueExpression, TrialSafetyProfile,
+};
 use crate::domain::target_biology::{
     LiteratureSearchHit, OpenTargetsSearchHit, TargetBiologyProfile,
 };
@@ -583,6 +586,64 @@ impl ChEmblProvider for NoopChEmblProvider {
         _hgnc_symbol: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChEmblTargetBenchmark>, ResearchDataError>> {
         Box::pin(async { Ok(None) })
+    }
+}
+
+/// Optional normal-tissue baseline gene expression provider (Phase 9A Feature #2 —
+/// GTEx Portal API v2 + Human Protein Atlas JSON).
+pub trait TissueExpressionProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_normal_expression<'a>(
+        &'a self,
+        gene_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<NormalTissueExpression>, ResearchDataError>>;
+}
+
+/// Default no-op tissue expression provider returning empty profiles.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTissueExpressionProvider;
+
+impl TissueExpressionProvider for NoopTissueExpressionProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_normal_expression<'a>(
+        &'a self,
+        _gene_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<NormalTissueExpression>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// Optional directed pathway interaction provider (Phase 9B Feature #7 —
+/// Reactome Content Service REST API) feeding the oncology escape-pathway stress tester.
+pub trait PathwayInteractionProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_pathway_interactions<'a>(
+        &'a self,
+        gene_symbol: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PathwayInteractionEdge>, ResearchDataError>>;
+}
+
+/// Default no-op pathway interaction provider returning empty edge lists.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPathwayInteractionProvider;
+
+impl PathwayInteractionProvider for NoopPathwayInteractionProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_pathway_interactions<'a>(
+        &'a self,
+        _gene_symbol: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<PathwayInteractionEdge>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 

@@ -506,7 +506,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert!(version >= 17);
         // Re-running migrate on v17 must be a clean no-op.
         crate::app::storage::migrations::migrate(&store.conn).expect("idempotent v17");
 

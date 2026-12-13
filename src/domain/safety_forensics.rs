@@ -49,6 +49,19 @@ pub struct ArmSafetySlice {
     pub baseline_age_mean: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub baseline_female_pct: Option<Decimal>,
+    /// Median follow-up duration for this arm in months (Phase 9A Feature #2).
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub median_follow_up_months: Option<Decimal>,
+    /// Number of patients requiring >=1 dose reduction in this arm.
+    #[serde(default)]
+    pub dose_reductions_n: Option<i64>,
+    /// Number of patients requiring >=1 dose interruption/hold in this arm.
+    #[serde(default)]
+    pub dose_interruptions_n: Option<i64>,
+    /// Number of patients withdrawing consent for non-progressive-disease reasons
+    /// (often masks unreported low-grade chronic intolerance).
+    #[serde(default)]
+    pub non_pd_consent_withdrawals_n: Option<i64>,
 }
 
 /// Persisted structured safety & disposition profile parsed from CT.gov `resultsSection`.
@@ -64,6 +77,72 @@ pub struct TrialSafetyProfile {
     pub fetched_at: DateTime<Utc>,
 }
 
+impl TrialSafetyProfile {
+    /// Returns the median follow-up duration across arms that report one
+    /// (falls back to `None` when no arm specifies `median_follow_up_months`).
+    #[must_use]
+    pub fn effective_median_follow_up_months(&self) -> Option<Decimal> {
+        let mut vals: Vec<Decimal> = self
+            .arms
+            .iter()
+            .filter_map(|a| a.median_follow_up_months)
+            .filter(|&m| m > Decimal::ZERO)
+            .collect();
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort();
+        let mid = vals.len() / 2;
+        if vals.len() % 2 == 1 {
+            Some(vals[mid])
+        } else {
+            Some(((vals[mid - 1] + vals[mid]) / Decimal::from(2)).round_dp(2))
+        }
+    }
+
+    /// Total dose reductions summed across arms that report `dose_reductions_n`.
+    #[must_use]
+    pub fn total_dose_reductions_n(&self) -> Option<i64> {
+        let mut any = false;
+        let mut sum = 0i64;
+        for arm in &self.arms {
+            if let Some(n) = arm.dose_reductions_n {
+                any = true;
+                sum += n.max(0);
+            }
+        }
+        any.then_some(sum)
+    }
+
+    /// Total dose interruptions summed across arms that report `dose_interruptions_n`.
+    #[must_use]
+    pub fn total_dose_interruptions_n(&self) -> Option<i64> {
+        let mut any = false;
+        let mut sum = 0i64;
+        for arm in &self.arms {
+            if let Some(n) = arm.dose_interruptions_n {
+                any = true;
+                sum += n.max(0);
+            }
+        }
+        any.then_some(sum)
+    }
+
+    /// Total non-PD consent withdrawals summed across arms.
+    #[must_use]
+    pub fn total_non_pd_consent_withdrawals_n(&self) -> Option<i64> {
+        let mut any = false;
+        let mut sum = 0i64;
+        for arm in &self.arms {
+            if let Some(n) = arm.non_pd_consent_withdrawals_n {
+                any = true;
+                sum += n.max(0);
+            }
+        }
+        any.then_some(sum)
+    }
+}
+
 /// Category of intra-trial safety / disposition forensic signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +153,7 @@ pub enum SafetyForensicsFlagKind {
     LoeDropoutSurge,
     BaselineArmImbalance,
     TargetOrganOverlap,
+    ImmatureSafetyWindow,
 }
 
 impl SafetyForensicsFlagKind {
@@ -85,6 +165,7 @@ impl SafetyForensicsFlagKind {
             Self::LoeDropoutSurge => "loe_dropout_surge",
             Self::BaselineArmImbalance => "baseline_arm_imbalance",
             Self::TargetOrganOverlap => "target_organ_overlap",
+            Self::ImmatureSafetyWindow => "immature_safety_window",
         }
     }
 }
@@ -195,4 +276,125 @@ pub struct TrialSafetyForensicsResponse {
     pub control_stress_tests: Vec<ControlStressTestResult>,
     pub overall_risk_tier: RiskTier,
     pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9A Feature #2: Exposure-Normalized Tolerability, Follow-Up Maturity,
+// and Normal-Tissue AE Organ Origin Deconvolution
+// ---------------------------------------------------------------------------
+
+/// Exposure-normalized tolerability metrics for a single trial arm, normalizing
+/// dose modifications, AE discontinuations, and non-PD consent withdrawals per
+/// patient-year of exposure to prevent short-follow-up "clean safety" illusions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureNormalizedTolerability {
+    pub arm_name: String,
+    pub started_n: i64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub median_follow_up_months: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub patient_years_exposure: Decimal,
+    pub dose_reductions_n: i64,
+    pub dose_interruptions_n: i64,
+    pub ae_discontinuations_n: i64,
+    pub non_pd_consent_withdrawals_n: i64,
+    pub total_tolerability_events: i64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub events_per_patient_year: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub discontinuation_plus_withdrawal_per_py: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub raw_composite_rate_pct: Decimal,
+    pub risk_tier: RiskTier,
+    pub summary: String,
+}
+
+/// Curated drug-class sentinel toxicity median time-to-onset benchmark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrugClassOnsetBenchmark {
+    pub drug_class: String,
+    pub sentinel_toxicity: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub median_time_to_onset_months: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub recommended_maturity_months: Decimal,
+}
+
+/// Result of comparing observed trial follow-up against a class-specific toxicity
+/// time-to-onset benchmark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUpMaturityAssessment {
+    pub drug_class: String,
+    pub sentinel_toxicity: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub observed_median_follow_up_months: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub benchmark_onset_months: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub recommended_maturity_months: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub maturity_ratio: Decimal,
+    pub is_immature: bool,
+    #[serde(default)]
+    pub flag: Option<SafetyForensicsFlag>,
+    pub summary: String,
+}
+
+/// Qualitative protein / RNA expression bucket (e.g., Human Protein Atlas IHC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpressionLevel {
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ExpressionLevel {
+    #[must_use]
+    pub fn is_elevated(&self) -> bool {
+        matches!(self, Self::Medium | Self::High)
+    }
+}
+
+/// Normal-tissue baseline gene expression entry from GTEx v2, Human Protein Atlas,
+/// or Open Targets baseline expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalTissueExpression {
+    pub gene_symbol: String,
+    pub organ: String,
+    pub tissue_name: String,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub rna_tpm: Option<Decimal>,
+    #[serde(default)]
+    pub protein_level: Option<ExpressionLevel>,
+    pub source: String,
+}
+
+/// Mechanistic origin classification for an observed adverse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AeOriginTag {
+    /// Target is expressed in the affected normal organ and/or has matching knockout
+    /// safety liabilities — likely an on-target class ceiling.
+    OnTargetClassCeiling,
+    /// Target has low/absent expression in the affected organ and no matching knockout
+    /// phenotype — likely a chemical/payload/linker off-target liability.
+    OffTargetChemicalLiability,
+    /// Insufficient organ mapping or normal-tissue data to attribute origin.
+    Indeterminate,
+}
+
+/// Organ-origin deconvolution result for a single major adverse event term.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AeOrganDeconvolution {
+    pub ae_term: String,
+    #[serde(default)]
+    pub mapped_organs: Vec<String>,
+    #[serde(default)]
+    pub matched_tissues: Vec<NormalTissueExpression>,
+    #[serde(default)]
+    pub matched_knockout_phenotypes: Vec<String>,
+    pub origin_tag: AeOriginTag,
+    pub rationale: String,
 }

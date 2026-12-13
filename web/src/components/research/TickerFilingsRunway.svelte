@@ -13,6 +13,7 @@
     RunwayTier,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
+  import CapTableCorneringPanel from './CapTableCorneringPanel.svelte';
   import TickerFundOwnership from './TickerFundOwnership.svelte';
   import TickerPressReleases from './TickerPressReleases.svelte';
 
@@ -801,8 +802,9 @@
 
 <TickerPressReleases {asset} {onToast} />
 
-<!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) -->
+<!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) & CAP-TABLE FORENSICS -->
 <TickerFundOwnership {asset} />
+<CapTableCorneringPanel ticker={sym} {onToast} />
 
 <!-- 3. FILTERABLE SEC EDGAR FILINGS FEED -->
 <section class="res-card">

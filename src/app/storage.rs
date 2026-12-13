@@ -11,6 +11,9 @@ mod conviction;
 mod filings;
 mod funds;
 mod migrations;
+mod phase9a;
+mod phase9b;
+mod phase9c;
 mod pipeline;
 mod portfolio;
 mod protocol_forensics;
@@ -20,6 +23,14 @@ mod target_biology;
 mod tests;
 
 pub use alerts::AlertFilter;
+pub use phase9a::{CompetitiveMatrixSet, StoredReadoutEndpoint, StoredTrialBaselineVector};
+pub use phase9b::{
+    CachedPathwayEdges, StoredModalityAudit, StoredPreclinicalStudyAudit, StoredProgramPkPdSpec,
+    StoredTranslationalChain,
+};
+pub use phase9c::{
+    StoredCapTableForensics, StoredShelfProvenance, StoredShockwaveScan, StoredSilentConviction,
+};
 pub use pipeline::CatalystFilter;
 pub use target_biology::LiteratureFilter;
 

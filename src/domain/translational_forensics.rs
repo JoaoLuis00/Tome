@@ -184,3 +184,250 @@ pub struct LiteratureMethodsHintsResponse {
     #[serde(default)]
     pub hints: Vec<MethodsHint>,
 }
+
+fn default_hill_n() -> Decimal {
+    Decimal::ONE
+}
+
+fn default_one() -> Decimal {
+    Decimal::ONE
+}
+
+/// Modality-specific PK/PD specification for deterministic steady-state unbound
+/// exposure, receptor occupancy, and therapeutic-window simulation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "modality", rename_all = "snake_case")]
+pub enum ModalityPkPdSpec {
+    SmallMolecule {
+        #[serde(with = "rust_decimal::serde::str")]
+        fu_plasma: Decimal,
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        kpuu: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        half_life_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        dosing_interval_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmax_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmin_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        biochemical_ic50_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cellular_ic50_nm: Decimal,
+        #[serde(default = "default_hill_n", with = "rust_decimal::serde::str")]
+        hill_n: Decimal,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        free_noael_nm: Option<Decimal>,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        herg_ic50_nm: Option<Decimal>,
+    },
+    MonoclonalAntibody {
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        fu_plasma: Decimal,
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        kpuu: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        fcrn_half_life_days: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        dosing_interval_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmax_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmin_total_nm: Decimal,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        tmdd_threshold_nm: Option<Decimal>,
+        #[serde(with = "rust_decimal::serde::str")]
+        biochemical_ic50_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cellular_ic50_nm: Decimal,
+        #[serde(default = "default_hill_n", with = "rust_decimal::serde::str")]
+        hill_n: Decimal,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        free_noael_nm: Option<Decimal>,
+    },
+    Adc {
+        #[serde(with = "rust_decimal::serde::str")]
+        fu_plasma: Decimal,
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        kpuu: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        half_life_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        dosing_interval_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmax_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmin_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        dar: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        payload_free_ic50_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        biochemical_ic50_nm: Decimal,
+        #[serde(default = "default_hill_n", with = "rust_decimal::serde::str")]
+        hill_n: Decimal,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        free_noael_nm: Option<Decimal>,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        herg_ic50_nm: Option<Decimal>,
+    },
+    Oligonucleotide {
+        #[serde(with = "rust_decimal::serde::str")]
+        fu_plasma: Decimal,
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        kpuu: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        tissue_half_life_days: Decimal,
+        #[serde(default = "default_one", with = "rust_decimal::serde::str")]
+        hepatic_uptake_ratio: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        dosing_interval_hours: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmax_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cmin_total_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        biochemical_ic50_nm: Decimal,
+        #[serde(with = "rust_decimal::serde::str")]
+        cellular_ic50_nm: Decimal,
+        #[serde(default = "default_hill_n", with = "rust_decimal::serde::str")]
+        hill_n: Decimal,
+        #[serde(default, with = "rust_decimal::serde::str_option")]
+        free_noael_nm: Option<Decimal>,
+    },
+}
+
+/// Single point on the deterministic 1-compartment steady-state PK/PD curve over tau.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkPdCurvePoint {
+    pub step_index: u8,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub time_hours: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub phase_fraction: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_conc_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unbound_plasma_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub unbound_compartment_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub receptor_occupancy_pct: Decimal,
+}
+
+/// Severity level for deterministic PK/PD translational window alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PkPdAlertSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Deterministic alert surfaced by the PK/PD modality window simulator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkPdWindowAlert {
+    pub code: String,
+    pub title: String,
+    pub severity: PkPdAlertSeverity,
+    pub message: String,
+}
+
+/// Output of the deterministic 1-compartment steady-state PK/PD modality window simulator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PkPdSimulationResult {
+    pub modality: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub effective_half_life_hours: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub dosing_interval_hours: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub elimination_rate_ke_per_hour: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub accumulation_ratio: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cmax_unbound_plasma_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cmin_unbound_plasma_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cmax_unbound_compartment_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cmin_unbound_compartment_nm: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ro_peak_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ro_trough_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub cmin_u_over_cellular_ic50: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub biochemical_to_cellular_shift: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ti_free_noael: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ti_free_herg: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ti_free_min: Option<Decimal>,
+    pub ppb_compartment_mirage: bool,
+    pub coverage_tier: PkPdCoverageTier,
+    #[serde(default)]
+    pub alerts: Vec<PkPdWindowAlert>,
+    #[serde(default)]
+    pub curve: Vec<PkPdCurvePoint>,
+}
+
+/// ChEMBL biochemical (`B`/binding) vs. cellular (`F`/functional) potency split.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChEmblAssayPotencySplit {
+    #[serde(default)]
+    pub target_chembl_id: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub biochemical_median_ic50_nm: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub biochemical_best_ic50_nm: Option<Decimal>,
+    pub biochemical_sample_count: u32,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub cellular_median_ic50_nm: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub cellular_best_ic50_nm: Option<Decimal>,
+    pub cellular_sample_count: u32,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub biochemical_to_cellular_shift: Option<Decimal>,
+}
+
+/// Qualitative BBB / CNS permeability tier derived from CNS MPO physicochemical descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CnsPermeabilityTier {
+    High,
+    Moderate,
+    #[default]
+    Low,
+}
+
+/// Physicochemical properties fetched from PubChem PUG-REST with CNS MPO & BBB heuristic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubChemCompoundProperties {
+    pub cid: u64,
+    pub query_name: String,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub molecular_weight_da: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub xlogp: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub tpsa: Option<Decimal>,
+    #[serde(default)]
+    pub hbond_donor_count: Option<u32>,
+    #[serde(default)]
+    pub hbond_acceptor_count: Option<u32>,
+    #[serde(default)]
+    pub canonical_smiles: Option<String>,
+    #[serde(default)]
+    pub inchikey: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub cns_mpo_score: Option<Decimal>,
+    #[serde(default)]
+    pub bbb_permeability_tier: CnsPermeabilityTier,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub estimated_kpuu: Decimal,
+}

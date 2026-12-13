@@ -17,8 +17,11 @@ use rust_decimal::{Decimal, dec};
 use crate::domain::clinical_evidence::{ReadoutArmResult, ReadoutEndpointType, TrialReadout};
 use crate::domain::protocol_forensics::{ForensicsSeverity, RiskTier};
 use crate::domain::safety_forensics::{
-    ArmSafetySlice, ControlStressTestMethod, ControlStressTestResult, ControlStressVerdict,
-    CuratedControlBenchmark, FaersReactionCount, SafetyForensicsFlag, SafetyForensicsFlagKind,
+    AeOrganDeconvolution, AeOriginTag, ArmSafetySlice, ControlStressTestMethod,
+    ControlStressTestResult, ControlStressVerdict, CuratedControlBenchmark,
+    DrugClassOnsetBenchmark, ExposureNormalizedTolerability, FaersReactionCount,
+    FollowUpMaturityAssessment, NormalTissueExpression, SafetyForensicsFlag,
+    SafetyForensicsFlagKind,
 };
 use crate::domain::target_biology::TargetSafetyLiability;
 
@@ -281,6 +284,7 @@ fn slice_from_readout_arm(
         efficacy_unit,
         baseline_age_mean: arm.baseline_age_mean,
         baseline_female_pct: arm.baseline_female_pct,
+        ..Default::default()
     }
 }
 
@@ -591,6 +595,471 @@ fn match_organs(text: &str) -> Vec<&'static str> {
         }
     }
     hits
+}
+
+/// Normalize a raw tissue/organ name (e.g. from GTEx or Human Protein Atlas) into
+/// Tome's canonical organ lexicon label when possible.
+#[must_use]
+pub fn normalize_tissue_to_organ(tissue_name: &str) -> String {
+    if let Some(organ) = match_organs(tissue_name).into_iter().next() {
+        return organ.to_string();
+    }
+    let lower = tissue_name.to_ascii_lowercase();
+    if lower.contains("blood") || lower.contains("spleen") || lower.contains("lymph") {
+        return "Hematologic".to_string();
+    }
+    if lower.contains("colon")
+        || lower.contains("stomach")
+        || lower.contains("esophagus")
+        || lower.contains("intestin")
+        || lower.contains("pancreas")
+    {
+        return "Gastrointestinal".to_string();
+    }
+    if lower.contains("artery") || lower.contains("aorta") || lower.contains("coronary") {
+        return "Cardiac / Vascular".to_string();
+    }
+    if lower.contains("nerve") || lower.contains("spinal") || lower.contains("cerebell") {
+        return "Neurologic / CNS".to_string();
+    }
+    tissue_name.trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 9A Feature #2: Exposure-Normalized Tolerability, Follow-Up Maturity,
+// and Normal-Tissue AE Organ Origin Deconvolution
+// ---------------------------------------------------------------------------
+
+/// Curated drug-class sentinel toxicity median time-to-onset benchmarks (months).
+#[must_use]
+pub fn curated_class_onset_benchmarks() -> Vec<DrugClassOnsetBenchmark> {
+    vec![
+        DrugClassOnsetBenchmark {
+            drug_class: "ADC".into(),
+            sentinel_toxicity: "Interstitial Lung Disease (ILD) / Pneumonitis".into(),
+            median_time_to_onset_months: dec!(4.5),
+            recommended_maturity_months: dec!(9.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "TKI".into(),
+            sentinel_toxicity: "Hepatotoxicity / DILI".into(),
+            median_time_to_onset_months: dec!(3.0),
+            recommended_maturity_months: dec!(6.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "Bispecific".into(),
+            sentinel_toxicity: "Late-Onset Infection / Hypogammaglobulinemia".into(),
+            median_time_to_onset_months: dec!(5.0),
+            recommended_maturity_months: dec!(9.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "Checkpoint Inhibitor".into(),
+            sentinel_toxicity: "Immune-Mediated Colitis / Pneumonitis".into(),
+            median_time_to_onset_months: dec!(3.5),
+            recommended_maturity_months: dec!(6.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "CAR-T".into(),
+            sentinel_toxicity: "Prolonged Cytopenia / Delayed Neurotoxicity".into(),
+            median_time_to_onset_months: dec!(6.0),
+            recommended_maturity_months: dec!(12.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "BTK Inhibitor".into(),
+            sentinel_toxicity: "Atrial Fibrillation / Hemorrhage".into(),
+            median_time_to_onset_months: dec!(6.0),
+            recommended_maturity_months: dec!(12.0),
+        },
+        DrugClassOnsetBenchmark {
+            drug_class: "Degrader / PROTAC".into(),
+            sentinel_toxicity: "Cumulative Cytopenia / Peripheral Neuropathy".into(),
+            median_time_to_onset_months: dec!(4.0),
+            recommended_maturity_months: dec!(8.0),
+        },
+    ]
+}
+
+/// Aggregates dose reductions, dose interruptions, AE discontinuations, and
+/// non-PD consent withdrawals normalized per patient-year of exposure.
+///
+/// Uses each arm's `median_follow_up_months` when present, falling back to
+/// `fallback_follow_up_months`. Arms missing `started_n <= 0` or a positive
+/// follow-up duration are skipped.
+#[must_use]
+pub fn compute_exposure_normalized_tolerability(
+    arms: &[ArmSafetySlice],
+    fallback_follow_up_months: Option<Decimal>,
+) -> Vec<ExposureNormalizedTolerability> {
+    let mut results = Vec::new();
+    for arm in arms {
+        let Some(started_n) = arm.started_n.filter(|&n| n > 0) else {
+            continue;
+        };
+        let Some(follow_up) = arm
+            .median_follow_up_months
+            .or(fallback_follow_up_months)
+            .filter(|&m| m > Decimal::ZERO)
+        else {
+            continue;
+        };
+
+        let patient_years = ((Decimal::from(started_n) * follow_up) / dec!(12)).round_dp(2);
+        if patient_years <= Decimal::ZERO {
+            continue;
+        }
+
+        let dose_reductions_n = arm.dose_reductions_n.unwrap_or(0).max(0);
+        let dose_interruptions_n = arm.dose_interruptions_n.unwrap_or(0).max(0);
+        let ae_discontinuations_n = arm
+            .ae_dropout_n
+            .unwrap_or_else(|| {
+                arm.ae_dropout_pct
+                    .map(|pct| {
+                        ((pct * Decimal::from(started_n)) / dec!(100))
+                            .round_dp(0)
+                            .to_i64()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0)
+            })
+            .max(0);
+        let non_pd_consent_withdrawals_n = arm.non_pd_consent_withdrawals_n.unwrap_or(0).max(0);
+
+        let total_tolerability_events = dose_reductions_n
+            + dose_interruptions_n
+            + ae_discontinuations_n
+            + non_pd_consent_withdrawals_n;
+
+        let events_per_patient_year =
+            (Decimal::from(total_tolerability_events) / patient_years).round_dp(2);
+        let discontinuation_plus_withdrawal_per_py =
+            (Decimal::from(ae_discontinuations_n + non_pd_consent_withdrawals_n) / patient_years)
+                .round_dp(2);
+        let raw_composite_rate_pct = ((Decimal::from(total_tolerability_events) * dec!(100))
+            / Decimal::from(started_n))
+        .round_dp(1);
+
+        let risk_tier = if events_per_patient_year >= dec!(1.50)
+            || discontinuation_plus_withdrawal_per_py >= dec!(0.40)
+        {
+            RiskTier::High
+        } else if events_per_patient_year >= dec!(0.75)
+            || discontinuation_plus_withdrawal_per_py >= dec!(0.20)
+        {
+            RiskTier::Moderate
+        } else {
+            RiskTier::Low
+        };
+
+        let summary = format!(
+            "{}: {} events over {} patient-years ({}/PY; disc+non-PD withdrawal {}/PY, raw composite {}%) -> {}",
+            arm.arm_name,
+            total_tolerability_events,
+            patient_years,
+            events_per_patient_year,
+            discontinuation_plus_withdrawal_per_py,
+            raw_composite_rate_pct,
+            risk_tier
+        );
+
+        results.push(ExposureNormalizedTolerability {
+            arm_name: arm.arm_name.clone(),
+            started_n,
+            median_follow_up_months: follow_up,
+            patient_years_exposure: patient_years,
+            dose_reductions_n,
+            dose_interruptions_n,
+            ae_discontinuations_n,
+            non_pd_consent_withdrawals_n,
+            total_tolerability_events,
+            events_per_patient_year,
+            discontinuation_plus_withdrawal_per_py,
+            raw_composite_rate_pct,
+            risk_tier,
+            summary,
+        });
+    }
+    results
+}
+
+/// Evaluates whether a trial's observed `median_follow_up_months` has reached
+/// curated drug-class sentinel toxicity onset windows, emitting
+/// [`SafetyForensicsFlagKind::ImmatureSafetyWindow`] flags when immature.
+#[must_use]
+pub fn evaluate_follow_up_maturity(
+    median_follow_up_months: Decimal,
+    drug_class: &str,
+    custom_benchmark: Option<DrugClassOnsetBenchmark>,
+) -> Vec<FollowUpMaturityAssessment> {
+    let benchmarks: Vec<DrugClassOnsetBenchmark> = if let Some(custom) = custom_benchmark {
+        vec![custom]
+    } else {
+        match_class_benchmarks(drug_class)
+    };
+
+    benchmarks
+        .into_iter()
+        .map(|bench| {
+            let ratio = if bench.median_time_to_onset_months > Decimal::ZERO {
+                (median_follow_up_months / bench.median_time_to_onset_months).round_dp(2)
+            } else {
+                Decimal::ONE
+            };
+            let is_immature = median_follow_up_months < bench.median_time_to_onset_months;
+            let flag = if is_immature {
+                let severity = if ratio < dec!(0.75) {
+                    ForensicsSeverity::Critical
+                } else {
+                    ForensicsSeverity::Warning
+                };
+                Some(SafetyForensicsFlag {
+                    kind: SafetyForensicsFlagKind::ImmatureSafetyWindow,
+                    severity,
+                    title: format!(
+                        "Immature safety window ({}): {} mo follow-up < {} mo {} onset",
+                        bench.drug_class,
+                        median_follow_up_months.round_dp(1),
+                        bench.median_time_to_onset_months.round_dp(1),
+                        bench.sentinel_toxicity
+                    ),
+                    detail: format!(
+                        "Observed median follow-up ({} mo) is below the curated {} median time-to-onset ({} mo; recommended maturity {} mo). Low reported toxicity rates may reflect right-censoring rather than true tolerability differentiation.",
+                        median_follow_up_months.round_dp(1),
+                        bench.drug_class,
+                        bench.median_time_to_onset_months.round_dp(1),
+                        bench.recommended_maturity_months.round_dp(1),
+                    ),
+                })
+            } else {
+                None
+            };
+
+            let summary = if is_immature {
+                format!(
+                    "Immature ({} mo vs {} mo {} onset benchmark; ratio {}x).",
+                    median_follow_up_months.round_dp(1),
+                    bench.median_time_to_onset_months.round_dp(1),
+                    bench.sentinel_toxicity,
+                    ratio
+                )
+            } else if median_follow_up_months < bench.recommended_maturity_months {
+                format!(
+                    "Past median onset ({} mo >= {} mo {}) but below full maturity window ({} mo).",
+                    median_follow_up_months.round_dp(1),
+                    bench.median_time_to_onset_months.round_dp(1),
+                    bench.sentinel_toxicity,
+                    bench.recommended_maturity_months.round_dp(1)
+                )
+            } else {
+                format!(
+                    "Mature safety window ({} mo >= {} mo recommended for {}).",
+                    median_follow_up_months.round_dp(1),
+                    bench.recommended_maturity_months.round_dp(1),
+                    bench.sentinel_toxicity
+                )
+            };
+
+            FollowUpMaturityAssessment {
+                drug_class: bench.drug_class,
+                sentinel_toxicity: bench.sentinel_toxicity,
+                observed_median_follow_up_months: median_follow_up_months,
+                benchmark_onset_months: bench.median_time_to_onset_months,
+                recommended_maturity_months: bench.recommended_maturity_months,
+                maturity_ratio: ratio,
+                is_immature,
+                flag,
+                summary,
+            }
+        })
+        .collect()
+}
+
+fn match_class_benchmarks(drug_class: &str) -> Vec<DrugClassOnsetBenchmark> {
+    let lower = drug_class.trim().to_ascii_lowercase();
+    let all = curated_class_onset_benchmarks();
+    if lower.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for bench in all {
+        let key = bench.drug_class.to_ascii_lowercase();
+        let is_match = match key.as_str() {
+            "adc" => {
+                lower.contains("adc")
+                    || lower.contains("antibody-drug")
+                    || lower.contains("antibody drug")
+                    || lower.contains("conjugate")
+            }
+            "tki" => {
+                lower.contains("tki")
+                    || lower.contains("tyrosine kinase")
+                    || (lower.contains("kinase") && !lower.contains("btk"))
+            }
+            "bispecific" => {
+                lower.contains("bispecific")
+                    || lower.contains("t-cell engager")
+                    || lower.contains("tce")
+                    || lower.contains("cd3")
+            }
+            "checkpoint inhibitor" => {
+                lower.contains("checkpoint")
+                    || lower.contains("pd-1")
+                    || lower.contains("pd-l1")
+                    || lower.contains("ctla-4")
+                    || lower.contains("io")
+            }
+            "car-t" => {
+                lower.contains("car-t") || lower.contains("cart") || lower.contains("cell therapy")
+            }
+            "btk inhibitor" => lower.contains("btk"),
+            "degrader / protac" => {
+                lower.contains("degrader") || lower.contains("protac") || lower.contains("celmod")
+            }
+            _ => lower.contains(&key),
+        };
+        if is_match {
+            matched.push(bench);
+        }
+    }
+    matched
+}
+
+/// Cross-checks observed major adverse events against normal-tissue expression
+/// profiles (GTEx / HPA) and Open Targets knockout safety liabilities to tag
+/// each AE as [`AeOriginTag::OnTargetClassCeiling`],
+/// [`AeOriginTag::OffTargetChemicalLiability`], or [`AeOriginTag::Indeterminate`].
+#[must_use]
+pub fn deconvolve_ae_organ_origin(
+    ae_terms: &[String],
+    normal_expression: &[NormalTissueExpression],
+    knockout_liabilities: &[TargetSafetyLiability],
+) -> Vec<AeOrganDeconvolution> {
+    const ELEVATED_TPM_THRESHOLD: Decimal = dec!(10);
+
+    ae_terms
+        .iter()
+        .map(|term| {
+            let mapped_organs: Vec<String> = match_organs(term)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+
+            if mapped_organs.is_empty() {
+                return AeOrganDeconvolution {
+                    ae_term: term.clone(),
+                    mapped_organs,
+                    matched_tissues: Vec::new(),
+                    matched_knockout_phenotypes: Vec::new(),
+                    origin_tag: AeOriginTag::Indeterminate,
+                    rationale: "AE term did not map to a canonical organ system in Tome's lexicon."
+                        .into(),
+                };
+            }
+
+            let mut matched_tissues = Vec::new();
+            let mut organ_covered_in_expression = false;
+            for expr in normal_expression {
+                let expr_organ = normalize_tissue_to_organ(&expr.organ);
+                let tissue_organ = normalize_tissue_to_organ(&expr.tissue_name);
+                let hits_organ = mapped_organs
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&expr_organ) || o.eq_ignore_ascii_case(&tissue_organ));
+                if !hits_organ {
+                    continue;
+                }
+                organ_covered_in_expression = true;
+                let high_rna = expr.rna_tpm.is_some_and(|tpm| tpm >= ELEVATED_TPM_THRESHOLD);
+                let high_protein = expr.protein_level.is_some_and(|lvl| lvl.is_elevated());
+                if high_rna || high_protein {
+                    matched_tissues.push(expr.clone());
+                }
+            }
+
+            let mut matched_knockout_phenotypes = Vec::new();
+            for liab in knockout_liabilities {
+                let mut liab_organs: BTreeSet<&'static str> =
+                    match_organs(&liab.event).into_iter().collect();
+                for tissue in &liab.tissues {
+                    for o in match_organs(tissue) {
+                        liab_organs.insert(o);
+                    }
+                }
+                let overlaps = mapped_organs
+                    .iter()
+                    .any(|o| liab_organs.iter().any(|lo| lo.eq_ignore_ascii_case(o)));
+                if overlaps {
+                    matched_knockout_phenotypes.push(liab.event.clone());
+                }
+            }
+
+            let (origin_tag, rationale) = if !matched_tissues.is_empty()
+                || !matched_knockout_phenotypes.is_empty()
+            {
+                let mut evidence = Vec::new();
+                if !matched_tissues.is_empty() {
+                    let tissue_list: Vec<String> = matched_tissues
+                        .iter()
+                        .take(3)
+                        .map(|t| {
+                            if let Some(tpm) = t.rna_tpm {
+                                format!("{} ({} TPM)", t.tissue_name, tpm.round_dp(1))
+                            } else if let Some(lvl) = t.protein_level {
+                                format!("{} ({lvl:?})", t.tissue_name)
+                            } else {
+                                t.tissue_name.clone()
+                            }
+                        })
+                        .collect();
+                    evidence.push(format!(
+                        "elevated normal-tissue expression in {}",
+                        tissue_list.join(", ")
+                    ));
+                }
+                if !matched_knockout_phenotypes.is_empty() {
+                    evidence.push(format!(
+                        "Open Targets knockout/safety liability ({})",
+                        matched_knockout_phenotypes.join(", ")
+                    ));
+                }
+                (
+                    AeOriginTag::OnTargetClassCeiling,
+                    format!(
+                        "{} maps to {} with {}; likely on-target class ceiling.",
+                        term,
+                        mapped_organs.join("/"),
+                        evidence.join(" + ")
+                    ),
+                )
+            } else if organ_covered_in_expression || !normal_expression.is_empty() {
+                (
+                    AeOriginTag::OffTargetChemicalLiability,
+                    format!(
+                        "{} maps to {}, where target shows low/absent normal-tissue expression (<10 TPM / low IHC) and no knockout safety liability; likely off-target chemical/payload liability.",
+                        term,
+                        mapped_organs.join("/")
+                    ),
+                )
+            } else {
+                (
+                    AeOriginTag::Indeterminate,
+                    format!(
+                        "{} maps to {}, but no normal-tissue expression profile was supplied to separate on-target vs off-target origin.",
+                        term,
+                        mapped_organs.join("/")
+                    ),
+                )
+            };
+
+            AeOrganDeconvolution {
+                ae_term: term.clone(),
+                mapped_organs,
+                matched_tissues,
+                matched_knockout_phenotypes,
+                origin_tag,
+                rationale,
+            }
+        })
+        .collect()
 }
 
 /// Recompute statistical significance of a trial readout's active arm strictly against a
@@ -1216,5 +1685,156 @@ mod tests {
         assert!(!res.flips_significance);
         assert_eq!(res.verdict, ControlStressVerdict::Holds);
         assert!(res.recomputed_p_value.unwrap() <= dec!(0.001));
+    }
+
+    #[test]
+    fn exposure_normalized_tolerability_exposes_short_followup_hidden_intolerance() {
+        // 60 patients followed for only 4 months (20.0 patient-years):
+        // Raw AE discontinuation looks modest (5/60 = 8.3%), but adding dose reductions (14),
+        // dose interruptions (18), and non-PD consent withdrawals (6) reveals 43 events / 20 PY = 2.15/PY!
+        let arms = vec![
+            ArmSafetySlice {
+                arm_name: "ADC-X 5.4 mg/kg".into(),
+                started_n: Some(60),
+                ae_dropout_n: Some(5),
+                median_follow_up_months: Some(dec!(4.0)),
+                dose_reductions_n: Some(14),
+                dose_interruptions_n: Some(18),
+                non_pd_consent_withdrawals_n: Some(6),
+                ..Default::default()
+            },
+            ArmSafetySlice {
+                arm_name: "Placebo".into(),
+                started_n: Some(60),
+                ae_dropout_n: Some(2),
+                median_follow_up_months: Some(dec!(12.0)),
+                dose_reductions_n: Some(2),
+                dose_interruptions_n: Some(3),
+                non_pd_consent_withdrawals_n: Some(1),
+                ..Default::default()
+            },
+        ];
+
+        let results = compute_exposure_normalized_tolerability(&arms, None);
+        assert_eq!(results.len(), 2);
+
+        let active = &results[0];
+        assert_eq!(active.patient_years_exposure, dec!(20.00));
+        assert_eq!(active.total_tolerability_events, 43);
+        assert_eq!(active.events_per_patient_year, dec!(2.15));
+        assert_eq!(active.discontinuation_plus_withdrawal_per_py, dec!(0.55));
+        assert_eq!(active.risk_tier, RiskTier::High);
+
+        let placebo = &results[1];
+        assert_eq!(placebo.patient_years_exposure, dec!(60.00));
+        assert_eq!(placebo.events_per_patient_year, dec!(0.13));
+        assert_eq!(placebo.risk_tier, RiskTier::Low);
+    }
+
+    #[test]
+    fn four_month_adc_followup_triggers_ild_immature_safety_window_trap() {
+        let immature = evaluate_follow_up_maturity(dec!(4.0), "HER2-directed ADC", None);
+        assert_eq!(immature.len(), 1);
+        assert!(immature[0].is_immature);
+        assert_eq!(immature[0].benchmark_onset_months, dec!(4.5));
+        let flag = immature[0]
+            .flag
+            .as_ref()
+            .expect("expected ImmatureSafetyWindow flag");
+        assert_eq!(flag.kind, SafetyForensicsFlagKind::ImmatureSafetyWindow);
+        assert_eq!(flag.severity, ForensicsSeverity::Warning);
+
+        // Very short 2.5-month ADC follow-up escalates to Critical (< 0.75 * 4.5)
+        let very_immature = evaluate_follow_up_maturity(dec!(2.5), "ADC", None);
+        assert_eq!(
+            very_immature[0].flag.as_ref().unwrap().severity,
+            ForensicsSeverity::Critical
+        );
+
+        // Mature 10-month follow-up clears the immature window flag
+        let mature = evaluate_follow_up_maturity(dec!(10.0), "ADC", None);
+        assert!(!mature[0].is_immature);
+        assert!(mature[0].flag.is_none());
+
+        // Check other drug classes: TKI (3.0 mo), Bispecific (5.0 mo), Checkpoint (3.5 mo)
+        assert!(evaluate_follow_up_maturity(dec!(2.5), "Oral TKI", None)[0].is_immature);
+        assert!(evaluate_follow_up_maturity(dec!(4.0), "CD3 Bispecific", None)[0].is_immature);
+        assert!(evaluate_follow_up_maturity(dec!(3.0), "PD-1 Checkpoint", None)[0].is_immature);
+    }
+
+    #[test]
+    fn deconvolves_on_target_class_ceiling_vs_off_target_chemical_liability() {
+        use crate::domain::safety_forensics::ExpressionLevel;
+
+        let expression = vec![
+            NormalTissueExpression {
+                gene_symbol: "ERBB2".into(),
+                organ: "Pulmonary".into(),
+                tissue_name: "Lung".into(),
+                rna_tpm: Some(dec!(46.8)),
+                protein_level: Some(ExpressionLevel::High),
+                source: "gtex_v2+hpa".into(),
+            },
+            NormalTissueExpression {
+                gene_symbol: "ERBB2".into(),
+                organ: "Hepatic".into(),
+                tissue_name: "Liver".into(),
+                rna_tpm: Some(dec!(1.8)),
+                protein_level: Some(ExpressionLevel::None),
+                source: "gtex_v2+hpa".into(),
+            },
+        ];
+        let knockouts = vec![TargetSafetyLiability {
+            event: "Interstitial lung disease".into(),
+            event_id: None,
+            datasource: Some("Force".into()),
+            literature: None,
+            url: None,
+            effects: vec![],
+            tissues: vec!["lung".into()],
+        }];
+
+        let aes = vec![
+            "Interstitial lung disease".into(),
+            "Hepatotoxicity".into(),
+            "Fatigue".into(),
+        ];
+
+        let out = deconvolve_ae_organ_origin(&aes, &expression, &knockouts);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].origin_tag, AeOriginTag::OnTargetClassCeiling);
+        assert!(!out[0].matched_tissues.is_empty());
+        assert!(!out[0].matched_knockout_phenotypes.is_empty());
+
+        assert_eq!(out[1].origin_tag, AeOriginTag::OffTargetChemicalLiability);
+        assert!(out[1].matched_tissues.is_empty());
+
+        assert_eq!(out[2].origin_tag, AeOriginTag::Indeterminate);
+    }
+
+    #[test]
+    fn legacy_trial_safety_profile_json_deserializes_backward_compatibly() {
+        use crate::domain::safety_forensics::TrialSafetyProfile;
+
+        let legacy_json = serde_json::json!({
+            "trial_id": ClinicalTrialId::new().to_string(),
+            "nct_id": "NCT09999999",
+            "arms": [
+                {
+                    "arm_name": "Drug A 100 mg",
+                    "started_n": 50,
+                    "sae_rate_pct": "12.0"
+                }
+            ],
+            "sae_terms": ["Pneumonitis"],
+            "source": "ctgov_results",
+            "fetched_at": Utc::now().to_rfc3339()
+        });
+
+        let parsed: TrialSafetyProfile = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.arms.len(), 1);
+        assert_eq!(parsed.arms[0].median_follow_up_months, None);
+        assert_eq!(parsed.arms[0].dose_reductions_n, None);
+        assert_eq!(parsed.effective_median_follow_up_months(), None);
     }
 }

@@ -16,7 +16,9 @@
     type TickerNavTarget,
   } from '../../lib/researchTypes';
   import LiteraturePanel from '../research/LiteraturePanel.svelte';
+  import CompetitiveMatrixPanel from './CompetitiveMatrixPanel.svelte';
   import MoaRadarView from './MoaRadarView.svelte';
+  import ShockwaveScannerPanel from './ShockwaveScannerPanel.svelte';
 
   interface Props {
     refreshTick: number;
@@ -33,7 +35,7 @@
   let searchFilter = $state('');
   let pathwayFilter = $state('');
   let heldOnly = $state(false);
-  let viewMode = $state<'list' | 'radar'>('list');
+  let viewMode = $state<'list' | 'radar' | 'matrix' | 'shockwave'>('list');
   let radarReloadTick = $state(0);
   let radarPointsById = $state<Record<string, TargetRadarPoint>>({});
   let savingDirectionalityId = $state<string | null>(null);
@@ -481,6 +483,26 @@
         >
           Radar
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'matrix'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'matrix'}
+          onclick={() => (viewMode = 'matrix')}
+        >
+          Head-to-Head
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'shockwave'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'shockwave'}
+          onclick={() => (viewMode = 'shockwave')}
+        >
+          Shockwave
+        </button>
       </div>
 
       {#if viewMode === 'list'}
@@ -595,7 +617,17 @@
     </section>
   {/if}
 
-  {#if loading && !hub}
+  {#if viewMode === 'matrix'}
+    <CompetitiveMatrixPanel
+      defaultTargetOrIndication={detail?.target.hgnc_symbol ?? ''}
+      {onToast}
+    />
+  {:else if viewMode === 'shockwave'}
+    <ShockwaveScannerPanel
+      defaultTarget={detail?.target.hgnc_symbol ?? ''}
+      {onToast}
+    />
+  {:else if loading && !hub}
     <div class="muted">Loading Target &amp; Pathway Hub…</div>
   {:else if (hub?.targets.length ?? 0) === 0}
     <section class="res-card">

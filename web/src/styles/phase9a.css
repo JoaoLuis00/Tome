@@ -1,0 +1,439 @@
+/* ==========================================================================
+   Phase 9A — Biotech Forensics, Safety Maturity, Competitive Matrix & rNPV
+   Archival Desk / Precision Ledger: tonal slate tiers, hairline dividers,
+   tabular Source Code Pro numbers, quiet-until-triggered progressive disclosure.
+   ========================================================================== */
+
+.p9a-section {
+  margin-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+
+.p9a-disclosure-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-low);
+  color: var(--fg);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--dur-state) var(--ease-out);
+}
+
+.p9a-disclosure-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.p9a-disclosure-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.p9a-chevron {
+  font-size: 11px;
+  color: var(--fg-muted);
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.p9a-disclosure-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.1px;
+  color: var(--fg);
+}
+
+.p9a-disclosure-sub {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.p9a-disclosure-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.p9a-body {
+  padding: 12px 2px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Badges & Pills */
+.p9a-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.2px;
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+
+.p9a-pill.up {
+  background: var(--up-soft);
+  color: var(--on-up-container, var(--up));
+}
+
+.p9a-pill.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.p9a-pill.down {
+  background: var(--down-soft);
+  color: var(--on-down-container, var(--down));
+}
+
+.p9a-pill.accent {
+  background: var(--accent-soft);
+  color: var(--on-accent-container, var(--accent));
+}
+
+.p9a-pill.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Banners */
+.p9a-banner {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.p9a-banner.critical {
+  border-left-color: var(--down);
+  background: var(--down-soft);
+}
+
+.p9a-banner.positive {
+  border-left-color: var(--up);
+  background: var(--up-soft);
+}
+
+.p9a-banner-title {
+  font-weight: 600;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Cards & Sub-surfaces (tonal, borderless except subtle hairline) */
+.p9a-card {
+  background: var(--bg-low);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.p9a-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p9a-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+/* KPI Row */
+.p9a-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.p9a-kpi {
+  background: var(--bg-elev);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.p9a-kpi-label {
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--fg-muted);
+}
+
+.p9a-kpi-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.p9a-kpi-val.up {
+  color: var(--up);
+}
+
+.p9a-kpi-val.down {
+  color: var(--down);
+}
+
+.p9a-kpi-val.warn {
+  color: var(--warn);
+}
+
+.p9a-kpi-sub {
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact Form Grids */
+.p9a-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.p9a-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.p9a-field label,
+.p9a-field > span {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--fg-muted);
+}
+
+.p9a-field .input {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.p9a-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.p9a-toolbar-group {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Hairline Table */
+.p9a-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.p9a-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.p9a-table th {
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.35px;
+  color: var(--fg-muted);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.p9a-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--fg);
+  vertical-align: middle;
+}
+
+.p9a-table td.num,
+.p9a-table th.num {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.p9a-table tr.candidate-row {
+  background: var(--accent-soft);
+}
+
+.p9a-table tr.post-loe-row td {
+  color: var(--fg-muted);
+}
+
+/* 2D Informative-Censoring Tipping-Point Mini-Grid */
+.p9a-tp-grid {
+  border-collapse: separate;
+  border-spacing: 3px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+
+.p9a-tp-grid th {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  padding: 2px 6px;
+  text-align: center;
+}
+
+.p9a-tp-cell {
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  text-align: center;
+  min-width: 58px;
+}
+
+.p9a-tp-cell.holds {
+  background: var(--up-soft);
+  color: var(--on-up-container, var(--up));
+}
+
+.p9a-tp-cell.broken {
+  background: var(--down-soft);
+  color: var(--on-down-container, var(--down));
+  font-weight: 600;
+}
+
+/* Phase 3 Power Reality Bar */
+.p9a-power-bar-track {
+  position: relative;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.p9a-power-bar-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  transition: width 160ms var(--ease-out);
+}
+
+.p9a-power-bar-fill.ok {
+  background: var(--up);
+}
+
+.p9a-power-bar-fill.warn {
+  background: var(--warn);
+}
+
+.p9a-power-bar-fill.under {
+  background: var(--down);
+}
+
+/* Score Meter (Cherry-Pick Index & Stealth-Registrational Score) */
+.p9a-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.p9a-meter-track {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  overflow: hidden;
+  min-width: 60px;
+}
+
+.p9a-meter-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+}
+
+/* Toggle Chips (Expedited Designations) */
+.p9a-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.p9a-chip {
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--dur-state) var(--ease-out);
+}
+
+.p9a-chip:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
+.p9a-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--on-accent-container, var(--accent));
+}
+
+.p9a-muted {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.p9a-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.p9a-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 4px 0;
+}
