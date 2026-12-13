@@ -7,7 +7,7 @@
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 16px;
   padding: 2px 0 14px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-subtle, var(--border));
   margin-bottom: 16px;
 }
 
@@ -96,14 +96,20 @@
 }
 
 .tb-target-row:hover {
-  background: var(--surface-container-high, var(--bg-elev));
+  background: var(--bg-high, var(--bg-elev));
   border-radius: 6px;
 }
 
 .tb-target-row.selected {
-  background: var(--surface-container-high, var(--bg-elev));
+  background: var(--bg-high, var(--bg-elev));
   border-radius: 6px;
   border-bottom-color: transparent;
+}
+
+.tb-target-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
 }
 
 .tb-target-row-head {
@@ -179,8 +185,8 @@
   border-radius: 4px;
   font-size: 11px;
   font-weight: 500;
-  background: var(--loss-container, color-mix(in srgb, var(--down) 16%, transparent));
-  color: var(--on-loss-container, var(--down));
+  background: var(--down-container);
+  color: var(--on-down-container);
 }
 
 .tb-alert-dot {
@@ -316,6 +322,12 @@
 
 .tb-subtab:hover {
   color: var(--fg);
+}
+
+.tb-subtab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 
 .tb-subtab.active {
