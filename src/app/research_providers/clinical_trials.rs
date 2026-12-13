@@ -1840,6 +1840,7 @@ pub(crate) fn parse_study_safety_profile_json(
             efficacy_unit: eff.and_then(|(_, u)| u.clone()),
             baseline_age_mean: base.and_then(|b| b.age_mean),
             baseline_female_pct: base.and_then(|b| b.female_pct),
+            ..Default::default()
         });
     }
 

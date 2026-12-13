@@ -18,7 +18,9 @@ use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
 use crate::domain::read_through::ChEmblTargetBenchmark;
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
-use crate::domain::safety_forensics::{FaersReactionCount, TrialSafetyProfile};
+use crate::domain::safety_forensics::{
+    FaersReactionCount, NormalTissueExpression, TrialSafetyProfile,
+};
 use crate::domain::target_biology::{
     LiteratureSearchHit, OpenTargetsSearchHit, TargetBiologyProfile,
 };
@@ -583,6 +585,34 @@ impl ChEmblProvider for NoopChEmblProvider {
         _hgnc_symbol: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChEmblTargetBenchmark>, ResearchDataError>> {
         Box::pin(async { Ok(None) })
+    }
+}
+
+/// Optional normal-tissue baseline gene expression provider (Phase 9A Feature #2 —
+/// GTEx Portal API v2 + Human Protein Atlas JSON).
+pub trait TissueExpressionProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_normal_expression<'a>(
+        &'a self,
+        gene_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<NormalTissueExpression>, ResearchDataError>>;
+}
+
+/// Default no-op tissue expression provider returning empty profiles.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopTissueExpressionProvider;
+
+impl TissueExpressionProvider for NoopTissueExpressionProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_normal_expression<'a>(
+        &'a self,
+        _gene_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<NormalTissueExpression>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
