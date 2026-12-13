@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::domain::read_through::{ChEmblDrugWarning, ChEmblTargetBenchmark};
+use crate::domain::translational_forensics::ChEmblAssayPotencySplit;
 use crate::research_data::{BoxFuture, ChEmblProvider, ResearchDataError};
 
 const CHEMBL_BASE_URL: &str = "https://www.ebi.ac.uk/chembl/api/data";
@@ -86,6 +87,37 @@ impl EbiChEmblProvider {
                 provider: "chembl".into(),
                 reason: format!("invalid JSON: {e}"),
             })
+    }
+
+    /// Fetch IC50 activities for a human target and separate biochemical (`B`/binding)
+    /// vs. cellular (`F`/functional) potency medians and `biochemical_to_cellular_shift`.
+    pub async fn fetch_target_assay_potency_split(
+        &self,
+        hgnc_symbol: &str,
+    ) -> Result<Option<ChEmblAssayPotencySplit>, ResearchDataError> {
+        let symbol = hgnc_symbol.trim().to_ascii_uppercase();
+        if symbol.is_empty() {
+            return Ok(None);
+        }
+
+        let target_url = format!(
+            "{}/target.json?target_synonym__iexact={}&organism__iexact=Homo%20sapiens&limit=5",
+            self.base_url, symbol
+        );
+        let target_json = self.get_json(&target_url).await?;
+        let Some((target_chembl_id, _pref_name)) = parse_chembl_target(&target_json) else {
+            return Ok(None);
+        };
+
+        let act_url = format!(
+            "{}/activity.json?target_chembl_id={}&standard_type=IC50&standard_units=nM&limit=100",
+            self.base_url, target_chembl_id
+        );
+        let act_json = self.get_json(&act_url).await?;
+        Ok(Some(parse_chembl_assay_potency_split(
+            &act_json,
+            Some(target_chembl_id),
+        )))
     }
 }
 
@@ -217,22 +249,7 @@ pub(crate) fn parse_chembl_mechanisms(val: &Value) -> (u32, u32, Vec<String>, Ve
     (approved, mechs.len() as u32, actions, molecules)
 }
 
-pub(crate) fn parse_chembl_ic50_summary(val: &Value) -> (Option<Decimal>, Option<Decimal>) {
-    let Some(activities) = val.get("activities").and_then(Value::as_array) else {
-        return (None, None);
-    };
-    let mut vals: Vec<Decimal> = activities
-        .iter()
-        .filter_map(|a| {
-            let raw = a.get("standard_value").and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_f64().map(|f| f.to_string()))
-            })?;
-            let d = Decimal::from_str(raw.trim()).ok()?;
-            (d > Decimal::ZERO).then_some(d)
-        })
-        .collect();
+fn median_and_best(vals: &mut [Decimal]) -> (Option<Decimal>, Option<Decimal>) {
     if vals.is_empty() {
         return (None, None);
     }
@@ -246,6 +263,83 @@ pub(crate) fn parse_chembl_ic50_summary(val: &Value) -> (Option<Decimal>, Option
     }
     .round_dp(2);
     (Some(median), best)
+}
+
+fn parse_positive_standard_value(activity: &Value) -> Option<Decimal> {
+    let raw = activity.get("standard_value").and_then(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_f64().map(|f| f.to_string()))
+    })?;
+    let d = Decimal::from_str(raw.trim()).ok()?;
+    (d > Decimal::ZERO).then_some(d)
+}
+
+pub(crate) fn parse_chembl_ic50_summary(val: &Value) -> (Option<Decimal>, Option<Decimal>) {
+    let Some(activities) = val.get("activities").and_then(Value::as_array) else {
+        return (None, None);
+    };
+    let mut vals: Vec<Decimal> = activities
+        .iter()
+        .filter_map(parse_positive_standard_value)
+        .collect();
+    median_and_best(&mut vals)
+}
+
+/// Separate ChEMBL IC50 activities into biochemical (`assay_type == "B"`, binding)
+/// vs. cellular (`assay_type == "F"`, functional) medians and compute the
+/// `biochemical_to_cellular_shift` (`cellular_median / biochemical_median`).
+pub fn parse_chembl_assay_potency_split(
+    val: &Value,
+    target_chembl_id: Option<String>,
+) -> ChEmblAssayPotencySplit {
+    let Some(activities) = val.get("activities").and_then(Value::as_array) else {
+        return ChEmblAssayPotencySplit {
+            target_chembl_id,
+            ..Default::default()
+        };
+    };
+
+    let mut biochemical = Vec::new();
+    let mut cellular = Vec::new();
+
+    for activity in activities {
+        let Some(ic50) = parse_positive_standard_value(activity) else {
+            continue;
+        };
+        let assay_type = activity
+            .get("assay_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if assay_type.eq_ignore_ascii_case("B") {
+            biochemical.push(ic50);
+        } else if assay_type.eq_ignore_ascii_case("F") {
+            cellular.push(ic50);
+        }
+    }
+
+    let biochemical_sample_count = biochemical.len() as u32;
+    let cellular_sample_count = cellular.len() as u32;
+    let (biochemical_median_ic50_nm, biochemical_best_ic50_nm) = median_and_best(&mut biochemical);
+    let (cellular_median_ic50_nm, cellular_best_ic50_nm) = median_and_best(&mut cellular);
+
+    let biochemical_to_cellular_shift = match (biochemical_median_ic50_nm, cellular_median_ic50_nm)
+    {
+        (Some(bio), Some(cell)) if bio > Decimal::ZERO => Some((cell / bio).round_dp(2)),
+        _ => None,
+    };
+
+    ChEmblAssayPotencySplit {
+        target_chembl_id,
+        biochemical_median_ic50_nm,
+        biochemical_best_ic50_nm,
+        biochemical_sample_count,
+        cellular_median_ic50_nm,
+        cellular_best_ic50_nm,
+        cellular_sample_count,
+        biochemical_to_cellular_shift,
+    }
 }
 
 pub(crate) fn parse_chembl_drug_warnings(val: &Value) -> Vec<ChEmblDrugWarning> {
@@ -341,5 +435,43 @@ mod tests {
         let warnings = parse_chembl_drug_warnings(&warn_val);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].warning_type, "Black Box Warning");
+    }
+
+    #[test]
+    fn splits_biochemical_and_cellular_ic50_medians_and_computes_shift() {
+        let act_val = json!({
+            "activities": [
+                { "assay_type": "B", "standard_value": "2.0" },
+                { "assay_type": "B", "standard_value": "4.0" },
+                { "assay_type": "B", "standard_value": "6.0" },
+                { "assay_type": "F", "standard_value": "30.0" },
+                { "assay_type": "F", "standard_value": "50.0" },
+                { "assay_type": "F", "standard_value": "70.0" },
+                { "assay_type": "F", "standard_value": "90.0" },
+                { "assay_type": "A", "standard_value": "1000.0" },
+                { "assay_type": "B", "standard_value": "0" }
+            ]
+        });
+
+        let split = parse_chembl_assay_potency_split(&act_val, Some("CHEMBL3553".to_string()));
+        assert_eq!(split.target_chembl_id.as_deref(), Some("CHEMBL3553"));
+        assert_eq!(split.biochemical_sample_count, 3);
+        assert_eq!(split.biochemical_median_ic50_nm, Some(dec!(4.00)));
+        assert_eq!(split.biochemical_best_ic50_nm, Some(dec!(2.00)));
+        assert_eq!(split.cellular_sample_count, 4);
+        assert_eq!(split.cellular_median_ic50_nm, Some(dec!(60.00)));
+        assert_eq!(split.cellular_best_ic50_nm, Some(dec!(30.00)));
+        assert_eq!(split.biochemical_to_cellular_shift, Some(dec!(15.00)));
+
+        // When only biochemical assays exist, shift is None.
+        let bio_only = json!({
+            "activities": [
+                { "assay_type": "B", "standard_value": "3.5" }
+            ]
+        });
+        let split_bio_only = parse_chembl_assay_potency_split(&bio_only, None);
+        assert_eq!(split_bio_only.biochemical_median_ic50_nm, Some(dec!(3.50)));
+        assert_eq!(split_bio_only.cellular_median_ic50_nm, None);
+        assert_eq!(split_bio_only.biochemical_to_cellular_shift, None);
     }
 }
