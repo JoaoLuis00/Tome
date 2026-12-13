@@ -16,6 +16,7 @@
     type TickerNavTarget,
   } from '../../lib/researchTypes';
   import LiteraturePanel from '../research/LiteraturePanel.svelte';
+  import CompetitiveMatrixPanel from './CompetitiveMatrixPanel.svelte';
   import MoaRadarView from './MoaRadarView.svelte';
 
   interface Props {
@@ -33,7 +34,7 @@
   let searchFilter = $state('');
   let pathwayFilter = $state('');
   let heldOnly = $state(false);
-  let viewMode = $state<'list' | 'radar'>('list');
+  let viewMode = $state<'list' | 'radar' | 'matrix'>('list');
   let radarReloadTick = $state(0);
   let radarPointsById = $state<Record<string, TargetRadarPoint>>({});
   let savingDirectionalityId = $state<string | null>(null);
@@ -481,6 +482,16 @@
         >
           Radar
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'matrix'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'matrix'}
+          onclick={() => (viewMode = 'matrix')}
+        >
+          Head-to-Head
+        </button>
       </div>
 
       {#if viewMode === 'list'}
@@ -595,7 +606,12 @@
     </section>
   {/if}
 
-  {#if loading && !hub}
+  {#if viewMode === 'matrix'}
+    <CompetitiveMatrixPanel
+      defaultTargetOrIndication={detail?.target.hgnc_symbol ?? ''}
+      {onToast}
+    />
+  {:else if loading && !hub}
     <div class="muted">Loading Target &amp; Pathway Hub…</div>
   {:else if (hub?.targets.length ?? 0) === 0}
     <section class="res-card">

@@ -8,6 +8,8 @@
   import { researchApi } from '../../lib/researchApi';
   import TrialCrossExamTab from './TrialCrossExamTab.svelte';
   import TrialReadoutsPanel from './TrialReadoutsPanel.svelte';
+  import StatForensicsPanel from './StatForensicsPanel.svelte';
+  import SafetyMaturityPanel from './SafetyMaturityPanel.svelte';
 
   type DrawerTab = 'protocol' | 'outcomes' | 'readouts' | 'cross_exam' | 'revisions';
 
@@ -562,6 +564,8 @@
           }}
           {onToast}
         />
+        <StatForensicsPanel nctId={trial.nct_id} programId={trial.program_id} {onToast} />
+        <SafetyMaturityPanel nctId={trial.nct_id} {onToast} />
       {:else if activeTab === 'cross_exam'}
         <TrialCrossExamTab {trial} {onToast} />
       {:else if activeTab === 'revisions'}

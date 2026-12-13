@@ -25,7 +25,9 @@
     type TranslationalScoreSummary,
   } from '../../lib/researchTypes';
 
-  type EvidenceTab = 'pos' | 'translational' | 'fda';
+  import CommercialIpRnpvPanel from './CommercialIpRnpvPanel.svelte';
+
+  type EvidenceTab = 'pos' | 'translational' | 'fda' | 'commercial';
 
   let {
     program,
@@ -587,6 +589,14 @@
         >
           openFDA Class &amp; SoC ({fdaLabels.length})
         </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'commercial'}
+          onclick={() => (activeTab = 'commercial')}
+        >
+          Commercial / rNPV
+        </button>
       </div>
 
       {#if activeTab === 'pos'}
@@ -1036,7 +1046,7 @@
           {/if}
         {/if}
 
-      {:else}
+      {:else if activeTab === 'fda'}
         <form class="ce-toolbar" onsubmit={handleFdaSearch}>
           <input
             class="input"
@@ -1189,6 +1199,14 @@
             </div>
           {/each}
         {/if}
+      {:else if activeTab === 'commercial'}
+        <CommercialIpRnpvPanel
+          programId={program.id}
+          programName={program.name}
+          programStage={PROGRAM_STAGE_LABELS[program.stage] ?? program.stage}
+          indication={program.indication ?? ''}
+          {onToast}
+        />
       {/if}
     </div>
   </div>
