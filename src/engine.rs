@@ -17,6 +17,7 @@ pub mod protocol_forensics;
 pub mod read_through;
 pub mod research;
 pub mod safety_forensics;
+pub mod stat_forensics;
 pub mod target_biology;
 pub mod translational_forensics;
 pub mod trial_analysis;

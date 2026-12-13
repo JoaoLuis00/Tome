@@ -10,6 +10,7 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::domain::research::ProgramStage;
 use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
@@ -531,4 +532,281 @@ pub struct PosCalibration {
     pub confidence: String,
     pub evidence_streams_count: usize,
     pub adjustments: Vec<PosAdjustment>,
+}
+
+// ── Phase 9A: Multi-Endpoint & Adversarial Statistical Forensics ───────────
+
+/// Hierarchical role of a clinical endpoint within a trial's statistical analysis plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointHierarchy {
+    #[default]
+    Primary,
+    CoPrimary,
+    KeySecondary,
+    BiomarkerSubgroup,
+}
+
+impl EndpointHierarchy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::CoPrimary => "co_primary",
+            Self::KeySecondary => "key_secondary",
+            Self::BiomarkerSubgroup => "biomarker_subgroup",
+        }
+    }
+}
+
+impl fmt::Display for EndpointHierarchy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EndpointHierarchy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "primary" => Ok(Self::Primary),
+            "co_primary" | "coprimary" => Ok(Self::CoPrimary),
+            "key_secondary" | "secondary" => Ok(Self::KeySecondary),
+            "biomarker_subgroup" | "subgroup" | "biomarker" => Ok(Self::BiomarkerSubgroup),
+            other => Err(format!("unknown endpoint hierarchy: {other}")),
+        }
+    }
+}
+
+/// Statistical data type of an individual `ReadoutEndpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointType {
+    #[default]
+    Binary,
+    TimeToEvent,
+    Continuous,
+}
+
+impl EndpointType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::TimeToEvent => "time_to_event",
+            Self::Continuous => "continuous",
+        }
+    }
+}
+
+impl fmt::Display for EndpointType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EndpointType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "binary" | "proportion" => Ok(Self::Binary),
+            "time_to_event" | "tte" | "survival" => Ok(Self::TimeToEvent),
+            "continuous" | "mean" => Ok(Self::Continuous),
+            other => Err(format!("unknown endpoint type: {other}")),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 1-to-N endpoint record belonging to a `TrialReadout` (primary, co-primary,
+/// key secondary, or biomarker subgroup) for adversarial statistical forensics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadoutEndpoint {
+    #[serde(default = "Uuid::now_v7")]
+    pub id: Uuid,
+    pub readout_id: TrialReadoutId,
+    pub endpoint_name: String,
+    #[serde(default)]
+    pub hierarchy: EndpointHierarchy,
+    #[serde(default)]
+    pub endpoint_type: EndpointType,
+    #[serde(default)]
+    pub subgroup_label: Option<String>,
+    /// True when more events in the drug arm is favorable (e.g., ORR, CR);
+    /// false when fewer events is favorable (e.g., relapse, progression, death).
+    #[serde(default = "default_true")]
+    pub higher_is_better: bool,
+    #[serde(default)]
+    pub drug_n: Option<i64>,
+    #[serde(default)]
+    pub drug_events: Option<i64>,
+    #[serde(default)]
+    pub ctrl_n: Option<i64>,
+    #[serde(default)]
+    pub ctrl_events: Option<i64>,
+    #[serde(default)]
+    pub drug_censored: Option<i64>,
+    #[serde(default)]
+    pub ctrl_censored: Option<i64>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub hazard_ratio: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ci_low: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ci_high: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub p_value: Option<Decimal>,
+    /// Observed continuous treatment effect (e.g., mean difference or standardized effect).
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub effect_size: Option<Decimal>,
+    /// Standard error of `effect_size` for continuous endpoints (if available).
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub standard_error: Option<Decimal>,
+    /// Two-sided significance threshold for this readout (defaults to 0.05 if None).
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub alpha_threshold: Option<Decimal>,
+    #[serde(default)]
+    pub planned_phase3_n: Option<i64>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub planned_phase3_alpha: Option<Decimal>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl Default for ReadoutEndpoint {
+    fn default() -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            readout_id: TrialReadoutId::new(),
+            endpoint_name: String::new(),
+            hierarchy: EndpointHierarchy::Primary,
+            endpoint_type: EndpointType::Binary,
+            subgroup_label: None,
+            higher_is_better: true,
+            drug_n: None,
+            drug_events: None,
+            ctrl_n: None,
+            ctrl_events: None,
+            drug_censored: None,
+            ctrl_censored: None,
+            hazard_ratio: None,
+            ci_low: None,
+            ci_high: None,
+            p_value: None,
+            effect_size: None,
+            standard_error: None,
+            alpha_threshold: None,
+            planned_phase3_n: None,
+            planned_phase3_alpha: None,
+            notes: String::new(),
+        }
+    }
+}
+
+/// Exact Fisher's exact test Fragility Index (FI) and Fragility Quotient (FQ) for binary endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FragilityResult {
+    pub fragility_index: u32,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub fragility_quotient: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub baseline_p_value: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub perturbed_p_value: Decimal,
+    pub total_n: i64,
+    /// True when `fragility_index <= 3` or `exceeds_censored_flag` is true.
+    pub unstable_signal: bool,
+    /// True when drug-arm censored/lost-to-follow-up count exceeds `fragility_index`.
+    pub exceeds_censored_flag: bool,
+    pub note: String,
+}
+
+/// Single excess-censoring imputation scenario (e.g., 20%, 40%, 60%, 80% of excess drug-arm censoring).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CensoringScenario {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub excess_event_assumption_pct: Decimal,
+    pub imputed_drug_events: i64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub adjusted_p_value: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub adjusted_hazard_ratio: Option<Decimal>,
+    pub significance_broken: bool,
+}
+
+/// Single cell in the 2D Informative-Censoring Tipping-Point Matrix
+/// (drug-arm censored progression assumption % × control-arm censored progression assumption %).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CensoringTippingPointCell {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub drug_assumption_pct: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub ctrl_assumption_pct: Decimal,
+    pub imputed_drug_events: i64,
+    pub imputed_ctrl_events: i64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub adjusted_p_value: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub adjusted_hazard_ratio: Option<Decimal>,
+    pub significance_broken: bool,
+}
+
+/// 2D Informative-Censoring Tipping-Point Matrix across differential dropout assumptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CensoringTippingPoint {
+    pub drug_censored: i64,
+    pub ctrl_censored: i64,
+    /// Signed differential dropout: `drug_censored - ctrl_censored`.
+    pub differential_censored: i64,
+    /// 4 canonical excess-censoring stress points (20%, 40%, 60%, 80% of positive differential censoring).
+    pub excess_scenarios: Vec<CensoringScenario>,
+    /// Full 2D sensitivity grid (drug 20%/40%/60%/80% × ctrl 0%/20%/40%/60%).
+    pub grid: Vec<CensoringTippingPointCell>,
+    /// True if any of the 20%/40%/60%/80% excess-censoring scenarios breaks significance.
+    pub tipping_point_reached: bool,
+    /// Lowest excess-censoring % (among 20/40/60/80) that breaks significance, if any.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub min_breaking_excess_pct: Option<Decimal>,
+    pub note: String,
+}
+
+/// Empirical Bayesian Phase 2→3 Winner's Curse shrinkage and true Phase 3 power / sample size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WinnersCurseShrinkage {
+    pub effect_metric: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub observed_effect_size: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub debiased_effect_size: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub shrinkage_factor: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub observed_z_score: Decimal,
+    pub true_required_phase3_n_80: i64,
+    pub true_required_phase3_n_90: i64,
+    pub planned_phase3_n: Option<i64>,
+    /// Implied Phase 3 power (in `[0, 1]`) at `planned_phase3_n` using `debiased_effect_size`.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub implied_phase3_power: Option<Decimal>,
+    pub underpowered_phase3_flag: bool,
+    pub note: String,
+}
+
+/// Complete adversarial statistical forensics report for a single `ReadoutEndpoint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatForensicsReport {
+    pub endpoint_id: Uuid,
+    pub readout_id: TrialReadoutId,
+    pub endpoint_name: String,
+    pub hierarchy: EndpointHierarchy,
+    pub endpoint_type: EndpointType,
+    pub subgroup_label: Option<String>,
+    pub fragility: Option<FragilityResult>,
+    pub censoring_tipping_point: Option<CensoringTippingPoint>,
+    pub winners_curse: Option<WinnersCurseShrinkage>,
+    pub flags: Vec<ReadoutAuditFlag>,
+    pub overall_risk_grade: String,
 }
