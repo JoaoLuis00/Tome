@@ -780,5 +780,187 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 15 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE sec_filings ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]';
+
+            CREATE TABLE catalyst_rubrics (
+                id TEXT PRIMARY KEY,
+                catalyst_id TEXT NOT NULL UNIQUE REFERENCES catalysts(id) ON DELETE CASCADE,
+                asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                program_id TEXT REFERENCES drug_programs(id) ON DELETE SET NULL,
+                trial_id TEXT REFERENCES clinical_trials(id) ON DELETE SET NULL,
+                min_delta_pp TEXT,
+                max_hr TEXT,
+                max_p_value TEXT,
+                require_itt INTEGER NOT NULL DEFAULT 1,
+                max_sae_rate_pct TEXT,
+                max_ae_discontinuation_pct TEXT,
+                max_dropout_imbalance_pp TEXT,
+                action_on_hit TEXT NOT NULL DEFAULT '',
+                action_on_mixed TEXT NOT NULL DEFAULT '',
+                action_on_kill TEXT NOT NULL DEFAULT '',
+                locked_manual_pos_pct TEXT,
+                locked_evidence_pos_pct TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                locked_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_catalyst_rubrics_asset ON catalyst_rubrics(asset_id);
+            CREATE INDEX idx_catalyst_rubrics_catalyst ON catalyst_rubrics(catalyst_id);
+
+            CREATE TABLE catalyst_rubric_revisions (
+                id TEXT PRIMARY KEY,
+                rubric_id TEXT NOT NULL REFERENCES catalyst_rubrics(id) ON DELETE CASCADE,
+                catalyst_id TEXT NOT NULL REFERENCES catalysts(id) ON DELETE CASCADE,
+                changed_at TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                softened_threshold INTEGER NOT NULL DEFAULT 0,
+                days_before_catalyst INTEGER,
+                post_readout INTEGER NOT NULL DEFAULT 0,
+                diff_json TEXT NOT NULL DEFAULT '[]'
+            );
+
+            CREATE INDEX idx_rubric_revisions_rubric
+                ON catalyst_rubric_revisions(rubric_id, changed_at DESC);
+
+            INSERT OR IGNORE INTO alert_policies (alert_kind, held_mode, watchlist_mode)
+                VALUES ('operational_convergence', 'instant_push', 'in_app');
+
+            PRAGMA user_version = 15;",
+        )?;
+        tx.commit()?;
+    }
+
+    if version < 16 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE biological_targets ADD COLUMN directionality_verified TEXT;
+
+            CREATE TABLE protocol_comparisons (
+                id TEXT PRIMARY KEY,
+                early_trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                pivotal_trial_id TEXT NOT NULL REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                translation_risk_score TEXT NOT NULL,
+                risk_tier TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_protocol_comparisons_early
+                ON protocol_comparisons(early_trial_id, created_at DESC);
+            CREATE INDEX idx_protocol_comparisons_pivotal
+                ON protocol_comparisons(pivotal_trial_id, created_at DESC);
+
+            CREATE TABLE trial_safety_profiles (
+                trial_id TEXT PRIMARY KEY REFERENCES clinical_trials(id) ON DELETE CASCADE,
+                nct_id TEXT NOT NULL,
+                profile_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE curated_control_benchmarks (
+                id TEXT PRIMARY KEY,
+                program_id TEXT NOT NULL REFERENCES drug_programs(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                source_citation TEXT NOT NULL DEFAULT '',
+                endpoint_name TEXT NOT NULL,
+                timepoint_weeks TEXT,
+                line_of_therapy TEXT NOT NULL DEFAULT '',
+                control_rate_or_mean TEXT NOT NULL,
+                control_sd TEXT,
+                control_n INTEGER NOT NULL,
+                is_binary_rate INTEGER NOT NULL DEFAULT 1,
+                higher_is_better INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_control_benchmarks_program
+                ON curated_control_benchmarks(program_id, created_at DESC);
+
+            PRAGMA user_version = 16;",
+        )?;
+        tx.commit()?;
+    }
+
+    if version < 17 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE fda_drug_labels ADD COLUMN clinical_pharmacology TEXT;
+            ALTER TABLE fda_drug_labels ADD COLUMN clinical_studies TEXT;
+            ALTER TABLE fda_drug_labels ADD COLUMN dosage_and_administration TEXT;
+
+            CREATE TABLE program_moa_attributes (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                engineered_fix_for_json TEXT NOT NULL DEFAULT '[]',
+                differentiation_notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE chembl_target_cache (
+                hgnc_symbol TEXT PRIMARY KEY,
+                target_chembl_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            CREATE TABLE moa_hypotheses (
+                id TEXT PRIMARY KEY,
+                program_id TEXT UNIQUE REFERENCES drug_programs(id) ON DELETE CASCADE,
+                target_id TEXT REFERENCES biological_targets(id) ON DELETE SET NULL,
+                action_type TEXT,
+                disease_cluster TEXT NOT NULL DEFAULT '',
+                h_bio_prob TEXT NOT NULL,
+                h_drug_prob TEXT NOT NULL,
+                h_trial_prob TEXT NOT NULL,
+                h_reg_prob TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_moa_hypotheses_shared
+                ON moa_hypotheses(target_id, action_type, disease_cluster);
+
+            CREATE TABLE hypothesis_updates (
+                id TEXT PRIMARY KEY,
+                hypothesis_id TEXT NOT NULL REFERENCES moa_hypotheses(id) ON DELETE CASCADE,
+                factor_key TEXT NOT NULL,
+                delta_log_odds TEXT NOT NULL,
+                prior_prob TEXT NOT NULL,
+                posterior_prob TEXT NOT NULL,
+                event_label TEXT NOT NULL,
+                rationale TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_hypothesis_updates_hyp
+                ON hypothesis_updates(hypothesis_id, created_at DESC);
+
+            CREATE TABLE program_pk_pd_profiles (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                cmin_total_ng_ml TEXT,
+                cmax_total_ng_ml TEXT,
+                fu_plasma TEXT,
+                mw_da TEXT,
+                ic50_nm TEXT,
+                ic90_nm TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_cmc_checklists (
+                program_id TEXT PRIMARY KEY REFERENCES drug_programs(id) ON DELETE CASCADE,
+                modality TEXT NOT NULL,
+                items_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 17;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

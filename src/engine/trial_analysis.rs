@@ -514,7 +514,7 @@ pub fn diff_trial_protocol(existing: &ClinicalTrial, fresh: &ClinicalTrialSearch
     if let (Some(old_proto), Some(new_proto)) = (&existing.protocol, &fresh.protocol) {
         let tier = phase_tier(&existing.phase);
 
-        // Primary outcomes changed
+        // Primary outcomes changed (measures) vs timeframe-only shift
         let old_primary = normalize_outcome_measures(&old_proto.primary_outcomes);
         let new_primary = normalize_outcome_measures(&new_proto.primary_outcomes);
         if !old_primary.is_empty() && !new_primary.is_empty() && old_primary != new_primary {
@@ -545,6 +545,132 @@ pub fn diff_trial_protocol(existing: &ClinicalTrial, fresh: &ClinicalTrialSearch
                     "Primary endpoint(s) amended ({} -> {} measures)",
                     old_proto.primary_outcomes.len(),
                     new_proto.primary_outcomes.len()
+                ),
+            });
+        } else {
+            let old_primary_tf = normalize_outcome_timeframes(&old_proto.primary_outcomes);
+            let new_primary_tf = normalize_outcome_timeframes(&new_proto.primary_outcomes);
+            if !old_primary_tf.is_empty()
+                && !new_primary_tf.is_empty()
+                && old_primary_tf != new_primary_tf
+            {
+                let old_tf_joined = old_proto
+                    .primary_outcomes
+                    .iter()
+                    .filter_map(|o| o.time_frame.as_deref().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let new_tf_joined = new_proto
+                    .primary_outcomes
+                    .iter()
+                    .filter_map(|o| o.time_frame.as_deref().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                amendments.push(TrialAmendment {
+                    kind: TrialAmendmentKind::OutcomeTimeframeChanged,
+                    field: "primary_outcomes.time_frame".into(),
+                    old_value: Some(old_tf_joined.clone()),
+                    new_value: Some(new_tf_joined.clone()),
+                    severity: if tier >= 2 {
+                        TrialAmendmentSeverity::Critical
+                    } else {
+                        TrialAmendmentSeverity::Warning
+                    },
+                    summary: format!(
+                        "Primary outcome timeframe amended: {old_tf_joined} -> {new_tf_joined}"
+                    ),
+                });
+            }
+        }
+
+        // Secondary outcomes changed (measure or timeframe)
+        let old_secondary = normalize_outcome_signatures(&old_proto.secondary_outcomes);
+        let new_secondary = normalize_outcome_signatures(&new_proto.secondary_outcomes);
+        if !old_secondary.is_empty() && !new_secondary.is_empty() && old_secondary != new_secondary
+        {
+            amendments.push(TrialAmendment {
+                kind: TrialAmendmentKind::SecondaryOutcomeChanged,
+                field: "secondary_outcomes".into(),
+                old_value: Some(format!("{} outcomes", old_proto.secondary_outcomes.len())),
+                new_value: Some(format!("{} outcomes", new_proto.secondary_outcomes.len())),
+                severity: if tier >= 3 {
+                    TrialAmendmentSeverity::Warning
+                } else {
+                    TrialAmendmentSeverity::Info
+                },
+                summary: format!(
+                    "Secondary outcomes amended ({} -> {} measures)",
+                    old_proto.secondary_outcomes.len(),
+                    new_proto.secondary_outcomes.len()
+                ),
+            });
+        }
+
+        // Eligibility criteria text changed materially
+        let old_elig = normalize_opt_str(old_proto.eligibility_criteria.as_deref());
+        let new_elig = normalize_opt_str(new_proto.eligibility_criteria.as_deref());
+        if let (Some(oe), Some(ne)) = (old_elig, new_elig)
+            && oe != ne
+        {
+            let old_len = oe.len().max(1);
+            let delta_pct = (oe.len().abs_diff(ne.len()) * 100) / old_len;
+            let severity = if tier >= 2 && delta_pct >= 15 {
+                TrialAmendmentSeverity::Critical
+            } else {
+                TrialAmendmentSeverity::Warning
+            };
+            amendments.push(TrialAmendment {
+                kind: TrialAmendmentKind::EligibilityChanged,
+                field: "eligibility_criteria".into(),
+                old_value: Some(format!("{} chars", oe.len())),
+                new_value: Some(format!("{} chars", ne.len())),
+                severity,
+                summary: format!(
+                    "Eligibility criteria amended ({} -> {} chars)",
+                    oe.len(),
+                    ne.len()
+                ),
+            });
+        }
+
+        // Site or country footprint shrunk >= 25%
+        let site_shrink = match (old_proto.site_count, new_proto.site_count) {
+            (Some(old_s), Some(new_s)) if old_s >= 4 && new_s < old_s => {
+                let drop_pct = ((old_s - new_s) * 100) / old_s;
+                (drop_pct >= 25).then_some((old_s, new_s, drop_pct, "sites"))
+            }
+            _ => None,
+        };
+        let country_shrink = if site_shrink.is_none()
+            && old_proto.countries.len() >= 4
+            && new_proto.countries.len() < old_proto.countries.len()
+        {
+            let old_c = old_proto.countries.len() as i64;
+            let new_c = new_proto.countries.len() as i64;
+            let drop_pct = ((old_c - new_c) * 100) / old_c;
+            (drop_pct >= 25).then_some((old_c, new_c, drop_pct, "countries"))
+        } else {
+            None
+        };
+        if let Some((old_cnt, new_cnt, drop_pct, unit)) = site_shrink.or(country_shrink) {
+            amendments.push(TrialAmendment {
+                kind: TrialAmendmentKind::SiteFootprintShrunk,
+                field: if unit == "sites" {
+                    "site_count".into()
+                } else {
+                    "countries".into()
+                },
+                old_value: Some(old_cnt.to_string()),
+                new_value: Some(new_cnt.to_string()),
+                severity: if drop_pct >= 40 {
+                    TrialAmendmentSeverity::Critical
+                } else {
+                    TrialAmendmentSeverity::Warning
+                },
+                summary: format!(
+                    "Trial footprint shrunk: {old_cnt} -> {new_cnt} {unit} (-{drop_pct}%)"
                 ),
             });
         }
@@ -629,6 +755,56 @@ fn normalize_outcome_measures(outcomes: &[TrialOutcome]) -> BTreeSet<String> {
                 .to_ascii_lowercase()
         })
         .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn normalize_outcome_timeframes(outcomes: &[TrialOutcome]) -> BTreeSet<String> {
+    outcomes
+        .iter()
+        .filter_map(|o| {
+            let tf = o
+                .time_frame
+                .as_deref()?
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if tf.is_empty() {
+                None
+            } else {
+                let meas = o
+                    .measure
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                Some(format!("{meas}|{tf}"))
+            }
+        })
+        .collect()
+}
+
+fn normalize_outcome_signatures(outcomes: &[TrialOutcome]) -> BTreeSet<String> {
+    outcomes
+        .iter()
+        .map(|o| {
+            let meas = o
+                .measure
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let tf = o
+                .time_frame
+                .as_deref()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            format!("{meas}|{tf}")
+        })
+        .filter(|s| s != "|")
         .collect()
 }
 
@@ -1507,5 +1683,73 @@ mod tests {
         // Falls back to TERMINATED if no active/completed trials exist.
         let fallback = compute_lead_trial_rigor(&[terminated_p3]).unwrap();
         assert_eq!(fallback.grade, "A");
+    }
+
+    #[test]
+    fn diff_trial_protocol_detects_phase_8b_amendment_kinds() {
+        let old_proto = TrialProtocolDetails {
+            site_count: Some(40),
+            countries: vec![
+                "United States".into(),
+                "Germany".into(),
+                "France".into(),
+                "Spain".into(),
+            ],
+            primary_outcomes: vec![TrialOutcome {
+                measure: "Progression-Free Survival".into(),
+                time_frame: Some("12 months".into()),
+                description: None,
+            }],
+            secondary_outcomes: vec![TrialOutcome {
+                measure: "Overall Survival".into(),
+                time_frame: Some("24 months".into()),
+                description: None,
+            }],
+            eligibility_criteria: Some(
+                "Inclusion Criteria:\n- ECOG 0-1\n- PD-L1 >= 50%\n- 1 prior line".into(),
+            ),
+            ..Default::default()
+        };
+        let existing = sample_trial("Phase 3", Some(300), Some(old_proto));
+
+        let new_proto = TrialProtocolDetails {
+            site_count: Some(22), // -45% -> Critical SiteFootprintShrunk
+            countries: vec!["United States".into(), "Germany".into()],
+            primary_outcomes: vec![TrialOutcome {
+                measure: "Progression-Free Survival".into(),
+                time_frame: Some("18 months".into()), // OutcomeTimeframeChanged
+                description: None,
+            }],
+            secondary_outcomes: vec![TrialOutcome {
+                measure: "Objective Response Rate".into(),
+                time_frame: Some("12 months".into()),
+                description: None,
+            }],
+            eligibility_criteria: Some(
+                "Inclusion Criteria:\n- ECOG 0-2\n- All-comers\n- 1 to 3 prior lines of systemic therapy".into(),
+            ),
+            ..Default::default()
+        };
+        let fresh = ClinicalTrialSearchHit {
+            nct_id: existing.nct_id.clone(),
+            brief_title: existing.brief_title.clone(),
+            sponsor: "Sponsor".into(),
+            phase: "Phase 3".into(),
+            overall_status: existing.overall_status.clone(),
+            conditions: existing.conditions.clone(),
+            interventions: existing.interventions.clone(),
+            enrollment: Some(300),
+            primary_completion_date: existing.primary_completion_date,
+            primary_completion_precision: None,
+            completion_date: existing.completion_date,
+            protocol: Some(new_proto),
+        };
+
+        let diff = diff_trial_protocol(&existing, &fresh);
+        let kinds: Vec<TrialAmendmentKind> = diff.amendments.iter().map(|a| a.kind).collect();
+        assert!(kinds.contains(&TrialAmendmentKind::OutcomeTimeframeChanged));
+        assert!(kinds.contains(&TrialAmendmentKind::SecondaryOutcomeChanged));
+        assert!(kinds.contains(&TrialAmendmentKind::EligibilityChanged));
+        assert!(kinds.contains(&TrialAmendmentKind::SiteFootprintShrunk));
     }
 }

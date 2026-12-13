@@ -6,9 +6,10 @@
     positions: SnapshotPositionEntry[];
     baseCurrency: Currency;
     onOpenAsset: (asset: Asset) => void;
+    onSwitchToMoa?: () => void;
   }
 
-  let { positions, baseCurrency, onOpenAsset }: Props = $props();
+  let { positions, baseCurrency, onOpenAsset, onSwitchToMoa }: Props = $props();
 
   type GroupMode = 'asset' | 'currency' | 'type';
 
@@ -117,7 +118,24 @@
 
 <div class="pane alloc-pane">
   <div class="pane-header">
-    <span class="pane-title">Allocation</span>
+    {#if onSwitchToMoa}
+      <div class="mode-seg compact" role="tablist" aria-label="Right pane view">
+        <button type="button" role="tab" aria-selected="true" class="mode-seg-btn active">
+          Allocation
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          class="mode-seg-btn"
+          onclick={onSwitchToMoa}
+        >
+          MoA risk
+        </button>
+      </div>
+    {:else}
+      <span class="pane-title">Allocation</span>
+    {/if}
     <div class="mode-seg compact" role="group" aria-label="Allocation grouping">
       <button
         type="button"
@@ -213,7 +231,8 @@
               {:else}
                 <span></span>
               {/if}
-              <span class="mono right">{slice.pct.toFixed(1)}%</span>
+              <span class="mono right alloc-val">{fmtMoneyCompact(slice.value, baseCurrency)}</span>
+              <span class="mono right alloc-pct">{slice.pct.toFixed(1)}%</span>
             </button>
           {:else}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -228,7 +247,8 @@
                 {slice.label}
               </span>
               <span></span>
-              <span class="mono right">{slice.pct.toFixed(1)}%</span>
+              <span class="mono right alloc-val">{fmtMoneyCompact(slice.value, baseCurrency)}</span>
+              <span class="mono right alloc-pct">{slice.pct.toFixed(1)}%</span>
             </div>
           {/if}
         {/each}

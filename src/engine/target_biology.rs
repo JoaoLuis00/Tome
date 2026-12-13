@@ -649,6 +649,11 @@ mod tests {
                 }],
                 tissues: vec!["heart".into()],
             }],
+            subcellular_locations: vec![],
+            genetic_constraint: None,
+            depmap_essentiality: vec![],
+            interactions: vec![],
+            known_drugs: vec![],
             fetched_at: Utc::now(),
         }
     }
@@ -823,6 +828,7 @@ mod tests {
             biotype: None,
             pathway: None,
             biology_summary: String::new(),
+            directionality_verified: None,
             open_targets_profile: None,
             synced_at: None,
             created_at: now,

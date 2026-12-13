@@ -12,7 +12,13 @@
     DrugProgram,
   } from '../../lib/researchTypes';
   import { researchApi } from '../../lib/researchApi';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import type {
+    CatalystPayoffProfile,
+    CatalystRubricResponse,
+  } from '../../lib/forensicsTypes';
   import { assetSymbol, todayIso } from '../../lib/format';
+  import KillSwitchRubricPopover from './KillSwitchRubricPopover.svelte';
 
   interface Props {
     asset: Asset;
@@ -154,19 +160,68 @@
   }
 
   let deletingId = $state<string | null>(null);
+  let payoffByCatalystId = $state<Record<string, CatalystPayoffProfile>>({});
+  let rubricByCatalystId = $state<Record<string, CatalystRubricResponse>>({});
+  let openTppId = $state<string | null>(null);
+
+  function rubricDotClass(res?: CatalystRubricResponse | null): string | null {
+    if (!res?.rubric) return null;
+    if (res.evaluation?.goalpost_drift_detected) return 'warn';
+    switch (res.evaluation?.verdict) {
+      case 'thesis_confirmed':
+        return 'good';
+      case 'mixed_boundary':
+        return 'warn';
+      case 'kill_switch_tripped':
+        return 'bad';
+      default:
+        return 'accent';
+    }
+  }
+
+  function payoffTooltip(p: CatalystPayoffProfile): string {
+    const parts: string[] = [];
+    if (p.hit_upside_pct) parts.push(`Hit ${p.hit_upside_pct}%`);
+    if (p.miss_downside_pct) parts.push(`Miss ${p.miss_downside_pct}%`);
+    if (p.expected_value_pct) parts.push(`EV ${p.expected_value_pct}%`);
+    if (p.raw_kelly_pct) parts.push(`Raw Kelly ${p.raw_kelly_pct}%`);
+    if (p.dilution_adjusted) parts.push('Dilution-adjusted');
+    return parts.join(' · ');
+  }
 
   async function loadAll(assetId: string) {
     loading = true;
+    openTppId = null;
     try {
-      const [cats, progRes, trialList] = await Promise.all([
+      const [cats, progRes, trialList, riskRes] = await Promise.all([
         researchApi.listAssetCatalysts(assetId),
         researchApi.listPrograms(assetId),
         researchApi.listTrials(assetId),
+        forensicsApi.getAssetCatalystRisk(assetId).catch(() => null),
       ]);
       if (assetId !== asset.id) return;
       catalysts = cats;
       programs = progRes.programs;
       trials = trialList;
+
+      const payoffMap: Record<string, CatalystPayoffProfile> = {};
+      for (const p of riskRes?.catalyst_payoffs ?? []) {
+        payoffMap[p.catalyst_id] = p;
+      }
+      payoffByCatalystId = payoffMap;
+
+      const rubrics = await Promise.all(
+        cats.slice(0, 20).map(async (c) => {
+          const r = await forensicsApi.getCatalystRubric(c.id).catch(() => null);
+          return [c.id, r] as const;
+        }),
+      );
+      if (assetId !== asset.id) return;
+      const rubricMap: Record<string, CatalystRubricResponse> = {};
+      for (const [cid, r] of rubrics) {
+        if (r?.rubric) rubricMap[cid] = r;
+      }
+      rubricByCatalystId = rubricMap;
     } catch (err) {
       if (assetId !== asset.id) return;
       onToast?.(err instanceof Error ? err.message : 'Failed to load catalysts');
@@ -568,75 +623,123 @@
   {:else}
     <div class="catalyst-list">
       {#each filtered as c (c.id)}
-        <article class="catalyst-row" class:resolved={c.outcome !== 'upcoming'}>
-          <div class="catalyst-date-col">
-            <span class="mono catalyst-date-label">{c.date_label}</span>
-            <span
-              class="countdown-pill"
-              class:soon={c.outcome === 'upcoming' && c.days_until >= 0 && c.days_until <= 30}
-              class:overdue={c.outcome === 'upcoming' && c.days_until < 0}
-              class:resolved={c.outcome !== 'upcoming'}
-            >
-              {countdownLabel(c)}
-            </span>
-          </div>
+        {@const payoff = payoffByCatalystId[c.id]}
+        {@const rubricRes = rubricByCatalystId[c.id]}
+        {@const dotCls = rubricDotClass(rubricRes)}
+        <div class="catalyst-item-wrap">
+          <article class="catalyst-row" class:resolved={c.outcome !== 'upcoming'}>
+            <div class="catalyst-date-col">
+              <span class="mono catalyst-date-label">{c.date_label}</span>
+              <span
+                class="countdown-pill"
+                class:soon={c.outcome === 'upcoming' && c.days_until >= 0 && c.days_until <= 30}
+                class:overdue={c.outcome === 'upcoming' && c.days_until < 0}
+                class:resolved={c.outcome !== 'upcoming'}
+              >
+                {countdownLabel(c)}
+              </span>
+            </div>
 
-          <div class="catalyst-main">
-            <div class="catalyst-title-line">
-              <strong>{c.title}</strong>
-              <span class="impact-pill {c.impact}">{c.impact}</span>
-              <span class="journal-cat">{typeLabel(c.catalyst_type)}</span>
-              {#if c.program_name}
-                <span class="scope-pill watch">{c.program_name}</span>
+            <div class="catalyst-main">
+              <div class="catalyst-title-line">
+                <strong>{c.title}</strong>
+                <span class="impact-pill {c.impact}">{c.impact}</span>
+                <span class="journal-cat">{typeLabel(c.catalyst_type)}</span>
+                {#if c.program_name}
+                  <span class="scope-pill watch">{c.program_name}</span>
+                {/if}
+                {#if c.trial_nct_id}
+                  <a
+                    class="mono field-hint filing-link"
+                    href={`https://clinicaltrials.gov/study/${c.trial_nct_id}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {c.trial_nct_id}
+                  </a>
+                {/if}
+              </div>
+              {#if c.notes}
+                <div class="field-hint" style="margin-top:4px">{c.notes}</div>
               {/if}
-              {#if c.trial_nct_id}
-                <a
-                  class="mono field-hint filing-link"
-                  href={`https://clinicaltrials.gov/study/${c.trial_nct_id}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {c.trial_nct_id}
-                </a>
+              {#if c.outcome_notes}
+                <div class="outcome-note">
+                  <strong>Outcome:</strong> {c.outcome_notes}
+                </div>
               {/if}
             </div>
-            {#if c.notes}
-              <div class="field-hint" style="margin-top:4px">{c.notes}</div>
-            {/if}
-            {#if c.outcome_notes}
-              <div class="outcome-note">
-                <strong>Outcome:</strong> {c.outcome_notes}
-              </div>
-            {/if}
-          </div>
 
-          <div class="catalyst-actions">
-            <select
-              class="outcome-select {c.outcome}"
-              aria-label="Catalyst outcome"
-              value={c.outcome}
-              onchange={(e) => {
-                const sel = e.currentTarget as HTMLSelectElement;
-                void quickOutcomeChange(c, sel.value as CatalystOutcome, sel);
+            <div class="catalyst-actions">
+              {#if payoff && (payoff.up_down_skew || payoff.recommended_max_weight_pct)}
+                <div class="cat-risk-cells" title={payoffTooltip(payoff)}>
+                  {#if payoff.up_down_skew}
+                    <span class="cat-risk-cell">
+                      <span class="cat-risk-lbl">Skew</span>
+                      <span>{payoff.up_down_skew}×</span>
+                    </span>
+                  {/if}
+                  {#if payoff.recommended_max_weight_pct}
+                    <span class="cat-risk-cell">
+                      <span class="cat-risk-lbl">Max wt</span>
+                      <span>{payoff.recommended_max_weight_pct}%</span>
+                    </span>
+                  {/if}
+                </div>
+              {/if}
+              <button
+                type="button"
+                class="tpp-trigger"
+                class:locked={Boolean(rubricRes?.rubric)}
+                onclick={() => (openTppId = openTppId === c.id ? null : c.id)}
+                title={rubricRes?.evaluation?.goalpost_drift_detected
+                  ? 'Kill-Switch TPP locked (goalpost drift flagged)'
+                  : rubricRes?.rubric
+                    ? 'Inspect or update Kill-Switch TPP'
+                    : 'Lock pre-catalyst Kill-Switch TPP'}
+              >
+                {#if dotCls}
+                  <span class="moa-dot {dotCls}"></span>
+                {/if}
+                <span>{rubricRes?.rubric ? 'TPP' : 'Lock TPP'}</span>
+              </button>
+              <select
+                class="outcome-select {c.outcome}"
+                aria-label="Catalyst outcome"
+                value={c.outcome}
+                onchange={(e) => {
+                  const sel = e.currentTarget as HTMLSelectElement;
+                  void quickOutcomeChange(c, sel.value as CatalystOutcome, sel);
+                }}
+              >
+                {#each OUTCOMES as o}
+                  <option value={o.value}>{o.label}</option>
+                {/each}
+              </select>
+              <button type="button" class="btn btn-ghost" onclick={() => openEdit(c)}>Edit</button>
+              <button
+                type="button"
+                class="icon-btn"
+                title="Delete catalyst"
+                aria-label="Delete catalyst"
+                disabled={deletingId === c.id}
+                onclick={() => removeCatalyst(c)}
+              >
+                ×
+              </button>
+            </div>
+          </article>
+          {#if openTppId === c.id}
+            <KillSwitchRubricPopover
+              catalystId={c.id}
+              catalystTitle={c.title}
+              onClose={() => (openTppId = null)}
+              onSaved={(res) => {
+                rubricByCatalystId = { ...rubricByCatalystId, [c.id]: res };
               }}
-            >
-              {#each OUTCOMES as o}
-                <option value={o.value}>{o.label}</option>
-              {/each}
-            </select>
-            <button type="button" class="btn btn-ghost" onclick={() => openEdit(c)}>Edit</button>
-            <button
-              type="button"
-              class="icon-btn"
-              title="Delete catalyst"
-              aria-label="Delete catalyst"
-              disabled={deletingId === c.id}
-              onclick={() => removeCatalyst(c)}
-            >
-              ×
-            </button>
-          </div>
-        </article>
+              {onToast}
+            />
+          {/if}
+        </div>
       {/each}
     </div>
   {/if}

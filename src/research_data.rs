@@ -16,13 +16,17 @@ use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
 use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
+use crate::domain::read_through::ChEmblTargetBenchmark;
 use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
+use crate::domain::safety_forensics::{FaersReactionCount, TrialSafetyProfile};
 use crate::domain::target_biology::{
     LiteratureSearchHit, OpenTargetsSearchHit, TargetBiologyProfile,
 };
-use crate::ids::AssetId;
+use crate::domain::translational_forensics::MethodsHint;
+use crate::ids::{AssetId, ClinicalTrialId};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type StudyResultsBundle = (Vec<CtGovResultReadout>, Option<TrialSafetyProfile>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ResearchDataError {
@@ -225,6 +229,19 @@ pub trait ClinicalTrialsProvider: Send + Sync {
         _nct_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<CtGovResultReadout>, ResearchDataError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetch both structured efficacy readouts and arm-level safety/disposition profile
+    /// from ClinicalTrials.gov `resultsSection` in a single request.
+    fn fetch_study_results_bundle<'a>(
+        &'a self,
+        _trial_id: ClinicalTrialId,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<StudyResultsBundle, ResearchDataError>> {
+        Box::pin(async move {
+            let readouts = self.fetch_study_results(nct_id).await?;
+            Ok((readouts, None))
+        })
     }
 }
 
@@ -454,6 +471,119 @@ pub trait LiteratureProvider: Send + Sync {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>>;
+
+    /// OA-aware methods excerpt fetcher (Phase 8C — Europe PMC `fullTextXML` with
+    /// graceful fallback to `abstract_fallback` or `unavailable`).
+    fn fetch_oa_methods_hints<'a>(
+        &'a self,
+        _pmcid: Option<&'a str>,
+        fallback_abstract: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(String, Vec<MethodsHint>), ResearchDataError>> {
+        let abs = fallback_abstract
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Box::pin(async move {
+            if let Some(text) = abs {
+                let hints = extract_fallback_methods_hints(&text);
+                if !hints.is_empty() {
+                    return Ok(("abstract_fallback".to_string(), hints));
+                }
+            }
+            Ok(("unavailable".to_string(), Vec::new()))
+        })
+    }
+}
+
+fn extract_fallback_methods_hints(text: &str) -> Vec<MethodsHint> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rules: [(&str, &[&str]); 4] = [
+        (
+            "randomization",
+            &["randomiz", "randomis", "randomly assigned", "1:1", "2:1"],
+        ),
+        (
+            "blinding",
+            &["blinded", "double-blind", "masked", "placebo-controlled"],
+        ),
+        (
+            "sample_size",
+            &[
+                "sample size",
+                "power",
+                "n =",
+                "n=",
+                "patients were enrolled",
+            ],
+        ),
+        (
+            "pk_pd",
+            &[
+                "pharmacokinetic",
+                "cmin",
+                "cmax",
+                "ic50",
+                "ic90",
+                "half-life",
+                "trough",
+                "unbound",
+            ],
+        ),
+    ];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sentence in normalized.split(['.', ';']) {
+        let s = sentence.trim();
+        if s.len() < 20 {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        for (cat, kws) in &rules {
+            if seen.contains(*cat) {
+                continue;
+            }
+            if kws.iter().any(|k| lower.contains(k)) {
+                seen.insert(*cat);
+                let excerpt: String = s.chars().take(260).collect();
+                out.push(MethodsHint {
+                    category: (*cat).to_string(),
+                    excerpt,
+                });
+                break;
+            }
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+/// Optional EBI ChEMBL target-level class precedent & potency benchmark provider (Phase 8C).
+pub trait ChEmblProvider: Send + Sync {
+    fn provider_key(&self) -> &'static str;
+
+    fn fetch_target_benchmark<'a>(
+        &'a self,
+        hgnc_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ChEmblTargetBenchmark>, ResearchDataError>>;
+}
+
+/// Default no-op ChEMBL provider for offline tests or when disabled.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopChEmblProvider;
+
+impl ChEmblProvider for NoopChEmblProvider {
+    fn provider_key(&self) -> &'static str {
+        "none"
+    }
+
+    fn fetch_target_benchmark<'a>(
+        &'a self,
+        _hgnc_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ChEmblTargetBenchmark>, ResearchDataError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Default no-op literature provider returning empty results.
@@ -483,6 +613,15 @@ pub trait OpenFdaProvider: Send + Sync {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>>;
+
+    /// Lightweight single-call openFDA FAERS top adverse reaction count query.
+    fn fetch_faers_top_reactions<'a>(
+        &'a self,
+        _generic_name: &'a str,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op openFDA provider returning empty results.
@@ -512,6 +651,7 @@ pub struct MockResearchProvider {
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
     trial_results: HashMap<String, Vec<CtGovResultReadout>>,
+    trial_safety_profiles: HashMap<String, TrialSafetyProfile>,
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
     fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
     cusip_mappings: HashMap<String, CusipTickerMapping>,
@@ -521,7 +661,10 @@ pub struct MockResearchProvider {
     target_searches: HashMap<String, Vec<OpenTargetsSearchHit>>,
     target_profiles: HashMap<String, TargetBiologyProfile>,
     literature_searches: HashMap<String, Vec<LiteratureSearchHit>>,
+    oa_methods_hints: HashMap<String, Vec<MethodsHint>>,
     fda_searches: HashMap<String, Vec<OpenFdaSearchHit>>,
+    faers_reactions: HashMap<String, Vec<FaersReactionCount>>,
+    chembl_benchmarks: HashMap<String, ChEmblTargetBenchmark>,
     require_user_agent: bool,
 }
 
@@ -560,6 +703,32 @@ impl MockResearchProvider {
         self
     }
 
+    pub fn with_oa_methods_hints(
+        mut self,
+        pmcid: impl Into<String>,
+        hints: Vec<MethodsHint>,
+    ) -> Self {
+        self.oa_methods_hints
+            .insert(pmcid.into().trim().to_ascii_uppercase(), hints);
+        self
+    }
+
+    pub fn with_chembl_benchmark(mut self, benchmark: ChEmblTargetBenchmark) -> Self {
+        self.chembl_benchmarks
+            .insert(benchmark.hgnc_symbol.trim().to_ascii_uppercase(), benchmark);
+        self
+    }
+
+    pub fn with_trial_safety_profile(
+        mut self,
+        nct_id: impl Into<String>,
+        profile: TrialSafetyProfile,
+    ) -> Self {
+        self.trial_safety_profiles
+            .insert(nct_id.into().trim().to_ascii_uppercase(), profile);
+        self
+    }
+
     pub fn with_fda_search(
         mut self,
         query: impl Into<String>,
@@ -567,6 +736,16 @@ impl MockResearchProvider {
     ) -> Self {
         self.fda_searches
             .insert(query.into().trim().to_ascii_lowercase(), hits);
+        self
+    }
+
+    pub fn with_faers_reactions(
+        mut self,
+        generic_name: impl Into<String>,
+        reactions: Vec<FaersReactionCount>,
+    ) -> Self {
+        self.faers_reactions
+            .insert(generic_name.into().trim().to_ascii_lowercase(), reactions);
         self
     }
 
@@ -848,6 +1027,20 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         let res = self.trial_results.get(&key).cloned().unwrap_or_default();
         Box::pin(async move { Ok(res) })
     }
+
+    fn fetch_study_results_bundle<'a>(
+        &'a self,
+        trial_id: ClinicalTrialId,
+        nct_id: &'a str,
+    ) -> BoxFuture<'a, Result<StudyResultsBundle, ResearchDataError>> {
+        let key = nct_id.trim().to_ascii_uppercase();
+        let readouts = self.trial_results.get(&key).cloned().unwrap_or_default();
+        let safety = self.trial_safety_profiles.get(&key).cloned().map(|mut p| {
+            p.trial_id = trial_id;
+            p
+        });
+        Box::pin(async move { Ok((readouts, safety)) })
+    }
 }
 
 impl InstitutionalHoldingsProvider for MockResearchProvider {
@@ -1054,6 +1247,49 @@ impl LiteratureProvider for MockResearchProvider {
             .collect();
         Box::pin(async move { Ok(hits) })
     }
+
+    fn fetch_oa_methods_hints<'a>(
+        &'a self,
+        pmcid: Option<&'a str>,
+        fallback_abstract: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(String, Vec<MethodsHint>), ResearchDataError>> {
+        if let Some(cid) = pmcid.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(hints) = self
+                .oa_methods_hints
+                .get(&cid.to_ascii_uppercase())
+                .cloned()
+        {
+            return Box::pin(async move { Ok(("full_text_xml".to_string(), hints)) });
+        }
+        let abs = fallback_abstract
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Box::pin(async move {
+            if let Some(text) = abs {
+                let hints = extract_fallback_methods_hints(&text);
+                if !hints.is_empty() {
+                    return Ok(("abstract_fallback".to_string(), hints));
+                }
+            }
+            Ok(("unavailable".to_string(), Vec::new()))
+        })
+    }
+}
+
+impl ChEmblProvider for MockResearchProvider {
+    fn provider_key(&self) -> &'static str {
+        "mock_chembl"
+    }
+
+    fn fetch_target_benchmark<'a>(
+        &'a self,
+        hgnc_symbol: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ChEmblTargetBenchmark>, ResearchDataError>> {
+        let key = hgnc_symbol.trim().to_ascii_uppercase();
+        let hit = self.chembl_benchmarks.get(&key).cloned();
+        Box::pin(async move { Ok(hit) })
+    }
 }
 
 impl OpenFdaProvider for MockResearchProvider {
@@ -1090,6 +1326,23 @@ impl OpenFdaProvider for MockResearchProvider {
             .take(limit)
             .collect();
         Box::pin(async move { Ok(hits) })
+    }
+
+    fn fetch_faers_top_reactions<'a>(
+        &'a self,
+        generic_name: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
+        let key = generic_name.trim().to_ascii_lowercase();
+        let rows: Vec<FaersReactionCount> = self
+            .faers_reactions
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(limit)
+            .collect();
+        Box::pin(async move { Ok(rows) })
     }
 }
 

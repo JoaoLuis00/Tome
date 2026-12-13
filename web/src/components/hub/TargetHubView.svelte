@@ -1,4 +1,10 @@
 <script lang="ts">
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import {
+    GENETIC_DIRECTIONALITY_LABELS,
+    type GeneticDirectionality,
+    type TargetRadarPoint,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import {
     TARGET_ACTION_LABELS,
@@ -10,6 +16,7 @@
     type TickerNavTarget,
   } from '../../lib/researchTypes';
   import LiteraturePanel from '../research/LiteraturePanel.svelte';
+  import MoaRadarView from './MoaRadarView.svelte';
 
   interface Props {
     refreshTick: number;
@@ -26,6 +33,17 @@
   let searchFilter = $state('');
   let pathwayFilter = $state('');
   let heldOnly = $state(false);
+  let viewMode = $state<'list' | 'radar'>('list');
+  let radarReloadTick = $state(0);
+  let radarPointsById = $state<Record<string, TargetRadarPoint>>({});
+  let savingDirectionalityId = $state<string | null>(null);
+
+  const DIRECTIONALITY_OPTIONS: GeneticDirectionality[] = [
+    'unverified',
+    'gain_of_function_inhibit',
+    'loss_of_function_protect',
+    'loss_of_function_disease',
+  ];
 
   let selectedTargetId = $state<string | null>(null);
   let detail = $state<TargetDetailResponse | null>(null);
@@ -85,6 +103,72 @@
     return Boolean(raw && /^\d+$/.test(raw.trim()));
   }
 
+  function handleRadarPointsLoaded(points: TargetRadarPoint[]) {
+    const next: Record<string, TargetRadarPoint> = {};
+    for (const pt of points) {
+      next[pt.target_id] = pt;
+    }
+    radarPointsById = next;
+  }
+
+  async function prefetchRadarMeta() {
+    try {
+      const res = await forensicsApi.getTargetRadar();
+      handleRadarPointsLoaded(res.points);
+    } catch {
+      // Non-blocking background enrichment for LOEUF / subcellular metadata
+    }
+  }
+
+  async function handleDirectionalityChange(targetId: string, rawVal: string) {
+    const nextVal: GeneticDirectionality | null = rawVal
+      ? (rawVal as GeneticDirectionality)
+      : null;
+    savingDirectionalityId = targetId;
+    try {
+      const res = await forensicsApi.updateTargetDirectionality(targetId, nextVal);
+      if (detail && detail.target.id === targetId) {
+        detail = {
+          ...detail,
+          target: {
+            ...detail.target,
+            directionality_verified: res.directionality_verified,
+          },
+        };
+      }
+      if (hub) {
+        hub = {
+          ...hub,
+          targets: hub.targets.map((row) =>
+            row.target.id === targetId
+              ? {
+                  ...row,
+                  target: {
+                    ...row.target,
+                    directionality_verified: res.directionality_verified,
+                  },
+                }
+              : row,
+          ),
+        };
+      }
+      radarReloadTick += 1;
+      if (viewMode === 'list') {
+        void prefetchRadarMeta();
+      }
+      const label = res.directionality_verified
+        ? GENETIC_DIRECTIONALITY_LABELS[res.directionality_verified]
+        : 'Unverified';
+      onToast?.(`Directionality for ${res.hgnc_symbol}: ${label}`);
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to update directionality';
+    } finally {
+      if (savingDirectionalityId === targetId) {
+        savingDirectionalityId = null;
+      }
+    }
+  }
+
   async function loadHub() {
     const seq = ++hubLoadSeq;
     loading = true;
@@ -97,6 +181,9 @@
         const stillExists = data.targets.some((t) => t.target.id === selectedTargetId);
         if (!stillExists) {
           selectedTargetId = data.targets[0].target.id;
+        }
+        if (viewMode === 'list') {
+          void prefetchRadarMeta();
         }
       } else {
         selectedTargetId = null;
@@ -222,6 +309,7 @@
         auto_sync: true,
       });
       await loadHub();
+      radarReloadTick += 1;
       selectedTargetId = created.target.id;
       detail = created;
       addOpen = false;
@@ -250,6 +338,7 @@
         auto_sync: true,
       });
       await loadHub();
+      radarReloadTick += 1;
       selectedTargetId = created.target.id;
       detail = created;
       manualSymbol = '';
@@ -275,6 +364,7 @@
         detail = updated;
       }
       await loadHub();
+      radarReloadTick += 1;
       onToast?.(`Synced ${updated.target.hgnc_symbol} from Open Targets`);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Open Targets sync failed';
@@ -303,6 +393,7 @@
         detail = null;
       }
       await loadHub();
+      radarReloadTick += 1;
       onToast?.(`Removed target ${sym}`);
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to delete target';
@@ -369,24 +460,49 @@
 
   <div class="tb-toolbar">
     <div class="tb-toolbar-left">
-      <input
-        class="input"
-        style="max-width:260px"
-        placeholder="Filter HGNC symbol, pathway, ticker..."
-        bind:value={searchFilter}
-      />
-      {#if (hub?.pathways.length ?? 0) > 0}
-        <select class="input" style="max-width:220px" bind:value={pathwayFilter} aria-label="Filter by pathway">
-          <option value="">All Pathways</option>
-          {#each hub?.pathways ?? [] as pw}
-            <option value={pw}>{pw}</option>
-          {/each}
-        </select>
+      <div class="mode-seg compact" role="tablist" aria-label="Target hub view mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'list'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'list'}
+          onclick={() => (viewMode = 'list')}
+        >
+          List
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'radar'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'radar'}
+          onclick={() => (viewMode = 'radar')}
+        >
+          Radar
+        </button>
+      </div>
+
+      {#if viewMode === 'list'}
+        <input
+          class="input"
+          style="max-width:260px"
+          placeholder="Filter HGNC symbol, pathway, ticker..."
+          bind:value={searchFilter}
+        />
+        {#if (hub?.pathways.length ?? 0) > 0}
+          <select class="input" style="max-width:220px" bind:value={pathwayFilter} aria-label="Filter by pathway">
+            <option value="">All Pathways</option>
+            {#each hub?.pathways ?? [] as pw}
+              <option value={pw}>{pw}</option>
+            {/each}
+          </select>
+        {/if}
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
+          <input type="checkbox" bind:checked={heldOnly} />
+          <span>Held programs only</span>
+        </label>
       {/if}
-      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
-        <input type="checkbox" bind:checked={heldOnly} />
-        <span>Held programs only</span>
-      </label>
     </div>
 
     <button
@@ -487,7 +603,7 @@
         No biological targets tracked yet. Add a target above (e.g. <strong>KRAS</strong>, <strong>GLP1R</strong>, <strong>EGFR</strong>) or link targets directly on any Drug Program in a ticker's Pipeline view to unlock Open Targets biology profiles and Class Read-Through alerts.
       </div>
     </section>
-  {:else if filteredTargets.length === 0}
+  {:else if viewMode === 'list' && filteredTargets.length === 0}
     <section class="res-card">
       <div class="dim" style="padding:18px 8px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:8px">
         <span>No targets match your current search or filter criteria.</span>
@@ -505,46 +621,56 @@
       </div>
     </section>
   {:else}
-    <div class="tb-split">
-      <div class="tb-list" role="listbox" aria-label="Tracked biological targets">
-        {#each filteredTargets as row (row.target.id)}
-          {@const tier = row.biology_summary?.genetic_validation_tier ?? 'none'}
-          <button
-            type="button"
-            role="option"
-            aria-selected={selectedTargetId === row.target.id}
-            class="tb-target-row"
-            class:selected={selectedTargetId === row.target.id}
-            onclick={() => (selectedTargetId = row.target.id)}
-          >
-            <div class="tb-target-row-head">
-              <span class="tb-symbol mono">{row.target.hgnc_symbol}</span>
-              <span class="tb-tier-pill {tier}">
-                {#if row.biology_summary?.genetic_validation_score}
-                  Genetics {tier} ({fmtScore(row.biology_summary.genetic_validation_score)})
-                {:else if row.target.synced_at}
-                  Genetics {tier}
-                {:else}
-                  Unsynced
-                {/if}
-              </span>
-            </div>
-            <div class="tb-name">{row.target.name}</div>
-            <div class="tb-meta-row">
-              {#if row.target.pathway}
-                <span class="trial-meta-chip">{row.target.pathway}</span>
-              {/if}
-              <span class="mono">{row.linked_programs.length} prog{row.linked_programs.length === 1 ? '' : 's'}</span>
-              <span class="mono">{row.literature_count} paper{row.literature_count === 1 ? '' : 's'}</span>
-              {#if (row.biology_summary?.safety_liability_count ?? 0) > 0}
-                <span class="trial-meta-chip stopped">
-                  {row.biology_summary?.safety_liability_count} safety
+    <div class={viewMode === 'radar' ? 'fr-radar-split' : 'tb-split'}>
+      {#if viewMode === 'radar'}
+        <MoaRadarView
+          {selectedTargetId}
+          reloadTick={radarReloadTick + refreshTick}
+          onSelectTarget={(id) => (selectedTargetId = id)}
+          onRadarLoaded={handleRadarPointsLoaded}
+          {onToast}
+        />
+      {:else}
+        <div class="tb-list" role="listbox" aria-label="Tracked biological targets">
+          {#each filteredTargets as row (row.target.id)}
+            {@const tier = row.biology_summary?.genetic_validation_tier ?? 'none'}
+            <button
+              type="button"
+              role="option"
+              aria-selected={selectedTargetId === row.target.id}
+              class="tb-target-row"
+              class:selected={selectedTargetId === row.target.id}
+              onclick={() => (selectedTargetId = row.target.id)}
+            >
+              <div class="tb-target-row-head">
+                <span class="tb-symbol mono">{row.target.hgnc_symbol}</span>
+                <span class="tb-tier-pill {tier}">
+                  {#if row.biology_summary?.genetic_validation_score}
+                    Genetics {tier} ({fmtScore(row.biology_summary.genetic_validation_score)})
+                  {:else if row.target.synced_at}
+                    Genetics {tier}
+                  {:else}
+                    Unsynced
+                  {/if}
                 </span>
-              {/if}
-            </div>
-          </button>
-        {/each}
-      </div>
+              </div>
+              <div class="tb-name">{row.target.name}</div>
+              <div class="tb-meta-row">
+                {#if row.target.pathway}
+                  <span class="trial-meta-chip">{row.target.pathway}</span>
+                {/if}
+                <span class="mono">{row.linked_programs.length} prog{row.linked_programs.length === 1 ? '' : 's'}</span>
+                <span class="mono">{row.literature_count} paper{row.literature_count === 1 ? '' : 's'}</span>
+                {#if (row.biology_summary?.safety_liability_count ?? 0) > 0}
+                  <span class="trial-meta-chip stopped">
+                    {row.biology_summary?.safety_liability_count} safety
+                  </span>
+                {/if}
+              </div>
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       <div class="tb-detail-card">
         {#if loadingDetail && (!detail || detail.target.id !== selectedTargetId)}
@@ -553,9 +679,23 @@
           {@const t = detail.target}
           {@const prof = t.open_targets_profile}
           {@const sum = detail.biology_summary}
+          {@const radarPt = radarPointsById[t.id] ?? null}
+          {@const loeuf = radarPt?.gnomad_loeuf ?? prof?.genetic_constraint?.loeuf ?? null}
+          {@const subcell = (radarPt?.subcellular_locations?.length ? radarPt.subcellular_locations : prof?.subcellular_locations) ?? []}
+          {@const profDepmapMin = (() => {
+            const deps = prof?.depmap_essentiality ?? [];
+            if (deps.length === 0) return null;
+            let best: number | null = null;
+            for (const d of deps) {
+              const v = Number(d.gene_effect);
+              if (Number.isFinite(v) && (best === null || v < best)) best = v;
+            }
+            return best !== null ? String(best) : null;
+          })()}
+          {@const depmap = radarPt?.depmap_min_effect ?? profDepmapMin}
 
           <header class="tb-detail-head">
-            <div>
+            <div style="flex:1;min-width:0">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <h2 class="mono" style="margin:0;font-size:20px">{t.hgnc_symbol}</h2>
                 <span style="font-size:14px;color:var(--fg-secondary)">{t.name}</span>
@@ -599,6 +739,46 @@
                   <span>Synced {new Date(t.synced_at).toLocaleDateString()}</span>
                 {/if}
               </div>
+              <div class="fr-detail-controls-row">
+                <label class="fr-inline-control">
+                  <span>Directionality</span>
+                  <select
+                    class="input fr-inline-select"
+                    aria-label="Genetic directionality"
+                    value={t.directionality_verified ?? radarPt?.directionality_verified ?? 'unverified'}
+                    disabled={savingDirectionalityId === t.id}
+                    onchange={(e) =>
+                      handleDirectionalityChange(t.id, (e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    {#each DIRECTIONALITY_OPTIONS as opt (opt)}
+                      <option value={opt}>{GENETIC_DIRECTIONALITY_LABELS[opt]}</option>
+                    {/each}
+                  </select>
+                </label>
+
+                {#if loeuf || subcell.length > 0 || depmap}
+                  <div class="fr-meta-quiet">
+                    {#if loeuf}
+                      <span>
+                        LOEUF <strong class="fr-num">{Number(loeuf).toFixed(2)}</strong>{#if radarPt?.haploinsufficiency_flag}<span style="color:var(--warn)"> (HI)</span>{/if}
+                      </span>
+                    {/if}
+                    {#if subcell.length > 0}
+                      <span>
+                        Subcellular: <strong>{subcell.slice(0, 3).join(', ')}</strong>
+                      </span>
+                    {/if}
+                    {#if depmap}
+                      <span>
+                        DepMap <strong class="fr-num">{Number(depmap).toFixed(2)}</strong>
+                      </span>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              {#if radarPt?.directionality_warning}
+                <div class="fr-dir-warn-inline">{radarPt.directionality_warning}</div>
+              {/if}
               {#if t.biology_summary}
                 <p style="margin:8px 0 0;font-size:12.5px;color:var(--fg-secondary);line-height:1.45">
                   {t.biology_summary}

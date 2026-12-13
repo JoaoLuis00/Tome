@@ -30,6 +30,14 @@ pub use domain::alerts::{
     WeeklyDigest, default_alert_policies,
 };
 pub use domain::asset::{Asset, AssetType, Currency, Ticker};
+pub use domain::catalyst_rubric::{
+    CatalystKillSwitchRubric, DossierRubricSummary, RubricBreach, RubricEvaluation, RubricRevision,
+    RubricVerdict,
+};
+pub use domain::catalyst_valuation::{
+    BinaryRiskSettings, CatalystPayoffProfile, FinancingTrapFlag, ImpliedMoaValuation,
+    MispricingSignal,
+};
 pub use domain::clinical_evidence::{
     CtGovResultReadout, DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
     OpenFdaSearchHit, PosAdjustment, PosCalibration, ReadoutAnalysisPopulation, ReadoutArmResult,
@@ -42,6 +50,15 @@ pub use domain::funds::{
     FundCategory, FundHoldingDiff, FundPositionAction, FundQuarterSummary, FundSearchHit, PutCall,
     SmartMoneyConsensusRow, TickerFundOwnershipRow, TickerFundOwnershipSummary, TrackedFund,
     normalize_cusip,
+};
+pub use domain::moa_exposure::{
+    BiologicalOverlapPair, BiologicalShockKind, BiologicalShockResult, BiologicalShockSpec,
+    CatalystExposureWindows, CatalystWindowEvent, CatalystWindowSummary, MoaExposureBucket,
+    PortfolioMoaExposure, ShockAffectedHolding, TradeMoaOverlapCheck,
+};
+pub use domain::operational_forensics::{
+    DistressLevel, Material8kItem, OperationalClusterKind, OperationalConvergenceCluster,
+    OperationalForensicsReport, OperationalSignalEvidence,
 };
 pub use domain::performance::{PerformancePoint, PerformanceRange, PortfolioPerformance};
 pub use domain::portfolio::Portfolio;
@@ -62,9 +79,17 @@ pub use domain::snapshot::PortfolioSnapshot;
 pub use domain::transaction::{Transaction, TransactionType};
 pub use engine::alerts::{
     AlertEvalConfig, DigestAssetInput, build_weekly_digest, evaluate_catalyst_alerts,
-    evaluate_fund_13f_alert, evaluate_low_runway_alert, evaluate_press_release_alerts,
-    evaluate_price_spike_alert, evaluate_sec_filing_alerts, evaluate_trial_shift_alert,
-    render_digest_markdown, should_send_weekly_digest,
+    evaluate_fund_13f_alert, evaluate_low_runway_alert, evaluate_operational_convergence_alerts,
+    evaluate_press_release_alerts, evaluate_price_spike_alert, evaluate_sec_filing_alerts,
+    evaluate_trial_shift_alert, render_digest_markdown, should_send_weekly_digest,
+};
+pub use engine::catalyst_rubric::{
+    build_rubric_revision, detect_goalpost_drift, evaluate_catalyst_rubric,
+};
+pub use engine::catalyst_valuation::{
+    compute_catalyst_payoff, compute_cumulative_slippage_days, detect_mispricing_signals,
+    evaluate_catalyst_financing_flags, parse_binary_risk_settings, solve_implied_moa_valuation,
+    validate_binary_risk_settings,
 };
 pub use engine::clinical_evidence::{
     audit_trial_readout, calibrate_program_pos, historical_pos_base_rate, infer_therapeutic_area,
@@ -76,6 +101,12 @@ pub use engine::funds::{
     compute_smart_money_consensus, compute_ticker_fund_ownership,
     resolve_effective_quarter_holdings,
 };
+pub use engine::moa_exposure::{
+    HoldingMoaInput, ProgramExposureInput, ProgramTargetExposureInput, RivalCatalystInput,
+    compute_portfolio_moa_exposure, compute_structural_biological_overlap,
+    evaluate_trade_moa_impact, is_opposite_action, simulate_biological_shock,
+};
+pub use engine::operational_forensics::{detect_operational_convergence, material_8k_item_label};
 pub use engine::performance::{compute_performance, compute_xirr};
 pub use engine::portfolio_engine::{build_holdings, generate_snapshot};
 pub use engine::research::{
@@ -88,9 +119,9 @@ pub use engine::trial_analysis::{
 };
 pub use errors::{AssetError, DomainError, EngineError, Error, MarketDataError, TransactionError};
 pub use ids::{
-    AnalystRatingId, AssetId, CatalystId, ClinicalTrialId, DrugProgramId, FdaLabelId, FundFilingId,
-    NotificationChannelId, PortfolioId, ResearchAlertId, ResearchNoteId, TrackedFundId,
-    TransactionId, TrialReadoutId, TrialRevisionId, WatchlistId,
+    AnalystRatingId, AssetId, CatalystId, CatalystRubricId, ClinicalTrialId, DrugProgramId,
+    FdaLabelId, FundFilingId, NotificationChannelId, PortfolioId, ResearchAlertId, ResearchNoteId,
+    RubricRevisionId, TrackedFundId, TransactionId, TrialReadoutId, TrialRevisionId, WatchlistId,
 };
 pub use market_data::{
     AssetFundamentals, AssetMetadata, Candle, ChartRange, FxRates, HistoricalFxRates, MarketData,

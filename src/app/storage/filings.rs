@@ -121,7 +121,7 @@ impl Store {
             Some(cat) => {
                 let mut stmt = self.conn.prepare(
                     "SELECT asset_id, accession_number, form_type, category, filing_date,
-                            report_date, primary_document, description, sec_url, source
+                            report_date, primary_document, description, sec_url, source, items_json
                      FROM sec_filings
                      WHERE asset_id = ?1 AND category = ?2
                      ORDER BY filing_date DESC, accession_number DESC
@@ -136,7 +136,7 @@ impl Store {
             None => {
                 let mut stmt = self.conn.prepare(
                     "SELECT asset_id, accession_number, form_type, category, filing_date,
-                            report_date, primary_document, description, sec_url, source
+                            report_date, primary_document, description, sec_url, source, items_json
                      FROM sec_filings
                      WHERE asset_id = ?1
                      ORDER BY filing_date DESC, accession_number DESC
@@ -149,6 +149,25 @@ impl Store {
                 rows.map(|r| r?).collect()
             }
         }
+    }
+
+    /// Bulk-load SEC filings grouped by `AssetId` (for O(1) matrix/forensics assembly).
+    pub fn list_all_sec_filings_grouped(
+        &self,
+    ) -> Result<HashMap<AssetId, Vec<SecFiling>>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, accession_number, form_type, category, filing_date,
+                    report_date, primary_document, description, sec_url, source, items_json
+             FROM sec_filings
+             ORDER BY filing_date DESC, accession_number DESC",
+        )?;
+        let rows = stmt.query_map([], Self::read_sec_filing_row)?;
+        let mut map: HashMap<AssetId, Vec<SecFiling>> = HashMap::new();
+        for row in rows {
+            let f = row??;
+            map.entry(f.asset_id).or_default().push(f);
+        }
+        Ok(map)
     }
 
     /// Commits a batch of filings in a single `BEGIN IMMEDIATE` transaction,
@@ -164,8 +183,8 @@ impl Store {
         let mut upsert_stmt = tx.prepare(
             "INSERT INTO sec_filings (
                 asset_id, accession_number, form_type, category, filing_date,
-                report_date, primary_document, description, sec_url, source
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                report_date, primary_document, description, sec_url, source, items_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(asset_id, accession_number) DO UPDATE SET
                 form_type = excluded.form_type,
                 category = excluded.category,
@@ -174,7 +193,8 @@ impl Store {
                 primary_document = excluded.primary_document,
                 description = excluded.description,
                 sec_url = excluded.sec_url,
-                source = excluded.source",
+                source = excluded.source,
+                items_json = excluded.items_json",
         )?;
 
         let mut inserted = 0usize;
@@ -186,6 +206,7 @@ impl Store {
             if exists.is_none() {
                 inserted += 1;
             }
+            let items_json = serde_json::to_string(&f.items).unwrap_or_else(|_| "[]".to_string());
             upsert_stmt.execute(params![
                 aid,
                 f.accession_number,
@@ -197,6 +218,7 @@ impl Store {
                 f.description,
                 f.sec_url,
                 f.source,
+                items_json,
             ])?;
         }
         drop(check_stmt);
@@ -267,6 +289,7 @@ impl Store {
         let description: Option<String> = row.get(7)?;
         let sec_url: String = row.get(8)?;
         let source: String = row.get(9)?;
+        let items_json: String = row.get(10)?;
 
         Ok((|| {
             let asset_id = AssetId::from_str(&asset_raw).map_err(invalid)?;
@@ -276,6 +299,7 @@ impl Store {
             let report_date = report_date_raw
                 .map(|raw| NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(invalid))
                 .transpose()?;
+            let items: Vec<String> = serde_json::from_str(&items_json).unwrap_or_default();
             Ok(SecFiling {
                 asset_id,
                 accession_number,
@@ -287,6 +311,7 @@ impl Store {
                 description,
                 sec_url,
                 source,
+                items,
             })
         })())
     }

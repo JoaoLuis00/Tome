@@ -10,9 +10,11 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::domain::target_biology::{LiteratureSearchHit, PublicationSource};
+use crate::domain::translational_forensics::MethodsHint;
 use crate::research_data::{BoxFuture, LiteratureProvider, ResearchDataError};
 
 const EUROPE_PMC_SEARCH_URL: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest/search";
+const EUROPE_PMC_REST_BASE: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_ABSTRACT_CHARS: usize = 3_000;
@@ -131,6 +133,162 @@ impl LiteratureProvider for EuropePmcProvider {
             parse_europe_pmc_response(&body)
         })
     }
+
+    fn fetch_oa_methods_hints<'a>(
+        &'a self,
+        pmcid: Option<&'a str>,
+        fallback_abstract: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(String, Vec<MethodsHint>), ResearchDataError>> {
+        let pmcid_opt = pmcid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase());
+        let abstract_opt = fallback_abstract
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        Box::pin(async move {
+            if let Some(ref cid) = pmcid_opt {
+                self.wait_rate_limit().await;
+                let url = format!("{EUROPE_PMC_REST_BASE}/{cid}/fullTextXML");
+                if let Ok(resp) = self
+                    .client
+                    .get(&url)
+                    .header(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT))
+                    .header(
+                        ACCEPT,
+                        HeaderValue::from_static("application/xml, text/xml"),
+                    )
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                    && let Ok(xml) = resp.text().await
+                {
+                    let hints = extract_methods_hints_from_xml(&xml);
+                    if !hints.is_empty() {
+                        return Ok(("full_text_xml".to_string(), hints));
+                    }
+                }
+            }
+
+            if let Some(ref abs) = abstract_opt {
+                let hints = extract_methods_hints_from_text(abs);
+                if !hints.is_empty() {
+                    return Ok(("abstract_fallback".to_string(), hints));
+                }
+            }
+
+            Ok(("unavailable".to_string(), Vec::new()))
+        })
+    }
+}
+
+/// Extract randomization, blinding, sample-size, and PK/PD method sentences from
+/// a Europe PMC open-access `fullTextXML` payload.
+pub fn extract_methods_hints_from_xml(xml: &str) -> Vec<MethodsHint> {
+    let lower = xml.to_ascii_lowercase();
+    // Prefer the <sec ...methods...> slice when present, otherwise fall back to entire body.
+    let slice = if let Some(idx) = lower.find("methods") {
+        let start = idx.saturating_sub(80);
+        let end = (idx + 24_000).min(xml.len());
+        let mut s = start;
+        while s < xml.len() && !xml.is_char_boundary(s) {
+            s += 1;
+        }
+        let mut e = end;
+        while e > s && !xml.is_char_boundary(e) {
+            e -= 1;
+        }
+        &xml[s..e]
+    } else {
+        xml
+    };
+
+    let plain = strip_inline_html(slice);
+    extract_methods_hints_from_text(&plain)
+}
+
+/// Pure sentence-level extractor for randomization, blinding, sample-size, and PK methods hints.
+pub fn extract_methods_hints_from_text(text: &str) -> Vec<MethodsHint> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+
+    let rules: [(&str, &[&str]); 4] = [
+        (
+            "randomization",
+            &["randomiz", "randomis", "randomly assigned", "1:1", "2:1"],
+        ),
+        (
+            "blinding",
+            &[
+                "blinded",
+                "double-blind",
+                "masked",
+                "placebo-controlled",
+                "sham-controlled",
+            ],
+        ),
+        (
+            "sample_size",
+            &[
+                "sample size",
+                "power",
+                "80% power",
+                "90% power",
+                "n =",
+                "n=",
+                "mice per group",
+                "patients were enrolled",
+            ],
+        ),
+        (
+            "pk_pd",
+            &[
+                "pharmacokinetic",
+                "cmin",
+                "cmax",
+                "ic50",
+                "ic90",
+                "half-life",
+                "trough",
+                "unbound",
+                "auc",
+                "target engagement",
+            ],
+        ),
+    ];
+
+    let mut out: Vec<MethodsHint> = Vec::new();
+    let mut seen_categories = std::collections::HashSet::new();
+
+    for sentence in normalized.split(['.', ';']) {
+        let s = sentence.trim();
+        if s.len() < 20 {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        for (cat, keywords) in &rules {
+            if seen_categories.contains(*cat) {
+                continue;
+            }
+            if keywords.iter().any(|kw| lower.contains(kw)) {
+                seen_categories.insert(*cat);
+                out.push(MethodsHint {
+                    category: (*cat).to_string(),
+                    excerpt: truncate(s, 260),
+                });
+                break;
+            }
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +712,23 @@ mod tests {
         assert_eq!(hits[0].journal.as_deref(), Some("Journal of Testing"));
         assert_eq!(hits[0].published_date, NaiveDate::from_ymd_opt(2026, 5, 6));
         assert_eq!(hits[0].source, PublicationSource::MedRxiv);
+    }
+
+    #[test]
+    fn extracts_oa_methods_hints_from_xml_and_degrades_gracefully() {
+        let xml = r#"<article><body><sec sec-type="methods"><title>Methods</title>
+            <p>Subjects were randomly assigned 1:1 to active or placebo in a double-blind design.
+            Sample size of n = 120 provided 90% power for the primary endpoint.
+            Unbound trough Cmin exceeded cellular IC90 across the dosing interval.</p>
+            </sec></body></article>"#;
+        let hints = extract_methods_hints_from_xml(xml);
+        let cats: Vec<&str> = hints.iter().map(|h| h.category.as_str()).collect();
+        assert!(cats.contains(&"randomization"));
+        assert!(cats.contains(&"sample_size"));
+        assert!(cats.contains(&"pk_pd"));
+
+        let empty = extract_methods_hints_from_text("Short text.");
+        assert!(empty.is_empty());
     }
 
     #[tokio::test]

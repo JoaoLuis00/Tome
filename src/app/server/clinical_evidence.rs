@@ -95,6 +95,20 @@ impl BulkEvidenceCache {
         })
     }
 
+    pub(crate) fn target_symbols_for_programs(&self, programs: &[DrugProgram]) -> Vec<String> {
+        let mut syms = std::collections::BTreeSet::new();
+        for p in programs {
+            if let Some(tids) = self.target_ids_by_program.get(&p.id) {
+                for tid in tids {
+                    if let Some(t) = self.targets_by_id.get(tid) {
+                        syms.insert(t.hgnc_symbol.clone());
+                    }
+                }
+            }
+        }
+        syms.into_iter().collect()
+    }
+
     pub(crate) fn assemble_for_asset(
         &mut self,
         asset_id: AssetId,
@@ -814,13 +828,16 @@ pub(super) async fn import_ctgov_readouts<P: MarketDataProvider>(
 
     let _guard = state.try_begin_sync(asset_id, "ctgov_readouts")?;
 
-    let fetched = state
+    let (fetched, safety_profile) = state
         .research
         .clinical_trials
-        .fetch_study_results(&nct_id)
+        .fetch_study_results_bundle(trial_id, &nct_id)
         .await?;
 
     let store = state.lock_store()?;
+    if let Some(ref safety) = safety_profile {
+        store.upsert_trial_safety_profile(safety)?;
+    }
     let trial = store
         .get_clinical_trial(trial_id)?
         .ok_or_else(|| ApiError::NotFound(format!("clinical trial {trial_id} not found")))?;
@@ -1078,6 +1095,12 @@ pub(super) struct PinFdaLabelRequest {
     #[serde(default)]
     adverse_reactions_summary: Option<String>,
     #[serde(default)]
+    clinical_pharmacology: Option<String>,
+    #[serde(default)]
+    clinical_studies: Option<String>,
+    #[serde(default)]
+    dosage_and_administration: Option<String>,
+    #[serde(default)]
     effective_time: Option<String>,
     #[serde(default)]
     is_soc_benchmark: bool,
@@ -1150,6 +1173,9 @@ pub(super) async fn pin_program_fda_label<P: MarketDataProvider>(
         has_boxed_warning,
         warnings_and_cautions: sanitize_opt_string(req.warnings_and_cautions),
         adverse_reactions_summary: sanitize_opt_string(req.adverse_reactions_summary),
+        clinical_pharmacology: sanitize_opt_string(req.clinical_pharmacology),
+        clinical_studies: sanitize_opt_string(req.clinical_studies),
+        dosage_and_administration: sanitize_opt_string(req.dosage_and_administration),
         effective_time: sanitize_opt_string(req.effective_time),
         is_soc_benchmark: req.is_soc_benchmark,
         notes: req.notes.trim().to_string(),
@@ -1316,6 +1342,9 @@ mod tests {
                         has_boxed_warning: true,
                         warnings_and_cautions: Some("Infections".into()),
                         adverse_reactions_summary: Some("URI".into()),
+                        clinical_pharmacology: None,
+                        clinical_studies: None,
+                        dosage_and_administration: None,
                         effective_time: Some("20250401".into()),
                     }],
                 ),

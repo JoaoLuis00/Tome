@@ -1,3 +1,4 @@
+import type { FinancingTrapFlag, MispricingSignal } from './forensicsTypes';
 import type { Asset, AssetFundamentals, QuoteSummary } from './types';
 
 export interface WatchlistSummary {
@@ -121,6 +122,7 @@ export interface SecFiling {
   description?: string | null;
   sec_url: string;
   source: string;
+  items?: string[];
 }
 
 export interface AssetFilingsResponse {
@@ -200,11 +202,16 @@ export type DrugModality =
   | 'small_molecule'
   | 'antibody'
   | 'adc'
+  | 'bispecific'
+  | 'degrader'
+  | 'radioligand'
   | 'mrna'
   | 'gene_therapy'
+  | 'gene_editing'
   | 'cell_therapy'
   | 'peptide'
   | 'rnai'
+  | 'aso'
   | 'other';
 
 export type ProgramStage =
@@ -343,6 +350,10 @@ export interface TrialProtocolDetails {
   eligibility_max_age?: string | null;
   healthy_volunteers?: boolean | null;
   eligibility_criteria?: string | null;
+  has_dmc?: boolean | null;
+  recruiting_site_count?: number | null;
+  us_eu_site_share_pct?: string | null;
+  intervention_descriptions?: string[];
 }
 
 export interface TrialRigorDimension {
@@ -369,7 +380,11 @@ export type TrialAmendmentKind =
   | 'primary_endpoint_changed'
   | 'arms_changed'
   | 'results_posted'
-  | 'why_stopped_added';
+  | 'why_stopped_added'
+  | 'eligibility_changed'
+  | 'outcome_timeframe_changed'
+  | 'site_footprint_shrunk'
+  | 'secondary_outcome_changed';
 
 export type TrialAmendmentSeverity = 'info' | 'warning' | 'critical';
 
@@ -591,6 +606,17 @@ export interface BiotechMatrixRow {
   overdue_catalyst_count?: number;
   tracked_funds_count: number;
   tracked_funds_added_count: number;
+  targets?: string[];
+  lead_modality?: DrugModality | null;
+  implied_pos_bear_pct?: string | null;
+  implied_pos_base_pct?: string | null;
+  implied_pos_bull_pct?: string | null;
+  pos_edge_pp?: string | null;
+  up_down_skew?: string | null;
+  financing_flags?: FinancingTrapFlag[];
+  mispricing_signals?: MispricingSignal[];
+  smart_money_filing_age_days?: number | null;
+  operational_distress_level?: 'high' | 'medium' | null;
 }
 
 // ---- Phase 6D: Specialist Hedge Funds (SEC Form 13F-HR) ----
@@ -819,6 +845,7 @@ export type AlertKind =
   | 'sec_dilution'
   | 'trial_shift'
   | 'class_read_through'
+  | 'operational_convergence'
   | 'price_spike'
   | 'low_runway'
   | 'sec_financial'
@@ -842,6 +869,7 @@ export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
   sec_dilution: 'SEC Dilution (S-3 / 424B5 / S-1)',
   trial_shift: 'Clinical Trial Status / Date Shift',
   class_read_through: 'Class Read-Through (Shared Target)',
+  operational_convergence: 'Operational Distress Convergence',
   price_spike: 'Intraday Price Spike',
   low_runway: 'Low Cash Runway',
   sec_financial: 'SEC Financial Filing (10-K / 10-Q)',
@@ -1097,6 +1125,18 @@ export interface TargetSafetyLiability {
   tissues: string[];
 }
 
+export interface TargetGeneticConstraint {
+  pli?: string | null;
+  loeuf?: string | null;
+  oe_lof?: string | null;
+}
+
+export interface DepMapLineageDependency {
+  lineage: string;
+  gene_effect: string;
+  cell_line_count?: number | null;
+}
+
 export interface TargetBiologyProfile {
   ensembl_id: string;
   approved_symbol: string;
@@ -1109,6 +1149,9 @@ export interface TargetBiologyProfile {
   tractability: TargetTractabilityBucket[];
   baseline_expressions: TargetBaselineExpression[];
   safety_liabilities: TargetSafetyLiability[];
+  subcellular_locations?: string[];
+  genetic_constraint?: TargetGeneticConstraint | null;
+  depmap_essentiality?: DepMapLineageDependency[];
   fetched_at: string;
 }
 
@@ -1121,6 +1164,7 @@ export interface BiologicalTarget {
   biotype?: string | null;
   pathway?: string | null;
   biology_summary: string;
+  directionality_verified?: import('./forensicsTypes').GeneticDirectionality | null;
   open_targets_profile?: TargetBiologyProfile | null;
   synced_at?: string | null;
   created_at: string;

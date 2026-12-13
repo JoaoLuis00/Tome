@@ -386,6 +386,93 @@ pub enum ResearchCommand {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
     },
+    /// Reverse-implied MoA valuation, financing traps, and binary catalyst sizing (offline).
+    Risk {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Portfolio MoA concentration, effective independent bets, and structural overlap (offline).
+    MoaExposure {
+        /// Portfolio name (defaults to `Default`).
+        #[arg(long, default_value = "Default")]
+        portfolio: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// 120-day multi-source operational distress convergence and 8-K item forensics (offline).
+    Forensics {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// MoA Inflection & White-Space Radar across all tracked biological targets (offline).
+    TargetsRadar {
+        /// Optional therapeutic area filter (e.g. oncology, immunology, neurology_cns).
+        #[arg(long)]
+        ta: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Phase-to-Phase protocol cross-examination between two tracked NCT trials (offline).
+    CrossExam {
+        /// Early-phase or reference ClinicalTrials.gov NCT ID.
+        early_nct: String,
+        /// Pivotal or comparator ClinicalTrials.gov NCT ID.
+        pivotal_nct: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Intra-trial safety, AE-vs-LoE dropout, and curated control forensics for an NCT trial (offline).
+    Safety {
+        /// ClinicalTrials.gov NCT ID (e.g. NCT06068946).
+        nct_id: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// 4-factor causal conviction tree (H_bio * H_drug * H_trial * H_reg) for an asset's programs (offline).
+    Conviction {
+        /// Ticker symbol (e.g. VKTX).
+        ticker: String,
+        /// Optional exchange filter when ticker is ambiguous.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Coarse Brier Calibration Scorecard across resolved catalyst rubrics (N >= 10 gated, offline).
+    Calibration {
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unbound Cmin,u / IC90 PK/PD coverage bridge for an asset's programs (offline).
+    #[command(name = "pk-pd")]
+    PkPd {
+        /// Ticker symbol (e.g. VKTX).
+        ticker: String,
+        /// Optional exchange filter when ticker is ambiguous.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

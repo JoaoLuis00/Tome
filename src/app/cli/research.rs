@@ -9,25 +9,34 @@ use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
+use std::str::FromStr;
+
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
-use crate::app::server::ResearchServices;
+use crate::app::server::{
+    ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
+    build_offline_calibration_scorecard, build_offline_program_conviction_tree,
+    build_offline_program_pk_pd, build_offline_targets_radar, build_offline_trial_safety_forensics,
+    build_portfolio_moa_exposure,
+};
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::NewResearchAlert;
+use crate::domain::clinical_evidence::TherapeuticArea;
 use crate::domain::research::{
-    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, PROVIDER_SEC_CIK, RunwayStatus,
-    RunwaySummary, TrialDiff, normalize_sec_cik,
+    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, ClinicalTrial, PROVIDER_SEC_CIK,
+    RunwayStatus, RunwaySummary, TrialDiff, normalize_nct_id, normalize_sec_cik,
 };
 use crate::engine::alerts::{
     evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_sec_filing_alerts,
     evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::dossier::render_dossier_markdown;
+use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
 use crate::research_data::ResearchDataError;
 
-use super::{CliError, ResearchCommand, require_existing_asset};
+use super::{CliError, ResearchCommand, require_existing_asset, resolve_portfolio};
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
 const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
@@ -545,7 +554,512 @@ pub(super) async fn handle_research<W: Write>(
             }
             Ok(())
         }
+        ResearchCommand::Risk {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let today = Utc::now().date_naive();
+            let report = build_asset_catalyst_risk(store, asset.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            let iv = &report.implied_valuation;
+            writeln!(
+                out,
+                "Catalyst Risk & Reverse-Implied Valuation — {} ({})",
+                asset.ticker(),
+                asset.name()
+            )?;
+            writeln!(
+                out,
+                "  Implied PoS (Bear / Base / Bull): {} / {} / {}",
+                iv.bear_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+                iv.base_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+                iv.bull_implied_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+            )?;
+            if let Some(ev_pos) = iv.evidence_pos_pct {
+                let edge = iv
+                    .pos_edge_pp
+                    .map(|e| format!(" (Edge: {:+}pp)", e))
+                    .unwrap_or_default();
+                writeln!(out, "  Evidence PoS                    : {ev_pos}%{edge}")?;
+            }
+            if let Some(peak) = iv.implied_peak_sales_usd {
+                writeln!(
+                    out,
+                    "  Implied Peak Sales              : {} USD",
+                    format_compact(peak)
+                )?;
+            }
+            if !report.mispricing_signals.is_empty() {
+                let sigs: Vec<_> = report
+                    .mispricing_signals
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                writeln!(
+                    out,
+                    "  Mispricing Signals              : {}",
+                    sigs.join(", ")
+                )?;
+            }
+            for payoff in &report.catalyst_payoffs {
+                writeln!(
+                    out,
+                    "  Catalyst {} [{}]: Hit {:+}% | Miss -{}% | EV {:+}% | Skew {}x | Max Wt {}%",
+                    payoff.catalyst_id,
+                    payoff.program_name.as_deref().unwrap_or("Lead"),
+                    payoff.hit_upside_pct.unwrap_or(Decimal::ZERO),
+                    payoff.miss_downside_pct.unwrap_or(Decimal::ZERO),
+                    payoff.expected_value_pct.unwrap_or(Decimal::ZERO),
+                    payoff.up_down_skew.unwrap_or(Decimal::ZERO),
+                    payoff.recommended_max_weight_pct.unwrap_or(Decimal::ZERO),
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::MoaExposure {
+            portfolio: portfolio_name,
+            json: as_json,
+        } => {
+            let portfolio = resolve_portfolio(store, &portfolio_name)?;
+            let today = Utc::now().date_naive();
+            let report = build_portfolio_moa_exposure(store, portfolio.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(out, "Portfolio MoA Exposure — {}", portfolio.name())?;
+            writeln!(
+                out,
+                "  Total NAV: {} USD | Biotech NAV: {} USD ({}%) | N_eff: {} (of {} biotech)",
+                format_compact(report.total_nav_usd),
+                format_compact(report.biotech_nav_usd),
+                report.biotech_nav_pct,
+                report.effective_independent_bets,
+                report.nominal_biotech_count,
+            )?;
+            if !report.by_target.is_empty() {
+                writeln!(out, "  Top Targets:")?;
+                for b in report.by_target.iter().take(8) {
+                    writeln!(
+                        out,
+                        "    {:12} {:>6}% NAV ({})",
+                        b.key,
+                        b.nav_pct,
+                        b.tickers.join(", ")
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "  Catalyst Windows: 30d={}% direct / {}% rival | 90d={}% / {}% | 180d={}% / {}%",
+                report.catalyst_windows.days_30.direct_nav_pct,
+                report.catalyst_windows.days_30.indirect_rival_nav_pct,
+                report.catalyst_windows.days_90.direct_nav_pct,
+                report.catalyst_windows.days_90.indirect_rival_nav_pct,
+                report.catalyst_windows.days_180.direct_nav_pct,
+                report.catalyst_windows.days_180.indirect_rival_nav_pct,
+            )?;
+            Ok(())
+        }
+        ResearchCommand::Forensics {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let today = Utc::now().date_naive();
+            let report = build_asset_forensics(store, asset.id(), today)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Operational Forensics — {} ({})",
+                asset.ticker(),
+                asset.name()
+            )?;
+            writeln!(
+                out,
+                "  Distress Level: {}",
+                report.distress_level.map(|l| l.as_str()).unwrap_or("none")
+            )?;
+            if report.clusters.is_empty() {
+                writeln!(
+                    out,
+                    "  No 120-day operational convergence clusters detected."
+                )?;
+            } else {
+                for c in &report.clusters {
+                    writeln!(
+                        out,
+                        "  [{}] {} ({}..{}): {}",
+                        c.severity.as_str().to_uppercase(),
+                        c.title,
+                        c.window_start,
+                        c.window_end,
+                        c.summary
+                    )?;
+                }
+            }
+            if !report.recent_material_8k_items.is_empty() {
+                writeln!(out, "  Recent Material 8-K Items:")?;
+                for item in report.recent_material_8k_items.iter().take(10) {
+                    writeln!(
+                        out,
+                        "    {} | Item {} — {}",
+                        item.filing_date, item.item_code, item.item_label
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::TargetsRadar { ta, json: as_json } => {
+            let ta_filter = ta
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                .map(|raw| {
+                    TherapeuticArea::from_str(raw).map_err(|_| {
+                        CliError::InvalidInput(format!("invalid therapeutic area '{raw}'"))
+                    })
+                })
+                .transpose()?;
+            let radar = build_offline_targets_radar(store, ta_filter)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&radar)?)?;
+                return Ok(());
+            }
+            if radar.points.is_empty() {
+                writeln!(out, "No tracked biological targets found.")?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "{:<10} {:>6} {:>7} {:>7} {:>6} {:<26} {:<6} TICKERS",
+                "TARGET", "BIO", "CROWD", "WSPACE", "UNLOCK", "ARCHETYPE", "DIR"
+            )?;
+            writeln!(out, "{}", "-".repeat(88))?;
+            for p in &radar.points {
+                let dir_tag = if p.directionality_warning.is_some() {
+                    "UNVER"
+                } else {
+                    "OK"
+                };
+                writeln!(
+                    out,
+                    "{:<10} {:>6} {:>7} {:>7} {:>6} {:<26} {:<6} {}",
+                    p.hgnc_symbol,
+                    p.causal_biology_score,
+                    p.crowding_score,
+                    p.white_space_score,
+                    p.modality_unlock_score,
+                    p.archetype.label(),
+                    dir_tag,
+                    p.linked_tickers.join(",")
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::CrossExam {
+            early_nct,
+            pivotal_nct,
+            json: as_json,
+        } => {
+            let early = find_tracked_trial_by_nct(store, &early_nct)?;
+            let pivotal = find_tracked_trial_by_nct(store, &pivotal_nct)?;
+            let result = cross_examine_protocols(&early, &pivotal, Utc::now());
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Protocol Cross-Exam: {} ({}) -> {} ({})",
+                result.early.nct_id,
+                result.early.phase,
+                result.pivotal.nct_id,
+                result.pivotal.phase
+            )?;
+            writeln!(
+                out,
+                "  Translation Risk: {}/100 ({})",
+                result.translation_risk_score,
+                result.risk_tier.as_str().to_uppercase()
+            )?;
+            writeln!(out, "  {}", result.summary)?;
+            if !result.flags.is_empty() {
+                writeln!(out, "  Drift Flags:")?;
+                for f in &result.flags {
+                    writeln!(
+                        out,
+                        "    [{}] {} — {}",
+                        f.severity.as_str().to_uppercase(),
+                        f.title,
+                        f.detail
+                    )?;
+                }
+            }
+            writeln!(
+                out,
+                "  {:<20} {:<24} {:<24} SHIFT",
+                "DIMENSION", "EARLY", "PIVOTAL"
+            )?;
+            writeln!(out, "  {}", "-".repeat(84))?;
+            for d in &result.predicate_diffs {
+                writeln!(
+                    out,
+                    "  {:<20} {:<24} {:<24} {}",
+                    d.dimension, d.early_value, d.pivotal_value, d.shift_label
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::Safety {
+            nct_id,
+            json: as_json,
+        } => {
+            let trial = find_tracked_trial_by_nct(store, &nct_id)?;
+            let report = build_offline_trial_safety_forensics(store, trial.id)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Trial Safety Forensics — {} (Risk: {})",
+                report.nct_id,
+                report.overall_risk_tier.as_str().to_uppercase()
+            )?;
+            writeln!(out, "  {}", report.summary)?;
+            if !report.arms.is_empty() {
+                writeln!(
+                    out,
+                    "  {:<24} {:>5} {:>7} {:>7} {:>7} {:>8}",
+                    "ARM", "N", "SAE%", "AE%", "LOE%", "EFF"
+                )?;
+                writeln!(out, "  {}", "-".repeat(66))?;
+                for arm in &report.arms {
+                    writeln!(
+                        out,
+                        "  {:<24} {:>5} {:>7} {:>7} {:>7} {:>8}",
+                        arm.arm_name,
+                        arm.started_n
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        arm.sae_rate_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.ae_dropout_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.loe_dropout_pct
+                            .map(|v| format!("{v}%"))
+                            .unwrap_or_else(|| "-".into()),
+                        arm.efficacy_value
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    )?;
+                }
+            }
+            if !report.flags.is_empty() {
+                writeln!(out, "  Flags:")?;
+                for f in &report.flags {
+                    writeln!(
+                        out,
+                        "    [{}] {}",
+                        f.severity.as_str().to_uppercase(),
+                        f.title
+                    )?;
+                }
+            }
+            if !report.control_stress_tests.is_empty() {
+                writeln!(out, "  Curated Control Stress Tests:")?;
+                for st in &report.control_stress_tests {
+                    writeln!(out, "    {}", st.summary)?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::Conviction {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let programs = store.list_drug_programs(asset.id())?;
+            let mut trees = Vec::new();
+            for prog in &programs {
+                let tree = build_offline_program_conviction_tree(store, prog.id)
+                    .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+                trees.push((prog.name.clone(), tree));
+            }
+            if as_json {
+                let payload: Vec<_> = trees
+                    .into_iter()
+                    .map(|(name, tree)| json!({ "program_name": name, "conviction_tree": tree }))
+                    .collect();
+                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                return Ok(());
+            }
+            if trees.is_empty() {
+                writeln!(out, "No drug programs tracked for {}.", asset.ticker())?;
+                return Ok(());
+            }
+            writeln!(out, "4-Factor Causal Conviction — {}", asset.ticker())?;
+            for (name, tree) in &trees {
+                writeln!(
+                    out,
+                    "  {} — Composite {}% (Evidence {}%, Manual {}) | Bottleneck: {}",
+                    name,
+                    tree.composite_pos_pct,
+                    tree.evidence_pos_pct,
+                    tree.manual_pos_pct
+                        .map(|m| format!("{m}%"))
+                        .unwrap_or_else(|| "-".into()),
+                    tree.top_bottleneck.label(),
+                )?;
+                for f in &tree.factors {
+                    let marker = if f.is_top_bottleneck { "*" } else { " " };
+                    writeln!(
+                        out,
+                        "   {marker} {:<26} {:>5}%  sens={}",
+                        f.label, f.probability_pct, f.bottleneck_rnpv_sensitivity
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ResearchCommand::Calibration { json: as_json } => {
+            let scorecard = build_offline_calibration_scorecard(store)
+                .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if as_json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&scorecard)?)?;
+                return Ok(());
+            }
+            writeln!(
+                out,
+                "Brier Calibration Scorecard ({} / {} resolved — {})",
+                scorecard.total_resolved,
+                scorecard.min_required_n,
+                if scorecard.is_unlocked {
+                    "UNLOCKED"
+                } else {
+                    "GATED"
+                }
+            )?;
+            writeln!(
+                out,
+                "  {:<26} {:>4} {:>8} {:>8} {:>8}",
+                "BUCKET", "N", "MANUAL", "EVIDENCE", "SKILL"
+            )?;
+            writeln!(out, "  {}", "-".repeat(60))?;
+            for b in &scorecard.buckets {
+                writeln!(
+                    out,
+                    "  {:<26} {:>4} {:>8} {:>8} {:>8}",
+                    b.label,
+                    b.resolved_count,
+                    b.manual_brier
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    b.evidence_brier
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    b.skill_delta
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                )?;
+            }
+            Ok(())
+        }
+        ResearchCommand::PkPd {
+            ticker,
+            exchange,
+            json: as_json,
+        } => {
+            let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
+            let programs = store.list_drug_programs(asset.id())?;
+            let mut rows = Vec::new();
+            for prog in &programs {
+                let pk_pd = build_offline_program_pk_pd(store, prog.id)
+                    .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+                rows.push((prog.name.clone(), pk_pd));
+            }
+            if as_json {
+                let payload: Vec<_> = rows
+                    .into_iter()
+                    .map(|(name, pk_pd)| json!({ "program_name": name, "pk_pd": pk_pd }))
+                    .collect();
+                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                return Ok(());
+            }
+            if rows.is_empty() {
+                writeln!(out, "No drug programs tracked for {}.", asset.ticker())?;
+                return Ok(());
+            }
+            writeln!(out, "PK/PD Unbound Coverage — {}", asset.ticker())?;
+            writeln!(
+                out,
+                "  {:<24} {:>10} {:>8} {:>8} {:>6} {:<16}",
+                "PROGRAM", "CMIN,U(nM)", "U/IC50", "U/IC90", "P/T", "TIER"
+            )?;
+            writeln!(out, "  {}", "-".repeat(78))?;
+            for (name, p) in &rows {
+                writeln!(
+                    out,
+                    "  {:<24} {:>10} {:>8} {:>8} {:>6} {:<16}",
+                    name,
+                    p.cmin_unbound_nm
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    p.cmin_u_over_ic50
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.cmin_u_over_ic90
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.peak_trough_ratio
+                        .map(|v| format!("{v}x"))
+                        .unwrap_or_else(|| "-".into()),
+                    p.coverage_tier.label(),
+                )?;
+            }
+            Ok(())
+        }
     }
+}
+
+fn find_tracked_trial_by_nct(store: &Store, raw_nct: &str) -> Result<ClinicalTrial, CliError> {
+    let normalized = normalize_nct_id(raw_nct).map_err(CliError::InvalidInput)?;
+    let grouped = store.list_all_clinical_trials_grouped()?;
+    for trials in grouped.into_values() {
+        if let Some(found) = trials
+            .into_iter()
+            .find(|t| t.nct_id.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(found);
+        }
+    }
+    Err(CliError::InvalidInput(format!(
+        "tracked clinical trial '{normalized}' not found"
+    )))
 }
 
 fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<(), CliError> {

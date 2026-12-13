@@ -1,5 +1,18 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import {
+    ALL_CMC_STATUSES,
+    CAUSAL_FACTOR_SHORT_LABELS,
+    CMC_STATUS_LABELS,
+    PK_PD_TIER_LABELS,
+    type CausalFactorKey,
+    type CmcItemStatus,
+    type ConvictionTreeResponse,
+    type HypothesisWhatIfResponse,
+    type ProgramCmcChecklist,
+    type ProgramPkPdProfile,
+  } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
   import {
     PROGRAM_STAGE_LABELS,
@@ -37,6 +50,31 @@
   let taSaving = $state(false);
   let applyingPos = $state(false);
   let selectedTa = $state<string>('');
+
+  // Phase 8C: 4-factor causal conviction tree & what-if shock
+  let convictionTree = $state<ConvictionTreeResponse | null>(null);
+  let convictionLoading = $state(false);
+  let whatIfOpen = $state(false);
+  let whatIfFactor = $state<CausalFactorKey>('h_bio');
+  let whatIfDelta = $state('-0.5');
+  let whatIfLabel = $state('');
+  let whatIfBusy = $state(false);
+  let whatIfResult = $state<HypothesisWhatIfResponse | null>(null);
+
+  // Phase 8C: PK/PD Coverage (Cmin,u / IC90)
+  let pkpd = $state<ProgramPkPdProfile | null>(null);
+  let pkpdSaving = $state(false);
+  let pkpdCmin = $state('');
+  let pkpdCmax = $state('');
+  let pkpdFu = $state('');
+  let pkpdIc50 = $state('');
+  let pkpdIc90 = $state('');
+  let pkpdMw = $state('');
+
+  // Phase 8C: Modality Pre-BLA CMC Checklist
+  let cmcChecklist = $state<ProgramCmcChecklist | null>(null);
+  let cmcOpen = $state(false);
+  let cmcSaving = $state(false);
 
   // Translational matrix state
   let trLoading = $state(false);
@@ -83,9 +121,23 @@
       fdaSearched = false;
       trSummary = null;
       fdaLabels = [];
+      convictionTree = null;
+      whatIfResult = null;
+      whatIfOpen = false;
+      pkpd = null;
+      pkpdCmin = '';
+      pkpdCmax = '';
+      pkpdFu = '';
+      pkpdIc50 = '';
+      pkpdIc90 = '';
+      pkpdMw = '';
+      cmcChecklist = null;
+      cmcOpen = false;
       error = null;
       void loadTranslational(id, loadSeq);
       void loadFdaLabels(id, loadSeq);
+      void loadConvictionTree(id, loadSeq);
+      void loadPkPdAndCmc(id, loadSeq);
     }
   });
 
@@ -142,6 +194,7 @@
       trSummary = res.summary;
       onToast?.('Translational matrix saved — PoS calibration refreshed');
       await onProgramUpdated?.();
+      void loadConvictionTree(program.id, loadSeq);
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : 'Failed to save translational matrix';
     } finally {
@@ -261,6 +314,7 @@
       });
       onToast?.('Therapeutic area updated');
       await onProgramUpdated?.();
+      void loadConvictionTree(program.id, loadSeq);
     } catch (err) {
       selectedTa = program.therapeutic_area ?? '';
       error = err instanceof ApiClientError ? err.message : 'Failed to update therapeutic area';
@@ -280,11 +334,166 @@
       });
       onToast?.(`Applied Evidence PoS (${evPos}%) to ${program.name}`);
       await onProgramUpdated?.();
+      void loadConvictionTree(program.id, loadSeq);
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Failed to apply PoS';
     } finally {
       applyingPos = false;
     }
+  }
+
+  async function loadConvictionTree(programId: string, seq: number) {
+    convictionLoading = true;
+    try {
+      const res = await forensicsApi.getProgramConvictionTree(programId);
+      if (seq !== loadSeq || programId !== program.id) return;
+      convictionTree = res;
+      if (res.top_bottleneck) {
+        whatIfFactor = res.top_bottleneck;
+      }
+    } catch {
+      if (seq !== loadSeq || programId !== program.id) return;
+      convictionTree = null;
+    } finally {
+      if (seq === loadSeq && programId === program.id) {
+        convictionLoading = false;
+      }
+    }
+  }
+
+  async function runWhatIf(persist: boolean) {
+    if (!convictionTree || whatIfBusy) return;
+    const trimmedDelta = whatIfDelta.trim();
+    if (!trimmedDelta || !Number.isFinite(Number(trimmedDelta))) {
+      error = 'Enter a numeric log-odds shock (e.g. -0.5 or +0.4).';
+      return;
+    }
+    whatIfBusy = true;
+    error = null;
+    try {
+      const res = await forensicsApi.runHypothesisWhatIf(convictionTree.hypothesis_id, {
+        factor_key: whatIfFactor,
+        delta_log_odds: trimmedDelta,
+        event_label: whatIfLabel.trim() || null,
+        persist,
+      });
+      whatIfResult = res;
+      if (persist) {
+        onToast?.(`Persisted ${CAUSAL_FACTOR_SHORT_LABELS[whatIfFactor]} shock (${fmtDelta(res.delta_pp)})`);
+        whatIfLabel = '';
+        await loadConvictionTree(program.id, loadSeq);
+        await onProgramUpdated?.();
+      }
+    } catch (err) {
+      error = err instanceof ApiClientError ? err.message : 'What-if simulation failed';
+    } finally {
+      whatIfBusy = false;
+    }
+  }
+
+  async function loadPkPdAndCmc(programId: string, seq: number) {
+    try {
+      const [pkRes, cmcRes] = await Promise.all([
+        forensicsApi.getProgramPkPd(programId).catch(() => null),
+        forensicsApi.getProgramCmcChecklist(programId).catch(() => null),
+      ]);
+      if (seq !== loadSeq || programId !== program.id) return;
+      pkpd = pkRes;
+      if (pkRes) {
+        pkpdCmin = pkRes.cmin_total_ng_ml ?? '';
+        pkpdCmax = pkRes.cmax_total_ng_ml ?? '';
+        pkpdFu = pkRes.fu_plasma ?? '';
+        pkpdIc50 = pkRes.ic50_nm ?? '';
+        pkpdIc90 = pkRes.ic90_nm ?? '';
+        pkpdMw = pkRes.mw_da ?? '';
+      }
+      cmcChecklist = cmcRes;
+    } catch {
+      if (seq !== loadSeq || programId !== program.id) return;
+    }
+  }
+
+  function optNumericStr(val: string): string | null {
+    const t = val.trim();
+    return t ? t : null;
+  }
+
+  async function savePkPd(e?: SubmitEvent) {
+    e?.preventDefault();
+    if (pkpdSaving) return;
+    pkpdSaving = true;
+    error = null;
+    try {
+      const saved = await forensicsApi.saveProgramPkPd(program.id, {
+        cmin_total_ng_ml: optNumericStr(pkpdCmin),
+        cmax_total_ng_ml: optNumericStr(pkpdCmax),
+        fu_plasma: optNumericStr(pkpdFu),
+        ic50_nm: optNumericStr(pkpdIc50),
+        ic90_nm: optNumericStr(pkpdIc90),
+        mw_da: optNumericStr(pkpdMw),
+      });
+      pkpd = saved;
+      onToast?.('PK/PD coverage saved');
+      void loadConvictionTree(program.id, loadSeq);
+      await onProgramUpdated?.();
+    } catch (err) {
+      error = err instanceof ApiClientError ? err.message : 'Failed to save PK/PD profile';
+    } finally {
+      pkpdSaving = false;
+    }
+  }
+
+  async function handleCmcStatusChange(itemKey: string, nextStatus: CmcItemStatus) {
+    if (!cmcChecklist || cmcSaving) return;
+    cmcSaving = true;
+    error = null;
+    const nextItems = cmcChecklist.items.map((it) => ({
+      key: it.key,
+      status: it.key === itemKey ? nextStatus : it.status,
+      notes: it.notes,
+    }));
+    try {
+      const saved = await forensicsApi.saveProgramCmcChecklist(program.id, {
+        items: nextItems,
+      });
+      cmcChecklist = saved;
+      void loadConvictionTree(program.id, loadSeq);
+    } catch (err) {
+      error = err instanceof ApiClientError ? err.message : 'Failed to update CMC checklist';
+    } finally {
+      cmcSaving = false;
+    }
+  }
+
+  function fmtRatio(raw?: string | null): string {
+    if (!raw) return '—';
+    const n = Number(raw);
+    return Number.isFinite(n) ? `${n.toFixed(2)}×` : raw;
+  }
+
+  function fmtPctClean(raw?: string | null): string {
+    if (!raw) return '—';
+    const n = Number(raw);
+    return Number.isFinite(n) ? `${n.toFixed(1)}%` : `${raw}%`;
+  }
+
+  function clampPct(raw?: string | null): number {
+    const n = Number(raw ?? 0);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, n));
+  }
+
+  function cmcTierClass(chk: ProgramCmcChecklist): string {
+    const raw = (chk.risk_tier ?? chk.readiness_tier ?? '').toLowerCase();
+    if (raw === 'low' || raw === 'ready' || raw === 'robust') return 'low';
+    if (raw === 'high' || raw === 'at_risk' || raw === 'critical') return 'high';
+    if (raw === 'moderate' || raw === 'watch' || raw === 'marginal') return 'moderate';
+    return 'info';
+  }
+
+  function cmcTierLabel(chk: ProgramCmcChecklist): string {
+    const raw = chk.risk_tier ?? chk.readiness_tier ?? '';
+    return raw ? raw.replace(/_/g, ' ') : '';
   }
 
   function gradeClass(grade?: string | null): string {
@@ -439,6 +648,109 @@
             </div>
           </div>
 
+          <div class="fr-conv-wrap">
+            <div class="fr-section-head">
+              <span class="micro-label">Causal 4-Factor Conviction</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                {#if convictionTree}
+                  <span class="fr-disclosure-meta">
+                    Composite <strong class="fr-num" style="color:var(--fg)">{fmtPctClean(convictionTree.composite_pos_pct)}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-ghost sm"
+                    onclick={() => (whatIfOpen = !whatIfOpen)}
+                  >
+                    {whatIfOpen ? 'Hide what-if' : 'What-if shock'}
+                  </button>
+                {:else if convictionLoading}
+                  <span class="fr-disclosure-meta">Loading…</span>
+                {/if}
+              </div>
+            </div>
+
+            {#if convictionTree && convictionTree.factors.length > 0}
+              <div class="fr-conv-bar-grid">
+                {#each convictionTree.factors as f (f.factor_key)}
+                  <div
+                    class="fr-conv-factor"
+                    class:bottleneck={f.is_top_bottleneck}
+                    title={f.evidence_notes?.join(' · ') ?? ''}
+                  >
+                    <div class="fr-conv-factor-head">
+                      <span class="fr-conv-factor-key">{CAUSAL_FACTOR_SHORT_LABELS[f.factor_key] ?? f.factor_key}</span>
+                      <span class="fr-conv-factor-pct">{fmtPctClean(f.probability_pct)}</span>
+                    </div>
+                    <div class="fr-conv-track">
+                      <div class="fr-conv-fill" style="width:{clampPct(f.probability_pct)}%"></div>
+                    </div>
+                    <div class="fr-conv-factor-sub">{f.label}</div>
+                  </div>
+                {/each}
+              </div>
+
+              {#if convictionTree.top_bottleneck_summary}
+                <div class="fr-conv-bottleneck-line">
+                  <div>
+                    <span class="fr-conv-bottleneck-label">Top bottleneck</span>
+                    <span>{convictionTree.top_bottleneck_summary}</span>
+                  </div>
+                </div>
+              {/if}
+
+              {#if whatIfOpen}
+                <form
+                  class="fr-whatif-bar"
+                  onsubmit={(e) => {
+                    e.preventDefault();
+                    void runWhatIf(false);
+                  }}
+                >
+                  <select class="input" style="width:92px" bind:value={whatIfFactor} aria-label="Causal factor">
+                    <option value="h_bio">H_bio</option>
+                    <option value="h_drug">H_drug</option>
+                    <option value="h_trial">H_trial</option>
+                    <option value="h_reg">H_reg</option>
+                  </select>
+                  <input
+                    class="input fr-num"
+                    style="width:76px"
+                    type="text"
+                    inputmode="decimal"
+                    bind:value={whatIfDelta}
+                    placeholder="-0.5"
+                    aria-label="Log-odds delta"
+                    title="Delta log-odds (e.g. -0.5 or +0.4)"
+                  />
+                  <input
+                    class="input"
+                    style="flex:1;min-width:140px"
+                    type="text"
+                    bind:value={whatIfLabel}
+                    placeholder="Optional event label (e.g. rival Ph2 futility)"
+                  />
+                  <button type="submit" class="btn btn-ghost sm" disabled={whatIfBusy}>
+                    {whatIfBusy ? '…' : 'Preview'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost sm"
+                    disabled={whatIfBusy}
+                    onclick={() => void runWhatIf(true)}
+                  >
+                    Persist
+                  </button>
+                  {#if whatIfResult}
+                    {@const isPos = Number(whatIfResult.delta_pp) >= 0}
+                    <span class="fr-whatif-delta {isPos ? 'pos' : 'neg'}">
+                      {fmtPctClean(whatIfResult.before_pos_pct)} → {fmtPctClean(whatIfResult.after_pos_pct)} ({fmtDelta(whatIfResult.delta_pp)})
+                    </span>
+                  {/if}
+                </form>
+              {/if}
+            {/if}
+          </div>
+
           <div class="micro-label" style="margin-bottom: 8px;">Evidence Calibration Waterfall</div>
           {#if cal.adjustments.length === 0}
             <div class="empty-state">
@@ -585,6 +897,143 @@
             </div>
             <input class="input" type="text" bind:value={safetyNotes} placeholder="Rationale: e.g. 12× NOAEL margin in 28-day NHP GLP tox…" />
           </div>
+
+          <div class="fr-pkpd-section">
+            <div class="fr-section-head">
+              <div>
+                <div class="micro-label">PK/PD Coverage (Cmin,u / IC90)</div>
+                <div class="field-hint">
+                  Free trough concentration bridge against cellular potency.
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost sm"
+                disabled={pkpdSaving}
+                onclick={() => void savePkPd()}
+              >
+                {pkpdSaving ? 'Saving…' : 'Save PK/PD'}
+              </button>
+            </div>
+
+            <form class="fr-pkpd-inputs" onsubmit={savePkPd}>
+              <label class="fr-bm-field">
+                <span>Cmin tot (ng/mL)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdCmin} placeholder="e.g. 420" />
+              </label>
+              <label class="fr-bm-field">
+                <span>Cmax tot (ng/mL)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdCmax} placeholder="e.g. 1800" />
+              </label>
+              <label class="fr-bm-field">
+                <span>fu (0–1)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdFu} placeholder="e.g. 0.05" />
+              </label>
+              <label class="fr-bm-field">
+                <span>IC50 (nM)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdIc50} placeholder="e.g. 4.2" />
+              </label>
+              <label class="fr-bm-field">
+                <span>IC90 (nM)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdIc90} placeholder="e.g. 18.0" />
+              </label>
+              <label class="fr-bm-field">
+                <span>MW (Da)</span>
+                <input class="input fr-num" type="text" inputmode="decimal" bind:value={pkpdMw} placeholder="e.g. 480" />
+              </label>
+            </form>
+
+            {#if pkpd}
+              <div class="fr-pkpd-metrics {pkpd.coverage_tier}">
+                <span class="fr-pkpd-kv">
+                  <span class="fr-pkpd-k">Cmin,u</span>
+                  <span class="fr-pkpd-v">{pkpd.cmin_unbound_nm ? `${Number(pkpd.cmin_unbound_nm).toFixed(1)} nM` : '—'}</span>
+                </span>
+                <span class="fr-pkpd-kv">
+                  <span class="fr-pkpd-k">Cmin,u/IC50</span>
+                  <span class="fr-pkpd-v">{fmtRatio(pkpd.cmin_u_over_ic50)}</span>
+                </span>
+                <span class="fr-pkpd-kv">
+                  <span class="fr-pkpd-k">Cmin,u/IC90</span>
+                  <span class="fr-pkpd-v">{fmtRatio(pkpd.cmin_u_over_ic90)}</span>
+                </span>
+                <span class="fr-pkpd-kv">
+                  <span class="fr-pkpd-k">Peak/Trough</span>
+                  <span class="fr-pkpd-v">{fmtRatio(pkpd.peak_trough_ratio)}</span>
+                </span>
+                <span class="fr-tier-text {pkpd.coverage_tier}" style="margin-left:auto">
+                  {PK_PD_TIER_LABELS[pkpd.coverage_tier] ?? pkpd.coverage_tier}
+                </span>
+              </div>
+            {/if}
+          </div>
+
+          <div class="fr-disclosure-bar" style="margin-top: var(--gutter-sm);">
+            <button
+              type="button"
+              class="fr-disclosure-toggle"
+              aria-expanded={cmcOpen}
+              onclick={() => (cmcOpen = !cmcOpen)}
+            >
+              <span>{cmcOpen ? '▾' : '▸'} Pre-BLA CMC Checklist</span>
+              {#if cmcChecklist}
+                <span class="fr-disclosure-meta">
+                  {cmcChecklist.modality.replace(/_/g, ' ')} · {fmtPctClean(cmcChecklist.readiness_score_pct)}
+                </span>
+                <span class="fr-tier-text {cmcTierClass(cmcChecklist)}">
+                  {cmcTierLabel(cmcChecklist)}
+                </span>
+              {/if}
+            </button>
+          </div>
+
+          {#if cmcOpen}
+            <div class="fr-disclosure-body">
+              {#if cmcChecklist && cmcChecklist.items.length > 0}
+                <table class="fr-cmc-table">
+                  <thead>
+                    <tr>
+                      <th>CMC Readiness Item</th>
+                      <th class="num">Wt</th>
+                      <th style="width:128px">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each cmcChecklist.items as item (item.key)}
+                      <tr>
+                        <td>
+                          <div style="color:var(--fg)">{item.label}</div>
+                          {#if item.category}
+                            <div class="fr-disclosure-meta">{item.category}</div>
+                          {/if}
+                        </td>
+                        <td class="num">{item.weight_pct ?? item.weight ?? '—'}%</td>
+                        <td>
+                          <select
+                            class="input fr-cmc-status-select"
+                            value={item.status}
+                            disabled={cmcSaving}
+                            aria-label={`Status for ${item.label}`}
+                            onchange={(e) =>
+                              handleCmcStatusChange(
+                                item.key,
+                                (e.currentTarget as HTMLSelectElement).value as CmcItemStatus,
+                              )}
+                          >
+                            {#each ALL_CMC_STATUSES as st (st)}
+                              <option value={st}>{CMC_STATUS_LABELS[st]}</option>
+                            {/each}
+                          </select>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}
+                <div class="dim" style="font-size:12px">No CMC checklist items available for this modality.</div>
+              {/if}
+            </div>
+          {/if}
         {/if}
 
       {:else}

@@ -130,6 +130,76 @@ impl FromStr for TargetActionType {
     }
 }
 
+/// Human genetic directionality verification for a [`BiologicalTarget`].
+/// Prevents investing behind a high-GWAS target whose causal direction is
+/// unverified or misaligned with inhibition/activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneticDirectionality {
+    GainOfFunctionInhibit,
+    LossOfFunctionProtect,
+    LossOfFunctionDisease,
+    #[default]
+    Unverified,
+}
+
+impl GeneticDirectionality {
+    pub const ALL: [GeneticDirectionality; 4] = [
+        GeneticDirectionality::GainOfFunctionInhibit,
+        GeneticDirectionality::LossOfFunctionProtect,
+        GeneticDirectionality::LossOfFunctionDisease,
+        GeneticDirectionality::Unverified,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GeneticDirectionality::GainOfFunctionInhibit => "gain_of_function_inhibit",
+            GeneticDirectionality::LossOfFunctionProtect => "loss_of_function_protect",
+            GeneticDirectionality::LossOfFunctionDisease => "loss_of_function_disease",
+            GeneticDirectionality::Unverified => "unverified",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GeneticDirectionality::GainOfFunctionInhibit => "GoF (Inhibit)",
+            GeneticDirectionality::LossOfFunctionProtect => "LoF (Protective)",
+            GeneticDirectionality::LossOfFunctionDisease => "LoF (Disease-Causing)",
+            GeneticDirectionality::Unverified => "Unverified",
+        }
+    }
+
+    pub fn is_verified(&self) -> bool {
+        !matches!(self, GeneticDirectionality::Unverified)
+    }
+}
+
+impl fmt::Display for GeneticDirectionality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GeneticDirectionality {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gain_of_function_inhibit" | "gof_inhibit" | "gof" => {
+                Ok(GeneticDirectionality::GainOfFunctionInhibit)
+            }
+            "loss_of_function_protect" | "lof_protect" => {
+                Ok(GeneticDirectionality::LossOfFunctionProtect)
+            }
+            "loss_of_function_disease" | "lof_disease" => {
+                Ok(GeneticDirectionality::LossOfFunctionDisease)
+            }
+            "unverified" => Ok(GeneticDirectionality::Unverified),
+            other => Err(format!("unknown genetic directionality: {other}")),
+        }
+    }
+}
+
 /// Persisted biological target (gene/protein) shared across tracked drug programs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiologicalTarget {
@@ -146,6 +216,8 @@ pub struct BiologicalTarget {
     pub pathway: Option<String>,
     #[serde(default)]
     pub biology_summary: String,
+    #[serde(default)]
+    pub directionality_verified: Option<GeneticDirectionality>,
     #[serde(default)]
     pub open_targets_profile: Option<TargetBiologyProfile>,
     #[serde(default)]
@@ -280,6 +352,61 @@ pub struct TargetSafetyLiability {
     pub tissues: Vec<String>,
 }
 
+/// gnomAD loss-of-function genetic constraint metrics (`target.geneticConstraint`).
+/// Informational haploinsufficiency context — never a blunt penalty.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TargetGeneticConstraint {
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pli: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub loeuf: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub oe_lof: Option<Decimal>,
+}
+
+/// Cancer cell-line dependency summary from DepMap (`target.depMapEssentiality`).
+/// Strictly gated to `TherapeuticArea::Oncology` when scoring target biology.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DepMapLineageDependency {
+    pub lineage: String,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub gene_effect: Option<Decimal>,
+    #[serde(default)]
+    pub dependent_cell_lines: Option<u32>,
+    #[serde(default)]
+    pub total_cell_lines: Option<u32>,
+}
+
+/// Protein-protein / pathway interaction edge from Open Targets (`target.interactions`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TargetInteractionEdge {
+    pub target_b_ensembl_id: String,
+    pub target_b_symbol: String,
+    #[serde(default)]
+    pub source_database: String,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub score: Option<Decimal>,
+    #[serde(default)]
+    pub interaction_type: Option<String>,
+}
+
+/// Clinical-stage known drug reference from Open Targets (`target.knownDrugs`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TargetKnownDrugRef {
+    pub drug_id: String,
+    pub drug_name: String,
+    #[serde(default)]
+    pub drug_type: Option<String>,
+    #[serde(default)]
+    pub phase: Option<u8>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub disease_name: Option<String>,
+    #[serde(default)]
+    pub mechanism_of_action: Option<String>,
+}
+
 /// Structured Open Targets Platform profile cached on a [`BiologicalTarget`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetBiologyProfile {
@@ -302,6 +429,16 @@ pub struct TargetBiologyProfile {
     pub baseline_expressions: Vec<TargetBaselineExpression>,
     #[serde(default)]
     pub safety_liabilities: Vec<TargetSafetyLiability>,
+    #[serde(default)]
+    pub subcellular_locations: Vec<String>,
+    #[serde(default)]
+    pub genetic_constraint: Option<TargetGeneticConstraint>,
+    #[serde(default)]
+    pub depmap_essentiality: Vec<DepMapLineageDependency>,
+    #[serde(default)]
+    pub interactions: Vec<TargetInteractionEdge>,
+    #[serde(default)]
+    pub known_drugs: Vec<TargetKnownDrugRef>,
     pub fetched_at: DateTime<Utc>,
 }
 

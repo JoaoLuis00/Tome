@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
+  import { forensicsApi } from '../lib/forensicsApi';
+  import type { TradeMoaOverlapCheck } from '../lib/forensicsTypes';
   import { assetSymbol, fmtMoney, fmtQty, num, todayIso } from '../lib/format';
   import type {
     CreateTransactionPayload,
@@ -67,6 +69,44 @@
   let symbolFieldEl = $state<HTMLDivElement | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
   let searchSeq = 0;
+
+  let moaOverlap = $state<TradeMoaOverlapCheck | null>(null);
+  let moaCheckSeq = 0;
+
+  $effect(() => {
+    const pid = portfolioId;
+    const k = kind;
+    const sym = symbol.trim().toUpperCase();
+    const q = parseFloat(quantity);
+    const p = parseFloat(price);
+    const assetId = heldMatch?.asset.id;
+
+    if (k !== 'buy' || !pid || !sym || !Number.isFinite(q) || !Number.isFinite(p) || q <= 0 || p <= 0) {
+      moaOverlap = null;
+      return;
+    }
+
+    const notional = (q * p).toFixed(2);
+    const seq = ++moaCheckSeq;
+    const handle = setTimeout(() => {
+      void forensicsApi
+        .checkTradeMoaOverlap(pid, {
+          ...(assetId ? { asset_id: assetId } : {}),
+          symbol: sym,
+          notional_usd: notional,
+        })
+        .then((res) => {
+          if (seq === moaCheckSeq) moaOverlap = res;
+        })
+        .catch(() => {
+          if (seq === moaCheckSeq) moaOverlap = null;
+        });
+    }, 300);
+
+    return () => {
+      clearTimeout(handle);
+    };
+  });
 
   function dismissSuggest() {
     searchSeq += 1;
@@ -451,6 +491,33 @@
           <div class="trade-summary-bar">
             <span class="muted">{liveSummary.label}</span>
             <strong class="mono">{liveSummary.value}</strong>
+          </div>
+        {/if}
+
+        {#if kind === 'buy' && moaOverlap?.has_warning}
+          <div class="trade-moa-strip" role="status">
+            <div class="trade-moa-strip-main">
+              <span class="trade-moa-strip-label">MoA overlap</span>
+              <span>
+                {#if moaOverlap.overlapping_targets.length > 0}
+                  {moaOverlap.overlapping_targets.join(', ')}
+                {:else if moaOverlap.overlapping_pathways.length > 0}
+                  {moaOverlap.overlapping_pathways.join(', ')}
+                {:else}
+                  {moaOverlap.warning_summary || 'Shared biological exposure'}
+                {/if}
+              </span>
+            </div>
+            <span class="trade-moa-strip-metric">
+              {#if moaOverlap.projected_target_nav_pct}
+                → {moaOverlap.projected_target_nav_pct}% NAV
+              {:else}
+                +{moaOverlap.proposed_weight_pct}% wt
+              {/if}
+              {#if moaOverlap.projected_effective_bets}
+                · N_eff {moaOverlap.projected_effective_bets}
+              {/if}
+            </span>
           </div>
         {/if}
       </div>

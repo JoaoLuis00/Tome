@@ -1490,6 +1490,9 @@ fn logit_to_prob_pct(logit: f64) -> f64 {
 /// Pure Evidence-Anchored PoS Calibration combining historical Phase × TA base rate
 /// with 7A (trial design rigor), 7B (human genetics + preclinical literature rigor),
 /// and 7C (statistical readout audits, translational fidelity matrix, openFDA class safety).
+///
+/// Internally delegates to [`calibrate_program_pos_with_factors`] so Tome maintains one
+/// unified PoS + 4-factor causal decomposition engine.
 pub fn calibrate_program_pos(
     program: &DrugProgram,
     trials: &[ClinicalTrial],
@@ -1499,6 +1502,32 @@ pub fn calibrate_program_pos(
     translational: Option<&TranslationalScoreSummary>,
     fda_labels: &[FdaDrugLabel],
 ) -> PosCalibration {
+    calibrate_program_pos_with_factors(
+        program,
+        trials,
+        readouts,
+        target_summaries,
+        literature_rigor,
+        translational,
+        fda_labels,
+    )
+    .0
+}
+
+/// Unified PoS calibration returning both [`PosCalibration`] and the per-factor
+/// log-odds deltas mapped onto `H_bio`, `H_drug`, `H_trial`, and `H_reg`.
+pub fn calibrate_program_pos_with_factors(
+    program: &DrugProgram,
+    trials: &[ClinicalTrial],
+    readouts: &[(&TrialReadout, &ReadoutAuditReport)],
+    target_summaries: &[TargetBiologySummary],
+    literature_rigor: &[PreclinicalRigorSummary],
+    translational: Option<&TranslationalScoreSummary>,
+    fda_labels: &[FdaDrugLabel],
+) -> (
+    PosCalibration,
+    Vec<(crate::domain::conviction::CausalFactorKey, Decimal)>,
+) {
     let (ta, inferred) = match program.therapeutic_area {
         Some(explicit) => (explicit, false),
         None => (infer_therapeutic_area(&program.indication), true),
@@ -1512,18 +1541,21 @@ pub fn calibrate_program_pos(
         let delta_vs_manual_pp = program
             .probability_of_success
             .map(|m| (base_rate_pct - m).round_dp(1));
-        return PosCalibration {
-            therapeutic_area: ta,
-            therapeutic_area_inferred: inferred,
-            stage: program.stage,
-            base_rate_pct,
-            evidence_pos_pct: base_rate_pct,
-            manual_pos_pct: program.probability_of_success,
-            delta_vs_manual_pp,
-            confidence: "High".to_string(),
-            evidence_streams_count: 0,
-            adjustments: Vec::new(),
-        };
+        return (
+            PosCalibration {
+                therapeutic_area: ta,
+                therapeutic_area_inferred: inferred,
+                stage: program.stage,
+                base_rate_pct,
+                evidence_pos_pct: base_rate_pct,
+                manual_pos_pct: program.probability_of_success,
+                delta_vs_manual_pp,
+                confidence: "High".to_string(),
+                evidence_streams_count: 0,
+                adjustments: Vec::new(),
+            },
+            Vec::new(),
+        );
     }
 
     // Collect (source, label, delta_logit, rationale) items across the 6 evidence streams.
@@ -1850,8 +1882,13 @@ pub fn calibrate_program_pos(
     let mut unclamped_shift = 0.0_f64;
     let mut running_pct = base_rate_pct;
     let mut adjustments = Vec::with_capacity(raw_steps.len());
+    let mut factor_deltas = Vec::with_capacity(raw_steps.len());
 
     for (source, label, dl, rationale) in raw_steps {
+        let factor_key = crate::engine::conviction_tree::map_evidence_source_to_factor(source);
+        if let Some(dl_dec) = dec_from_f64_dp(dl, 2) {
+            factor_deltas.push((factor_key, dl_dec));
+        }
         unclamped_shift += dl;
         let next_shift = unclamped_shift.clamp(-1.6, 1.6);
         let next_pct_f = logit_to_prob_pct(base_logit + next_shift);
@@ -1884,18 +1921,21 @@ pub fn calibrate_program_pos(
         "Low".to_string()
     };
 
-    PosCalibration {
-        therapeutic_area: ta,
-        therapeutic_area_inferred: inferred,
-        stage: program.stage,
-        base_rate_pct,
-        evidence_pos_pct,
-        manual_pos_pct: program.probability_of_success,
-        delta_vs_manual_pp,
-        confidence,
-        evidence_streams_count,
-        adjustments,
-    }
+    (
+        PosCalibration {
+            therapeutic_area: ta,
+            therapeutic_area_inferred: inferred,
+            stage: program.stage,
+            base_rate_pct,
+            evidence_pos_pct,
+            manual_pos_pct: program.probability_of_success,
+            delta_vs_manual_pp,
+            confidence,
+            evidence_streams_count,
+            adjustments,
+        },
+        factor_deltas,
+    )
 }
 
 #[cfg(test)]
@@ -2116,6 +2156,9 @@ mod tests {
             has_boxed_warning: true,
             warnings_and_cautions: None,
             adverse_reactions_summary: None,
+            clinical_pharmacology: None,
+            clinical_studies: None,
+            dosage_and_administration: None,
             effective_time: Some("20250101".to_string()),
             is_soc_benchmark: true,
             notes: String::new(),
@@ -2387,6 +2430,9 @@ mod tests {
             has_boxed_warning: true,
             warnings_and_cautions: None,
             adverse_reactions_summary: None,
+            clinical_pharmacology: None,
+            clinical_studies: None,
+            dosage_and_administration: None,
             effective_time: None,
             is_soc_benchmark: true,
             notes: String::new(),

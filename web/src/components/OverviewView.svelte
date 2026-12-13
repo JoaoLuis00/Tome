@@ -22,6 +22,7 @@
   import AllocationChart from './AllocationChart.svelte';
   import EquityCurveChart from './EquityCurveChart.svelte';
   import Icon from './Icon.svelte';
+  import MoaExposurePanel from './MoaExposurePanel.svelte';
 
   interface Props {
     portfolioId: string | null;
@@ -233,6 +234,8 @@
     });
   });
 
+  let rightPaneMode = $state<'allocation' | 'moa'>('allocation');
+
   const showMidCharts = $derived(
     positions.length > 0 || (performance !== null && performance.series.length > 0),
   );
@@ -428,7 +431,21 @@
         ></div>
       </div>
 
-      <AllocationChart {positions} baseCurrency={baseCcy} {onOpenAsset} />
+      {#if rightPaneMode === 'moa'}
+        <MoaExposurePanel
+          {portfolioId}
+          baseCurrency={baseCcy}
+          {refreshTick}
+          onSwitchToAllocation={() => (rightPaneMode = 'allocation')}
+        />
+      {:else}
+        <AllocationChart
+          {positions}
+          baseCurrency={baseCcy}
+          {onOpenAsset}
+          onSwitchToMoa={() => (rightPaneMode = 'moa')}
+        />
+      {/if}
     </div>
 
     <div class="resize-y">

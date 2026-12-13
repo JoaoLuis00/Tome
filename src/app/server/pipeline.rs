@@ -824,11 +824,18 @@ pub(super) async fn get_program_landscape<P: MarketDataProvider>(
     Path(program_id): Path<DrugProgramId>,
     Query(params): Query<LandscapeQueryParams>,
 ) -> Result<Json<ProgramLandscapeResponse>, ApiError> {
-    let program = {
+    let (program, linked_target_symbols) = {
         let store = state.lock_store()?;
-        store
+        let prog = store
             .get_drug_program(program_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?
+            .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?;
+        let symbols: Vec<String> = store
+            .list_targets_for_program(program_id)?
+            .into_iter()
+            .map(|b| b.hgnc_symbol)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        (prog, symbols)
     };
 
     let condition = match params.condition {
@@ -837,6 +844,7 @@ pub(super) async fn get_program_landscape<P: MarketDataProvider>(
     };
     let terms = match params.terms {
         Some(t) => t.trim().to_string(),
+        None if !linked_target_symbols.is_empty() => linked_target_symbols.join(" OR "),
         None => program.mechanism_of_action.trim().to_string(),
     };
 

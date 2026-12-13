@@ -1,5 +1,10 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import { forensicsApi } from '../../lib/forensicsApi';
+  import type {
+    LiteratureMethodsHintsResponse,
+    LiteratureMethodsSource,
+  } from '../../lib/forensicsTypes';
   import {
     PUBLICATION_SOURCE_LABELS,
     type LiteraturePaper,
@@ -71,6 +76,12 @@
   let savingRigor = $state(false);
   let deletingIds = $state<Set<string>>(new Set());
 
+  // Phase 8C: on-demand OA Methods hints
+  let methodsOpen = $state<Record<string, boolean>>({});
+  let methodsCache = $state<Record<string, LiteratureMethodsHintsResponse>>({});
+  let methodsLoading = $state<Record<string, boolean>>({});
+  let methodsError = $state<Record<string, string | null>>({});
+
   const savedKeys = $derived(new Set(papers.map((p) => p.external_key.toLowerCase())));
 
   function currentScopeKey(): string {
@@ -108,6 +119,10 @@
       searchError = null;
       editingRigorId = null;
       expandedAbstracts = {};
+      methodsOpen = {};
+      methodsCache = {};
+      methodsLoading = {};
+      methodsError = {};
       error = null;
     }
 
@@ -396,6 +411,38 @@
       searchQuery = defaultQuery;
     }
   }
+
+  function methodsSourceLabel(source: LiteratureMethodsSource): string {
+    if (source === 'full_text_xml') return 'fullTextXML';
+    if (source === 'abstract_fallback') return 'Abstract fallback';
+    return 'Unavailable';
+  }
+
+  async function toggleMethods(paper: LiteraturePaper) {
+    const id = paper.id;
+    const nextOpen = !methodsOpen[id];
+    methodsOpen = { ...methodsOpen, [id]: nextOpen };
+    if (!nextOpen || methodsCache[id] || methodsLoading[id]) return;
+
+    const scopeKey = currentScopeKey();
+    methodsLoading = { ...methodsLoading, [id]: true };
+    methodsError = { ...methodsError, [id]: null };
+    try {
+      const res = await forensicsApi.getLiteratureMethodsHints(id);
+      if (currentScopeKey() !== scopeKey) return;
+      methodsCache = { ...methodsCache, [id]: res };
+    } catch (err) {
+      if (currentScopeKey() !== scopeKey) return;
+      methodsError = {
+        ...methodsError,
+        [id]: err instanceof Error ? err.message : 'Failed to load methods hints',
+      };
+    } finally {
+      if (currentScopeKey() === scopeKey) {
+        methodsLoading = { ...methodsLoading, [id]: false };
+      }
+    }
+  }
 </script>
 
 <div class="lit-stack">
@@ -579,6 +626,13 @@
             {/if}
             <button
               type="button"
+              class="btn btn-ghost sm"
+              onclick={() => toggleMethods(paper)}
+            >
+              {methodsOpen[paper.id] ? 'Hide Methods' : 'Methods'}
+            </button>
+            <button
+              type="button"
               class="icon-btn sm"
               title="Remove paper"
               aria-label="Remove paper"
@@ -592,6 +646,39 @@
 
         {#if expandedAbstracts[paper.id] && paper.abstract_text}
           <div class="lit-abstract">{paper.abstract_text}</div>
+        {/if}
+
+        {#if methodsOpen[paper.id]}
+          {@const mData = methodsCache[paper.id]}
+          {@const mBusy = methodsLoading[paper.id]}
+          {@const mErr = methodsError[paper.id]}
+          <div class="fr-methods-block">
+            {#if mBusy}
+              <div class="dim">Extracting methods sentences…</div>
+            {:else if mErr}
+              <div class="down">{mErr}</div>
+            {:else if mData}
+              <div class="fr-methods-head">
+                <span>
+                  Source: <strong class="fr-num">{methodsSourceLabel(mData.source)}</strong>
+                  {#if mData.pmcid} · <span class="fr-num">{mData.pmcid}</span>{/if}
+                </span>
+                <span class="fr-num">{mData.hints.length} hint{mData.hints.length === 1 ? '' : 's'}</span>
+              </div>
+              {#if mData.hints.length === 0}
+                <div class="dim">
+                  No randomization, blinding, power, or PK/PD method sentences extracted.
+                </div>
+              {:else}
+                {#each mData.hints as hint, idx (`${hint.category}:${idx}`)}
+                  <div class="fr-methods-item">
+                    <span class="fr-methods-cat">{hint.category}</span>
+                    <span class="fr-methods-excerpt">{hint.excerpt}</span>
+                  </div>
+                {/each}
+              {/if}
+            {/if}
+          </div>
         {/if}
 
         {#if paper.rigor_summary && paper.rigor_summary.red_flags.length > 0 && editingRigorId !== paper.id}

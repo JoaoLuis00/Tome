@@ -8,12 +8,15 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::domain::clinical_evidence::OpenFdaSearchHit;
+use crate::domain::safety_forensics::FaersReactionCount;
 use crate::research_data::{BoxFuture, OpenFdaProvider, ResearchDataError};
 
 const OPENFDA_LABEL_ENDPOINT: &str = "https://api.fda.gov/drug/label.json";
+const OPENFDA_FAERS_ENDPOINT: &str = "https://api.fda.gov/drug/event.json";
 const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; openFDA Drug Label Client)";
 const MAX_EXCERPT_CHARS: usize = 700;
+const MAX_CLINPHARM_EXCERPT_CHARS: usize = 1_800;
 
 pub struct OpenFdaApiProvider {
     client: Client,
@@ -135,6 +138,94 @@ impl OpenFdaProvider for OpenFdaApiProvider {
             Ok(parse_openfda_labels_json(&val))
         })
     }
+
+    fn fetch_faers_top_reactions<'a>(
+        &'a self,
+        generic_name: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
+        let name = generic_name.to_string();
+        let lim = limit.clamp(1, 25);
+        Box::pin(async move {
+            let Some(expr) = build_faers_drug_search_expr(&name) else {
+                return Ok(Vec::new());
+            };
+            self.throttle().await;
+            let url = format!(
+                "{OPENFDA_FAERS_ENDPOINT}?search={expr}&count=patient.reaction.reactionmeddrapt.exact&limit={lim}"
+            );
+            let resp =
+                self.client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| ResearchDataError::FetchFailed {
+                        provider: "openfda_faers".into(),
+                        reason: e.to_string(),
+                    })?;
+
+            // openFDA returns HTTP 404 when zero FAERS reports match a drug name.
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            if !resp.status().is_success() {
+                return Err(ResearchDataError::FetchFailed {
+                    provider: "openfda_faers".into(),
+                    reason: format!("HTTP {}", resp.status()),
+                });
+            }
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| ResearchDataError::FetchFailed {
+                    provider: "openfda_faers".into(),
+                    reason: format!("invalid JSON: {e}"),
+                })?;
+            Ok(parse_openfda_faers_counts_json(&val, lim))
+        })
+    }
+}
+
+pub(crate) fn build_faers_drug_search_expr(generic_name: &str) -> Option<String> {
+    let cleaned: String = generic_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == ' ' || c == '-' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let encoded = format!("%22{}%22", trimmed.replace(' ', "+"));
+    Some(format!("patient.drug.medicinalproduct:{encoded}"))
+}
+
+pub(crate) fn parse_openfda_faers_counts_json(
+    root: &Value,
+    limit: usize,
+) -> Vec<FaersReactionCount> {
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|item| {
+            let term = item
+                .get("term")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let count = item.get("count").and_then(Value::as_u64)?;
+            Some(FaersReactionCount { term, count })
+        })
+        .take(limit)
+        .collect()
 }
 
 fn clean_excerpt(raw: Option<&str>, max_chars: usize) -> Option<String> {
@@ -250,6 +341,17 @@ pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
         let ae_raw = join_strings_in_array(entry.get("adverse_reactions"));
         let adverse_reactions_summary = clean_excerpt(ae_raw.as_deref(), MAX_EXCERPT_CHARS);
 
+        let clinpharm_raw = join_strings_in_array(entry.get("clinical_pharmacology"));
+        let clinical_pharmacology =
+            clean_excerpt(clinpharm_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
+        let studies_raw = join_strings_in_array(entry.get("clinical_studies"));
+        let clinical_studies = clean_excerpt(studies_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
+        let dosage_raw = join_strings_in_array(entry.get("dosage_and_administration"));
+        let dosage_and_administration =
+            clean_excerpt(dosage_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
+
         let effective_time = entry
             .get("effective_time")
             .and_then(|v| v.as_str())
@@ -270,6 +372,9 @@ pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
             has_boxed_warning,
             warnings_and_cautions,
             adverse_reactions_summary,
+            clinical_pharmacology,
+            clinical_studies,
+            dosage_and_administration,
             effective_time,
         });
     }
@@ -337,5 +442,63 @@ mod tests {
         assert!(hyphenated.contains("openfda.brand_name:%22PD-1%22"));
         let multi = build_openfda_search_expr("GLP-1 agonist").unwrap();
         assert!(multi.contains("%22GLP-1+agonist%22"));
+    }
+
+    #[test]
+    fn parses_openfda_faers_top_reactions_json() {
+        let payload = json!({
+            "results": [
+                {"term": "HEPATOTOXICITY", "count": 312},
+                {"term": "NAUSEA", "count": 198},
+                {"term": "", "count": 5}
+            ]
+        });
+        let rows = parse_openfda_faers_counts_json(&payload, 25);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].term, "HEPATOTOXICITY");
+        assert_eq!(rows[0].count, 312);
+        assert_eq!(
+            build_faers_drug_search_expr("upadacitinib").as_deref(),
+            Some("patient.drug.medicinalproduct:%22upadacitinib%22")
+        );
+    }
+
+    #[test]
+    fn parses_openfda_clinpharm_studies_and_dosage_sections() {
+        let payload = json!({
+            "results": [{
+                "set_id": "set-pk-01",
+                "openfda": {
+                    "brand_name": ["SOTYKTU"],
+                    "generic_name": ["DEUCRAVACITINIB"]
+                },
+                "clinical_pharmacology": ["Mean steady-state Cmin was 45 ng/mL with 82% plasma protein binding."],
+                "clinical_studies": ["In POETYK PSO-1 (N=666), PASI 75 at Week 16 was 58.4% vs 12.7% placebo."],
+                "dosage_and_administration": ["Recommended dosage is 6 mg taken orally once daily."]
+            }]
+        });
+        let hits = parse_openfda_labels_json(&payload);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0]
+                .clinical_pharmacology
+                .as_deref()
+                .unwrap()
+                .contains("45 ng/mL")
+        );
+        assert!(
+            hits[0]
+                .clinical_studies
+                .as_deref()
+                .unwrap()
+                .contains("POETYK")
+        );
+        assert!(
+            hits[0]
+                .dosage_and_administration
+                .as_deref()
+                .unwrap()
+                .contains("6 mg")
+        );
     }
 }

@@ -5,12 +5,15 @@
 
 mod alerts;
 mod cache;
+mod catalyst_rubrics;
 mod clinical_evidence;
+mod conviction;
 mod filings;
 mod funds;
 mod migrations;
 mod pipeline;
 mod portfolio;
+mod protocol_forensics;
 mod research;
 mod target_biology;
 #[cfg(test)]

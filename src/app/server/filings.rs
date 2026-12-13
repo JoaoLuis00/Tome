@@ -14,11 +14,18 @@ use serde_json::json;
 use crate::app::poller::{ResolvedAlertSettings, dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::storage::Store;
 use crate::domain::asset::Asset;
+use crate::domain::catalyst_valuation::{FinancingTrapFlag, MispricingSignal};
+use crate::domain::operational_forensics::DistressLevel;
 use crate::domain::research::{
-    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, FilingCategory, PROVIDER_SEC_CIK,
-    ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
+    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, DrugModality, FilingCategory,
+    PROVIDER_SEC_CIK, ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
 };
 use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alerts, policy_map};
+use crate::engine::catalyst_valuation::{
+    compute_catalyst_payoff, detect_mispricing_signals, evaluate_catalyst_financing_flags,
+    parse_binary_risk_settings, solve_implied_moa_valuation,
+};
+use crate::engine::operational_forensics::detect_operational_convergence;
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
 };
@@ -695,6 +702,22 @@ pub(super) struct BiotechMatrixRow {
     overdue_catalyst_count: usize,
     tracked_funds_count: usize,
     tracked_funds_added_count: usize,
+    targets: Vec<String>,
+    lead_modality: Option<DrugModality>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    implied_pos_bear_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    implied_pos_base_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    implied_pos_bull_pct: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pos_edge_pp: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    up_down_skew: Option<Decimal>,
+    financing_flags: Vec<FinancingTrapFlag>,
+    mispricing_signals: Vec<MispricingSignal>,
+    smart_money_filing_age_days: Option<i64>,
+    operational_distress_level: Option<DistressLevel>,
 }
 
 /// Cached-first bulk rollup across all held, watchlisted, and researched assets.
@@ -774,6 +797,16 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
     let fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
     let mut evidence_cache = BulkEvidenceCache::load(&store)?;
+    let mut filings_map = store.list_all_sec_filings_grouped()?;
+    let mut revisions_map = store.list_all_trial_revisions_grouped()?;
+    let db_settings = store.list_settings()?;
+    let binary_settings = parse_binary_risk_settings(&db_settings);
+    let smart_money_filing_age_days = store
+        .list_all_fund_13f_filings()?
+        .into_iter()
+        .map(|f| f.filing_date)
+        .max()
+        .map(|d| (today - d).num_days().max(0));
 
     let mut rows = Vec::new();
     for asset in assets {
@@ -793,6 +826,15 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let asset_trials = trials_map.remove(&id).unwrap_or_default();
         let trial_count = asset_trials.len();
         let lead_rigor = compute_lead_trial_rigor(&asset_trials);
+        let targets = evidence_cache.target_symbols_for_programs(&programs);
+        let mcap_usd = fundamentals
+            .as_ref()
+            .and_then(|f| f.market_cap)
+            .map(Decimal::from)
+            .and_then(|m| {
+                fx.rate(asset.currency(), crate::domain::asset::Currency::Usd)
+                    .map(|r| (m * r).round_dp(2))
+            });
         let ev_usd = compute_enterprise_value_usd(
             fundamentals
                 .as_ref()
@@ -809,12 +851,11 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         } else {
             None
         };
-        let pipe_val = match evidence_opt.as_ref() {
-            Some(ev) if !programs.is_empty() => {
-                compute_pipeline_valuation_with_evidence(&programs, ev_usd, &ev.calibrations)
-            }
-            _ => compute_pipeline_valuation_with_evidence(&programs, ev_usd, &HashMap::new()),
-        };
+        let empty_calibrations = HashMap::new();
+        let cal_ref = evidence_opt
+            .as_ref()
+            .map_or(&empty_calibrations, |ev| &ev.calibrations);
+        let pipe_val = compute_pipeline_valuation_with_evidence(&programs, ev_usd, cal_ref);
         let lead_prog = programs
             .iter()
             .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
@@ -825,13 +866,10 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                     .filter(|p| p.stage != ProgramStage::Discontinued)
                     .max_by_key(|p| p.stage.rank())
             });
+        let lead_modality = lead_prog.map(|p| p.modality);
         let lead_manual_pos_pct = lead_prog.and_then(|p| p.probability_of_success);
-        let lead_evidence_pos_pct = lead_prog.and_then(|p| {
-            evidence_opt
-                .as_ref()
-                .and_then(|ev| ev.calibrations.get(&p.id))
-                .map(|c| c.evidence_pos_pct)
-        });
+        let lead_evidence_pos_pct =
+            lead_prog.and_then(|p| cal_ref.get(&p.id).map(|c| c.evidence_pos_pct));
         let lead_translational_grade = lead_prog.and_then(|p| {
             evidence_opt
                 .as_ref()
@@ -852,6 +890,71 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let next_catalyst_days = next_catalyst
             .as_ref()
             .map(|c| (c.target_date - today).num_days());
+
+        let asset_filings = filings_map.remove(&id).unwrap_or_default();
+        let asset_revisions = revisions_map.remove(&id).unwrap_or_default();
+        let cat_slice: Vec<Catalyst> = next_catalyst.iter().cloned().collect();
+
+        let implied = solve_implied_moa_valuation(
+            ev_usd,
+            runway.as_ref(),
+            &programs,
+            cal_ref,
+            &cat_slice,
+            &asset_revisions,
+            today,
+            &binary_settings,
+        );
+        let (up_down_skew, financing_flags) = if let Some(ref cat) = next_catalyst {
+            let payoff = compute_catalyst_payoff(
+                cat,
+                &programs,
+                cal_ref,
+                mcap_usd,
+                ev_usd,
+                runway.as_ref(),
+                &asset_filings,
+                &asset_revisions,
+                today,
+                &binary_settings,
+            );
+            (payoff.up_down_skew, payoff.financing_flags)
+        } else {
+            let mut flags = Vec::new();
+            if implied.multi_asset_ambiguity {
+                flags.push(FinancingTrapFlag::MultiAssetAttributionAmbiguity);
+            }
+            if let Some(cat) = cat_slice.first() {
+                flags = evaluate_catalyst_financing_flags(
+                    cat,
+                    ev_usd,
+                    runway.as_ref(),
+                    &asset_filings,
+                    implied.slippage_days_applied,
+                    implied.multi_asset_ambiguity,
+                    today,
+                );
+            }
+            (None, flags)
+        };
+        let tracked_funds_count = fund_counts.get(&id).map_or(0, |(c, _)| *c);
+        let tracked_funds_added_count = fund_counts.get(&id).map_or(0, |(_, a)| *a);
+        let mispricing_signals = detect_mispricing_signals(
+            ev_usd,
+            &implied,
+            &financing_flags,
+            tracked_funds_added_count,
+            smart_money_filing_age_days,
+        );
+        let op_report = detect_operational_convergence(
+            id,
+            &asset_filings,
+            &asset_trials,
+            &asset_revisions,
+            &cat_slice,
+            None,
+            today,
+        );
 
         rows.push(BiotechMatrixRow {
             asset,
@@ -885,8 +988,19 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             next_catalyst,
             next_catalyst_days,
             overdue_catalyst_count: overdue_catalyst_counts.get(&id).copied().unwrap_or(0),
-            tracked_funds_count: fund_counts.get(&id).map_or(0, |(c, _)| *c),
-            tracked_funds_added_count: fund_counts.get(&id).map_or(0, |(_, a)| *a),
+            tracked_funds_count,
+            tracked_funds_added_count,
+            targets,
+            lead_modality,
+            implied_pos_bear_pct: implied.bear_implied_pos_pct,
+            implied_pos_base_pct: implied.base_implied_pos_pct,
+            implied_pos_bull_pct: implied.bull_implied_pos_pct,
+            pos_edge_pp: implied.pos_edge_pp,
+            up_down_skew,
+            financing_flags,
+            mispricing_signals,
+            smart_money_filing_age_days,
+            operational_distress_level: op_report.distress_level,
         });
     }
 

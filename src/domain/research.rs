@@ -331,6 +331,8 @@ pub struct SecFiling {
     pub description: Option<String>,
     pub sec_url: String,
     pub source: String,
+    #[serde(default)]
+    pub items: Vec<String>,
 }
 
 /// Cached XBRL financials paired with optional manual / pro-forma overrides.
@@ -483,9 +485,14 @@ pub fn normalize_sec_cik(raw: &str) -> Result<String, String> {
 pub enum DrugModality {
     SmallMolecule,
     Antibody,
+    Bispecific,
     Adc,
+    Degrader,
+    Radioligand,
     Mrna,
+    Aso,
     GeneTherapy,
+    GeneEditing,
     CellTherapy,
     Peptide,
     Rnai,
@@ -498,13 +505,37 @@ impl DrugModality {
         match self {
             Self::SmallMolecule => "small_molecule",
             Self::Antibody => "antibody",
+            Self::Bispecific => "bispecific",
             Self::Adc => "adc",
+            Self::Degrader => "degrader",
+            Self::Radioligand => "radioligand",
             Self::Mrna => "mrna",
+            Self::Aso => "aso",
             Self::GeneTherapy => "gene_therapy",
+            Self::GeneEditing => "gene_editing",
             Self::CellTherapy => "cell_therapy",
             Self::Peptide => "peptide",
             Self::Rnai => "rnai",
             Self::Other => "other",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SmallMolecule => "Small Molecule",
+            Self::Antibody => "Antibody",
+            Self::Bispecific => "Bispecific",
+            Self::Adc => "ADC",
+            Self::Degrader => "Degrader / Glue",
+            Self::Radioligand => "Radioligand",
+            Self::Mrna => "mRNA",
+            Self::Aso => "ASO",
+            Self::GeneTherapy => "Gene Therapy",
+            Self::GeneEditing => "Gene Editing",
+            Self::CellTherapy => "Cell Therapy",
+            Self::Peptide => "Peptide",
+            Self::Rnai => "RNAi",
+            Self::Other => "Other",
         }
     }
 }
@@ -522,9 +553,14 @@ impl FromStr for DrugModality {
         match s.trim().to_ascii_lowercase().as_str() {
             "small_molecule" | "small molecule" => Ok(Self::SmallMolecule),
             "antibody" | "mab" => Ok(Self::Antibody),
+            "bispecific" | "bsab" | "multispecific" => Ok(Self::Bispecific),
             "adc" => Ok(Self::Adc),
+            "degrader" | "protac" | "molecular_glue" | "molecular glue" => Ok(Self::Degrader),
+            "radioligand" | "rlt" | "radiopharmaceutical" => Ok(Self::Radioligand),
             "mrna" => Ok(Self::Mrna),
+            "aso" | "antisense" => Ok(Self::Aso),
             "gene_therapy" | "gene therapy" => Ok(Self::GeneTherapy),
+            "gene_editing" | "gene editing" | "crispr" => Ok(Self::GeneEditing),
             "cell_therapy" | "cell therapy" => Ok(Self::CellTherapy),
             "peptide" => Ok(Self::Peptide),
             "rnai" => Ok(Self::Rnai),
@@ -853,6 +889,14 @@ pub struct TrialProtocolDetails {
     pub healthy_volunteers: Option<bool>,
     #[serde(default)]
     pub eligibility_criteria: Option<String>,
+    #[serde(default)]
+    pub has_dmc: Option<bool>,
+    #[serde(default)]
+    pub recruiting_site_count: Option<u32>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub us_eu_site_share_pct: Option<Decimal>,
+    #[serde(default)]
+    pub intervention_descriptions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,6 +931,10 @@ pub enum TrialAmendmentKind {
     ArmsChanged,
     ResultsPosted,
     WhyStoppedAdded,
+    EligibilityChanged,
+    OutcomeTimeframeChanged,
+    SiteFootprintShrunk,
+    SecondaryOutcomeChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

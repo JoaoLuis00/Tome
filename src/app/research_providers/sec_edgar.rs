@@ -488,6 +488,7 @@ pub(crate) fn parse_submissions_json(
     let report_dates = json_str_array(recent.get("reportDate"));
     let primary_docs = json_str_array(recent.get("primaryDocument"));
     let descriptions = json_str_array(recent.get("primaryDocDescription"));
+    let items_rows = json_items_array(recent.get("items"));
 
     let cik_num = cik.trim_start_matches('0');
     let cik_path = if cik_num.is_empty() { "0" } else { cik_num };
@@ -527,6 +528,8 @@ pub(crate) fn parse_submissions_json(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let items = items_rows.get(i).cloned().unwrap_or_default();
+
         let acc_nodash = acc.replace('-', "");
         let sec_url = match primary_document.as_deref() {
             Some(doc) => {
@@ -548,6 +551,7 @@ pub(crate) fn parse_submissions_json(
             description,
             sec_url,
             source: "sec_edgar".to_string(),
+            items,
         });
     }
 
@@ -556,6 +560,30 @@ pub(crate) fn parse_submissions_json(
         entity_name,
         filings,
     })
+}
+
+fn json_items_array(val: Option<&Value>) -> Vec<Vec<String>> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|entry| match entry {
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    Value::String(s) => s
+                        .split([',', ';'])
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn json_str_array(val: Option<&Value>) -> Vec<&str> {
@@ -1711,5 +1739,27 @@ mod tests {
         let snap = parse_company_facts_json("0002223338", &payload).unwrap();
         assert_eq!(snap.quarterly_operating_burn, Some(dec!(50000000)));
         assert_eq!(snap.period_end_date, NaiveDate::from_ymd_opt(2026, 3, 31));
+    }
+
+    #[test]
+    fn parse_submissions_extracts_8k_items_without_extra_requests() {
+        let payload = serde_json::json!({
+            "name": "Example Bio Inc.",
+            "filings": {
+                "recent": {
+                    "accessionNumber": ["0001234567-26-000001", "0001234567-26-000002"],
+                    "form": ["8-K", "10-Q"],
+                    "filingDate": ["2026-05-12", "2026-05-01"],
+                    "reportDate": ["2026-05-10", "2026-03-31"],
+                    "primaryDocument": ["f8k.htm", "f10q.htm"],
+                    "primaryDocDescription": ["Current Report", "Quarterly Report"],
+                    "items": [["5.02", "8.01"], []]
+                }
+            }
+        });
+        let res = parse_submissions_json(AssetId::new(), "0001234567", &payload).unwrap();
+        assert_eq!(res.filings.len(), 2);
+        assert_eq!(res.filings[0].items, vec!["5.02", "8.01"]);
+        assert!(res.filings[1].items.is_empty());
     }
 }

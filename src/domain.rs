@@ -7,13 +7,23 @@
 
 pub mod alerts;
 pub mod asset;
+pub mod catalyst_rubric;
+pub mod catalyst_valuation;
 pub mod clinical_evidence;
+pub mod conviction;
 pub mod errors;
 pub mod funds;
+pub mod moa_exposure;
+pub mod moa_radar;
+pub mod operational_forensics;
 pub mod performance;
 pub mod portfolio;
 pub mod position;
+pub mod protocol_forensics;
+pub mod read_through;
 pub mod research;
+pub mod safety_forensics;
 pub mod snapshot;
 pub mod target_biology;
 pub mod transaction;
+pub mod translational_forensics;

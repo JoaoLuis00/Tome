@@ -144,6 +144,12 @@ define_uuid_id!(BiologicalTargetId);
 define_uuid_id!(LiteraturePaperId);
 define_uuid_id!(TrialReadoutId);
 define_uuid_id!(FdaLabelId);
+define_uuid_id!(CatalystRubricId);
+define_uuid_id!(RubricRevisionId);
+define_uuid_id!(ProtocolComparisonId);
+define_uuid_id!(ControlBenchmarkId);
+define_uuid_id!(MoaHypothesisId);
+define_uuid_id!(HypothesisUpdateId);
 
 #[cfg(test)]
 mod tests {

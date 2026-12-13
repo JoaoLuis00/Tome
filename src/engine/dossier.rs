@@ -442,6 +442,82 @@ pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
         let _ = writeln!(out);
     }
 
+    // Operational Distress Convergence (Phase 8A)
+    if !dossier.operational_convergence.is_empty() {
+        let _ = writeln!(out, "## Operational Distress Convergence");
+        for cluster in &dossier.operational_convergence {
+            let _ = writeln!(
+                out,
+                "- **[{}]** {} ({} to {}): {}",
+                cluster.severity.as_str().to_uppercase(),
+                cluster.title,
+                cluster.window_start,
+                cluster.window_end,
+                cluster.summary
+            );
+            for sig in &cluster.signals {
+                let _ = writeln!(out, "  - `{}` ({}): {}", sig.source, sig.date, sig.summary);
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    // Pre-Catalyst Kill-Switch TPP Rubrics (Phase 8A)
+    if !dossier.catalyst_rubrics.is_empty() {
+        let _ = writeln!(out, "## Pre-Catalyst Kill-Switch TPP Rubrics");
+        let _ = writeln!(
+            out,
+            "| Catalyst | Verdict | Hurdles | Locked PoS (Man / Ev) | Goalpost Drift |"
+        );
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
+        for item in &dossier.catalyst_rubrics {
+            let r = &item.rubric;
+            let mut hurdles = Vec::new();
+            if let Some(v) = r.min_delta_pp {
+                hurdles.push(format!("Δ>={v}"));
+            }
+            if let Some(v) = r.max_hr {
+                hurdles.push(format!("HR<={v}"));
+            }
+            if let Some(v) = r.max_p_value {
+                hurdles.push(format!("p<={v}"));
+            }
+            if r.require_itt {
+                hurdles.push("ITT".into());
+            }
+            if let Some(v) = r.max_sae_rate_pct {
+                hurdles.push(format!("SAE<={v}%"));
+            }
+            if let Some(v) = r.max_ae_discontinuation_pct {
+                hurdles.push(format!("AE-disc<={v}%"));
+            }
+            let pos_str = format!(
+                "{} / {}",
+                r.locked_manual_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+                r.locked_evidence_pos_pct
+                    .map(|v| format!("{v}%"))
+                    .unwrap_or_else(|| "—".into()),
+            );
+            let drift_str = if item.evaluation.goalpost_drift_detected {
+                format!("DRIFT ({})", item.evaluation.drift_reasons.len())
+            } else {
+                "Clean".into()
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} |",
+                md_cell(&item.catalyst_title),
+                item.evaluation.verdict.label(),
+                md_cell(&hurdles.join(", ")),
+                pos_str,
+                drift_str
+            );
+        }
+        let _ = writeln!(out);
+    }
+
     // Biological Targets & Validation
     if !dossier.targets.is_empty() {
         let _ = writeln!(out, "## Biological Targets & Validation");
@@ -798,6 +874,8 @@ mod tests {
             readouts: Vec::new(),
             translational_assessments: Vec::new(),
             fda_labels: Vec::new(),
+            catalyst_rubrics: Vec::new(),
+            operational_convergence: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -952,6 +1030,8 @@ mod tests {
             readouts: Vec::new(),
             translational_assessments: Vec::new(),
             fda_labels: Vec::new(),
+            catalyst_rubrics: Vec::new(),
+            operational_convergence: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -1075,6 +1155,8 @@ mod tests {
             readouts: Vec::new(),
             translational_assessments: Vec::new(),
             fda_labels: Vec::new(),
+            catalyst_rubrics: Vec::new(),
+            operational_convergence: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -1204,6 +1286,9 @@ mod tests {
                     has_boxed_warning: true,
                     warnings_and_cautions: None,
                     adverse_reactions_summary: None,
+                    clinical_pharmacology: None,
+                    clinical_studies: None,
+                    dosage_and_administration: None,
                     effective_time: None,
                     is_soc_benchmark: true,
                     notes: String::new(),
@@ -1227,6 +1312,9 @@ mod tests {
                     has_boxed_warning: false,
                     warnings_and_cautions: None,
                     adverse_reactions_summary: None,
+                    clinical_pharmacology: None,
+                    clinical_studies: None,
+                    dosage_and_administration: None,
                     effective_time: None,
                     is_soc_benchmark: false,
                     notes: String::new(),
@@ -1235,6 +1323,8 @@ mod tests {
                     updated_at: now,
                 },
             ],
+            catalyst_rubrics: Vec::new(),
+            operational_convergence: Vec::new(),
         };
 
         let md = render_dossier_markdown(&dossier);

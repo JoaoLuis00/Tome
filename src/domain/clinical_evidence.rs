@@ -258,6 +258,14 @@ pub struct ReadoutArmResult {
     pub sae_rate_pct: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub ae_discontinuation_pct: Option<Decimal>,
+    #[serde(default)]
+    pub ae_dropout_n: Option<i64>,
+    #[serde(default)]
+    pub lack_of_efficacy_dropout_n: Option<i64>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub baseline_age_mean: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub baseline_female_pct: Option<Decimal>,
 }
 
 /// Persisted structured clinical trial readout (from CT.gov `resultsSection` or PR/poster).
@@ -451,6 +459,12 @@ pub struct OpenFdaSearchHit {
     pub has_boxed_warning: bool,
     pub warnings_and_cautions: Option<String>,
     pub adverse_reactions_summary: Option<String>,
+    #[serde(default)]
+    pub clinical_pharmacology: Option<String>,
+    #[serde(default)]
+    pub clinical_studies: Option<String>,
+    #[serde(default)]
+    pub dosage_and_administration: Option<String>,
     pub effective_time: Option<String>,
 }
 
@@ -474,6 +488,12 @@ pub struct FdaDrugLabel {
     pub has_boxed_warning: bool,
     pub warnings_and_cautions: Option<String>,
     pub adverse_reactions_summary: Option<String>,
+    #[serde(default)]
+    pub clinical_pharmacology: Option<String>,
+    #[serde(default)]
+    pub clinical_studies: Option<String>,
+    #[serde(default)]
+    pub dosage_and_administration: Option<String>,
     pub effective_time: Option<String>,
     pub is_soc_benchmark: bool,
     pub notes: String,

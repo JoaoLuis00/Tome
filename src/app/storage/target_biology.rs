@@ -10,8 +10,9 @@ use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params}
 use super::{StorageError, Store, invalid};
 use crate::domain::research::DrugProgram;
 use crate::domain::target_biology::{
-    BiologicalTarget, LiteraturePaper, PreclinicalRigorChecklist, ProgramTargetBadge,
-    ProgramTargetLink, PublicationSource, TargetActionType, TargetBiologyProfile,
+    BiologicalTarget, GeneticDirectionality, LiteraturePaper, PreclinicalRigorChecklist,
+    ProgramTargetBadge, ProgramTargetLink, PublicationSource, TargetActionType,
+    TargetBiologyProfile,
 };
 use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId, LiteraturePaperId};
 
@@ -49,6 +50,10 @@ fn row_to_target(row: &Row<'_>) -> Result<BiologicalTarget, StorageError> {
     let open_targets_profile: Option<TargetBiologyProfile> = profile_json
         .map(|raw| serde_json::from_str(&raw).map_err(invalid))
         .transpose()?;
+    let directionality_raw: Option<String> = row.get(12)?;
+    let directionality_verified = directionality_raw
+        .map(|s| GeneticDirectionality::from_str(&s).map_err(invalid))
+        .transpose()?;
 
     Ok(BiologicalTarget {
         id,
@@ -59,6 +64,7 @@ fn row_to_target(row: &Row<'_>) -> Result<BiologicalTarget, StorageError> {
         biotype: row.get(5)?,
         pathway: row.get(6)?,
         biology_summary: row.get(7)?,
+        directionality_verified,
         open_targets_profile,
         synced_at: parse_opt_dt(row.get(9)?)?,
         created_at: parse_dt(row.get(10)?)?,
@@ -115,7 +121,8 @@ fn row_to_literature(row: &Row<'_>) -> Result<LiteraturePaper, StorageError> {
 }
 
 const TARGET_SELECT: &str = "SELECT id, hgnc_symbol, name, ensembl_id, uniprot_id, biotype,
-    pathway, biology_summary, open_targets_json, synced_at, created_at, updated_at
+    pathway, biology_summary, open_targets_json, synced_at, created_at, updated_at,
+    directionality_verified
     FROM biological_targets";
 
 const LITERATURE_SELECT: &str = "SELECT id, external_key, asset_id, program_id, target_id,
@@ -176,8 +183,8 @@ impl Store {
             "INSERT INTO biological_targets (
                 id, hgnc_symbol, name, ensembl_id, uniprot_id, biotype,
                 pathway, biology_summary, open_targets_json, synced_at,
-                created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                created_at, updated_at, directionality_verified
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 target.id.to_string(),
                 target.hgnc_symbol,
@@ -191,6 +198,7 @@ impl Store {
                 target.synced_at.map(|d| d.to_rfc3339()),
                 target.created_at.to_rfc3339(),
                 target.updated_at.to_rfc3339(),
+                target.directionality_verified.map(|d| d.as_str()),
             ],
         )?;
         Ok(())
@@ -218,7 +226,8 @@ impl Store {
                     biology_summary = ?8,
                     open_targets_json = ?9,
                     synced_at = ?10,
-                    updated_at = ?11
+                    updated_at = ?11,
+                    directionality_verified = ?12
               WHERE id = ?1",
             params![
                 target.id.to_string(),
@@ -232,6 +241,27 @@ impl Store {
                 profile_json,
                 target.synced_at.map(|d| d.to_rfc3339()),
                 target.updated_at.to_rfc3339(),
+                target.directionality_verified.map(|d| d.as_str()),
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn update_biological_target_directionality(
+        &self,
+        id: BiologicalTargetId,
+        directionality: Option<GeneticDirectionality>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StorageError> {
+        let affected = self.conn.execute(
+            "UPDATE biological_targets
+                SET directionality_verified = ?2,
+                    updated_at = ?3
+              WHERE id = ?1",
+            params![
+                id.to_string(),
+                directionality.map(|d| d.as_str()),
+                now.to_rfc3339(),
             ],
         )?;
         Ok(affected > 0)
@@ -981,6 +1011,7 @@ mod tests {
             biotype: Some("protein_coding".into()),
             pathway: Some("Signal Transduction".into()),
             biology_summary: String::new(),
+            directionality_verified: None,
             open_targets_profile: None,
             synced_at: None,
             created_at: now,
@@ -995,6 +1026,7 @@ mod tests {
             biotype: Some("protein_coding".into()),
             pathway: Some("Signal Transduction".into()),
             biology_summary: String::new(),
+            directionality_verified: None,
             open_targets_profile: None,
             synced_at: None,
             created_at: now,
