@@ -627,6 +627,7 @@ fn default_true() -> bool {
 pub struct ReadoutEndpoint {
     #[serde(default = "Uuid::now_v7")]
     pub id: Uuid,
+    #[serde(default = "TrialReadoutId::new")]
     pub readout_id: TrialReadoutId,
     pub endpoint_name: String,
     #[serde(default)]

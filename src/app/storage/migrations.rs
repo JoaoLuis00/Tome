@@ -962,5 +962,64 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 18 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE readout_endpoints (
+                id TEXT PRIMARY KEY,
+                nct_id TEXT NOT NULL,
+                program_id TEXT,
+                endpoint_name TEXT NOT NULL,
+                hierarchy TEXT NOT NULL,
+                endpoint_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_readout_endpoints_nct
+                ON readout_endpoints(nct_id, created_at ASC);
+
+            CREATE INDEX idx_readout_endpoints_program
+                ON readout_endpoints(program_id);
+
+            CREATE TABLE trial_baseline_vectors (
+                nct_id TEXT PRIMARY KEY,
+                program_id TEXT,
+                label TEXT NOT NULL DEFAULT '',
+                vector_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE competitive_matrix_sets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                target_or_indication TEXT NOT NULL DEFAULT '',
+                therapeutic_area TEXT NOT NULL DEFAULT 'oncology',
+                entries_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_competitive_matrix_sets_updated
+                ON competitive_matrix_sets(updated_at DESC);
+
+            CREATE TABLE program_commercial_models (
+                program_id TEXT PRIMARY KEY,
+                model_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_ip_exclusivity (
+                program_id TEXT PRIMARY KEY,
+                ip_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 18;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

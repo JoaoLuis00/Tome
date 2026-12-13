@@ -11,6 +11,7 @@ mod conviction;
 mod filings;
 mod funds;
 mod migrations;
+mod phase9a;
 mod pipeline;
 mod portfolio;
 mod protocol_forensics;
@@ -20,6 +21,7 @@ mod target_biology;
 mod tests;
 
 pub use alerts::AlertFilter;
+pub use phase9a::{CompetitiveMatrixSet, StoredReadoutEndpoint, StoredTrialBaselineVector};
 pub use pipeline::CatalystFilter;
 pub use target_biology::LiteratureFilter;
 

@@ -84,8 +84,11 @@ pub struct CommercialModel {
 #[serde(rename_all = "snake_case")]
 pub enum ExclusivityType {
     Nce,
+    #[serde(rename = "biologic_12yr", alias = "biologic12_yr")]
     Biologic12Yr,
+    #[serde(rename = "orphan_7yr", alias = "orphan7_yr")]
     Orphan7Yr,
+    #[serde(rename = "pediatric_6mo", alias = "pediatric6_mo")]
     Pediatric6Mo,
 }
 
