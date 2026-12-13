@@ -1021,5 +1021,46 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 19 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE program_pkpd_specs (
+                program_id TEXT PRIMARY KEY,
+                spec_json TEXT NOT NULL,
+                pubchem_json TEXT,
+                chembl_split_json TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE preclinical_study_audits (
+                program_id TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_translational_chains (
+                program_id TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_modality_audits (
+                program_id TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                escape_input_json TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE target_pathway_edges_cache (
+                target_symbol TEXT PRIMARY KEY,
+                edges_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 19;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

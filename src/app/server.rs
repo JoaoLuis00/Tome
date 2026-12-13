@@ -19,6 +19,7 @@ mod moa_exposure;
 mod moa_radar;
 mod performance;
 mod phase9a;
+mod phase9b;
 mod pipeline;
 mod portfolios;
 mod protocol_forensics;
@@ -67,8 +68,8 @@ use crate::app::notifier::Notifier;
 use crate::app::poller::spawn_background_poller;
 use crate::app::research_providers::{
     ClinicalTrialsGovProvider, EbiChEmblProvider, EuropePmcProvider, GtexHpaProvider,
-    OpenFdaApiProvider, OpenTargetsProvider, RssPressReleaseProvider, Sec13fProvider,
-    SecEdgarProvider,
+    OpenFdaApiProvider, OpenTargetsProvider, ReactomePathwayProvider, RssPressReleaseProvider,
+    Sec13fProvider, SecEdgarProvider,
 };
 use crate::app::storage::{StorageError, Store};
 use crate::domain::asset::Asset;
@@ -81,9 +82,10 @@ use crate::research_data::{
     InstitutionalHoldingsProvider, LiteratureProvider, NoopAnalystRatingsProvider,
     NoopChEmblProvider, NoopClinicalTrialsProvider, NoopFilingsProvider,
     NoopInstitutionalHoldingsProvider, NoopLiteratureProvider, NoopOpenFdaProvider,
-    NoopPressReleaseProvider, NoopTargetBiologyProvider, NoopTissueExpressionProvider,
-    NoopXbrlFinancialsProvider, OpenFdaProvider, PressReleaseProvider, ResearchDataError,
-    TargetBiologyProvider, TissueExpressionProvider, XbrlFinancialsProvider,
+    NoopPathwayInteractionProvider, NoopPressReleaseProvider, NoopTargetBiologyProvider,
+    NoopTissueExpressionProvider, NoopXbrlFinancialsProvider, OpenFdaProvider,
+    PathwayInteractionProvider, PressReleaseProvider, ResearchDataError, TargetBiologyProvider,
+    TissueExpressionProvider, XbrlFinancialsProvider,
 };
 
 /// Non-generic container of swappable research providers (avoids generic bloat
@@ -101,6 +103,7 @@ pub struct ResearchServices {
     pub open_fda: Arc<dyn OpenFdaProvider>,
     pub chembl: Arc<dyn ChEmblProvider>,
     pub tissue_expression: Arc<dyn TissueExpressionProvider>,
+    pub pathway_provider: Arc<dyn PathwayInteractionProvider>,
 }
 
 impl Default for ResearchServices {
@@ -117,6 +120,7 @@ impl Default for ResearchServices {
             open_fda: Arc::new(NoopOpenFdaProvider),
             chembl: Arc::new(NoopChEmblProvider),
             tissue_expression: Arc::new(NoopTissueExpressionProvider),
+            pathway_provider: Arc::new(NoopPathwayInteractionProvider),
         }
     }
 }
@@ -125,7 +129,8 @@ impl ResearchServices {
     /// Constructs the default free live providers (`SecEdgarProvider` sharing one
     /// rate limiter and CIK ticker cache across filings, XBRL, and 13F calls, plus
     /// `ClinicalTrialsGovProvider`, `RssPressReleaseProvider`, `OpenTargetsProvider`,
-    /// `EuropePmcProvider`, `OpenFdaApiProvider`, and `EbiChEmblProvider`).
+    /// `EuropePmcProvider`, `OpenFdaApiProvider`, `EbiChEmblProvider`,
+    /// `GtexHpaProvider`, and `ReactomePathwayProvider`).
     pub fn live() -> Self {
         let sec = Arc::new(SecEdgarProvider::new());
         let sec_13f = Arc::new(Sec13fProvider::new(Arc::clone(&sec)));
@@ -141,6 +146,7 @@ impl ResearchServices {
             open_fda: Arc::new(OpenFdaApiProvider::new()),
             chembl: Arc::new(EbiChEmblProvider::new()),
             tissue_expression: Arc::new(GtexHpaProvider::new()),
+            pathway_provider: Arc::new(ReactomePathwayProvider::new()),
         }
     }
 }
@@ -749,6 +755,7 @@ where
         .merge(protocol_forensics::routes::<P>())
         .merge(causal_synthesis::routes::<P>())
         .merge(phase9a::routes::<P>())
+        .merge(phase9b::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)
