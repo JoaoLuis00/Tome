@@ -1791,7 +1791,7 @@ pub(crate) fn parse_study_safety_profile_json(
     }
 
     let mut ordered_keys: Vec<String> = Vec::new();
-    for k in flow_order.into_iter().chain(ae_order.into_iter()) {
+    for k in flow_order.into_iter().chain(ae_order) {
         if !ordered_keys.contains(&k) {
             ordered_keys.push(k);
         }

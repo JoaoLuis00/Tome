@@ -865,7 +865,7 @@ pub(crate) fn parse_target_profile_response(
                     })
                 })
                 .collect();
-            rows.sort_by(|a, b| a.gene_effect.cmp(&b.gene_effect));
+            rows.sort_by_key(|a| a.gene_effect);
             rows.truncate(16);
             rows
         })

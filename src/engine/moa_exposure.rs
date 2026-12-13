@@ -730,7 +730,7 @@ pub fn simulate_biological_shock(
         });
     }
 
-    affected.sort_by(|a, b| b.drawdown_usd.cmp(&a.drawdown_usd));
+    affected.sort_by_key(|a| std::cmp::Reverse(a.drawdown_usd));
     let total_drawdown_pct = if total_nav_usd > Decimal::ZERO {
         (total_drawdown * dec!(100) / total_nav_usd).round_dp(2)
     } else {

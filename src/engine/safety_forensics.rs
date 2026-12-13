@@ -319,7 +319,7 @@ pub fn audit_intra_trial_safety(
         .copied()
         .filter(|a| a.dose_numeric.is_some())
         .collect();
-    dosed.sort_by(|a, b| a.dose_numeric.cmp(&b.dose_numeric));
+    dosed.sort_by_key(|a| a.dose_numeric);
 
     let mut cliff_flagged = false;
     let mut non_mono_flagged = false;
