@@ -28,6 +28,8 @@
   import CommercialIpRnpvPanel from './CommercialIpRnpvPanel.svelte';
   import ModalityFitPanel from './ModalityFitPanel.svelte';
   import PkPdWindowPanel from './PkPdWindowPanel.svelte';
+  import ShelfProvenancePanel from './ShelfProvenancePanel.svelte';
+  import SilentConvictionPanel from './SilentConvictionPanel.svelte';
   import TranslationalChainPanel from './TranslationalChainPanel.svelte';
 
   type EvidenceTab =
@@ -37,7 +39,9 @@
     | 'commercial'
     | 'pkpd'
     | 'surrogacy'
-    | 'modality_fit';
+    | 'modality_fit'
+    | 'conviction'
+    | 'shelf_lineage';
 
   let {
     program,
@@ -630,6 +634,22 @@
           onclick={() => (activeTab = 'modality_fit')}
         >
           Modality Fit
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'conviction'}
+          onclick={() => (activeTab = 'conviction')}
+        >
+          Conviction
+        </button>
+        <button
+          type="button"
+          class="mode-seg-btn"
+          class:active={activeTab === 'shelf_lineage'}
+          onclick={() => (activeTab = 'shelf_lineage')}
+        >
+          Shelf Lineage
         </button>
       </div>
 
@@ -1259,6 +1279,21 @@
           defaultTargetSymbol={program.targets?.[0]?.hgnc_symbol ?? ''}
           defaultModality={program.modality}
           defaultTa={program.therapeutic_area ?? 'oncology'}
+          {onToast}
+        />
+      {:else if activeTab === 'conviction'}
+        <SilentConvictionPanel
+          programId={program.id}
+          programName={program.name}
+          sponsorName={program.partner_name ?? ''}
+          {onToast}
+        />
+      {:else if activeTab === 'shelf_lineage'}
+        <ShelfProvenancePanel
+          programId={program.id}
+          programName={program.name}
+          currentStage={program.stage}
+          currentSponsor={program.partner_name ?? ''}
           {onToast}
         />
       {/if}

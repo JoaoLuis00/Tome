@@ -18,6 +18,7 @@
   import LiteraturePanel from '../research/LiteraturePanel.svelte';
   import CompetitiveMatrixPanel from './CompetitiveMatrixPanel.svelte';
   import MoaRadarView from './MoaRadarView.svelte';
+  import ShockwaveScannerPanel from './ShockwaveScannerPanel.svelte';
 
   interface Props {
     refreshTick: number;
@@ -34,7 +35,7 @@
   let searchFilter = $state('');
   let pathwayFilter = $state('');
   let heldOnly = $state(false);
-  let viewMode = $state<'list' | 'radar' | 'matrix'>('list');
+  let viewMode = $state<'list' | 'radar' | 'matrix' | 'shockwave'>('list');
   let radarReloadTick = $state(0);
   let radarPointsById = $state<Record<string, TargetRadarPoint>>({});
   let savingDirectionalityId = $state<string | null>(null);
@@ -492,6 +493,16 @@
         >
           Head-to-Head
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'shockwave'}
+          class="mode-seg-btn"
+          class:active={viewMode === 'shockwave'}
+          onclick={() => (viewMode = 'shockwave')}
+        >
+          Shockwave
+        </button>
       </div>
 
       {#if viewMode === 'list'}
@@ -609,6 +620,11 @@
   {#if viewMode === 'matrix'}
     <CompetitiveMatrixPanel
       defaultTargetOrIndication={detail?.target.hgnc_symbol ?? ''}
+      {onToast}
+    />
+  {:else if viewMode === 'shockwave'}
+    <ShockwaveScannerPanel
+      defaultTarget={detail?.target.hgnc_symbol ?? ''}
       {onToast}
     />
   {:else if loading && !hub}
