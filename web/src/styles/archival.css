@@ -866,13 +866,41 @@ input[type='checkbox']:disabled {
 }
 
 .alloc-body.alloc-donut-layout {
-  padding: var(--gutter-sm) var(--gutter-lg) var(--gutter-lg);
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: var(--gutter-md);
+  padding: var(--gutter-md) var(--gutter-lg) var(--gutter-lg);
+}
+
+.alloc-body.alloc-donut-layout .donut-wrap {
+  width: 148px;
+  height: 148px;
+  margin: 2px auto 0;
+}
+
+.alloc-body.alloc-donut-layout .alloc-list {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--gutter-sm);
+  gap: 4px;
 }
 
 .alloc-row {
-  padding: 4px 6px;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto auto;
+  padding: 5px 6px;
   border-radius: var(--radius-xs);
   transition: background var(--dur-state) var(--ease-out);
+}
+
+.alloc-val {
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.alloc-pct {
+  min-width: 44px;
+  font-variant-numeric: tabular-nums;
 }
 
 .alloc-row:hover,

@@ -231,7 +231,8 @@
               {:else}
                 <span></span>
               {/if}
-              <span class="mono right">{slice.pct.toFixed(1)}%</span>
+              <span class="mono right alloc-val">{fmtMoneyCompact(slice.value, baseCurrency)}</span>
+              <span class="mono right alloc-pct">{slice.pct.toFixed(1)}%</span>
             </button>
           {:else}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -246,7 +247,8 @@
                 {slice.label}
               </span>
               <span></span>
-              <span class="mono right">{slice.pct.toFixed(1)}%</span>
+              <span class="mono right alloc-val">{fmtMoneyCompact(slice.value, baseCurrency)}</span>
+              <span class="mono right alloc-pct">{slice.pct.toFixed(1)}%</span>
             </div>
           {/if}
         {/each}
