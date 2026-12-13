@@ -59,7 +59,8 @@ pub fn infer_corroborating_flaws(
                 SafetyForensicsFlagKind::BaselineArmImbalance => {
                     push_unique(EngineeredFixTag::BiomarkerSelection);
                 }
-                SafetyForensicsFlagKind::LoeDropoutSurge => {}
+                SafetyForensicsFlagKind::LoeDropoutSurge
+                | SafetyForensicsFlagKind::ImmatureSafetyWindow => {}
             }
         }
     }

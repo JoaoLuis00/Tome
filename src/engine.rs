@@ -4,6 +4,7 @@ pub mod alerts;
 pub mod catalyst_rubric;
 pub mod catalyst_valuation;
 pub mod clinical_evidence;
+pub mod competitive_matrix;
 pub mod conviction_tree;
 pub mod dossier;
 pub mod errors;
