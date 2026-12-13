@@ -21,6 +21,7 @@ pub mod research;
 pub mod rnpv;
 pub mod safety_forensics;
 pub mod stat_forensics;
+pub mod surrogacy;
 pub mod target_biology;
 pub mod translational_forensics;
 pub mod trial_analysis;

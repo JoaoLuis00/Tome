@@ -26,6 +26,7 @@ pub mod read_through;
 pub mod research;
 pub mod safety_forensics;
 pub mod snapshot;
+pub mod surrogacy;
 pub mod target_biology;
 pub mod transaction;
 pub mod translational_forensics;
