@@ -427,3 +427,87 @@
 .ce-ev-pos-chip:hover {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
+
+/* Consolidated 4-lens underline tab bar + quiet sub-navigation */
+.ce-lens-nav {
+  margin-bottom: 14px;
+}
+
+.ce-lens-tabs {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.ce-lens-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 8px 0 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.1s ease-out, border-color 0.1s ease-out;
+}
+
+.ce-lens-tab:hover {
+  color: var(--fg);
+}
+
+.ce-lens-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.ce-lens-tab.active {
+  color: var(--fg);
+  border-bottom-color: var(--accent);
+}
+
+.ce-lens-count {
+  color: var(--fg-muted);
+  opacity: 0.75;
+  font-size: 11px;
+  margin-left: 4px;
+}
+
+.ce-subnav {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 10px 0 2px;
+}
+
+.ce-subnav-btn {
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fg-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.1s ease-out;
+}
+
+.ce-subnav-btn:hover {
+  color: var(--fg);
+}
+
+.ce-subnav-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.ce-subnav-btn.active {
+  color: var(--on-accent-container, var(--accent));
+  font-weight: 500;
+}

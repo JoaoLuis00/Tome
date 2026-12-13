@@ -666,6 +666,7 @@
         <div class="tb-list" role="listbox" aria-label="Tracked biological targets">
           {#each filteredTargets as row (row.target.id)}
             {@const tier = row.biology_summary?.genetic_validation_tier ?? 'none'}
+            {@const safetyCount = row.biology_summary?.safety_liability_count ?? 0}
             <button
               type="button"
               role="option"
@@ -676,29 +677,38 @@
             >
               <div class="tb-target-row-head">
                 <span class="tb-symbol mono">{row.target.hgnc_symbol}</span>
-                <span class="tb-tier-pill {tier}">
+                <span
+                  class="tb-score-text mono {tier}"
+                  title={row.target.synced_at ? `Human genetics: ${tier}` : 'Not synced with Open Targets'}
+                >
                   {#if row.biology_summary?.genetic_validation_score}
-                    Genetics {tier} ({fmtScore(row.biology_summary.genetic_validation_score)})
+                    {fmtScore(row.biology_summary.genetic_validation_score)}
                   {:else if row.target.synced_at}
-                    Genetics {tier}
+                    {tier}
                   {:else}
-                    Unsynced
+                    —
                   {/if}
                 </span>
               </div>
               <div class="tb-name">{row.target.name}</div>
               <div class="tb-meta-row">
                 {#if row.target.pathway}
-                  <span class="trial-meta-chip">{row.target.pathway}</span>
+                  <span class="tb-pathway-text">{row.target.pathway}</span>
+                  <span class="tb-meta-sep">·</span>
                 {/if}
                 <span class="mono">{row.linked_programs.length} prog{row.linked_programs.length === 1 ? '' : 's'}</span>
-                <span class="mono">{row.literature_count} paper{row.literature_count === 1 ? '' : 's'}</span>
-                {#if (row.biology_summary?.safety_liability_count ?? 0) > 0}
-                  <span class="trial-meta-chip stopped">
-                    {row.biology_summary?.safety_liability_count} safety
-                  </span>
+                {#if row.literature_count > 0}
+                  <span class="tb-meta-sep">·</span>
+                  <span class="mono">{row.literature_count} paper{row.literature_count === 1 ? '' : 's'}</span>
                 {/if}
               </div>
+              {#if safetyCount > 0}
+                <div class="tb-alert-row">
+                  <span class="tb-alert-flag">
+                    <span class="tb-alert-dot"></span>{safetyCount} safety {safetyCount === 1 ? 'liability' : 'liabilities'}
+                  </span>
+                </div>
+              {/if}
             </button>
           {/each}
         </div>
@@ -728,19 +738,29 @@
 
           <header class="tb-detail-head">
             <div style="flex:1;min-width:0">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <h2 class="mono" style="margin:0;font-size:20px">{t.hgnc_symbol}</h2>
-                <span style="font-size:14px;color:var(--fg-secondary)">{t.name}</span>
+              <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
+                <h2 class="tb-detail-title">{t.hgnc_symbol}</h2>
+                <span style="font-size:13.5px;color:var(--fg-secondary)">{t.name}</span>
+              </div>
+              <div class="tb-meta-row" style="margin-top:4px">
                 {#if t.pathway}
-                  <span class="trial-meta-chip">{t.pathway}</span>
+                  <span>{t.pathway}</span>
                 {/if}
                 {#if sum}
-                  <span class="tb-tier-pill {sum.genetic_validation_tier}">
-                    Human Genetics: {sum.genetic_validation_tier}
+                  {#if t.pathway}<span class="tb-meta-sep">·</span>{/if}
+                  <span>
+                    Human genetics
+                    <strong class="tb-score-text mono {sum.genetic_validation_tier}" style="margin-left:3px">
+                      {#if sum.genetic_validation_score}{fmtScore(sum.genetic_validation_score)}{:else}{sum.genetic_validation_tier}{/if}
+                    </strong>
                     {#if sum.genetic_validation_score}
-                      ({fmtScore(sum.genetic_validation_score)})
+                      <span class="dim"> ({sum.genetic_validation_tier})</span>
                     {/if}
                   </span>
+                {/if}
+                {#if sum && sum.flags.length > 0}
+                  <span class="tb-meta-sep">·</span>
+                  <span class="tb-inline-flags">{sum.flags.join(' · ')}</span>
                 {/if}
               </div>
               <div class="tb-meta-row" style="margin-top:6px">
@@ -816,27 +836,20 @@
                   {t.biology_summary}
                 </p>
               {/if}
-              {#if sum && sum.flags.length > 0}
-                <div class="tb-meta-row" style="margin-top:8px">
-                  {#each sum.flags as flag}
-                    <span class="trial-meta-chip">{flag}</span>
-                  {/each}
-                </div>
-              {/if}
             </div>
 
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
               <button
                 type="button"
-                class="btn sm btn-primary"
+                class="btn sm tb-sync-btn"
                 disabled={syncingTargetId === t.id}
                 onclick={() => handleSyncTarget(t.id)}
               >
-                {syncingTargetId === t.id ? 'Syncing…' : 'Sync Open Targets'}
+                {syncingTargetId === t.id ? 'Syncing…' : 'Sync'}
               </button>
               <button
                 type="button"
-                class="btn sm"
+                class="btn sm btn-ghost"
                 disabled={deletingTargetId === t.id}
                 onclick={() => handleDeleteTarget(detail!)}
               >
@@ -875,7 +888,7 @@
                           <button
                             type="button"
                             class="insp-link mono"
-                            style="background:none;border:0;padding:0;cursor:pointer;font-weight:700"
+                            style="background:none;border:0;padding:0;cursor:pointer;font-weight:600"
                             onclick={() =>
                               onOpenAssetById?.(p.asset_id, {
                                 viewMode: 'research',
@@ -885,21 +898,23 @@
                             {p.ticker}
                           </button>
                           {#if p.is_held}
-                            <span class="pf-tag" style="margin-left:4px">HELD</span>
+                            <span class="tb-row-tag">· Held</span>
                           {:else if p.is_watchlisted}
-                            <span class="trial-meta-chip" style="margin-left:4px">WATCH</span>
+                            <span class="tb-row-tag">· Watch</span>
                           {/if}
                         </td>
                         <td>
                           <strong>{p.program_name}</strong>
-                          {#if p.is_lead}<span class="pf-tag" style="margin-left:4px">LEAD</span>{/if}
+                          {#if p.is_lead}<span class="tb-row-tag">Lead</span>{/if}
                         </td>
-                        <td>{TARGET_ACTION_LABELS[p.action_type]}</td>
+                        <td class="muted">{TARGET_ACTION_LABELS[p.action_type]}</td>
                         <td>{p.indication || '—'}</td>
-                        <td><span class="stage-pill {p.stage}">{formatStage(p.stage)}</span></td>
                         <td>
+                          <span class="tb-stage-text {p.stage}">{formatStage(p.stage)}</span>
+                        </td>
+                        <td class="mono">
                           {#if p.lead_trial_rigor_grade}
-                            <span class="rigor-pill grade-{p.lead_trial_rigor_grade.toLowerCase()}">
+                            <span class="tb-rigor-text grade-{p.lead_trial_rigor_grade.toLowerCase()}">
                               {p.lead_trial_rigor_grade}
                             </span>
                           {:else}
@@ -909,8 +924,8 @@
                         <td class="mono">
                           {p.active_trial_count} active
                           {#if p.halted_trial_count > 0}
-                            <span class="trial-meta-chip stopped" style="margin-left:4px">
-                              {p.halted_trial_count} halted
+                            <span class="tb-alert-flag" style="margin-left:6px">
+                              <span class="tb-alert-dot"></span>{p.halted_trial_count} halted
                             </span>
                           {/if}
                         </td>

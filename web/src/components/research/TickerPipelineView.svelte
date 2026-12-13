@@ -1241,38 +1241,40 @@
                 {/if}
               </div>
 
-              <div class="program-card-metrics">
-                <div class="program-metric">
-                  <span class="micro-label" style="font-size:10px">Peak Sales</span>
-                  <span class="mono">{fmtUsdCompact(p.peak_sales_usd)}</span>
-                </div>
-                <div class="program-metric">
-                  <span class="micro-label" style="font-size:10px">PoS / Own</span>
-                  <span class="mono">
-                    {#if p.probability_of_success}
-                      {p.probability_of_success}%{#if p.ownership_pct && p.ownership_pct !== '100'} · {p.ownership_pct}%{/if}
-                    {:else}
-                      —
-                    {/if}
-                  </span>
-                </div>
-                <div class="program-metric">
-                  <span class="micro-label" style="font-size:10px">rNPV-lite</span>
-                  {#if pv?.estimated_value_usd}
-                    <strong class="mono">{fmtUsdCompact(pv.estimated_value_usd)}</strong>
-                    <span class="field-hint mono" style="font-size:10px">
-                      {#if pv.evidence_estimated_value_usd}
-                        Ev: {fmtUsdCompact(pv.evidence_estimated_value_usd)}
+              <div class="program-card-right">
+                <div class="program-card-metrics">
+                  <div class="program-metric">
+                    <span class="micro-label" style="font-size:10px">Peak Sales</span>
+                    <span class="mono">{fmtUsdCompact(p.peak_sales_usd)}</span>
+                  </div>
+                  <div class="program-metric">
+                    <span class="micro-label" style="font-size:10px">PoS / Own</span>
+                    <span class="mono">
+                      {#if p.probability_of_success}
+                        {p.probability_of_success}%{#if p.ownership_pct && p.ownership_pct !== '100'} · {p.ownership_pct}%{/if}
                       {:else}
-                        {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                        —
                       {/if}
                     </span>
-                  {:else if pv?.evidence_estimated_value_usd}
-                    <strong class="mono">{fmtUsdCompact(pv.evidence_estimated_value_usd)}</strong>
-                    <span class="field-hint mono" style="font-size:10px">Evidence PoS</span>
-                  {:else}
-                    <span class="dim mono">—</span>
-                  {/if}
+                  </div>
+                  <div class="program-metric">
+                    <span class="micro-label" style="font-size:10px">rNPV-lite</span>
+                    {#if pv?.estimated_value_usd}
+                      <strong class="mono">{fmtUsdCompact(pv.estimated_value_usd)}</strong>
+                      <span class="field-hint mono" style="font-size:10px">
+                        {#if pv.evidence_estimated_value_usd}
+                          Ev: {fmtUsdCompact(pv.evidence_estimated_value_usd)}
+                        {:else}
+                          {fmtUsdCompact(pv.risk_adjusted_peak_sales_usd)} × {pv.effective_multiple ?? '3.0'}×
+                        {/if}
+                      </span>
+                    {:else if pv?.evidence_estimated_value_usd}
+                      <strong class="mono">{fmtUsdCompact(pv.evidence_estimated_value_usd)}</strong>
+                      <span class="field-hint mono" style="font-size:10px">Evidence PoS</span>
+                    {:else}
+                      <span class="dim mono">—</span>
+                    {/if}
+                  </div>
                 </div>
                 <div class="program-card-actions">
                   <button

@@ -43,6 +43,27 @@
     | 'conviction'
     | 'shelf_lineage';
 
+  type EvidenceLens = 'evidence' | 'biology' | 'commercial' | 'signals';
+
+  const TAB_TO_LENS: Record<EvidenceTab, EvidenceLens> = {
+    pos: 'evidence',
+    fda: 'evidence',
+    pkpd: 'biology',
+    translational: 'biology',
+    surrogacy: 'biology',
+    modality_fit: 'biology',
+    commercial: 'commercial',
+    conviction: 'signals',
+    shelf_lineage: 'signals',
+  };
+
+  const LENS_DEFAULT_TAB: Record<EvidenceLens, EvidenceTab> = {
+    evidence: 'pos',
+    biology: 'pkpd',
+    commercial: 'commercial',
+    signals: 'conviction',
+  };
+
   let {
     program,
     valuation = null,
@@ -60,7 +81,13 @@
   } = $props();
 
   let activeTab = $state<EvidenceTab>('pos');
+  let activeLens = $derived<EvidenceLens>(TAB_TO_LENS[activeTab]);
   let error = $state<string | null>(null);
+
+  function selectLens(lens: EvidenceLens) {
+    if (activeLens === lens) return;
+    activeTab = LENS_DEFAULT_TAB[lens];
+  }
 
   // PoS tab controls
   let taSaving = $state(false);
@@ -578,79 +605,140 @@
         </div>
       {/if}
 
-      <div class="mode-seg compact" style="align-self: flex-start; margin-bottom: 14px;">
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'pos'}
-          onclick={() => (activeTab = 'pos')}
-        >
-          PoS Calibration {cal ? `(${cal.evidence_pos_pct}%)` : ''}
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'translational'}
-          onclick={() => (activeTab = 'translational')}
-        >
-          Translational Matrix {trSummary ? `(${trSummary.assessed_pillars}/5)` : ''}
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'fda'}
-          onclick={() => (activeTab = 'fda')}
-        >
-          openFDA Class &amp; SoC ({fdaLabels.length})
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'commercial'}
-          onclick={() => (activeTab = 'commercial')}
-        >
-          Commercial / rNPV
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'pkpd'}
-          onclick={() => (activeTab = 'pkpd')}
-        >
-          PK/PD
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'surrogacy'}
-          onclick={() => (activeTab = 'surrogacy')}
-        >
-          Surrogacy
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'modality_fit'}
-          onclick={() => (activeTab = 'modality_fit')}
-        >
-          Modality Fit
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'conviction'}
-          onclick={() => (activeTab = 'conviction')}
-        >
-          Conviction
-        </button>
-        <button
-          type="button"
-          class="mode-seg-btn"
-          class:active={activeTab === 'shelf_lineage'}
-          onclick={() => (activeTab = 'shelf_lineage')}
-        >
-          Shelf Lineage
-        </button>
+      <div class="ce-lens-nav">
+        <div class="ce-lens-tabs" role="tablist" aria-label="Program evidence lenses">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeLens === 'evidence'}
+            class="ce-lens-tab"
+            class:active={activeLens === 'evidence'}
+            onclick={() => selectLens('evidence')}
+          >
+            Evidence &amp; PoS
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeLens === 'biology'}
+            class="ce-lens-tab"
+            class:active={activeLens === 'biology'}
+            onclick={() => selectLens('biology')}
+          >
+            Biology &amp; PK/PD
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeLens === 'commercial'}
+            class="ce-lens-tab"
+            class:active={activeLens === 'commercial'}
+            onclick={() => selectLens('commercial')}
+          >
+            Commercial &amp; IP
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeLens === 'signals'}
+            class="ce-lens-tab"
+            class:active={activeLens === 'signals'}
+            onclick={() => selectLens('signals')}
+          >
+            Alpha Signals <span class="ce-lens-count mono">2</span>
+          </button>
+        </div>
+
+        {#if activeLens === 'evidence'}
+          <div class="ce-subnav" role="tablist" aria-label="Evidence and PoS views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'pos'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'pos'}
+              onclick={() => (activeTab = 'pos')}
+            >
+              PoS Calibration {cal ? `(${cal.evidence_pos_pct}%)` : ''}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'fda'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'fda'}
+              onclick={() => (activeTab = 'fda')}
+            >
+              openFDA Class &amp; SoC ({fdaLabels.length})
+            </button>
+          </div>
+        {:else if activeLens === 'biology'}
+          <div class="ce-subnav" role="tablist" aria-label="Biology and PK/PD views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'pkpd'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'pkpd'}
+              onclick={() => (activeTab = 'pkpd')}
+            >
+              PK/PD Window
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'translational'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'translational'}
+              onclick={() => (activeTab = 'translational')}
+            >
+              Translational Matrix {trSummary ? `(${trSummary.assessed_pillars}/5)` : ''}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'surrogacy'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'surrogacy'}
+              onclick={() => (activeTab = 'surrogacy')}
+            >
+              Biomarker Surrogacy
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'modality_fit'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'modality_fit'}
+              onclick={() => (activeTab = 'modality_fit')}
+            >
+              Modality Fit
+            </button>
+          </div>
+        {:else if activeLens === 'signals'}
+          <div class="ce-subnav" role="tablist" aria-label="Alpha signals views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'conviction'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'conviction'}
+              onclick={() => (activeTab = 'conviction')}
+            >
+              Silent Conviction
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'shelf_lineage'}
+              class="ce-subnav-btn"
+              class:active={activeTab === 'shelf_lineage'}
+              onclick={() => (activeTab = 'shelf_lineage')}
+            >
+              Shelf Lineage
+            </button>
+          </div>
+        {/if}
       </div>
 
       {#if activeTab === 'pos'}
