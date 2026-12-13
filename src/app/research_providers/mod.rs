@@ -3,6 +3,7 @@
 pub mod chembl;
 pub mod clinical_trials;
 pub mod europe_pmc;
+pub mod fda_regulatory;
 pub mod gtex_hpa;
 pub mod open_targets;
 pub mod openfda;
@@ -13,6 +14,7 @@ pub mod sec_edgar;
 pub use chembl::EbiChEmblProvider;
 pub use clinical_trials::ClinicalTrialsGovProvider;
 pub use europe_pmc::EuropePmcProvider;
+pub use fda_regulatory::OpenFdaRegulatoryProvider;
 pub use gtex_hpa::GtexHpaProvider;
 pub use open_targets::OpenTargetsProvider;
 pub use openfda::OpenFdaApiProvider;

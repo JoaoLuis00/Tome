@@ -10,6 +10,7 @@ pub mod asset;
 pub mod catalyst_rubric;
 pub mod catalyst_valuation;
 pub mod clinical_evidence;
+pub mod commercial_ip;
 pub mod competitive_matrix;
 pub mod conviction;
 pub mod errors;
