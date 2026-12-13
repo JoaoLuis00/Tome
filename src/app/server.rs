@@ -20,6 +20,7 @@ mod moa_radar;
 mod performance;
 mod phase9a;
 mod phase9b;
+mod phase9c;
 mod pipeline;
 mod portfolios;
 mod protocol_forensics;
@@ -756,6 +757,7 @@ where
         .merge(causal_synthesis::routes::<P>())
         .merge(phase9a::routes::<P>())
         .merge(phase9b::routes::<P>())
+        .merge(phase9c::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)

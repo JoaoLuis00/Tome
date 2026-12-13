@@ -1062,5 +1062,38 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 20 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE program_silent_conviction (
+                program_id TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE company_captable_forensics (
+                ticker TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE shockwave_event_scans (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE program_shelf_provenance (
+                program_id TEXT PRIMARY KEY,
+                input_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            PRAGMA user_version = 20;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }
