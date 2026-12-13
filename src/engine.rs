@@ -21,6 +21,7 @@ pub mod regulatory_forensics;
 pub mod research;
 pub mod rnpv;
 pub mod safety_forensics;
+pub mod silent_conviction;
 pub mod stat_forensics;
 pub mod surrogacy;
 pub mod target_biology;

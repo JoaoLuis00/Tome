@@ -26,6 +26,7 @@ pub mod protocol_forensics;
 pub mod read_through;
 pub mod research;
 pub mod safety_forensics;
+pub mod silent_conviction;
 pub mod snapshot;
 pub mod surrogacy;
 pub mod target_biology;

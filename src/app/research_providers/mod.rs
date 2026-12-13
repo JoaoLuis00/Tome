@@ -12,6 +12,7 @@ pub mod pubchem;
 pub mod reactome;
 pub mod sec_13f;
 pub mod sec_edgar;
+pub mod silent_signals;
 
 pub use chembl::EbiChEmblProvider;
 pub use clinical_trials::ClinicalTrialsGovProvider;
@@ -25,3 +26,4 @@ pub use pubchem::PubChemProvider;
 pub use reactome::ReactomePathwayProvider;
 pub use sec_13f::Sec13fProvider;
 pub use sec_edgar::SecEdgarProvider;
+pub use silent_signals::{AtsJobBoardClient, OpenAlexClient, UsptoPatentsViewClient};
