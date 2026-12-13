@@ -1989,10 +1989,19 @@ textarea.input {
   min-width: 240px;
 }
 
+.program-card-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 .program-card-metrics {
   display: flex;
-  align-items: center;
-  gap: 16px;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 20px;
   flex-wrap: wrap;
 }
 
@@ -2007,7 +2016,9 @@ textarea.input {
 .program-card-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .program-trials {

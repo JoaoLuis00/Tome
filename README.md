@@ -105,7 +105,8 @@ npm --prefix web run check         # Svelte 5 + TypeScript typecheck
 npm --prefix web run test:e2e      # Playwright E2E smoke suite against `tome serve --mock-providers`
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for overall philosophy and system diagrams,
+See [`docs/getting_started.md`](docs/getting_started.md) for a step-by-step setup guide (settings, portfolios, trades, and biotech research),
+[`docs/architecture.md`](docs/architecture.md) for overall philosophy and system diagrams,
 [`docs/roadmap.md`](docs/roadmap.md) for completed milestones,
 [`docs/domain.md`](docs/domain.md) for the domain model, and
 [`docs/crate_structure.md`](docs/crate_structure.md) for module layout.
