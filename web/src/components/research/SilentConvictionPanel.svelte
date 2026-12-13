@@ -217,16 +217,45 @@
     saving = true;
     error = null;
     try {
+      const optDate = (v: string | null | undefined): string | null => v?.trim() || null;
       const payload: SilentConvictionInput = {
         program_name: programName,
         sponsor_name: draftSponsor.trim() || sponsorName || 'Sponsor',
-        as_of_date: draftAsOfDate || new Date().toISOString().slice(0, 10),
-        pivotal_readout_date: draftReadoutDate.trim() || null,
-        trials: draftTrials.filter((t) => t.nct_id.trim() || t.title.trim()),
-        trial_deltas: draftDeltas.filter((d) => d.nct_id.trim()),
-        academic_works: draftWorks.filter((w) => w.title.trim()),
-        job_postings: draftJobs.filter((j) => j.title.trim()),
-        patents: draftPatents.filter((p) => p.patent_number.trim() || p.title.trim()),
+        as_of_date: draftAsOfDate.trim() || new Date().toISOString().slice(0, 10),
+        pivotal_readout_date: optDate(draftReadoutDate),
+        trials: draftTrials
+          .filter((t) => t.nct_id.trim() || t.title.trim())
+          .map((t) => ({
+            ...t,
+            first_posted_date: optDate(t.first_posted_date),
+            linked_parent_nct_id: t.linked_parent_nct_id?.trim() || null,
+          })),
+        trial_deltas: draftDeltas
+          .filter((d) => d.nct_id.trim())
+          .map((d) => ({
+            ...d,
+            previous_primary_completion: optDate(d.previous_primary_completion),
+            current_primary_completion: optDate(d.current_primary_completion),
+          })),
+        academic_works: draftWorks
+          .filter((w) => w.title.trim())
+          .map((w) => ({
+            ...w,
+            publication_date: optDate(w.publication_date),
+          })),
+        job_postings: draftJobs
+          .filter((j) => j.title.trim())
+          .map((j) => ({
+            ...j,
+            posted_date: optDate(j.posted_date),
+          })),
+        patents: draftPatents
+          .filter((p) => p.patent_number.trim() || p.title.trim())
+          .map((p) => ({
+            ...p,
+            filing_date: optDate(p.filing_date),
+            grant_date: optDate(p.grant_date),
+          })),
       };
       const res = await phase9cApi.putProgramSilentConviction(programId, payload);
       report = res.report;

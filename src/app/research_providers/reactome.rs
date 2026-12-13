@@ -15,6 +15,7 @@ use rust_decimal::dec;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
 use tokio::sync::Mutex;
+use url::Url;
 
 use crate::domain::modality_fit::{PathwayEdgeKind, PathwayInteractionEdge};
 use crate::research_data::{BoxFuture, PathwayInteractionProvider, ResearchDataError};
@@ -114,12 +115,27 @@ impl ReactomePathwayProvider {
         if symbol.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        if !is_safe_path_segment(&symbol) {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "reactome".into(),
+                reason: "invalid gene symbol".into(),
+            });
+        }
 
-        let search_url = format!(
-            "{}/search/query?query={}&species=Homo%20sapiens&types=Pathway&cluster=true",
-            self.base_url, symbol
-        );
-        let pathways = match self.get_json(&search_url).await {
+        let search_url = Url::parse_with_params(
+            &format!("{}/search/query", self.base_url),
+            &[
+                ("query", symbol.as_str()),
+                ("species", "Homo sapiens"),
+                ("types", "Pathway"),
+                ("cluster", "true"),
+            ],
+        )
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "reactome".into(),
+            reason: format!("invalid search URL: {e}"),
+        })?;
+        let pathways = match self.get_json(search_url.as_str()).await {
             Ok(json) => parse_reactome_pathway_search(&json, MAX_PATHWAYS_PER_QUERY),
             Err(ResearchDataError::NotFound { .. }) => Vec::new(),
             Err(err) => return Err(err),
@@ -127,6 +143,9 @@ impl ReactomePathwayProvider {
 
         let mut edges: Vec<PathwayInteractionEdge> = Vec::new();
         for (st_id, name) in pathways {
+            if !is_safe_path_segment(&st_id) {
+                continue;
+            }
             let part_url = format!(
                 "{}/data/participants/{}/referenceEntities",
                 self.base_url, st_id
@@ -149,6 +168,18 @@ impl ReactomePathwayProvider {
 
         Ok(dedup_and_truncate_edges(edges, limit))
     }
+}
+
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains("..")
+        && !segment.contains('?')
+        && !segment.contains('#')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 impl PathwayInteractionProvider for ReactomePathwayProvider {

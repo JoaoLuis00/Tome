@@ -12,6 +12,7 @@ use crate::domain::commercial_ip::{
 };
 
 const POST_LOE_TAIL_YEARS: i32 = 5;
+const MAX_PROJECTION_HORIZON_YEARS: i32 = 100;
 const WACC_SENSITIVITY_STEP_PCT: Decimal = dec!(2);
 const MIN_SENSITIVITY_WACC_PCT: Decimal = dec!(0.5);
 
@@ -89,7 +90,7 @@ pub fn commercial_ramp_fraction(elapsed: u32, years_to_peak: u32, curve: RampCur
     if years_to_peak == 0 || elapsed >= years_to_peak {
         return Decimal::ONE;
     }
-    let u = Decimal::from(elapsed + 1) / Decimal::from(years_to_peak + 1);
+    let u = Decimal::from(u64::from(elapsed) + 1) / Decimal::from(u64::from(years_to_peak) + 1);
     match curve {
         RampCurve::Linear => u,
         RampCurve::SCurve => {
@@ -108,10 +109,11 @@ pub fn calculate_rnpv(
     valuation_year: i32,
 ) -> RnpvValuation {
     let effective_loe_year = resolve_effective_loe_year(model.loe_year, ip);
-    let base = evaluate_schedule(model, effective_loe_year, valuation_year, model.wacc_pct);
+    let base_wacc = clamp_pct(model.wacc_pct);
+    let base = evaluate_schedule(model, effective_loe_year, valuation_year, base_wacc);
 
-    let wacc_low = (model.wacc_pct - WACC_SENSITIVITY_STEP_PCT).max(MIN_SENSITIVITY_WACC_PCT);
-    let wacc_high = model.wacc_pct + WACC_SENSITIVITY_STEP_PCT;
+    let wacc_low = (base_wacc - WACC_SENSITIVITY_STEP_PCT).max(MIN_SENSITIVITY_WACC_PCT);
+    let wacc_high = clamp_pct(base_wacc + WACC_SENSITIVITY_STEP_PCT);
 
     let low_eval = evaluate_schedule(model, effective_loe_year, valuation_year, wacc_low);
     let high_eval = evaluate_schedule(model, effective_loe_year, valuation_year, wacc_high);
@@ -149,10 +151,13 @@ fn evaluate_schedule(
     }
 
     let max_rd_year = rd_by_year.keys().copied().max().unwrap_or(valuation_year);
-    let end_year = (effective_loe_year + POST_LOE_TAIL_YEARS)
+    let max_end_year = valuation_year.saturating_add(MAX_PROJECTION_HORIZON_YEARS);
+    let end_year = effective_loe_year
+        .saturating_add(POST_LOE_TAIL_YEARS)
         .max(model.launch_year)
         .max(max_rd_year)
-        .max(valuation_year);
+        .max(valuation_year)
+        .min(max_end_year);
 
     let margin_rate = clamp_pct(model.operating_margin_pct) / dec!(100);
     let tax_rate = clamp_pct(model.tax_rate_pct) / dec!(100);
@@ -160,7 +165,7 @@ fn evaluate_schedule(
     let pos_rate = clamp_pct(model.pos_pct) / dec!(100);
     let erosion_rate = clamp_pct(model.post_loe_erosion_pct) / dec!(100);
     let retention_factor = Decimal::ONE - erosion_rate;
-    let discount_base = Decimal::ONE + (wacc_pct.max(Decimal::ZERO) / dec!(100));
+    let discount_base = Decimal::ONE + (clamp_pct(wacc_pct) / dec!(100));
 
     let mut yearly_cash_flows = Vec::new();
     let mut total_pv_commercial = Decimal::ZERO;
@@ -172,20 +177,22 @@ fn evaluate_schedule(
         let gross_sales_usd = if year < model.launch_year || model.peak_sales_usd <= Decimal::ZERO {
             Decimal::ZERO
         } else if !is_post_loe {
-            let elapsed = (year - model.launch_year) as u32;
+            let elapsed = u32::try_from(year.saturating_sub(model.launch_year)).unwrap_or(u32::MAX);
             let frac = commercial_ramp_fraction(elapsed, model.years_to_peak, model.ramp_curve);
             let sales = (model.peak_sales_usd * frac).round_dp(2);
             last_pre_loe_sales = sales;
             sales
         } else {
-            let post_years = (year - effective_loe_year) as u32;
+            let post_years =
+                u32::try_from(year.saturating_sub(effective_loe_year)).unwrap_or(u32::MAX);
             // If launch itself happened after LOE, apply erosion against peak directly.
             let base_sales = if last_pre_loe_sales > Decimal::ZERO {
                 last_pre_loe_sales
             } else {
                 model.peak_sales_usd
             };
-            let decayed = base_sales * decimal_powi(retention_factor, post_years);
+            let decay = decimal_powi(retention_factor, post_years).unwrap_or(Decimal::ZERO);
+            let decayed = base_sales.checked_mul(decay).unwrap_or(Decimal::ZERO);
             decayed.round_dp(2)
         };
 
@@ -206,12 +213,11 @@ fn evaluate_schedule(
             .round_dp(2);
         let unrisked_fcf_usd = (sponsor_commercial_cf - rd_spend_usd).round_dp(2);
 
-        let periods = (year - valuation_year) as u32;
-        let denom = decimal_powi(discount_base, periods);
-        let discount_factor = if denom.is_zero() {
-            Decimal::ONE
-        } else {
-            (Decimal::ONE / denom).round_dp(8)
+        let periods = u32::try_from(year.saturating_sub(valuation_year)).unwrap_or(u32::MAX);
+        let discount_factor = match decimal_powi(discount_base, periods) {
+            Some(denom) if !denom.is_zero() => (Decimal::ONE / denom).round_dp(8),
+            Some(_) => Decimal::ONE,
+            None => Decimal::ZERO,
         };
 
         let pv_commercial_cf_usd = (sponsor_commercial_cf * discount_factor).round_dp(2);
@@ -253,12 +259,12 @@ fn clamp_pct(pct: Decimal) -> Decimal {
     pct.clamp(Decimal::ZERO, dec!(100))
 }
 
-fn decimal_powi(base: Decimal, exp: u32) -> Decimal {
+fn decimal_powi(base: Decimal, exp: u32) -> Option<Decimal> {
     let mut acc = Decimal::ONE;
     for _ in 0..exp {
-        acc *= base;
+        acc = acc.checked_mul(base)?;
     }
-    acc
+    Some(acc)
 }
 
 #[cfg(test)]
@@ -414,5 +420,25 @@ mod tests {
         model.pos_pct = Decimal::ZERO;
         let val = calculate_rnpv(&model, None, 2026);
         assert_eq!(val.risk_adjusted_npv, -val.pv_rd_costs);
+    }
+
+    #[test]
+    fn extreme_wacc_and_horizon_do_not_panic_or_oom() {
+        let mut model = sample_model();
+        model.wacc_pct = dec!(10_000);
+        model.loe_year = i32::MAX;
+        model.launch_year = 2026;
+        model.years_to_peak = u32::MAX;
+        model.rd_spend_schedule = vec![AnnualRdSpend {
+            year: i32::MAX,
+            spend_usd: dec!(50_000_000),
+        }];
+
+        let val = calculate_rnpv(&model, None, 2026);
+        assert_eq!(
+            val.yearly_cash_flows.len(),
+            (MAX_PROJECTION_HORIZON_YEARS as usize) + 1
+        );
+        assert_eq!(decimal_powi(dec!(10), 100), None);
     }
 }

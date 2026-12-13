@@ -279,7 +279,9 @@ pub struct ShockwaveScanReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceSignalSource {
+    #[serde(rename = "pubchem_inchikey")]
     PubChemInchiKey,
+    #[serde(rename = "pubchem_synonym")]
     PubChemSynonym,
     ClinicalTrialsOtherName,
     ClinicalTrialsPriorSponsor,
@@ -445,4 +447,27 @@ pub struct ShelfArbitrageReport {
     /// 0–100 deterministic shelf-arbitrage attractiveness score.
     pub shelf_arbitrage_score: Decimal,
     pub rationale: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provenance_signal_source_serde_matches_as_str() {
+        let variants = [
+            ProvenanceSignalSource::PubChemInchiKey,
+            ProvenanceSignalSource::PubChemSynonym,
+            ProvenanceSignalSource::ClinicalTrialsOtherName,
+            ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
+            ProvenanceSignalSource::UsptoPatentAssignment,
+        ];
+        for variant in variants {
+            let serialized = serde_json::to_string(&variant).expect("serialize");
+            assert_eq!(serialized, format!("\"{}\"", variant.as_str()));
+            let round_tripped: ProvenanceSignalSource =
+                serde_json::from_str(&serialized).expect("deserialize");
+            assert_eq!(round_tripped, variant);
+        }
+    }
 }

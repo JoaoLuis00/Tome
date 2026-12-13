@@ -53,6 +53,7 @@
       convertible_preferred_shares: string;
       standard_warrant_shares: string;
       blocker_cap_key: '' | 'cap499' | 'cap999' | 'cap1999';
+      custom_blocker_cap: BlockerCap | null;
       reported_beneficial_pct: string;
     }>
   >([]);
@@ -85,6 +86,7 @@
       has_item_502: boolean;
       is_cic_or_retention_agreement: boolean;
       accelerated_vesting_on_cic: boolean;
+      covered_roles: ExecutiveRole[];
       summary: string;
     }>
   >([]);
@@ -159,6 +161,8 @@
       convertible_preferred_shares: h.convertible_preferred_shares ?? '0',
       standard_warrant_shares: h.standard_warrant_shares ?? '0',
       blocker_cap_key: blockerToKey(h.blocker_cap),
+      custom_blocker_cap:
+        h.blocker_cap && typeof h.blocker_cap === 'object' ? h.blocker_cap : null,
       reported_beneficial_pct: h.reported_beneficial_pct ?? '',
     }));
     draftFinancings = input.financings.map((f) => ({
@@ -185,6 +189,7 @@
       has_item_502: c.has_item_502,
       is_cic_or_retention_agreement: c.is_cic_or_retention_agreement,
       accelerated_vesting_on_cic: Boolean(c.accelerated_vesting_on_cic),
+      covered_roles: c.covered_roles?.length ? [...c.covered_roles] : ['ceo', 'cmo'],
       summary: c.summary,
     }));
   }
@@ -250,6 +255,7 @@
         convertible_preferred_shares: '0',
         standard_warrant_shares: '0',
         blocker_cap_key: 'cap499',
+        custom_blocker_cap: null,
         reported_beneficial_pct: '',
       },
     ];
@@ -295,6 +301,7 @@
         has_item_502: true,
         is_cic_or_retention_agreement: true,
         accelerated_vesting_on_cic: true,
+        covered_roles: ['ceo', 'cmo'],
         summary: '',
       },
     ];
@@ -306,6 +313,7 @@
     saving = true;
     error = null;
     try {
+      const fallbackDate = new Date().toISOString().slice(0, 10);
       const holdings: SpecialistHoldingInput[] = draftHoldings
         .filter((h) => h.fund_name.trim())
         .map((h) => ({
@@ -316,14 +324,14 @@
           pre_funded_warrant_shares: h.pre_funded_warrant_shares.trim() || '0',
           convertible_preferred_shares: h.convertible_preferred_shares.trim() || '0',
           standard_warrant_shares: h.standard_warrant_shares.trim() || '0',
-          blocker_cap: h.blocker_cap_key || null,
+          blocker_cap: h.blocker_cap_key || h.custom_blocker_cap || null,
           reported_beneficial_pct: h.reported_beneficial_pct.trim() || null,
         }));
 
       const financings: FinancingEventInput[] = draftFinancings
         .filter((f) => f.offering_price.trim() && f.prior_close_price.trim())
         .map((f) => ({
-          filing_date: f.filing_date,
+          filing_date: f.filing_date.trim() || fallbackDate,
           form_type: f.form_type.trim() || '8-K PIPE',
           offering_price: f.offering_price.trim(),
           prior_close_price: f.prior_close_price.trim(),
@@ -338,7 +346,7 @@
       const insider_buys: InsiderBuyInput[] = draftInsiderBuys
         .filter((b) => b.insider_name.trim())
         .map((b) => ({
-          filing_date: b.filing_date,
+          filing_date: b.filing_date.trim() || fallbackDate,
           insider_name: b.insider_name.trim(),
           role: b.role,
           shares_purchased: b.shares_purchased.trim() || '0',
@@ -350,12 +358,12 @@
       const cic_8k_events: CicRetention8kInput[] = draftCicEvents
         .filter((c) => c.summary.trim() || c.accession_number.trim())
         .map((c) => ({
-          filing_date: c.filing_date,
+          filing_date: c.filing_date.trim() || fallbackDate,
           accession_number: c.accession_number.trim() || '8-K',
           has_item_502: c.has_item_502,
           is_cic_or_retention_agreement: c.is_cic_or_retention_agreement,
           accelerated_vesting_on_cic: c.accelerated_vesting_on_cic,
-          covered_roles: ['ceo', 'cmo'],
+          covered_roles: c.covered_roles?.length ? c.covered_roles : ['ceo', 'cmo'],
           summary: c.summary.trim() || 'Item 5.02 CIC / Retention agreement',
         }));
 
@@ -716,7 +724,7 @@
             </div>
             {#each draftFinancings as f, i (i)}
               <div class="p9c-sublist-row">
-                <input class="input p9c-mono" type="date" bind:value={f.filing_date} />
+                <input class="input p9c-mono" type="date" required bind:value={f.filing_date} />
                 <input class="input p9c-mono" type="text" bind:value={f.offering_price} placeholder="Offer $" />
                 <input class="input p9c-mono" type="text" bind:value={f.prior_close_price} placeholder="Prior Close $" />
                 <input class="input p9c-mono" type="text" bind:value={f.warrant_coverage_pct} placeholder="Warrant %" />
@@ -740,7 +748,7 @@
             </div>
             {#each draftInsiderBuys as b, i (i)}
               <div class="p9c-sublist-row">
-                <input class="input p9c-mono" type="date" bind:value={b.filing_date} />
+                <input class="input p9c-mono" type="date" required bind:value={b.filing_date} />
                 <input class="input" type="text" bind:value={b.insider_name} placeholder="Executive name" />
                 <select class="input" bind:value={b.role}>
                   {#each EXEC_ROLES as r}
@@ -772,7 +780,7 @@
             </div>
             {#each draftCicEvents as c, i (i)}
               <div class="p9c-sublist-row">
-                <input class="input p9c-mono" type="date" bind:value={c.filing_date} />
+                <input class="input p9c-mono" type="date" required bind:value={c.filing_date} />
                 <input class="input p9c-mono" type="text" bind:value={c.accession_number} placeholder="Accession #" />
                 <input class="input" type="text" bind:value={c.summary} placeholder="Summary of CIC / retention terms" />
                 <label class="p9c-check-row">

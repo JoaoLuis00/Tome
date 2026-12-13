@@ -58,6 +58,13 @@
     { value: 'antibody', label: 'mAb' },
     { value: 'bispecific', label: 'Bispecific / TCE' },
     { value: 'small_molecule', label: 'Small Molecule' },
+    { value: 'radioligand', label: 'Radioligand' },
+    { value: 'mrna', label: 'mRNA' },
+    { value: 'gene_therapy', label: 'Gene Therapy' },
+    { value: 'gene_editing', label: 'Gene Editing' },
+    { value: 'cell_therapy', label: 'Cell Therapy' },
+    { value: 'peptide', label: 'Peptide' },
+    { value: 'other', label: 'Other' },
   ];
 
   const ALL_ACTIONS = Object.keys(TARGET_ACTION_LABELS) as TargetActionType[];
@@ -112,8 +119,52 @@
   let comboTargetsCsv = $state('');
   let excludedBiomarkersCsv = $state('');
 
+  // Preserved CLI/API-populated fields not directly edited by the compact form
+  let preservedExpression = $state<ModalityFitInput['expression']>({
+    tumor_rna_tpm: null,
+    tumor_protein_level: null,
+    normal_tissues: [],
+  });
+  let preservedGeneticConstraint = $state<ModalityFitInput['genetic_constraint']>(null);
+  let preservedSafetyLiabilities = $state<ModalityFitInput['safety_liabilities']>([]);
+  let preservedPhewasAssociations = $state<ModalityFitInput['phewas_associations']>([]);
+  let preservedEscapeEdges = $state<EscapeStressTestInput['edges']>([]);
+
   let lastProgramId: string | null = null;
   let loadSeq = 0;
+
+  function resetDefaults() {
+    targetSymbol = defaultTargetSymbol;
+    modality = defaultModality;
+    actionType = 'inhibitor';
+    therapeuticArea = defaultTa;
+    localization = 'cell_surface';
+    functionClass = 'receptor_signaling';
+    geneticDirectionality = 'unverified';
+    adcPayload = 'topo1_inhibitor';
+    adcPriorPayload = '';
+    adcInternalization = 'medium';
+    adcShedding = false;
+    protacE3 = 'crbn';
+    protacE3Expr = 'medium';
+    protacHookRisk = false;
+    oligoRoute = 'hepatic_gal_nac';
+    oligoTargetOrgan = 'Liver';
+    biologicIsTce = false;
+    biologicShedding = false;
+    biologicAntigenSink = false;
+    comboTargetsCsv = '';
+    excludedBiomarkersCsv = '';
+    preservedExpression = {
+      tumor_rna_tpm: null,
+      tumor_protein_level: null,
+      normal_tissues: [],
+    };
+    preservedGeneticConstraint = null;
+    preservedSafetyLiabilities = [];
+    preservedPhewasAssociations = [];
+    preservedEscapeEdges = [];
+  }
 
   function parseCsv(raw: string): string[] {
     return raw
@@ -134,15 +185,11 @@
       therapeutic_area: therapeuticArea,
       localization,
       function_class: functionClass,
-      expression: {
-        tumor_rna_tpm: null,
-        tumor_protein_level: null,
-        normal_tissues: [],
-      },
+      expression: preservedExpression,
       genetic_directionality: geneticDirectionality,
-      genetic_constraint: null,
-      safety_liabilities: [],
-      phewas_associations: [],
+      genetic_constraint: preservedGeneticConstraint,
+      safety_liabilities: preservedSafetyLiabilities,
+      phewas_associations: preservedPhewasAssociations,
       adc:
         modality === 'adc'
           ? {
@@ -186,7 +233,7 @@
       ? {
           target_symbol: sym,
           therapeutic_area: therapeuticArea,
-          edges: [],
+          edges: preservedEscapeEdges,
           combination_targets: parseCsv(comboTargetsCsv),
           excluded_biomarkers: parseCsv(excludedBiomarkersCsv),
         }
@@ -199,6 +246,7 @@
     mf: ModalityFitInput,
     esc: EscapeStressTestInput | null,
   ) {
+    resetDefaults();
     targetSymbol = mf.target_symbol;
     modality = mf.modality;
     actionType = mf.action_type;
@@ -206,6 +254,14 @@
     localization = mf.localization;
     functionClass = mf.function_class;
     geneticDirectionality = mf.genetic_directionality;
+    preservedExpression = mf.expression ?? {
+      tumor_rna_tpm: null,
+      tumor_protein_level: null,
+      normal_tissues: [],
+    };
+    preservedGeneticConstraint = mf.genetic_constraint ?? null;
+    preservedSafetyLiabilities = mf.safety_liabilities ?? [];
+    preservedPhewasAssociations = mf.phewas_associations ?? [];
 
     if (mf.adc) {
       adcPayload = mf.adc.payload_class ?? 'topo1_inhibitor';
@@ -230,6 +286,7 @@
     if (esc) {
       comboTargetsCsv = esc.combination_targets.join(', ');
       excludedBiomarkersCsv = esc.excluded_biomarkers.join(', ');
+      preservedEscapeEdges = esc.edges ?? [];
     }
   }
 
@@ -246,9 +303,7 @@
         assessment = res.assessment;
         escapeResult = res.escape_stress_test;
       } else {
-        targetSymbol = defaultTargetSymbol;
-        modality = defaultModality;
-        therapeuticArea = defaultTa;
+        resetDefaults();
         assessment = null;
         escapeResult = null;
         await handleEvaluate();

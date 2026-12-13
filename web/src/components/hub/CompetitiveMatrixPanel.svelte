@@ -130,6 +130,19 @@
     }
   }
 
+  function sanitizeEntries(): CompetitiveProgramEntry[] {
+    return entries.map((e) => {
+      const rawN = Number(e.sample_size_n);
+      const sample_size_n = Number.isFinite(rawN) ? Math.max(0, Math.trunc(rawN)) : 0;
+      const efficacy_value = String(e.efficacy_value ?? '').trim() || '0';
+      return {
+        ...e,
+        sample_size_n,
+        efficacy_value,
+      };
+    });
+  }
+
   async function runInlineCompare() {
     if (entries.length < 2) {
       error = 'Enter at least 2 competing programs (1 candidate + 1 comparator) to compare.';
@@ -140,7 +153,7 @@
     try {
       report = await phase9aApi.compareCompetitiveMatrixInline({
         therapeutic_area: therapeuticArea,
-        entries,
+        entries: sanitizeEntries(),
       });
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : String(e);
@@ -162,7 +175,7 @@
         name: matrixName.trim(),
         target_or_indication: targetOrIndication.trim(),
         therapeutic_area: therapeuticArea,
-        entries,
+        entries: sanitizeEntries(),
       });
       selectedSetId = saved.id;
       const idx = sets.findIndex((x) => x.id === saved.id);
@@ -574,7 +587,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each report.matrix_rows as row (row.program_name + row.trial_name)}
+            {#each report.matrix_rows as row, idx (`${row.program_name}|${row.trial_name}|${idx}`)}
               <tr class:candidate-row={row.is_candidate}>
                 <td>
                   <strong>{row.program_name}</strong>
@@ -612,7 +625,7 @@
     </div>
 
     <!-- Pairwise Cross-Trial De-Biaser Results -->
-    {#each report.pairwise_comparisons as pw (pw.candidate_name + pw.comparator_name)}
+    {#each report.pairwise_comparisons as pw, idx (`${pw.candidate_name}|${pw.comparator_name}|${idx}`)}
       {@const cpVal = Math.min(100, Math.max(0, Number(pw.cherry_pick_index) || 0))}
       <div class="p9a-card">
         <div class="p9a-card-head">

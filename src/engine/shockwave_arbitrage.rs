@@ -198,6 +198,9 @@ pub fn match_big_pharma_code_prefix(synonym: &str) -> Option<&'static str> {
 }
 
 fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(pos) = haystack[start..].find(needle) {
         let abs_start = start + pos;
@@ -215,7 +218,11 @@ fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs_start + 1;
+        let step = haystack[abs_start..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = abs_start + step;
     }
     false
 }
@@ -1456,5 +1463,13 @@ mod tests {
         assert!(report.big_pharma_origin_detected);
         assert_eq!(report.shelving_reason, ShelvingReason::Unknown);
         assert!(report.shelf_arbitrage_score > dec!(40) && report.shelf_arbitrage_score < dec!(80));
+    }
+
+    #[test]
+    fn contains_phrase_boundary_handles_empty_and_utf8() {
+        assert!(!contains_phrase_boundary("pfizer inc", ""));
+        assert!(!contains_phrase_boundary("aébc", "é"));
+        assert!(contains_phrase_boundary("αβ café γδ", "café"));
+        assert!(!contains_phrase_boundary("αβcaféx", "café"));
     }
 }

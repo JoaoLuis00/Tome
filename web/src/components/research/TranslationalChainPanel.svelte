@@ -241,6 +241,50 @@
     }, 120);
   }
 
+  function resetChainDefaults() {
+    cminIc90 = '';
+    cminIc50 = '';
+    tissueKpuu = '';
+    requiresCns = false;
+    link1Human = false;
+    link1Notes = '';
+
+    roPct = '';
+    roThresholdPct = '80';
+    directTissue = false;
+    link2Human = false;
+    link2Notes = '';
+
+    pdBiomarkerName = '';
+    pdModulationPct = '';
+    pdThresholdPct = '50';
+    pdDoseResponse = false;
+    pdStatSig = false;
+    pdReproducible = false;
+    link3Notes = '';
+
+    selectedSurrogateId = '';
+    rSquaredOverride = '';
+    fdaPrecedentOverride = '';
+    geneticCausal = false;
+    link4Notes = '';
+  }
+
+  function resetPreclinicalDefaults() {
+    studyLabel = '';
+    dosingRegimen = 'unknown';
+    aucMultiple = '';
+    animalModel = 'unknown';
+    homologyPct = '';
+    crossReactivity = 'unknown';
+    blinded = 'unknown';
+    randomized = 'unknown';
+    sampleSizePerArm = '';
+    powerCalc = 'unknown';
+    vehicleArtifact = false;
+    vehicleNotes = '';
+  }
+
   async function loadAll(id: string) {
     const seq = ++loadSeq;
     loading = true;
@@ -258,13 +302,17 @@
         hydrateChain(chainRes.input);
         chainAudit = chainRes.audit;
       } else {
-        chainAudit = await phase9bApi.evaluateSurrogacy(buildChainInput());
+        resetChainDefaults();
+        const evaluated = await phase9bApi.evaluateSurrogacy(buildChainInput());
+        if (seq !== loadSeq || id !== programId) return;
+        chainAudit = evaluated;
       }
       preclinicalUpdatedAt = preRes.updated_at;
       if (preRes.input) {
         hydratePreclinical(preRes.input);
         preclinicalAudit = preRes.audit;
       } else {
+        resetPreclinicalDefaults();
         preclinicalAudit = null;
       }
     } catch (e) {

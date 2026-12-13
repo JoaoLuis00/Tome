@@ -103,7 +103,7 @@ impl Store {
         let now_str = now.to_rfc3339();
         let payload_json = serde_json::to_string(endpoint).map_err(invalid)?;
 
-        self.conn.execute(
+        let created_raw: String = self.conn.query_row(
             "INSERT INTO readout_endpoints (
                 id, nct_id, program_id, endpoint_name, hierarchy, endpoint_type,
                 payload_json, created_at, updated_at
@@ -115,7 +115,8 @@ impl Store {
                 hierarchy = excluded.hierarchy,
                 endpoint_type = excluded.endpoint_type,
                 payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             RETURNING created_at",
             params![
                 endpoint.id.to_string(),
                 nct,
@@ -127,13 +128,15 @@ impl Store {
                 now_str,
                 now_str,
             ],
+            |row| row.get(0),
         )?;
+        let created_at = parse_dt(&created_raw)?;
 
         Ok(StoredReadoutEndpoint {
             nct_id: nct,
             program_id: program_id.map(str::to_string),
             endpoint: endpoint.clone(),
-            created_at: now,
+            created_at,
             updated_at: now,
         })
     }
@@ -289,7 +292,7 @@ impl Store {
         let now_str = now.to_rfc3339();
         let entries_json = serde_json::to_string(entries).map_err(invalid)?;
 
-        self.conn.execute(
+        let created_raw: String = self.conn.query_row(
             "INSERT INTO competitive_matrix_sets (
                 id, name, target_or_indication, therapeutic_area, entries_json,
                 created_at, updated_at
@@ -299,7 +302,8 @@ impl Store {
                 target_or_indication = excluded.target_or_indication,
                 therapeutic_area = excluded.therapeutic_area,
                 entries_json = excluded.entries_json,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             RETURNING created_at",
             params![
                 set_id.to_string(),
                 name,
@@ -309,7 +313,9 @@ impl Store {
                 now_str,
                 now_str,
             ],
+            |row| row.get(0),
         )?;
+        let created_at = parse_dt(&created_raw)?;
 
         Ok(CompetitiveMatrixSet {
             id: set_id,
@@ -317,7 +323,7 @@ impl Store {
             target_or_indication: target_or_indication.to_string(),
             therapeutic_area,
             entries: entries.to_vec(),
-            created_at: now,
+            created_at,
             updated_at: now,
         })
     }
@@ -733,5 +739,45 @@ mod tests {
         assert_eq!(got_model.peak_sales_usd, dec!(1500000000));
         let (got_ip, _) = store.get_program_ip_exclusivity("prog-1").unwrap().unwrap();
         assert_eq!(got_ip.exclusivity_type, Some(ExclusivityType::Biologic12Yr));
+    }
+
+    #[test]
+    fn phase9a_upserts_preserve_original_created_at() {
+        let store = Store::open_in_memory().unwrap();
+        let mut ep = ReadoutEndpoint {
+            readout_id: crate::ids::TrialReadoutId::new(),
+            endpoint_name: "Initial Endpoint".into(),
+            ..Default::default()
+        };
+        let first = store
+            .upsert_readout_endpoint("NCT12345678", None, &ep)
+            .unwrap();
+        ep.endpoint_name = "Updated Endpoint".into();
+        let second = store
+            .upsert_readout_endpoint("NCT12345678", None, &ep)
+            .unwrap();
+        assert_eq!(second.created_at, first.created_at);
+        assert!(second.updated_at >= first.updated_at);
+
+        let first_m = store
+            .upsert_competitive_matrix_set(
+                None,
+                "Matrix A",
+                "HER2",
+                TherapeuticAreaWeighting::Oncology,
+                &[],
+            )
+            .unwrap();
+        let second_m = store
+            .upsert_competitive_matrix_set(
+                Some(first_m.id),
+                "Matrix A Updated",
+                "HER2",
+                TherapeuticAreaWeighting::Oncology,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(second_m.created_at, first_m.created_at);
+        assert!(second_m.updated_at >= first_m.updated_at);
     }
 }

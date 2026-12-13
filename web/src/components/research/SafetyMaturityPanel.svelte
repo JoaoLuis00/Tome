@@ -34,12 +34,22 @@
     Array.from(new Set((data?.available_class_benchmarks ?? []).map((b) => b.drug_class))),
   );
 
+  let loadSeq = 0;
+
+  function resetDefaults() {
+    drugClass = '';
+    targetGene = '';
+    followUpMonths = '';
+    aeTerms = '';
+  }
+
   $effect(() => {
     const id = nctId;
     if (loadedNct && loadedNct !== id) {
       loadedNct = null;
       data = null;
       error = null;
+      resetDefaults();
     }
     if (expanded && id && loadedNct !== id) {
       void runAnalysis(id, false);
@@ -47,6 +57,7 @@
   });
 
   async function runAnalysis(id = nctId, notify = true) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
@@ -56,15 +67,17 @@
         median_follow_up_months: followUpMonths,
         ae_terms: aeTerms,
       });
+      if (seq !== loadSeq || id !== nctId) return;
       data = res;
       loadedNct = id;
       if (notify) {
         onToast?.('Safety maturity & organ-origin analysis updated');
       }
     } catch (e) {
+      if (seq !== loadSeq || id !== nctId) return;
       error = e instanceof ApiClientError ? e.message : String(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq && id === nctId) loading = false;
     }
   }
 

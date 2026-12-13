@@ -90,9 +90,14 @@
     'other',
   ];
 
+  let lastDefaultTarget = '';
+
   $effect(() => {
-    if (defaultTarget && !target && !activeScanId) {
-      target = defaultTarget;
+    if (defaultTarget && defaultTarget !== lastDefaultTarget) {
+      lastDefaultTarget = defaultTarget;
+      if (!activeScanId) {
+        target = defaultTarget;
+      }
     }
   });
 

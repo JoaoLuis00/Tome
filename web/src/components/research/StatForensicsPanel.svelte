@@ -72,6 +72,8 @@
     ).length,
   );
 
+  let loadSeq = 0;
+
   $effect(() => {
     const id = nctId;
     if (loadedNct && loadedNct !== id) {
@@ -86,6 +88,7 @@
   });
 
   async function loadAll(id = nctId) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
@@ -93,21 +96,22 @@
         phase9aApi.listTrialEndpoints(id),
         phase9aApi.getTrialStatForensics(id),
       ]);
+      if (seq !== loadSeq || id !== nctId) return;
       endpoints = epList;
       reports = forensics.reports;
       loadedNct = id;
     } catch (e) {
+      if (seq !== loadSeq || id !== nctId) return;
       error = e instanceof ApiClientError ? e.message : String(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq && id === nctId) loading = false;
     }
   }
 
-  function parseOptInt(raw: string): number | null {
-    const t = raw.trim();
-    if (!t) return null;
-    const n = Number.parseInt(t, 10);
-    return Number.isFinite(n) ? n : null;
+  function parseOptInt(raw: string | number | null | undefined): number | null {
+    if (raw == null || raw === '') return null;
+    const n = typeof raw === 'number' ? raw : Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
   }
 
   function parseOptDec(raw: string): string | null {

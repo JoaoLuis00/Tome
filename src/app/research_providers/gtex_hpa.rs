@@ -14,6 +14,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
 use tokio::sync::Mutex;
+use url::Url;
 
 use crate::domain::safety_forensics::{ExpressionLevel, NormalTissueExpression};
 use crate::engine::safety_forensics::normalize_tissue_to_organ;
@@ -100,20 +101,28 @@ impl GtexHpaProvider {
         &self,
         gene_symbol: &str,
     ) -> Result<Vec<NormalTissueExpression>, ResearchDataError> {
-        let lookup_url = format!(
-            "{}/reference/gene?geneId={}&genomeBuild=GRCh38/hg38",
-            self.gtex_base_url, gene_symbol
-        );
-        let lookup_json = self.get_json("gtex_v2", &lookup_url).await?;
+        let lookup_url = Url::parse_with_params(
+            &format!("{}/reference/gene", self.gtex_base_url),
+            &[("geneId", gene_symbol), ("genomeBuild", "GRCh38/hg38")],
+        )
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "gtex_v2".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
+        let lookup_json = self.get_json("gtex_v2", lookup_url.as_str()).await?;
         let Some(gencode_id) = parse_gtex_gene_lookup(&lookup_json, gene_symbol) else {
             return Ok(Vec::new());
         };
 
-        let expr_url = format!(
-            "{}/expression/medianGeneExpression?gencodeId={}&datasetId=gtex_v8",
-            self.gtex_base_url, gencode_id
-        );
-        let expr_json = self.get_json("gtex_v2", &expr_url).await?;
+        let expr_url = Url::parse_with_params(
+            &format!("{}/expression/medianGeneExpression", self.gtex_base_url),
+            &[("gencodeId", gencode_id.as_str()), ("datasetId", "gtex_v8")],
+        )
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "gtex_v2".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
+        let expr_json = self.get_json("gtex_v2", expr_url.as_str()).await?;
         Ok(parse_gtex_median_expression(&expr_json, gene_symbol))
     }
 
@@ -121,11 +130,20 @@ impl GtexHpaProvider {
         &self,
         gene_symbol: &str,
     ) -> Result<Vec<NormalTissueExpression>, ResearchDataError> {
-        let url = format!(
-            "{}/api/search_download.php?search={}&format=json&columns=g,eg,rnatsm,t_RNA_tissue_specificity&compress=no",
-            self.hpa_base_url, gene_symbol
-        );
-        let json = self.get_json("hpa", &url).await?;
+        let url = Url::parse_with_params(
+            &format!("{}/api/search_download.php", self.hpa_base_url),
+            &[
+                ("search", gene_symbol),
+                ("format", "json"),
+                ("columns", "g,eg,rnatsm,t_RNA_tissue_specificity"),
+                ("compress", "no"),
+            ],
+        )
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "hpa".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
+        let json = self.get_json("hpa", url.as_str()).await?;
         Ok(parse_hpa_search_json(&json, gene_symbol))
     }
 }

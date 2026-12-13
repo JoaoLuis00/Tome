@@ -142,10 +142,13 @@ pub fn fisher_exact_two_sided(a: i64, b: i64, c: i64, d: i64) -> f64 {
     if a < 0 || b < 0 || c < 0 || d < 0 {
         return 1.0;
     }
-    let r1 = a + b;
-    let r2 = c + d;
-    let c1 = a + c;
-    let n = r1 + r2;
+    let (Some(r1), Some(r2), Some(c1)) = (a.checked_add(b), c.checked_add(d), a.checked_add(c))
+    else {
+        return 1.0;
+    };
+    let Some(n) = r1.checked_add(r2) else {
+        return 1.0;
+    };
     if r1 == 0 || r2 == 0 || c1 == 0 || c1 == n {
         return 1.0;
     }
@@ -184,6 +187,8 @@ fn effective_alpha(alpha_opt: Option<Decimal>) -> f64 {
 
 // ── 1. Exact Iterative Fisher's Exact Fragility Index ──────────────────────
 
+const MAX_FRAGILITY_FLIPS: u32 = 1_000;
+
 /// Computes exact iterative Fisher's exact test Fragility Index (FI) and
 /// Fragility Quotient (FQ = FI / total_n) for a binary readout endpoint.
 pub fn compute_fragility(endpoint: &ReadoutEndpoint) -> Option<FragilityResult> {
@@ -202,7 +207,7 @@ pub fn compute_fragility(endpoint: &ReadoutEndpoint) -> Option<FragilityResult> 
         return None;
     }
 
-    let total_n = drug_n + ctrl_n;
+    let total_n = drug_n.checked_add(ctrl_n)?;
     let alpha = effective_alpha(endpoint.alpha_threshold);
 
     let mut a = drug_events;
@@ -256,7 +261,7 @@ pub fn compute_fragility(endpoint: &ReadoutEndpoint) -> Option<FragilityResult> 
             current_p = np;
             flips = flips.saturating_add(1);
 
-            if flips as i64 >= total_n {
+            if flips >= MAX_FRAGILITY_FLIPS || flips as i64 >= total_n {
                 break;
             }
         }
@@ -1224,5 +1229,36 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "BIOMARKER_SUBGROUP_WINNERS_CURSE")
         );
+    }
+
+    #[test]
+    fn fragility_handles_i64_overflow_and_caps_flip_iterations() {
+        let overflow_ep = ReadoutEndpoint {
+            readout_id: crate::ids::TrialReadoutId::new(),
+            endpoint_name: "Overflow Test".into(),
+            hierarchy: EndpointHierarchy::Primary,
+            endpoint_type: EndpointType::Binary,
+            drug_n: Some(i64::MAX),
+            drug_events: Some(10),
+            ctrl_n: Some(10),
+            ctrl_events: Some(1),
+            ..Default::default()
+        };
+        assert!(compute_fragility(&overflow_ep).is_none());
+        assert_eq!(fisher_exact_two_sided(i64::MAX, 1, 1, 1), 1.0);
+
+        let large_ep = ReadoutEndpoint {
+            readout_id: crate::ids::TrialReadoutId::new(),
+            endpoint_name: "Large N Cap".into(),
+            hierarchy: EndpointHierarchy::Primary,
+            endpoint_type: EndpointType::Binary,
+            drug_n: Some(3_000),
+            drug_events: Some(2_800),
+            ctrl_n: Some(3_000),
+            ctrl_events: Some(200),
+            ..Default::default()
+        };
+        let res = compute_fragility(&large_ep).expect("should compute capped fragility");
+        assert_eq!(res.fragility_index, MAX_FRAGILITY_FLIPS);
     }
 }

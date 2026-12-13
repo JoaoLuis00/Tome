@@ -44,6 +44,8 @@
   let posPct = $state('35');
   let rampCurve = $state<RampCurve>('s_curve');
   let royaltyRatePct = $state('');
+  let firstRoyaltyTierCap = $state<string | null>(null);
+  let extraRoyaltyTiers = $state<CommercialModel['royalty_tiers']>([]);
   let rdYearsCsv = $state(`${NOW_YEAR + 1}:40, ${NOW_YEAR + 2}:60, ${NOW_YEAR + 3}:50`);
 
   // IP Exclusivity Profile editable fields
@@ -79,11 +81,56 @@
     { value: 'fast_track', label: 'Fast Track' },
   ];
 
+  let loadSeq = 0;
+
+  function resetCommercialDefaults() {
+    launchYear = NOW_YEAR + 4;
+    peakSalesM = '1000';
+    yearsToPeak = 5;
+    loeYear = NOW_YEAR + 14;
+    postLoeErosionPct = '80';
+    operatingMarginPct = '75';
+    waccPct = '12';
+    taxRatePct = '21';
+    ownershipPct = '100';
+    posPct = '35';
+    rampCurve = 's_curve';
+    royaltyRatePct = '';
+    firstRoyaltyTierCap = null;
+    extraRoyaltyTiers = [];
+    rdYearsCsv = `${NOW_YEAR + 1}:40, ${NOW_YEAR + 2}:60, ${NOW_YEAR + 3}:50`;
+  }
+
+  function resetIpDefaults() {
+    earliestPatentExpiry = '';
+    latestCompositionExpiry = '';
+    fdaExclusivityEnd = '';
+    exclusivityType = '';
+    orangePurpleSource = '';
+  }
+
+  function resetRegulatoryDefaults() {
+    division = 'oncology';
+    trialPhase = programStage || 'Phase 1/2';
+    singleArm = true;
+    enrollmentN = 90;
+    surrogateEndpoint = '';
+    expeditedDesignations = [];
+    enterpriseValueM = '';
+    prvValueM = '100';
+    projectedApprovalDate = '';
+    rpddGrantedBeforeSunset = '';
+  }
+
   $effect(() => {
     const id = programId;
     if (id && loadedProgramId !== id) {
       loadedProgramId = id;
-      if (programStage) trialPhase = programStage;
+      resetCommercialDefaults();
+      resetIpDefaults();
+      resetRegulatoryDefaults();
+      result = null;
+      lastUpdatedAt = null;
       void loadProgramData(id);
     }
   });
@@ -113,6 +160,8 @@
     posPct = m.pos_pct;
     rampCurve = m.ramp_curve;
     royaltyRatePct = m.royalty_tiers[0]?.rate_pct ?? '';
+    firstRoyaltyTierCap = m.royalty_tiers[0]?.up_to_sales_usd ?? null;
+    extraRoyaltyTiers = m.royalty_tiers.slice(1).map((t) => ({ ...t }));
     rdYearsCsv = m.rd_spend_schedule
       .map((r) => `${r.year}:${usdToMillionsStr(r.spend_usd)}`)
       .join(', ');
@@ -140,8 +189,11 @@
       .filter((x): x is { year: number; spend_usd: string } => x !== null);
 
     const royalty_tiers = royaltyRatePct.trim()
-      ? [{ up_to_sales_usd: null, rate_pct: royaltyRatePct.trim() }]
-      : [];
+      ? [
+          { up_to_sales_usd: firstRoyaltyTierCap, rate_pct: royaltyRatePct.trim() },
+          ...extraRoyaltyTiers,
+        ]
+      : [...extraRoyaltyTiers];
 
     return {
       launch_year: Number(launchYear) || NOW_YEAR + 4,
@@ -191,6 +243,7 @@
   }
 
   async function loadProgramData(id: string) {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
@@ -198,14 +251,24 @@
         phase9aApi.getProgramCommercialIp(id),
         phase9aApi.getProgramRnpvRegulatory(id),
       ]);
-      if (stored.commercial_model) populateFromCommercial(stored.commercial_model);
-      if (stored.ip_profile) populateFromIp(stored.ip_profile);
+      if (seq !== loadSeq || id !== programId) return;
+      if (stored.commercial_model) {
+        populateFromCommercial(stored.commercial_model);
+      } else {
+        resetCommercialDefaults();
+      }
+      if (stored.ip_profile) {
+        populateFromIp(stored.ip_profile);
+      } else {
+        resetIpDefaults();
+      }
       lastUpdatedAt = stored.updated_at;
       result = rnpvRes;
     } catch (e) {
+      if (seq !== loadSeq || id !== programId) return;
       error = e instanceof ApiClientError ? e.message : String(e);
     } finally {
-      loading = false;
+      if (seq === loadSeq && id === programId) loading = false;
     }
   }
 

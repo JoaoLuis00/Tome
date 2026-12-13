@@ -35,10 +35,20 @@ const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; Silent Convict
 
 fn parse_iso_date_prefix(raw: Option<&str>) -> Option<NaiveDate> {
     let s = raw?.trim();
-    if s.len() < 10 {
-        return None;
-    }
-    NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()
+    let prefix = s.get(..10)?;
+    NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
+}
+
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.contains('/')
+        && !segment.contains('\\')
+        && !segment.contains("..")
+        && !segment.contains('?')
+        && !segment.contains('#')
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 fn parse_epoch_ms_date(ms: Option<i64>) -> Option<NaiveDate> {
@@ -530,11 +540,24 @@ impl AtsJobBoardClient {
         if token.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/v1/boards/{}/jobs", self.greenhouse_base_url, token);
+        if !is_safe_path_segment(token) {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "greenhouse".into(),
+                reason: "invalid board token".into(),
+            });
+        }
+        let url = Url::parse(&format!(
+            "{}/v1/boards/{}/jobs",
+            self.greenhouse_base_url, token
+        ))
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "greenhouse".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
         self.throttle().await;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -554,11 +577,24 @@ impl AtsJobBoardClient {
         if slug.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/v0/postings/{}?mode=json", self.lever_base_url, slug);
+        if !is_safe_path_segment(slug) {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "lever".into(),
+                reason: "invalid site identifier".into(),
+            });
+        }
+        let url = Url::parse_with_params(
+            &format!("{}/v0/postings/{}", self.lever_base_url, slug),
+            &[("mode", "json")],
+        )
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "lever".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
         self.throttle().await;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -578,11 +614,24 @@ impl AtsJobBoardClient {
         if slug.is_empty() {
             return Ok(Vec::new());
         }
-        let url = format!("{}/posting-api/job-board/{}", self.ashby_base_url, slug);
+        if !is_safe_path_segment(slug) {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "ashby".into(),
+                reason: "invalid board name".into(),
+            });
+        }
+        let url = Url::parse(&format!(
+            "{}/posting-api/job-board/{}",
+            self.ashby_base_url, slug
+        ))
+        .map_err(|e| ResearchDataError::FetchFailed {
+            provider: "ashby".into(),
+            reason: format!("invalid URL: {e}"),
+        })?;
         self.throttle().await;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -1080,5 +1129,26 @@ mod tests {
         assert!(parse_lever_jobs(&json!({"not": "an array"})).is_empty());
         assert!(parse_ashby_jobs(&json!({})).is_empty());
         assert!(parse_patentsview_response(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn parse_iso_date_prefix_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            parse_iso_date_prefix(Some("2026-05-01T00:00:00Z")),
+            NaiveDate::from_ymd_opt(2026, 5, 1)
+        );
+        assert_eq!(parse_iso_date_prefix(Some("日本語テスト2026-05-01")), None);
+        assert_eq!(parse_iso_date_prefix(Some("2026-é-01-extra")), None);
+    }
+
+    #[test]
+    fn path_segment_validator_rejects_traversal_and_query_injection() {
+        assert!(is_safe_path_segment("apex-bio_1.2"));
+        assert!(!is_safe_path_segment("../admin"));
+        assert!(!is_safe_path_segment("foo/bar"));
+        assert!(!is_safe_path_segment("foo\\bar"));
+        assert!(!is_safe_path_segment("foo?bar=1"));
+        assert!(!is_safe_path_segment("foo#frag"));
+        assert!(!is_safe_path_segment(""));
     }
 }

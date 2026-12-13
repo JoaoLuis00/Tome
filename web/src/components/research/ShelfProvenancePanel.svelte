@@ -268,7 +268,7 @@
                   <span class="p9c-subtitle">({ev.matched_sponsor})</span>
                 </span>
                 <div class="p9c-actions">
-                  <span class="p9c-pill accent">{PROVENANCE_SOURCE_LABELS[ev.source]}</span>
+                  <span class="p9c-pill accent">{PROVENANCE_SOURCE_LABELS[ev.source] ?? ev.source}</span>
                   <span class="p9c-pill mono">{ev.identifier}</span>
                 </div>
               </div>
