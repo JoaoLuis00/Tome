@@ -219,7 +219,11 @@ pub fn detect_operational_convergence(
     }
     let total_push_days: i64 = push_events.iter().map(|(_, _, d)| *d).sum();
     if push_events.len() >= 2 && total_push_days >= 120 {
-        let latest_push_date = push_events.iter().map(|(d, _, _)| *d).max().unwrap();
+        let latest_push_date = push_events
+            .iter()
+            .map(|(d, _, _)| *d)
+            .max()
+            .unwrap_or(as_of);
         let nearby_shelf: Vec<&SecFiling> = filings
             .iter()
             .filter(|f| {
@@ -243,8 +247,8 @@ pub fn detect_operational_convergence(
                     summary: format!("Dilution / shelf filing ({})", sf.accession_number),
                 });
             }
-            let ws = signals.iter().map(|s| s.date).min().unwrap();
-            let we = signals.iter().map(|s| s.date).max().unwrap();
+            let ws = signals.iter().map(|s| s.date).min().unwrap_or(as_of);
+            let we = signals.iter().map(|s| s.date).max().unwrap_or(as_of);
             let severity = if total_push_days >= 180 {
                 DistressLevel::High
             } else {
@@ -333,8 +337,8 @@ pub fn detect_operational_convergence(
                     rigor.total
                 ),
             });
-            let ws = signals.iter().map(|s| s.date).min().unwrap();
-            let we = signals.iter().map(|s| s.date).max().unwrap();
+            let ws = signals.iter().map(|s| s.date).min().unwrap_or(as_of);
+            let we = signals.iter().map(|s| s.date).max().unwrap_or(as_of);
             let severity = if fleeing_funds.len() >= 3 {
                 DistressLevel::High
             } else {

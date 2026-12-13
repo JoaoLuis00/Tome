@@ -348,7 +348,7 @@ pub fn evaluate_signed_read_through(
     // 2. Action-type sign awareness: opposite pharmacological actions are orthogonal.
     if is_opposite_action(event.source_action_type, matched_link.action_type) {
         let rationale = format!(
-            "Opposite pharmacological action on {} ({} vs {}): rival {} is biologically orthogonal.",
+            "Opposite pharmacological action on {} ({} vs {}): {} is biologically orthogonal.",
             matched_link.hgnc_symbol,
             event.source_action_type.label(),
             matched_link.action_type.label(),
