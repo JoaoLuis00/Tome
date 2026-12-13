@@ -883,10 +883,14 @@ input[type='checkbox']:disabled {
   border-top: 1px solid var(--border-subtle);
   padding-top: var(--gutter-sm);
   gap: 4px;
+  overflow-x: hidden;
 }
 
 .alloc-row {
   grid-template-columns: 10px minmax(0, 1fr) auto auto auto;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
   padding: 5px 6px;
   border-radius: var(--radius-xs);
   transition: background var(--dur-state) var(--ease-out);
