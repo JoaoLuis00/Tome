@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:demo": "node ./scripts/dev-demo.mjs",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.e2e.json",
     "test:e2e": "playwright test",
