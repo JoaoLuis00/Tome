@@ -438,7 +438,7 @@ impl Sec13fProvider {
             .into_iter()
             .filter(|f| f.filing_date >= since && !known_accessions.contains(&f.accession_number))
             .collect();
-        candidates.sort_by(|a, b| b.filing_date.cmp(&a.filing_date));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.filing_date));
         candidates.truncate(8);
 
         let mut out = Vec::with_capacity(candidates.len());

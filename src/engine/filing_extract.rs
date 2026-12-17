@@ -103,10 +103,10 @@ pub fn strip_edgar_html_to_text(html: &str, max_chars: usize) -> String {
             } else {
                 match tag_name.as_str() {
                     "br" | "hr" => raw_out.push('\n'),
-                    "tr" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" => {
-                        if !raw_out.ends_with('\n') && !raw_out.is_empty() {
-                            raw_out.push('\n');
-                        }
+                    "tr" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li"
+                        if !raw_out.ends_with('\n') && !raw_out.is_empty() =>
+                    {
+                        raw_out.push('\n');
                     }
                     _ => {}
                 }
