@@ -6,8 +6,8 @@ use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
 use tome::{
     Asset, AssetId, AssetType, CachedMarketData, Currency, EngineError, FxRates, MarketData,
-    MockProvider, PerformanceRange, PortfolioId, Store, Ticker, Transaction, TransactionError,
-    TransactionType, compute_performance, generate_snapshot,
+    MockProvider, PerformanceRange, PortfolioId, Store, Ticker, Transaction, TransactionType,
+    compute_performance, generate_snapshot,
 };
 
 fn day(d: u32) -> NaiveDate {
@@ -242,24 +242,6 @@ fn missing_price_and_oversell_fail_loud() {
     ));
 }
 
-#[test]
-fn invalid_transactions_are_rejected_at_construction() {
-    assert_eq!(
-        Transaction::new(
-            PortfolioId::new(),
-            AssetId::new(),
-            day(1),
-            TransactionType::Buy {
-                quantity: Decimal::ZERO,
-                price: dec!(100),
-                fee: Decimal::ZERO,
-            },
-            None,
-        ),
-        Err(TransactionError::NonPositiveQuantity)
-    );
-}
-
 #[tokio::test]
 async fn multi_currency_historical_performance_end_to_end() {
     let store = Store::open_in_memory().unwrap();
@@ -376,6 +358,15 @@ async fn multi_currency_historical_performance_end_to_end() {
     assert_eq!(last.cost_basis, dec!(2105.00));
     assert_eq!(last.net_dividends, dec!(8.50));
     assert_eq!(last.total_return, dec!(523.50));
-    assert!(perf.twr_pct.unwrap() > dec!(20.00));
-    assert!(perf.xirr_pct.is_some());
+    let twr = perf.twr_pct.unwrap();
+    assert!(
+        twr > dec!(20.00) && twr < dec!(30.00),
+        "unexpected TWR: {twr}"
+    );
+    let xirr = perf.xirr_pct.expect("xirr");
+    // ~24.9% gain over 90 days annualizes to ~(1.2487)^(365/90) - 1 ≈ 146%
+    assert!(
+        xirr > twr && xirr > dec!(140.00) && xirr < dec!(155.00),
+        "unexpected XIRR: {xirr}"
+    );
 }

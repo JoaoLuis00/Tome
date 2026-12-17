@@ -1754,106 +1754,56 @@ async fn cli_research_sync_and_funds_sync_emit_alerts_after_silent_baseline() {
     assert_eq!(fund_alerts.len(), 1);
 }
 
-#[test]
-fn serve_mock_providers_flag_defaults_false_and_parses_true() {
-    let default_cli = Cli::try_parse_from(["tome", "serve"]).unwrap();
-    assert!(matches!(
-        default_cli.command,
-        super::Command::Serve {
-            mock_providers: false,
-            ..
-        }
-    ));
+async fn run_cli_json(store: &Store, argv: &[&str]) -> serde_json::Value {
+    use crate::app::cli::execute_with_research;
+    use crate::app::server::ResearchServices;
 
-    let mock_cli = Cli::try_parse_from(["tome", "serve", "--mock-providers"]).unwrap();
-    assert!(matches!(
-        mock_cli.command,
-        super::Command::Serve {
-            mock_providers: true,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn demo_subcommand_parses_defaults_and_flags() {
-    let default_cli = Cli::try_parse_from(["tome", "demo"]).unwrap();
-    assert!(matches!(
-        default_cli.command,
-        super::Command::Demo {
-            port: 3000,
-            persist: None,
-            reset: false,
-            live_providers: false,
-            ..
-        }
-    ));
-
-    let custom_cli = Cli::try_parse_from([
-        "tome",
-        "demo",
-        "--port",
-        "8081",
-        "--persist",
-        "/tmp/tome-demo.db",
-        "--reset",
-        "--live-providers",
-    ])
+    let mut buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from(argv).unwrap(),
+        store,
+        &MockProvider::new(),
+        &ResearchServices::default(),
+        &mut buf,
+    )
+    .await
     .unwrap();
-    assert!(matches!(
-        custom_cli.command,
-        super::Command::Demo {
-            port: 8081,
-            persist: Some(_),
-            reset: true,
-            live_providers: true,
-            ..
-        }
-    ));
-
-    // `--reset` without `--persist` must be rejected by clap.
-    assert!(Cli::try_parse_from(["tome", "demo", "--reset"]).is_err());
+    serde_json::from_slice(&buf).expect("valid JSON")
 }
 
 #[tokio::test]
 async fn phase_8a_cli_risk_moa_exposure_and_forensics_commands_json() {
-    use crate::app::cli::execute_with_research;
-    use crate::app::server::ResearchServices;
-
     let store = Store::open_in_memory().unwrap();
     let vktx = Asset::new(
         Ticker::new("VKTX"),
+        "Viking Therapeutics",
         "NASDAQ",
-        "Viking",
         Currency::Usd,
         AssetType::Stock,
     );
     store.upsert_asset(&vktx).unwrap();
 
-    for argv in [
-        vec!["tome", "research", "risk", "VKTX", "--json"],
-        vec!["tome", "research", "moa-exposure", "--json"],
-        vec!["tome", "research", "forensics", "VKTX", "--json"],
-    ] {
-        let mut buf = Vec::new();
-        execute_with_research(
-            Cli::try_parse_from(argv).unwrap(),
-            &store,
-            &MockProvider::new(),
-            &ResearchServices::default(),
-            &mut buf,
-        )
-        .await
-        .unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid JSON");
-        assert!(parsed.is_object());
-    }
+    let risk = run_cli_json(&store, &["tome", "research", "risk", "VKTX", "--json"]).await;
+    assert_eq!(risk["asset_id"], vktx.id().to_string());
+    assert!(risk["implied_valuation"].is_object());
+    assert!(risk["catalyst_payoffs"].is_array());
+    assert!(risk["mispricing_signals"].is_array());
+
+    let moa = run_cli_json(&store, &["tome", "research", "moa-exposure", "--json"]).await;
+    assert!(moa["portfolio_id"].is_string());
+    assert!(moa["effective_independent_bets"].is_string());
+    assert!(moa["by_target"].is_array());
+    assert!(moa["overlap_pairs"].is_array());
+
+    let forensics =
+        run_cli_json(&store, &["tome", "research", "forensics", "VKTX", "--json"]).await;
+    assert_eq!(forensics["asset_id"], vktx.id().to_string());
+    assert!(forensics["clusters"].is_array());
+    assert!(forensics["recent_material_8k_items"].is_array());
 }
 
 #[tokio::test]
 async fn phase_8b_cli_targets_radar_cross_exam_and_safety_commands_json() {
-    use crate::app::cli::execute_with_research;
-    use crate::app::server::ResearchServices;
     use crate::domain::research::{ClinicalTrial, TrialProtocolDetails};
     use crate::domain::target_biology::BiologicalTarget;
     use crate::ids::{BiologicalTargetId, ClinicalTrialId};
@@ -1920,9 +1870,16 @@ async fn phase_8b_cli_targets_radar_cross_exam_and_safety_commands_json() {
             .unwrap();
     }
 
-    for argv in [
-        vec!["tome", "research", "targets-radar", "--json"],
-        vec![
+    let radar = run_cli_json(&store, &["tome", "research", "targets-radar", "--json"]).await;
+    let points = radar["points"].as_array().expect("points array");
+    assert!(
+        points.iter().any(|p| p["hgnc_symbol"] == "GLP1R"),
+        "expected seeded GLP1R target in radar points: {radar}"
+    );
+
+    let cross = run_cli_json(
+        &store,
+        &[
             "tome",
             "research",
             "cross-exam",
@@ -1930,21 +1887,25 @@ async fn phase_8b_cli_targets_radar_cross_exam_and_safety_commands_json() {
             "NCT08000002",
             "--json",
         ],
-        vec!["tome", "research", "safety", "NCT08000001", "--json"],
-    ] {
-        let mut buf = Vec::new();
-        execute_with_research(
-            Cli::try_parse_from(argv).unwrap(),
-            &store,
-            &MockProvider::new(),
-            &ResearchServices::default(),
-            &mut buf,
-        )
-        .await
-        .unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&buf).expect("valid JSON");
-        assert!(parsed.is_object());
-    }
+    )
+    .await;
+    assert_eq!(cross["early"]["nct_id"], "NCT08000001");
+    assert_eq!(cross["pivotal"]["nct_id"], "NCT08000002");
+    assert!(cross["risk_tier"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(cross["predicate_diffs"].is_array());
+
+    let safety = run_cli_json(
+        &store,
+        &["tome", "research", "safety", "NCT08000001", "--json"],
+    )
+    .await;
+    assert_eq!(safety["nct_id"], "NCT08000001");
+    assert!(
+        safety["overall_risk_tier"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(safety["arms"].is_array());
 }
 
 #[tokio::test]

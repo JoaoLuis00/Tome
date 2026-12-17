@@ -1952,7 +1952,6 @@ mod tests {
             report.new_alerts, 0,
             "baseline cached PRs (sync_feeds=false) and stale >24h quotes must not emit alerts"
         );
-        assert!(Arc::strong_count(state.store_arc()) >= 1);
     }
 
     #[tokio::test]

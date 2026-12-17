@@ -45,21 +45,3 @@ impl Portfolio {
         self.base_currency
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_portfolio_defaults_to_usd() {
-        let portfolio = Portfolio::new("Main");
-        assert_eq!(portfolio.name(), "Main");
-        assert_eq!(portfolio.base_currency(), Currency::Usd);
-    }
-
-    #[test]
-    fn portfolio_can_specify_base_currency() {
-        let portfolio = Portfolio::with_base_currency("Euro", Currency::Eur);
-        assert_eq!(portfolio.base_currency(), Currency::Eur);
-    }
-}

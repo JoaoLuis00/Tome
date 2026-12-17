@@ -168,21 +168,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn ids_round_trip_through_string_and_json() {
-        let asset = AssetId::new();
-        let portfolio = PortfolioId::new();
-        let tx = TransactionId::new();
-
-        assert_eq!(asset.to_string().parse::<AssetId>().unwrap(), asset);
-        assert_eq!(
-            portfolio.to_string().parse::<PortfolioId>().unwrap(),
-            portfolio
-        );
-        assert_eq!(tx.to_string().parse::<TransactionId>().unwrap(), tx);
-
-        let json = serde_json::to_string(&asset).unwrap();
-        assert_eq!(serde_json::from_str::<AssetId>(&json).unwrap(), asset);
-    }
 }

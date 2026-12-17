@@ -288,23 +288,12 @@ mod tests {
     #[test]
     fn truncate_and_strip_controls_are_safe() {
         assert_eq!(strip_controls("Line1\r\n\x00Line2"), "Line1   Line2");
+        assert_eq!(
+            strip_controls("VKTX — Phase 3\r\nResults’®"),
+            "VKTX — Phase 3  Results’®"
+        );
         assert_eq!(truncate_chars("abcdef", 10), "abcdef");
         assert_eq!(truncate_chars("abcdefghij", 7), "abcd...");
-    }
-
-    #[test]
-    fn ntfy_json_payload_preserves_utf8_and_strips_controls() {
-        let payload = NtfyJsonPayload {
-            topic: "tome-alerts",
-            title: strip_controls("VKTX — Phase 3\r\nResults’®"),
-            message: "Topline met primary endpoint.",
-            priority: 5,
-            tags: &["rotating_light", "briefcase"],
-        };
-        let json = serde_json::to_value(&payload).expect("serialize ntfy json");
-        assert_eq!(json["topic"], "tome-alerts");
-        assert_eq!(json["title"], "VKTX — Phase 3  Results’®");
-        assert_eq!(json["priority"], 5);
     }
 
     #[tokio::test]

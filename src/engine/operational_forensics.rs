@@ -393,7 +393,6 @@ mod tests {
     use super::*;
     use crate::domain::research::{TrialAmendment, TrialAmendmentSeverity};
     use crate::ids::{ClinicalTrialId, TrialRevisionId};
-    use chrono::Utc;
 
     fn sample_filing(
         asset_id: AssetId,
@@ -471,6 +470,5 @@ mod tests {
             OperationalClusterKind::GovernanceTrialDrift
         );
         assert_eq!(report.distress_level, Some(DistressLevel::High));
-        let _ = Utc::now();
     }
 }

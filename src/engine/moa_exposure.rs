@@ -982,6 +982,9 @@ mod tests {
         );
         assert_eq!(res.affected_holdings.len(), 1);
         assert_eq!(res.affected_holdings[0].ticker, "VKTX");
-        assert!(res.total_drawdown_usd > dec!(40_000));
+        assert_eq!(res.affected_holdings[0].drawdown_usd, dec!(45_000.00));
+        assert_eq!(res.affected_holdings[0].drawdown_pct, dec!(75.0));
+        assert_eq!(res.total_drawdown_usd, dec!(45_000.00));
+        assert_eq!(res.total_drawdown_pct, dec!(45.00));
     }
 }

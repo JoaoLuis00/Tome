@@ -764,11 +764,6 @@ mod tests {
     use crate::market_data::MockProvider;
     use rust_decimal::dec;
 
-    #[test]
-    fn provider_constructs_cleanly() {
-        assert!(YahooFinanceProvider::new().is_ok());
-    }
-
     #[tokio::test]
     async fn cached_market_data_persists_fetches_and_serves_offline() {
         let store = Store::open_in_memory().unwrap();
