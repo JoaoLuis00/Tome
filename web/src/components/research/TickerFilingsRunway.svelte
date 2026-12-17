@@ -11,9 +11,12 @@
     AssetRunwayResponse,
     FilingCategory,
     RunwayTier,
+    SecFiling,
+    SecFilingDocumentMeta,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
   import CapTableCorneringPanel from './CapTableCorneringPanel.svelte';
+  import FilingDocumentDrawer from './FilingDocumentDrawer.svelte';
   import TickerFundOwnership from './TickerFundOwnership.svelte';
   import TickerPressReleases from './TickerPressReleases.svelte';
 
@@ -30,9 +33,13 @@
   let loading = $state(true);
 
   const ALERT_8K_ITEMS = new Set(['1.02', '2.05', '3.01', '5.02']);
+  const MATERIAL_TEXT_8K_ITEMS = new Set(['1.01', '2.02', '7.01', '8.01']);
   let syncError = $state<string | null>(null);
   let syncingFilings = $state(false);
   let syncingRunway = $state(false);
+  let activeDocAccession = $state<string | null>(null);
+  let activeDocRole = $state<string | null>(null);
+  let fetchingAcc = $state<string | null>(null);
 
   // Category filter & search for filings
   let activeCategory = $state<FilingCategory | 'all'>('all');
@@ -61,6 +68,59 @@
   const activeCik = $derived(runwayData?.cik ?? filingsData?.cik ?? null);
   const entityName = $derived(runwayData?.entity_name ?? filingsData?.entity_name ?? null);
   const allFilings = $derived(filingsData?.filings ?? []);
+  const docMetas = $derived(filingsData?.document_metas ?? []);
+
+  const docsByAccession = $derived.by(() => {
+    const map = new Map<string, SecFilingDocumentMeta[]>();
+    for (const m of docMetas) {
+      const list = map.get(m.accession_number);
+      if (list) list.push(m);
+      else map.set(m.accession_number, [m]);
+    }
+    return map;
+  });
+
+  const secPressReleases = $derived.by(() => {
+    const out: SecFilingDocumentMeta[] = [];
+    for (const docs of docsByAccession.values()) {
+      const exhibits = docs.filter((d) => d.doc_role === 'ex99_1' || d.doc_role === 'ex99_2');
+      if (exhibits.length > 0) {
+        out.push(...exhibits);
+      } else {
+        const sixK = docs.find(
+          (d) =>
+            d.doc_role === 'primary' &&
+            (d.form_type?.toUpperCase().startsWith('6-K') || d.doc_type.toUpperCase().startsWith('6-K')),
+        );
+        if (sixK) out.push(sixK);
+      }
+    }
+    return out;
+  });
+
+  function isMaterialTextCandidate(f: SecFiling): boolean {
+    const form = f.form_type.trim().toUpperCase().replace(/\/A$/, '');
+    if (form === '6-K') return true;
+    if (form === '8-K') {
+      return Boolean(f.items?.some((it) => MATERIAL_TEXT_8K_ITEMS.has(it.trim())));
+    }
+    return false;
+  }
+
+  function docRoleLabel(m: SecFilingDocumentMeta): string {
+    if (m.doc_role === 'ex99_1') return 'EX-99.1';
+    if (m.doc_role === 'ex99_2') return 'EX-99.2';
+    if (m.doc_role === 'primary') return `${m.doc_type} Text`;
+    return m.doc_type;
+  }
+
+  function bestDocExcerpt(docs: SecFilingDocumentMeta[]): string | null {
+    const picked =
+      docs.find((d) => d.doc_role === 'ex99_1') ??
+      docs.find((d) => d.doc_role === 'ex99_2') ??
+      docs[0];
+    return picked?.excerpt || null;
+  }
 
   const categoryCounts = $derived.by(() => {
     const counts: Record<FilingCategory | 'all', number> = {
@@ -82,12 +142,14 @@
     return allFilings.filter((f) => {
       if (activeCategory !== 'all' && f.category !== activeCategory) return false;
       if (!q) return true;
+      const docs = docsByAccession.get(f.accession_number) ?? [];
       return (
         f.form_type.toLowerCase().includes(q) ||
         (f.description?.toLowerCase().includes(q) ?? false) ||
         f.accession_number.toLowerCase().includes(q) ||
         f.filing_date.includes(q) ||
-        (f.items?.some((it) => it.toLowerCase().includes(q)) ?? false)
+        (f.items?.some((it) => it.toLowerCase().includes(q)) ?? false) ||
+        docs.some((d) => d.excerpt.toLowerCase().includes(q) || d.doc_type.toLowerCase().includes(q))
       );
     });
   });
@@ -117,6 +179,9 @@
     savingOverrides = false;
     activeCategory = 'all';
     filingQuery = '';
+    activeDocAccession = null;
+    activeDocRole = null;
+    fetchingAcc = null;
 
     Promise.all([
       researchApi.getFilings(id),
@@ -157,6 +222,7 @@
           entity_name: res.entity_name,
           synced_at: new Date().toISOString(),
           filings: res.filings,
+          document_metas: res.document_metas ?? filingsData?.document_metas ?? [],
         };
         if (runwayData) {
           runwayData = {
@@ -173,10 +239,11 @@
           })
           .catch(() => {});
       }
+      const docNote = res.docs_cached ? `, ${res.docs_cached} docs cached` : '';
       onToast?.(
         res.new_filings > 0
-          ? `Synced ${res.total_filings} SEC filings (${res.new_filings} new)`
-          : `SEC filings up to date (${res.total_filings} cached)`,
+          ? `Synced ${res.total_filings} SEC filings (${res.new_filings} new${docNote})`
+          : `SEC filings up to date (${res.total_filings} cached${docNote})`,
       );
       return true;
     } catch (err) {
@@ -188,6 +255,34 @@
       if (asset.id === aid) {
         syncingFilings = false;
       }
+    }
+  }
+
+  async function handleCacheFilingText(accession: string) {
+    const aid = asset.id;
+    fetchingAcc = accession;
+    syncError = null;
+    try {
+      const res = await researchApi.fetchFilingDocuments(aid, accession);
+      if (asset.id === aid) {
+        const refreshed = await researchApi.getFilings(aid);
+        if (asset.id === aid) filingsData = refreshed;
+        if (res.documents.length > 0) {
+          activeDocAccession = accession;
+          activeDocRole = res.documents[0].doc_role;
+        }
+        onToast?.(
+          res.documents.length > 0
+            ? `Cached ${res.documents.length} document(s) for ${accession}`
+            : `No readable HTML/text exhibits found for ${accession}`,
+        );
+      }
+    } catch (err) {
+      if (asset.id === aid) {
+        syncError = err instanceof Error ? err.message : 'Failed to fetch SEC document text';
+      }
+    } finally {
+      if (asset.id === aid) fetchingAcc = null;
     }
   }
 
@@ -800,7 +895,15 @@
   {/if}
 </section>
 
-<TickerPressReleases {asset} {onToast} />
+<TickerPressReleases
+  {asset}
+  secExhibits={secPressReleases}
+  onOpenFilingDoc={(acc, role) => {
+    activeDocAccession = acc;
+    activeDocRole = role ?? null;
+  }}
+  {onToast}
+/>
 
 <!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) & CAP-TABLE FORENSICS -->
 <TickerFundOwnership {asset} />
@@ -924,6 +1027,8 @@
         </thead>
         <tbody>
           {#each filteredFilings as f (f.accession_number)}
+            {@const cachedDocs = docsByAccession.get(f.accession_number) ?? []}
+            {@const docExcerpt = cachedDocs.length > 0 ? bestDocExcerpt(cachedDocs) : null}
             <tr>
               <td class="mono muted" style="white-space:nowrap">{f.filing_date}</td>
               <td>
@@ -931,7 +1036,7 @@
               </td>
               <td class="muted" style="font-size:12px">{categoryLabel(f.category)}</td>
               <td class="mono dim" style="white-space:nowrap">{f.report_date ?? '—'}</td>
-              <td style="max-width:340px">
+              <td style="max-width:380px">
                 <span style="color:var(--fg)">{f.description || f.primary_document || '—'}</span>
                 {#if f.items && f.items.length > 0}
                   <span class="sec-item-tags">
@@ -948,8 +1053,39 @@
                     {/each}
                   </span>
                 {/if}
+                {#if docExcerpt}
+                  <div class="dim" style="font-size:11.5px;margin-top:3px;line-height:1.35">
+                    {docExcerpt}
+                  </div>
+                {/if}
               </td>
               <td class="num" style="white-space:nowrap">
+                {#if cachedDocs.length > 0}
+                  <span style="display:inline-flex;gap:4px;margin-right:8px;flex-wrap:wrap;justify-content:flex-end">
+                    {#each cachedDocs as dm (dm.doc_role)}
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        onclick={() => {
+                          activeDocAccession = f.accession_number;
+                          activeDocRole = dm.doc_role;
+                        }}
+                      >
+                        {docRoleLabel(dm)}
+                      </button>
+                    {/each}
+                  </span>
+                {:else if isMaterialTextCandidate(f)}
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    style="margin-right:8px"
+                    disabled={fetchingAcc === f.accession_number}
+                    onclick={() => void handleCacheFilingText(f.accession_number)}
+                  >
+                    {fetchingAcc === f.accession_number ? 'Caching…' : 'Cache text'}
+                  </button>
+                {/if}
                 <a
                   class="insp-link mono"
                   href={f.sec_url}
@@ -966,3 +1102,26 @@
     </div>
   {/if}
 </section>
+
+{#if activeDocAccession}
+  <FilingDocumentDrawer
+    assetId={asset.id}
+    ticker={sym}
+    accession={activeDocAccession}
+    initialRole={activeDocRole}
+    onClose={() => {
+      activeDocAccession = null;
+      activeDocRole = null;
+    }}
+    onUpdated={() => {
+      const aid = asset.id;
+      void researchApi
+        .getFilings(aid)
+        .then((res) => {
+          if (asset.id === aid) filingsData = res;
+        })
+        .catch(() => {});
+    }}
+    {onToast}
+  />
+{/if}

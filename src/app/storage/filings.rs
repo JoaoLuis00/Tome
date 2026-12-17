@@ -8,7 +8,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use rust_decimal::Decimal;
 
-use crate::domain::research::{AssetExternalId, BiotechFinancials, FilingCategory, SecFiling};
+use crate::domain::research::{
+    AssetExternalId, BiotechFinancials, FilingCategory, SecFiling, SecFilingDocument,
+    SecFilingDocumentMeta,
+};
 use crate::engine::portfolio_engine::build_holdings;
 use crate::ids::AssetId;
 use crate::research_data::XbrlFinancialsSnapshot;
@@ -228,11 +231,263 @@ impl Store {
     }
 
     pub fn delete_sec_filings_for_asset(&self, asset_id: AssetId) -> Result<usize, StorageError> {
-        let rows = self.conn.execute(
-            "DELETE FROM sec_filings WHERE asset_id = ?1",
-            params![asset_id.to_string()],
+        let aid = asset_id.to_string();
+        self.conn.execute(
+            "DELETE FROM sec_filing_documents WHERE asset_id = ?1",
+            params![&aid],
         )?;
+        let rows = self
+            .conn
+            .execute("DELETE FROM sec_filings WHERE asset_id = ?1", params![aid])?;
         Ok(rows)
+    }
+
+    pub fn get_sec_filing_by_accession(
+        &self,
+        asset_id: AssetId,
+        accession_number: &str,
+    ) -> Result<Option<SecFiling>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT asset_id, accession_number, form_type, category, filing_date,
+                        report_date, primary_document, description, sec_url, source, items_json
+                 FROM sec_filings
+                 WHERE asset_id = ?1 AND accession_number = ?2",
+                params![asset_id.to_string(), accession_number.trim()],
+                Self::read_sec_filing_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Upsert a batch of cached SEC filing / exhibit plain-text documents in a
+    /// single `BEGIN IMMEDIATE` transaction, returning newly inserted row count.
+    pub fn upsert_sec_filing_documents_batch(
+        &self,
+        docs: &[SecFilingDocument],
+    ) -> Result<usize, StorageError> {
+        if docs.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut check_stmt = tx.prepare(
+            "SELECT 1 FROM sec_filing_documents
+             WHERE asset_id = ?1 AND accession_number = ?2 AND doc_role = ?3",
+        )?;
+        let mut upsert_stmt = tx.prepare(
+            "INSERT INTO sec_filing_documents (
+                asset_id, accession_number, doc_role, doc_type, filename,
+                description, sec_url, plain_text, char_count, excerpt, fetched_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(asset_id, accession_number, doc_role) DO UPDATE SET
+                doc_type = excluded.doc_type,
+                filename = excluded.filename,
+                description = excluded.description,
+                sec_url = excluded.sec_url,
+                plain_text = excluded.plain_text,
+                char_count = excluded.char_count,
+                excerpt = excluded.excerpt,
+                fetched_at = excluded.fetched_at",
+        )?;
+
+        let mut inserted = 0usize;
+        for d in docs {
+            let aid = d.asset_id.to_string();
+            let exists: Option<i64> = check_stmt
+                .query_row(params![&aid, &d.accession_number, &d.doc_role], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                inserted += 1;
+            }
+            upsert_stmt.execute(params![
+                aid,
+                d.accession_number,
+                d.doc_role,
+                d.doc_type,
+                d.filename,
+                d.description,
+                d.sec_url,
+                d.plain_text,
+                i64::try_from(d.char_count).unwrap_or(i64::MAX),
+                d.excerpt,
+                d.fetched_at.to_rfc3339(),
+            ])?;
+        }
+        drop(check_stmt);
+        drop(upsert_stmt);
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_sec_filing_document_metas(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<Vec<SecFilingDocumentMeta>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.asset_id, d.accession_number, d.doc_role, d.doc_type, d.filename,
+                    d.description, d.sec_url, d.char_count, d.excerpt, d.fetched_at,
+                    f.filing_date, f.form_type
+             FROM sec_filing_documents d
+             LEFT JOIN sec_filings f
+               ON f.asset_id = d.asset_id AND f.accession_number = d.accession_number
+             WHERE d.asset_id = ?1
+             ORDER BY COALESCE(f.filing_date, '') DESC, d.accession_number DESC, d.doc_role ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![asset_id.to_string()],
+            Self::read_sec_filing_document_meta_row,
+        )?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn list_sec_filing_documents_for_accession(
+        &self,
+        asset_id: AssetId,
+        accession_number: &str,
+    ) -> Result<Vec<SecFilingDocument>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, accession_number, doc_role, doc_type, filename,
+                    description, sec_url, plain_text, char_count, excerpt, fetched_at
+             FROM sec_filing_documents
+             WHERE asset_id = ?1 AND accession_number = ?2
+             ORDER BY CASE doc_role
+                        WHEN 'ex99_1' THEN 0
+                        WHEN 'ex99_2' THEN 1
+                        WHEN 'primary' THEN 2
+                        ELSE 3
+                      END, doc_role ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![asset_id.to_string(), accession_number.trim()],
+            Self::read_sec_filing_document_row,
+        )?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn list_sec_filing_documents_for_asset(
+        &self,
+        asset_id: AssetId,
+        limit: Option<usize>,
+    ) -> Result<Vec<SecFilingDocument>, StorageError> {
+        let lim = limit.unwrap_or(200).min(1000) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT d.asset_id, d.accession_number, d.doc_role, d.doc_type, d.filename,
+                    d.description, d.sec_url, d.plain_text, d.char_count, d.excerpt, d.fetched_at
+             FROM sec_filing_documents d
+             LEFT JOIN sec_filings f
+               ON f.asset_id = d.asset_id AND f.accession_number = d.accession_number
+             WHERE d.asset_id = ?1
+             ORDER BY COALESCE(f.filing_date, '') DESC, d.accession_number DESC,
+                      CASE d.doc_role
+                        WHEN 'ex99_1' THEN 0
+                        WHEN 'ex99_2' THEN 1
+                        WHEN 'primary' THEN 2
+                        ELSE 3
+                      END, d.doc_role ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![asset_id.to_string(), lim],
+            Self::read_sec_filing_document_row,
+        )?;
+        rows.map(|r| r?).collect()
+    }
+
+    pub fn cached_sec_document_accessions(
+        &self,
+        asset_id: AssetId,
+    ) -> Result<HashSet<String>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT accession_number FROM sec_filing_documents WHERE asset_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![asset_id.to_string()], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?);
+        }
+        Ok(set)
+    }
+
+    fn read_sec_filing_document_meta_row(
+        row: &Row<'_>,
+    ) -> rusqlite::Result<Result<SecFilingDocumentMeta, StorageError>> {
+        let asset_raw: String = row.get(0)?;
+        let accession_number: String = row.get(1)?;
+        let doc_role: String = row.get(2)?;
+        let doc_type: String = row.get(3)?;
+        let filename: String = row.get(4)?;
+        let description: Option<String> = row.get(5)?;
+        let sec_url: String = row.get(6)?;
+        let char_count_raw: i64 = row.get(7)?;
+        let excerpt: String = row.get(8)?;
+        let fetched_raw: String = row.get(9)?;
+        let filing_date_raw: Option<String> = row.get(10)?;
+        let form_type: Option<String> = row.get(11)?;
+
+        Ok((|| {
+            let asset_id = AssetId::from_str(&asset_raw).map_err(invalid)?;
+            let char_count = usize::try_from(char_count_raw.max(0)).unwrap_or(0);
+            let fetched_at = DateTime::parse_from_rfc3339(&fetched_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(invalid)?;
+            let filing_date = filing_date_raw
+                .map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(invalid))
+                .transpose()?;
+            Ok(SecFilingDocumentMeta {
+                asset_id,
+                accession_number,
+                doc_role,
+                doc_type,
+                filename,
+                description,
+                sec_url,
+                char_count,
+                excerpt,
+                fetched_at,
+                filing_date,
+                form_type,
+            })
+        })())
+    }
+
+    fn read_sec_filing_document_row(
+        row: &Row<'_>,
+    ) -> rusqlite::Result<Result<SecFilingDocument, StorageError>> {
+        let asset_raw: String = row.get(0)?;
+        let accession_number: String = row.get(1)?;
+        let doc_role: String = row.get(2)?;
+        let doc_type: String = row.get(3)?;
+        let filename: String = row.get(4)?;
+        let description: Option<String> = row.get(5)?;
+        let sec_url: String = row.get(6)?;
+        let plain_text: String = row.get(7)?;
+        let char_count_raw: i64 = row.get(8)?;
+        let excerpt: String = row.get(9)?;
+        let fetched_raw: String = row.get(10)?;
+
+        Ok((|| {
+            let asset_id = AssetId::from_str(&asset_raw).map_err(invalid)?;
+            let char_count = usize::try_from(char_count_raw.max(0)).unwrap_or(0);
+            let fetched_at = DateTime::parse_from_rfc3339(&fetched_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(invalid)?;
+            Ok(SecFilingDocument {
+                asset_id,
+                accession_number,
+                doc_role,
+                doc_type,
+                filename,
+                description,
+                sec_url,
+                plain_text,
+                char_count,
+                excerpt,
+                fetched_at,
+            })
+        })())
     }
 
     pub fn count_sec_filings_by_asset(&self) -> Result<HashMap<AssetId, usize>, StorageError> {

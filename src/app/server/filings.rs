@@ -6,31 +6,45 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::app::poller::{ResolvedAlertSettings, dispatch_instant_alerts, resolve_asset_scope};
-use crate::app::storage::Store;
+use crate::app::research_providers::sec_edgar::{
+    MAX_MATERIAL_DOCS_PER_SYNC, is_material_text_candidate,
+};
+use crate::app::storage::{Store, StoredReadoutEndpoint};
 use crate::domain::asset::Asset;
 use crate::domain::catalyst_valuation::{FinancingTrapFlag, MispricingSignal};
+use crate::domain::clinical_evidence::{
+    EndpointHierarchy, EndpointType, ReadoutAnalysisPopulation, ReadoutEndpoint,
+    ReadoutEndpointType, ReadoutSource, TrialReadout,
+};
 use crate::domain::operational_forensics::DistressLevel;
 use crate::domain::research::{
-    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, DrugModality, FilingCategory,
-    PROVIDER_SEC_CIK, ProgramStage, RunwaySummary, SecFiling, normalize_sec_cik,
+    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, DrugModality,
+    ExtractedFilingSignals, FilingCategory, FilingReadoutDraft, PROVIDER_SEC_CIK, ProgramStage,
+    RunwaySummary, SecFiling, SecFilingDocument, SecFilingDocumentMeta, normalize_sec_cik,
 };
+use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alerts, policy_map};
 use crate::engine::catalyst_valuation::{
     compute_catalyst_payoff, detect_mispricing_signals, evaluate_catalyst_financing_flags,
     parse_binary_risk_settings, solve_implied_moa_valuation,
 };
+use crate::engine::filing_extract::{build_readout_draft, extract_filing_signals};
+use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
 use crate::engine::operational_forensics::detect_operational_convergence;
 use crate::engine::research::{
     compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
 };
+use crate::engine::scorecard::{ScorecardInputs, evaluate_investment_scorecard};
 use crate::engine::trial_analysis::compute_lead_trial_rigor;
-use crate::ids::AssetId;
+use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, TrialReadoutId};
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
 use super::clinical_evidence::BulkEvidenceCache;
@@ -55,6 +69,7 @@ pub(super) struct AssetFilingsResponse {
     entity_name: Option<String>,
     synced_at: Option<DateTime<Utc>>,
     filings: Vec<SecFiling>,
+    document_metas: Vec<SecFilingDocumentMeta>,
 }
 
 #[derive(Deserialize, Default)]
@@ -70,7 +85,9 @@ pub(crate) struct FilingsSyncResponse {
     pub(crate) entity_name: Option<String>,
     pub(crate) total_filings: usize,
     pub(crate) new_filings: usize,
+    pub(crate) docs_cached: usize,
     pub(crate) filings: Vec<SecFiling>,
+    pub(crate) document_metas: Vec<SecFilingDocumentMeta>,
 }
 
 pub(super) async fn list_filings<P: MarketDataProvider>(
@@ -88,6 +105,7 @@ pub(super) async fn list_filings<P: MarketDataProvider>(
     let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
     let (cik, entity_name, synced_at) = extract_cik_info(ext.as_ref());
     let filings = store.list_sec_filings(asset_id, category, query.limit)?;
+    let document_metas = store.list_sec_filing_document_metas(asset_id)?;
 
     Ok(Json(AssetFilingsResponse {
         asset_id,
@@ -95,6 +113,7 @@ pub(super) async fn list_filings<P: MarketDataProvider>(
         entity_name,
         synced_at,
         filings,
+        document_metas,
     }))
 }
 
@@ -155,6 +174,7 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         new_alerts,
         enabled_channels,
         has_new_financial,
+        doc_candidates,
     ) = {
         let store = state.lock_store()?;
         let existing_ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
@@ -206,6 +226,9 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         })?;
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
+        let cached_doc_accessions = store.cached_sec_document_accessions(asset_id)?;
+        let doc_candidates =
+            select_material_uncached_filings(&cached, &cached_doc_accessions, now.date_naive());
 
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
@@ -247,7 +270,28 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
             new_alerts,
             channels,
             has_new_financial,
+            doc_candidates,
         )
+    };
+
+    // Fetch & cache stripped plain text of material 8-K / 6-K bodies + Ex. 99.1 / 99.2
+    // outside the SQLite lock. Failures here are non-fatal to filings metadata sync.
+    let mut docs_cached = 0usize;
+    if !doc_candidates.is_empty()
+        && let Ok(fetched_docs) = state
+            .research
+            .filings
+            .fetch_filing_documents(&result.cik, &doc_candidates, &user_agent)
+            .await
+        && !fetched_docs.is_empty()
+    {
+        let store = state.lock_store()?;
+        docs_cached = store.upsert_sec_filing_documents_batch(&fetched_docs)?;
+    }
+
+    let document_metas = {
+        let store = state.lock_store()?;
+        store.list_sec_filing_document_metas(asset_id)?
     };
 
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
@@ -273,8 +317,368 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         entity_name: resolved_entity_name,
         total_filings: filings.len(),
         new_filings,
+        docs_cached,
         filings,
+        document_metas,
     })
+}
+
+pub(crate) fn select_material_uncached_filings(
+    cached: &[SecFiling],
+    cached_doc_accessions: &HashSet<String>,
+    today: NaiveDate,
+) -> Vec<SecFiling> {
+    let cutoff = today - chrono::Duration::days(365);
+    let recent: Vec<SecFiling> = cached
+        .iter()
+        .filter(|f| {
+            is_material_text_candidate(f)
+                && !cached_doc_accessions.contains(&f.accession_number)
+                && f.filing_date >= cutoff
+        })
+        .take(MAX_MATERIAL_DOCS_PER_SYNC)
+        .cloned()
+        .collect();
+    if !recent.is_empty() {
+        return recent;
+    }
+    cached
+        .iter()
+        .filter(|f| {
+            is_material_text_candidate(f) && !cached_doc_accessions.contains(&f.accession_number)
+        })
+        .take(3)
+        .cloned()
+        .collect()
+}
+
+// ---- Cached 8-K / 6-K & Exhibit 99.1 / 99.2 Document Inspection + Readout Extraction ----
+
+#[derive(Serialize)]
+pub(super) struct FilingDocumentDetail {
+    #[serde(flatten)]
+    document: SecFilingDocument,
+    signals: ExtractedFilingSignals,
+    readout_draft: FilingReadoutDraft,
+}
+
+#[derive(Serialize)]
+pub(super) struct TrackedTrialRef {
+    id: ClinicalTrialId,
+    nct_id: String,
+    title: String,
+    program_id: Option<DrugProgramId>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FilingDocumentsResponse {
+    asset_id: AssetId,
+    accession_number: String,
+    filing: Option<SecFiling>,
+    documents: Vec<FilingDocumentDetail>,
+    tracked_trials: Vec<TrackedTrialRef>,
+}
+
+fn build_filing_documents_response(
+    store: &Store,
+    asset_id: AssetId,
+    accession_number: &str,
+) -> Result<FilingDocumentsResponse, ApiError> {
+    let filing = store.get_sec_filing_by_accession(asset_id, accession_number)?;
+    let docs = store.list_sec_filing_documents_for_accession(asset_id, accession_number)?;
+    let fdate = filing.as_ref().map(|f| f.filing_date);
+    let ftype = filing.as_ref().map(|f| f.form_type.as_str());
+
+    let documents = docs
+        .into_iter()
+        .map(|document| {
+            let signals = extract_filing_signals(&document.plain_text);
+            let readout_draft = build_readout_draft(&document, fdate, ftype);
+            FilingDocumentDetail {
+                document,
+                signals,
+                readout_draft,
+            }
+        })
+        .collect();
+
+    let tracked_trials = store
+        .list_clinical_trials(asset_id)?
+        .into_iter()
+        .map(|t| TrackedTrialRef {
+            id: t.id,
+            nct_id: t.nct_id,
+            title: t.brief_title,
+            program_id: t.program_id,
+        })
+        .collect();
+
+    Ok(FilingDocumentsResponse {
+        asset_id,
+        accession_number: accession_number.trim().to_string(),
+        filing,
+        documents,
+        tracked_trials,
+    })
+}
+
+pub(super) async fn get_filing_documents<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path((asset_id, accession)): Path<(AssetId, String)>,
+) -> Result<Json<FilingDocumentsResponse>, ApiError> {
+    let store = state.lock_store()?;
+    ensure_asset_exists(&store, asset_id)?;
+    let resp = build_filing_documents_response(&store, asset_id, &accession)?;
+    Ok(Json(resp))
+}
+
+pub(super) async fn fetch_filing_documents<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path((asset_id, accession)): Path<(AssetId, String)>,
+) -> Result<Json<FilingDocumentsResponse>, ApiError> {
+    let acc = accession.trim().to_string();
+    let (filing, cik, user_agent) = {
+        let store = state.lock_store()?;
+        ensure_asset_exists(&store, asset_id)?;
+        let filing = store
+            .get_sec_filing_by_accession(asset_id, &acc)?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!(
+                    "SEC filing '{acc}' not found for asset {asset_id}; sync filings first"
+                ))
+            })?;
+        let ext = store
+            .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+            .ok_or_else(|| {
+                ApiError::BadRequest("SEC CIK is not set for this asset; sync filings first".into())
+            })?;
+        let ua = resolve_sec_user_agent(&store)?;
+        (filing, ext.external_id, ua)
+    };
+
+    let fetched = state
+        .research
+        .filings
+        .fetch_filing_documents(&cik, &[filing], &user_agent)
+        .await?;
+
+    let store = state.lock_store()?;
+    if !fetched.is_empty() {
+        store.upsert_sec_filing_documents_batch(&fetched)?;
+    }
+    let resp = build_filing_documents_response(&store, asset_id, &acc)?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ExtractFilingReadoutRequest {
+    doc_role: String,
+    trial_id: ClinicalTrialId,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    readout_date: Option<String>,
+    #[serde(default)]
+    primary_endpoint_name: Option<String>,
+    #[serde(default)]
+    endpoint_type: Option<String>,
+    #[serde(default)]
+    analysis_population: Option<String>,
+    #[serde(default)]
+    effect_size_label: Option<String>,
+    #[serde(default)]
+    hazard_ratio: Option<String>,
+    #[serde(default)]
+    ci_lower: Option<String>,
+    #[serde(default)]
+    ci_upper: Option<String>,
+    #[serde(default)]
+    p_value: Option<String>,
+    #[serde(default)]
+    p_value_is_nominal: Option<bool>,
+    #[serde(default)]
+    primary_endpoint_met: Option<bool>,
+    #[serde(default)]
+    is_interim: Option<bool>,
+    #[serde(default)]
+    raw_notes: Option<String>,
+    #[serde(default = "default_true_flag")]
+    create_endpoint: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+pub(super) struct ExtractFilingReadoutResponse {
+    readout: TrialReadout,
+    endpoint: Option<StoredReadoutEndpoint>,
+}
+
+pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path((asset_id, accession)): Path<(AssetId, String)>,
+    Json(req): Json<ExtractFilingReadoutRequest>,
+) -> Result<(StatusCode, Json<ExtractFilingReadoutResponse>), ApiError> {
+    let acc = accession.trim().to_string();
+    let role = req.doc_role.trim().to_string();
+
+    let readout_date_override = req
+        .readout_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+                ApiError::BadRequest(format!(
+                    "invalid readout_date '{raw}' (expected YYYY-MM-DD)"
+                ))
+            })
+        })
+        .transpose()?;
+    let hr_override = parse_optional_decimal_field(req.hazard_ratio.as_deref(), "hazard_ratio")?;
+    let ci_lo_override = parse_optional_decimal_field(req.ci_lower.as_deref(), "ci_lower")?;
+    let ci_hi_override = parse_optional_decimal_field(req.ci_upper.as_deref(), "ci_upper")?;
+    let p_override = parse_optional_decimal_field(req.p_value.as_deref(), "p_value")?;
+
+    let store = state.lock_store()?;
+    ensure_asset_exists(&store, asset_id)?;
+    let trial = store
+        .get_clinical_trial(req.trial_id)?
+        .ok_or_else(|| ApiError::NotFound(format!("clinical trial {} not found", req.trial_id)))?;
+    if trial.asset_id != asset_id {
+        return Err(ApiError::BadRequest(format!(
+            "trial {} does not belong to asset {asset_id}",
+            req.trial_id
+        )));
+    }
+
+    let docs = store.list_sec_filing_documents_for_accession(asset_id, &acc)?;
+    let doc = docs
+        .into_iter()
+        .find(|d| d.doc_role == role)
+        .ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "cached document role '{role}' not found for accession {acc}"
+            ))
+        })?;
+    let filing = store.get_sec_filing_by_accession(asset_id, &acc)?;
+    let draft = build_readout_draft(
+        &doc,
+        filing.as_ref().map(|f| f.filing_date),
+        filing.as_ref().map(|f| f.form_type.as_str()),
+    );
+
+    let title = clean_optional(req.title).unwrap_or(draft.title);
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("title must not be empty".into()));
+    }
+    let primary_endpoint_name =
+        clean_optional(req.primary_endpoint_name).unwrap_or(draft.primary_endpoint_name);
+    let ep_type_str = clean_optional(req.endpoint_type).unwrap_or(draft.endpoint_type);
+    let endpoint_type =
+        ReadoutEndpointType::from_str(&ep_type_str).map_err(ApiError::BadRequest)?;
+    let pop_str = clean_optional(req.analysis_population).unwrap_or(draft.analysis_population);
+    let analysis_population =
+        ReadoutAnalysisPopulation::from_str(&pop_str).map_err(ApiError::BadRequest)?;
+    let effect_size_label =
+        clean_optional(req.effect_size_label).unwrap_or(draft.effect_size_label);
+
+    let hazard_ratio = hr_override.or(draft.hazard_ratio);
+    let ci_lower = ci_lo_override.or(draft.ci_lower);
+    let ci_upper = ci_hi_override.or(draft.ci_upper);
+    let p_value = p_override.or(draft.p_value);
+
+    if let Some(p) = p_value
+        && (p < Decimal::ZERO || p > Decimal::ONE)
+    {
+        return Err(ApiError::BadRequest(
+            "p_value must be between 0 and 1".into(),
+        ));
+    }
+    if let (Some(lo), Some(hi)) = (ci_lower, ci_upper)
+        && lo > hi
+    {
+        return Err(ApiError::BadRequest(
+            "ci_lower cannot exceed ci_upper".into(),
+        ));
+    }
+
+    let now = Utc::now();
+    let readout = TrialReadout {
+        id: TrialReadoutId::new(),
+        trial_id: trial.id,
+        asset_id,
+        program_id: trial.program_id,
+        title,
+        readout_date: readout_date_override.or(draft.readout_date),
+        source: ReadoutSource::PressRelease,
+        source_url: Some(doc.sec_url.clone()),
+        is_interim: req.is_interim.unwrap_or(draft.is_interim),
+        primary_endpoint_name: primary_endpoint_name.clone(),
+        endpoint_type,
+        analysis_population,
+        effect_size_label,
+        hazard_ratio,
+        ci_lower,
+        ci_upper,
+        p_value,
+        p_value_is_nominal: req.p_value_is_nominal.unwrap_or(draft.p_value_is_nominal),
+        alpha_threshold: None,
+        multiplicity_adjusted: false,
+        primary_endpoint_met: req.primary_endpoint_met.or(draft.primary_endpoint_met),
+        arms: Vec::new(),
+        raw_notes: clean_optional(req.raw_notes).unwrap_or(draft.raw_notes),
+        created_at: now,
+        updated_at: now,
+    };
+    store.create_trial_readout(&readout)?;
+
+    let endpoint = if req.create_endpoint {
+        let ep_kind = match endpoint_type {
+            ReadoutEndpointType::TimeToEvent => EndpointType::TimeToEvent,
+            ReadoutEndpointType::Continuous => EndpointType::Continuous,
+            ReadoutEndpointType::Binary | ReadoutEndpointType::Other => EndpointType::Binary,
+        };
+        let ep = ReadoutEndpoint {
+            id: Uuid::now_v7(),
+            readout_id: readout.id,
+            endpoint_name: primary_endpoint_name,
+            hierarchy: EndpointHierarchy::Primary,
+            endpoint_type: ep_kind,
+            subgroup_label: None,
+            higher_is_better: true,
+            drug_n: None,
+            drug_events: None,
+            ctrl_n: None,
+            ctrl_events: None,
+            drug_censored: None,
+            ctrl_censored: None,
+            hazard_ratio,
+            ci_low: ci_lower,
+            ci_high: ci_upper,
+            p_value,
+            effect_size: None,
+            standard_error: None,
+            alpha_threshold: None,
+            planned_phase3_n: None,
+            planned_phase3_alpha: None,
+            notes: format!(
+                "Extracted from SEC {} ({} / {})",
+                doc.doc_type, doc.filename, doc.accession_number
+            ),
+        };
+        let prog_str = trial.program_id.map(|p| p.to_string());
+        Some(store.upsert_readout_endpoint(&trial.nct_id, prog_str.as_deref(), &ep)?)
+    } else {
+        None
+    };
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ExtractFilingReadoutResponse { readout, endpoint }),
+    ))
 }
 
 // ---- SEC CIK Manual Override ----
@@ -718,6 +1122,7 @@ pub(super) struct BiotechMatrixRow {
     mispricing_signals: Vec<MispricingSignal>,
     smart_money_filing_age_days: Option<i64>,
     operational_distress_level: Option<DistressLevel>,
+    scorecard: ScorecardCompactSummary,
 }
 
 /// Cached-first bulk rollup across all held, watchlisted, and researched assets.
@@ -799,6 +1204,18 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let mut evidence_cache = BulkEvidenceCache::load(&store)?;
     let mut filings_map = store.list_all_sec_filings_grouped()?;
     let mut revisions_map = store.list_all_trial_revisions_grouped()?;
+    let mut overrides_map = store.list_all_scorecard_overrides_grouped()?;
+    let competitive_matrices = store.list_competitive_matrix_sets()?;
+    let commercial_models = store.list_all_program_commercial_models()?;
+    let ip_profiles = store.list_all_program_ip_exclusivities()?;
+    let (_tracked_funds, latest_fund_quarters) = super::funds::load_latest_fund_quarters(&store)?;
+    let fund_refs: Vec<FundLatestQuarter<'_>> = latest_fund_quarters
+        .iter()
+        .map(|item| FundLatestQuarter {
+            fund: &item.fund,
+            summary: &item.summary,
+        })
+        .collect();
     let db_settings = store.list_settings()?;
     let binary_settings = parse_binary_risk_settings(&db_settings);
     let smart_money_filing_age_days = store
@@ -956,6 +1373,49 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             today,
         );
 
+        let asset_readouts: Vec<TrialReadout> = evidence_opt
+            .as_ref()
+            .map(|ev| ev.readout_audits.iter().map(|(r, _)| r.clone()).collect())
+            .unwrap_or_default();
+        let lead_conviction = lead_prog.and_then(|lp| {
+            super::causal_synthesis::build_offline_program_conviction_tree(&store, lp.id).ok()
+        });
+        let fund_ownership = if fund_refs.is_empty() {
+            None
+        } else {
+            Some(compute_ticker_fund_ownership(
+                id,
+                asset.ticker().as_str(),
+                financials.as_ref().and_then(|f| f.shares_outstanding),
+                &fund_refs,
+            ))
+        };
+        let asset_overrides = overrides_map.remove(&id).unwrap_or_default();
+        let scorecard = evaluate_investment_scorecard(&ScorecardInputs {
+            asset: &asset,
+            today,
+            evaluated_at: Utc::now(),
+            quote: quote.as_ref(),
+            fundamentals: fundamentals.as_ref(),
+            financials: financials.as_ref(),
+            runway: runway.as_ref(),
+            programs: &programs,
+            catalysts: &cat_slice,
+            filings: &asset_filings,
+            readouts: &asset_readouts,
+            competitive_matrices: &competitive_matrices,
+            commercial_models: &commercial_models,
+            ip_profiles: &ip_profiles,
+            lead_conviction: lead_conviction.as_ref(),
+            fund_ownership: fund_ownership.as_ref(),
+            enterprise_value_usd: pipe_val.enterprise_value_usd,
+            up_down_skew,
+            financing_flags: &financing_flags,
+            landscape_p23_competitor_count: None,
+            overrides: &asset_overrides,
+        })
+        .compact();
+
         rows.push(BiotechMatrixRow {
             asset,
             is_held: held_ids.contains(&id),
@@ -1001,6 +1461,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             mispricing_signals,
             smart_money_filing_age_days,
             operational_distress_level: op_report.distress_level,
+            scorecard,
         });
     }
 

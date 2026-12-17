@@ -121,7 +121,13 @@
     }
   }
 
-  const VALID_SUBTABS = new Set<ResearchSubTab>(['thesis', 'pipeline', 'catalysts', 'filings']);
+  const VALID_SUBTABS = new Set<ResearchSubTab>([
+    'thesis',
+    'scorecard',
+    'pipeline',
+    'catalysts',
+    'filings',
+  ]);
 
   type AlertAction =
     | { kind: 'asset'; assetId: string; target?: TickerNavTarget }

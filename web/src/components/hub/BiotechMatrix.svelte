@@ -63,7 +63,8 @@
     | 'funds'
     | 'catalyst'
     | 'filings'
-    | 'upside';
+    | 'upside'
+    | 'scorecard';
 
   let rows = $state<BiotechMatrixRow[]>([]);
   let loading = $state(true);
@@ -337,6 +338,13 @@
           break;
         case 'upside':
           cmp = compareNullableNum(primaryUpside(a), primaryUpside(b), dir);
+          break;
+        case 'scorecard':
+          cmp = compareNullableNum(
+            parseOptionalNum(a.scorecard?.overall_score_pct),
+            parseOptionalNum(b.scorecard?.overall_score_pct),
+            dir,
+          );
           break;
       }
       return cmp !== 0 ? cmp : a.asset.ticker.localeCompare(b.asset.ticker);
@@ -685,6 +693,9 @@
             </th>
             <th class="num sortable" onclick={() => toggleSort('upside')}>
               FV / Street{sortIndicator('upside')}
+            </th>
+            <th class="sortable" onclick={() => toggleSort('scorecard')} title="7-Rule Biotech Investment Scorecard">
+              7-Rule{sortIndicator('scorecard')}
             </th>
           </tr>
         </thead>
@@ -1054,6 +1065,44 @@
                   </div>
                 {/if}
                 {#if !row.thesis?.fair_value && !row.fundamentals?.target_mean}
+                  <span class="dim">—</span>
+                {/if}
+              </td>
+
+              <td style="white-space:nowrap">
+                {#if row.scorecard}
+                  {@const sc = row.scorecard}
+                  <button
+                    type="button"
+                    class="cell-jump"
+                    title="{assetSymbol(row.asset)} 7-Rule Scorecard: Grade {sc.overall_grade} ({sc.pass_count}P · {sc.watch_count}W · {sc.fail_count}F · {sc.needs_data_count}ND)"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onOpenAsset(row.asset, { viewMode: 'research', researchSubTab: 'scorecard' });
+                    }}
+                  >
+                    <div style="display:flex;align-items:center;gap:5px">
+                      <span
+                        class="rigor-pill grade-{sc.overall_grade === '—' ? 'c' : sc.overall_grade.toLowerCase()}"
+                        style="padding:1px 5px;font-size:10.5px"
+                      >
+                        {sc.overall_grade}
+                      </span>
+                      {#if sc.overall_score_pct}
+                        <span class="mono" style="font-size:11px">{sc.overall_score_pct}%</span>
+                      {/if}
+                    </div>
+                    <div style="display:flex;align-items:center;gap:3px;margin-top:3px">
+                      {#each sc.rule_statuses as st, idx (idx)}
+                        <span
+                          class="moa-dot {st === 'pass' ? 'good' : st === 'watch' ? 'warn' : st === 'fail' ? 'bad' : ''}"
+                          style={st === 'needs_data' ? 'background:var(--border-strong)' : ''}
+                          title={`Rule ${idx + 1}: ${st}`}
+                        ></span>
+                      {/each}
+                    </div>
+                  </button>
+                {:else}
                   <span class="dim">—</span>
                 {/if}
               </td>

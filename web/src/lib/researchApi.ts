@@ -28,17 +28,25 @@ import type {
   CrossPortfolioCatalystRow,
   CusipTickerMapping,
   DatePrecision,
+  DiscoveryCandidateState,
+  DiscoveryFeedKind,
+  DiscoveryRadarResponse,
+  DiscoverySyncResponse,
   DrugModality,
   DrugProgram,
   EndpointHardness,
+  ExtractFilingReadoutRequest,
+  ExtractFilingReadoutResponse,
   FdaDrugLabel,
   FilingCategory,
+  FilingDocumentsResponse,
   FilingsSyncResponse,
   FundCategory,
   FundHoldingsResponse,
   FundSearchHit,
   FundSyncResponse,
   ImportCtGovReadoutsResponse,
+  InvestmentScorecard,
   LiteraturePaper,
   LiteratureSearchHit,
   NoteCategory,
@@ -55,6 +63,8 @@ import type {
   ProgramTargetBadge,
   ProgramTranslationalResponse,
   PublicationSource,
+  QuickScreenRequest,
+  QuickScreenResponse,
   ReadoutAnalysisPopulation,
   ReadoutArmResult,
   ReadoutEndpointType,
@@ -77,6 +87,8 @@ import type {
   TrialReadoutsResponse,
   TrialRevision,
   TrialsSyncResponse,
+  UpsertDiscoveryStateRequest,
+  UpsertScorecardOverrideRequest,
   WatchlistSummary,
   WeeklyDigestReport,
 } from './researchTypes';
@@ -234,6 +246,30 @@ export const researchApi = {
       method: 'POST',
       body: JSON.stringify(cik ? { cik } : {}),
     }),
+
+  getFilingDocuments: (assetId: string, accession: string) =>
+    request<FilingDocumentsResponse>(
+      `/api/assets/${assetId}/filings/${encodeURIComponent(accession)}/documents`,
+    ),
+
+  fetchFilingDocuments: (assetId: string, accession: string) =>
+    request<FilingDocumentsResponse>(
+      `/api/assets/${assetId}/filings/${encodeURIComponent(accession)}/fetch-documents`,
+      { method: 'POST' },
+    ),
+
+  extractFilingReadout: (
+    assetId: string,
+    accession: string,
+    payload: ExtractFilingReadoutRequest,
+  ) =>
+    request<ExtractFilingReadoutResponse>(
+      `/api/assets/${assetId}/filings/${encodeURIComponent(accession)}/extract-readout`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   setSecCik: (assetId: string, cik: string | null) =>
     request<{ asset_id: string; cik: string | null }>(
@@ -924,4 +960,58 @@ export const researchApi = {
 
   deleteFdaLabel: (labelId: string) =>
     request<void>(`/api/fda-labels/${labelId}`, { method: 'DELETE' }),
+
+  // ---- 7-Rule Biotech Investment Scorecard ----
+  getScorecard: (assetId: string, syncLandscape = false) =>
+    request<InvestmentScorecard>(
+      `/api/assets/${assetId}/scorecard${syncLandscape ? '?sync_landscape=true' : ''}`,
+    ),
+
+  putScorecardOverride: (
+    assetId: string,
+    ruleKey: string,
+    payload: UpsertScorecardOverrideRequest,
+  ) =>
+    request<InvestmentScorecard>(`/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteScorecardOverride: (assetId: string, ruleKey: string) =>
+    request<InvestmentScorecard>(
+      `/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`,
+      { method: 'DELETE' },
+    ),
+
+  // ---- Opportunity Discovery Radar ----
+  getDiscoveryRadar: (opts?: { feed?: DiscoveryFeedKind | 'all'; includeHidden?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.feed && opts.feed !== 'all') qs.set('feed', opts.feed);
+    if (opts?.includeHidden) qs.set('include_hidden', 'true');
+    const q = qs.toString();
+    return request<DiscoveryRadarResponse>(`/api/research/discover${q ? `?${q}` : ''}`);
+  },
+
+  syncDiscoveryFeeds: () =>
+    request<DiscoverySyncResponse>('/api/research/discover/sync', { method: 'POST' }),
+
+  quickScreenCandidate: (payload: QuickScreenRequest) =>
+    request<QuickScreenResponse>('/api/research/discover/quick-screen', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  setDiscoveryState: (candidateKey: string, payload: UpsertDiscoveryStateRequest) =>
+    request<DiscoveryCandidateState>(
+      `/api/research/discover/state/${encodeURIComponent(candidateKey)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  clearDiscoveryState: (candidateKey: string) =>
+    request<void>(`/api/research/discover/state/${encodeURIComponent(candidateKey)}`, {
+      method: 'DELETE',
+    }),
 };

@@ -1585,3 +1585,252 @@ fn phase_8b_v16_migration_idempotency_and_protocol_safety_storage() {
     assert!(legacy_arm.ae_dropout_n.is_none());
     assert!(legacy_arm.baseline_age_mean.is_none());
 }
+
+#[test]
+fn sec_filing_documents_round_trip_and_cleanup() {
+    use crate::domain::research::{FilingCategory, SecFiling, SecFilingDocument};
+
+    let store = store();
+    let asset = sample_asset("VKTX", "NASDAQ");
+    store.upsert_asset(&asset).unwrap();
+
+    let filing = SecFiling {
+        asset_id: asset.id(),
+        accession_number: "0001564590-26-009999".into(),
+        form_type: "8-K".into(),
+        category: FilingCategory::Material,
+        filing_date: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+        report_date: None,
+        primary_document: Some("vktx-8k.htm".into()),
+        description: Some("Current Report".into()),
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026009999/vktx-8k.htm"
+            .into(),
+        source: "sec_edgar".into(),
+        items: vec!["7.01".into(), "8.01".into()],
+    };
+    assert_eq!(store.upsert_sec_filings_batch(&[filing]).unwrap(), 1);
+
+    let now = Utc::now();
+    let docs = vec![
+        SecFilingDocument {
+            asset_id: asset.id(),
+            accession_number: "0001564590-26-009999".into(),
+            doc_role: "primary".into(),
+            doc_type: "8-K".into(),
+            filename: "vktx-8k.htm".into(),
+            description: Some("8-K Body".into()),
+            sec_url:
+                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026009999/vktx-8k.htm"
+                    .into(),
+            plain_text: "Item 7.01 Regulation FD Disclosure".into(),
+            char_count: 34,
+            excerpt: "Item 7.01 Regulation FD Disclosure".into(),
+            fetched_at: now,
+        },
+        SecFilingDocument {
+            asset_id: asset.id(),
+            accession_number: "0001564590-26-009999".into(),
+            doc_role: "ex99_1".into(),
+            doc_type: "EX-99.1".into(),
+            filename: "ex99-1.htm".into(),
+            description: Some("Press Release".into()),
+            sec_url:
+                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026009999/ex99-1.htm"
+                    .into(),
+            plain_text: "VKTX Phase 2b topline results p < 0.0001".into(),
+            char_count: 40,
+            excerpt: "VKTX Phase 2b topline results".into(),
+            fetched_at: now,
+        },
+    ];
+
+    assert_eq!(store.upsert_sec_filing_documents_batch(&docs).unwrap(), 2);
+    // Upserting same roles updates in place with 0 new inserts
+    assert_eq!(store.upsert_sec_filing_documents_batch(&docs).unwrap(), 0);
+
+    let metas = store.list_sec_filing_document_metas(asset.id()).unwrap();
+    assert_eq!(metas.len(), 2);
+    assert_eq!(
+        metas[0].filing_date,
+        Some(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap())
+    );
+    assert_eq!(metas[0].form_type.as_deref(), Some("8-K"));
+
+    let for_acc = store
+        .list_sec_filing_documents_for_accession(asset.id(), "0001564590-26-009999")
+        .unwrap();
+    assert_eq!(for_acc.len(), 2);
+    // Ordered ex99_1 before primary
+    assert_eq!(for_acc[0].doc_role, "ex99_1");
+    assert_eq!(for_acc[1].doc_role, "primary");
+
+    let cached_acc = store.cached_sec_document_accessions(asset.id()).unwrap();
+    assert!(cached_acc.contains("0001564590-26-009999"));
+
+    let for_asset = store
+        .list_sec_filing_documents_for_asset(asset.id(), Some(10))
+        .unwrap();
+    assert_eq!(for_asset.len(), 2);
+
+    assert_eq!(store.delete_sec_filings_for_asset(asset.id()).unwrap(), 1);
+    assert!(
+        store
+            .list_sec_filing_document_metas(asset.id())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn scorecard_overrides_round_trip_and_delete() {
+    use crate::domain::scorecard::{RuleStatus, ScorecardRuleKey, ScorecardRuleOverride};
+
+    let store = store();
+    let asset = sample_asset("VKTX", "NASDAQ");
+    store.upsert_asset(&asset).unwrap();
+
+    let now = Utc::now();
+    let ov = ScorecardRuleOverride {
+        asset_id: asset.id(),
+        rule_key: ScorecardRuleKey::Rule2AcquirerValue,
+        status_override: Some(RuleStatus::Pass),
+        rationale: "Obesity bolt-on".into(),
+        named_competitors: None,
+        cross_moa_note: None,
+        acquirer_fit_note: Some("LLY / NVO".into()),
+        competing_p23_trial_count: None,
+        updated_at: now,
+    };
+    store.upsert_scorecard_override(&ov).unwrap();
+
+    let map = store.list_scorecard_overrides(asset.id()).unwrap();
+    assert_eq!(map.len(), 1);
+    assert_eq!(
+        map[&ScorecardRuleKey::Rule2AcquirerValue].status_override,
+        Some(RuleStatus::Pass)
+    );
+    assert_eq!(
+        store.list_all_scorecard_overrides_grouped().unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .delete_scorecard_override(asset.id(), ScorecardRuleKey::Rule2AcquirerValue)
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_scorecard_overrides(asset.id())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn discovery_state_13dg_and_trial_inflections_round_trip() {
+    use crate::domain::discovery::{
+        Discovery13dgFiling, DiscoveryCandidateState, DiscoveryStateKind, DiscoveryTrialInflection,
+        TrialInflectionKind,
+    };
+    use crate::domain::funds::{FundCategory, TrackedFund};
+    use crate::ids::TrackedFundId;
+
+    let store = store();
+    let now = Utc::now();
+    let fund = match store.get_tracked_fund_by_cik("0001346824").unwrap() {
+        Some(existing) => existing,
+        None => {
+            let f = TrackedFund {
+                id: TrackedFundId::new(),
+                cik: "0001346824".into(),
+                name: "RA Capital Management LP".into(),
+                short_name: "RA Capital".into(),
+                category: FundCategory::BiotechSpecialist,
+                enabled: true,
+                created_at: now,
+            };
+            store.create_tracked_fund(&f).unwrap();
+            f
+        }
+    };
+
+    // Candidate state
+    let state = DiscoveryCandidateState {
+        candidate_key: "ticker:GPCR".into(),
+        ticker: Some("GPCR".into()),
+        state: DiscoveryStateKind::Snoozed,
+        snooze_until: Some(NaiveDate::from_ymd_opt(2027, 1, 15).unwrap()),
+        reason: "Waiting for Phase 2b start".into(),
+        updated_at: now,
+    };
+    store.upsert_discovery_candidate_state(&state).unwrap();
+    let states = store.list_discovery_candidate_states().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].candidate_key, "ticker:GPCR");
+    assert_eq!(
+        states[0].snooze_until,
+        Some(NaiveDate::from_ymd_opt(2027, 1, 15).unwrap())
+    );
+
+    // 13D/13G filings cache
+    let f = Discovery13dgFiling {
+        accession_number: "0001346824-26-000123".into(),
+        fund_id: fund.id,
+        fund_short_name: fund.short_name.clone(),
+        form_type: "SC 13G".into(),
+        filing_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+        subject_company: "Structure Therapeutics Inc.".into(),
+        cusip: Some("86366E106".into()),
+        ticker: Some("GPCR".into()),
+        ownership_pct: Some(dec!(7.4)),
+        is_activist: false,
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1346824/example.htm".into(),
+        fetched_at: now,
+    };
+    assert_eq!(store.upsert_discovery_13dg_batch(&[f]).unwrap(), 1);
+    assert!(
+        store
+            .cached_discovery_13dg_accessions(fund.id)
+            .unwrap()
+            .contains("0001346824-26-000123")
+    );
+    assert_eq!(
+        store
+            .list_discovery_13dg_filings(Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Trial inflections cache
+    let inf = DiscoveryTrialInflection {
+        nct_id: "NCT06412345".into(),
+        brief_title: "ORIGIN-3 Phase 3 Atacicept".into(),
+        sponsor_name: "Vera Therapeutics".into(),
+        ticker: Some("VERA".into()),
+        phase: "PHASE3".into(),
+        overall_status: "ACTIVE_NOT_RECRUITING".into(),
+        inflection_kind: TrialInflectionKind::PivotalWindow3To12m,
+        conditions: vec!["IgAN".into()],
+        interventions: vec!["atacicept".into()],
+        enrollment: Some(250),
+        start_date: Some(NaiveDate::from_ymd_opt(2025, 3, 1).unwrap()),
+        primary_completion_date: Some(NaiveDate::from_ymd_opt(2027, 6, 15).unwrap()),
+        allocation: Some("RANDOMIZED".into()),
+        fetched_at: now,
+    };
+    assert_eq!(
+        store.replace_discovery_trial_inflections(&[inf]).unwrap(),
+        1
+    );
+    let trials = store.list_discovery_trial_inflections().unwrap();
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0].nct_id, "NCT06412345");
+
+    assert!(
+        store
+            .delete_discovery_candidate_state("ticker:GPCR")
+            .unwrap()
+    );
+    assert!(store.list_discovery_candidate_states().unwrap().is_empty());
+}

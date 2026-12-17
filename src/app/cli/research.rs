@@ -13,23 +13,29 @@ use std::str::FromStr;
 
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
 use crate::app::server::{
-    ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
-    build_offline_calibration_scorecard, build_offline_program_conviction_tree,
-    build_offline_program_pk_pd, build_offline_targets_radar, build_offline_trial_safety_forensics,
-    build_portfolio_moa_exposure,
+    NameTickerLookup, ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
+    build_asset_scorecard, build_discovery_radar_from_store, build_offline_calibration_scorecard,
+    build_offline_program_conviction_tree, build_offline_program_pk_pd,
+    build_offline_targets_radar, build_offline_trial_safety_forensics,
+    build_portfolio_moa_exposure, select_material_uncached_filings,
 };
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::NewResearchAlert;
 use crate::domain::clinical_evidence::TherapeuticArea;
+use crate::domain::discovery::DiscoveryFeedKind;
+use crate::domain::funds::FundCategory;
 use crate::domain::research::{
-    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, ClinicalTrial, PROVIDER_SEC_CIK,
-    RunwayStatus, RunwaySummary, TrialDiff, normalize_nct_id, normalize_sec_cik,
+    AssetExternalId, BiotechFinancials, Catalyst, CatalystOutcome, ClinicalTrial,
+    ExtractedFilingSignals, FilingReadoutDraft, PROVIDER_SEC_CIK, RunwayStatus, RunwaySummary,
+    SecFilingDocument, TrialDiff, normalize_nct_id, normalize_sec_cik,
 };
 use crate::engine::alerts::{
     evaluate_low_runway_alert, evaluate_press_release_alerts, evaluate_sec_filing_alerts,
     evaluate_trial_shift_alert, policy_map,
 };
+use crate::engine::discovery::trial_hit_to_inflection;
 use crate::engine::dossier::render_dossier_markdown;
+use crate::engine::filing_extract::{build_readout_draft, extract_filing_signals};
 use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::apply_trial_hit;
@@ -48,6 +54,7 @@ struct SyncJsonOutput {
     entity_name: Option<String>,
     filings_total: Option<usize>,
     filings_new: Option<usize>,
+    filings_docs_cached: Option<usize>,
     runway: Option<RunwaySummary>,
     trials_synced: Option<usize>,
     trials_changed: Option<usize>,
@@ -123,6 +130,7 @@ pub(super) async fn handle_research<W: Write>(
             let mut entity_name: Option<String> = None;
             let mut filings_total: Option<usize> = None;
             let mut filings_new: Option<usize> = None;
+            let mut filings_docs_cached: Option<usize> = None;
             let mut runway_summary: Option<RunwaySummary> = None;
             let mut trials_synced: Option<usize> = None;
             let mut trials_changed: Option<usize> = None;
@@ -210,12 +218,25 @@ pub(super) async fn handle_research<W: Write>(
                 store.upsert_asset_external_id(&AssetExternalId {
                     asset_id: asset.id(),
                     provider: PROVIDER_SEC_CIK.to_string(),
-                    external_id: res.cik,
+                    external_id: res.cik.clone(),
                     metadata_json: meta,
                     synced_at: now,
                 })?;
                 let new_count = store.upsert_sec_filings_batch(&res.filings)?;
                 let cached = store.list_sec_filings(asset.id(), None, None)?;
+                let cached_doc_acc = store.cached_sec_document_accessions(asset.id())?;
+                let doc_candidates =
+                    select_material_uncached_filings(&cached, &cached_doc_acc, now.date_naive());
+                let mut docs_cached_count = 0usize;
+                if !doc_candidates.is_empty()
+                    && let Ok(fetched_docs) = services
+                        .filings
+                        .fetch_filing_documents(&res.cik, &doc_candidates, ua)
+                        .await
+                    && !fetched_docs.is_empty()
+                {
+                    docs_cached_count = store.upsert_sec_filing_documents_batch(&fetched_docs)?;
+                }
                 if !was_first_sync
                     && !cik_changed
                     && new_count > 0
@@ -238,6 +259,7 @@ pub(super) async fn handle_research<W: Write>(
                 }
                 filings_total = Some(cached.len());
                 filings_new = Some(new_count);
+                filings_docs_cached = Some(docs_cached_count);
             }
 
             if sync_runway {
@@ -397,6 +419,7 @@ pub(super) async fn handle_research<W: Write>(
                     entity_name,
                     filings_total,
                     filings_new,
+                    filings_docs_cached,
                     runway: runway_summary,
                     trials_synced,
                     trials_changed,
@@ -422,7 +445,14 @@ pub(super) async fn handle_research<W: Write>(
                     .unwrap_or_default()
             )?;
             if let (Some(total), Some(new_c)) = (filings_total, filings_new) {
-                writeln!(out, "  SEC Filings : {total} cached ({new_c} new)")?;
+                let docs_note = filings_docs_cached
+                    .filter(|n| *n > 0)
+                    .map(|n| format!(", {n} 8-K/6-K docs cached"))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "  SEC Filings : {total} cached ({new_c} new{docs_note})"
+                )?;
             }
             if let Some(summary) = &runway_summary {
                 write_runway_lines(out, summary)?;
@@ -1043,7 +1073,629 @@ pub(super) async fn handle_research<W: Write>(
             }
             Ok(())
         }
+        ResearchCommand::Filings {
+            ticker,
+            exchange,
+            accession,
+            doc_role,
+            latest,
+            search,
+            signals: show_signals,
+            max_chars,
+            limit,
+            json: as_json,
+        } => handle_research_filings(
+            store,
+            &ticker,
+            exchange.as_deref(),
+            accession.as_deref(),
+            doc_role.as_deref(),
+            latest,
+            search.as_deref(),
+            show_signals,
+            max_chars,
+            limit,
+            as_json,
+            out,
+        ),
+        ResearchCommand::Scorecard {
+            ticker,
+            exchange,
+            json: as_json,
+        } => handle_research_scorecard(store, &ticker, exchange.as_deref(), as_json, out),
+        ResearchCommand::Discover {
+            feed,
+            sync,
+            include_hidden,
+            limit,
+            json: as_json,
+        } => {
+            handle_research_discover(
+                store,
+                services,
+                &feed,
+                sync,
+                include_hidden,
+                limit,
+                as_json,
+                out,
+            )
+            .await
+        }
     }
+}
+
+fn handle_research_scorecard<W: Write>(
+    store: &Store,
+    ticker: &str,
+    exchange: Option<&str>,
+    as_json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let asset = require_existing_asset(store, ticker, exchange)?;
+    let today = Utc::now().date_naive();
+    let sc = build_asset_scorecard(store, asset.id(), today, None)
+        .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+
+    if as_json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&sc)?)?;
+        return Ok(());
+    }
+
+    let score_str = sc
+        .overall_score_pct
+        .map(|s| format!("{s}%"))
+        .unwrap_or_else(|| "—".to_string());
+    writeln!(
+        out,
+        "7-Rule Biotech Scorecard — {}  [Grade {} · {} · {}]",
+        sc.ticker, sc.overall_grade, score_str, sc.summary_verdict
+    )?;
+    writeln!(
+        out,
+        "{:<3} {:<34} {:<6} {:<11} EVIDENCE / FLAGS",
+        "#", "RULE", "MODE", "STATUS"
+    )?;
+    writeln!(out, "{}", "-".repeat(108))?;
+    for r in &sc.rules {
+        let mode = match r.automation {
+            crate::domain::scorecard::RuleAutomation::Auto => "AUTO",
+            crate::domain::scorecard::RuleAutomation::SemiAuto => "SEMI",
+            crate::domain::scorecard::RuleAutomation::Qualitative => "QUAL",
+        };
+        let status_label = if r.is_overridden {
+            format!("{}*", r.effective_status.label())
+        } else {
+            r.effective_status.label().to_string()
+        };
+        let flags_str = if r.flags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", r.flags.join(", "))
+        };
+        writeln!(
+            out,
+            "{:<3} {:<34} {:<6} {:<11} {}{}",
+            r.rule_number, r.title, mode, status_label, r.evidence, flags_str
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_research_discover<W: Write>(
+    store: &Store,
+    research: &ResearchServices,
+    feed: &str,
+    sync: bool,
+    include_hidden: bool,
+    limit: usize,
+    as_json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let feed_filter = {
+        let trimmed = feed.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(DiscoveryFeedKind::from_str(trimmed).map_err(CliError::InvalidInput)?)
+        }
+    };
+
+    let today = Utc::now().date_naive();
+
+    if sync {
+        let since_13dg = today - Duration::days(90);
+        let specialist_funds: Vec<_> = store
+            .list_tracked_funds()?
+            .into_iter()
+            .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
+            .collect();
+
+        let now = Utc::now();
+        let lookup = NameTickerLookup::from_store(store)?;
+        if let Some(ua) = resolve_cli_sec_user_agent(store) {
+            let mut fetched_13dg = Vec::new();
+            for fund in &specialist_funds {
+                let known = store.cached_discovery_13dg_accessions(fund.id)?;
+                match research
+                    .institutional_holdings
+                    .fetch_fund_beneficial_ownership_filings(fund, since_13dg, &known, &ua)
+                    .await
+                {
+                    Ok(mut rows) => {
+                        for r in &mut rows {
+                            if r.ticker.is_none() {
+                                r.ticker = lookup.resolve(r.cusip.as_deref(), &r.subject_company);
+                            }
+                        }
+                        fetched_13dg.extend(rows);
+                    }
+                    Err(e) => eprintln!("warning: {} 13D/13G sync failed: {e}", fund.short_name),
+                }
+            }
+            if !fetched_13dg.is_empty() {
+                store.upsert_discovery_13dg_batch(&fetched_13dg)?;
+            }
+        } else if !specialist_funds.is_empty() {
+            eprintln!("warning: SEC User-Agent not configured; skipping 13D/13G sync");
+        }
+
+        match research
+            .clinical_trials
+            .search_trial_inflections(today, 40)
+            .await
+        {
+            Ok(hits) => {
+                let inflections: Vec<_> = hits
+                    .iter()
+                    .filter_map(|h| {
+                        let ticker = lookup.resolve(None, &h.sponsor);
+                        trial_hit_to_inflection(h, ticker, today, now)
+                    })
+                    .collect();
+                store.replace_discovery_trial_inflections(&inflections)?;
+            }
+            Err(e) => eprintln!("warning: ClinicalTrials.gov inflection sync failed: {e}"),
+        }
+    }
+
+    let mut resp = build_discovery_radar_from_store(store, today, feed_filter, include_hidden)
+        .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+    if limit > 0 && resp.candidates.len() > limit {
+        resp.candidates.truncate(limit);
+    }
+
+    if as_json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "Opportunity Discovery Radar ({}) — {} candidates (13F: {}, 13D/G: {}, Trials: {}, Disloc: {}, Hidden: {})",
+        resp.as_of,
+        resp.counts.total,
+        resp.counts.conviction_cluster,
+        resp.counts.schedule_13dg,
+        resp.counts.trial_inflection,
+        resp.counts.specialist_dislocation,
+        resp.counts.hidden_count,
+    )?;
+    if resp.candidates.is_empty() {
+        writeln!(out, "No discovery candidates found matching criteria.")?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "{:<8} {:<5} {:<26} {:<10} {:<10} SIGNAL",
+        "TICKER", "SCORE", "FEEDS", "STATE", "7-RULE"
+    )?;
+    writeln!(out, "{}", "-".repeat(118))?;
+    for c in &resp.candidates {
+        let sym = c.ticker.as_deref().unwrap_or("—");
+        let feeds = c
+            .feeds
+            .iter()
+            .map(|f| f.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let state_str = if c.is_held {
+            "HELD"
+        } else if c.in_watchlist {
+            "WATCHLIST"
+        } else if c.hidden_state.is_some() {
+            "HIDDEN"
+        } else {
+            "NEW"
+        };
+        let sc_str = c
+            .scorecard
+            .as_ref()
+            .map(|s| {
+                format!(
+                    "{} ({}P/{}W/{}F)",
+                    s.overall_grade, s.pass_count, s.watch_count, s.fail_count
+                )
+            })
+            .unwrap_or_else(|| "—".to_string());
+        writeln!(
+            out,
+            "{:<8} {:<5} {:<26} {:<10} {:<10} {}",
+            sym, c.signal_score, feeds, state_str, sc_str, c.headline
+        )?;
+    }
+    Ok(())
+}
+
+fn resolve_cli_sec_user_agent(store: &Store) -> Option<String> {
+    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    store
+        .get_setting(KEY_SEC_USER_AGENT)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Serialize)]
+struct CliFilingDocRecord {
+    #[serde(flatten)]
+    document: SecFilingDocument,
+    filing_date: Option<chrono::NaiveDate>,
+    form_type: Option<String>,
+    signals: ExtractedFilingSignals,
+    readout_draft: FilingReadoutDraft,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_research_filings<W: Write>(
+    store: &Store,
+    ticker: &str,
+    exchange: Option<&str>,
+    accession: Option<&str>,
+    doc_role: Option<&str>,
+    latest: bool,
+    search: Option<&str>,
+    show_signals: bool,
+    max_chars: usize,
+    limit: usize,
+    as_json: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let asset = require_existing_asset(store, ticker, exchange)?;
+    let metas = store.list_sec_filing_document_metas(asset.id())?;
+    let meta_map: HashMap<(String, String), _> = metas
+        .into_iter()
+        .map(|m| ((m.accession_number.clone(), m.doc_role.clone()), m))
+        .collect();
+    let has_filter = accession.is_some()
+        || doc_role.is_some()
+        || search.map(str::trim).is_some_and(|s| !s.is_empty());
+    let fetch_limit = if has_filter {
+        None
+    } else {
+        Some(limit.clamp(1, 500))
+    };
+    let docs = store.list_sec_filing_documents_for_asset(asset.id(), fetch_limit)?;
+
+    if docs.is_empty() {
+        if as_json {
+            writeln!(out, "[]")?;
+        } else {
+            writeln!(
+                out,
+                "No cached 8-K / 6-K or Exhibit 99 documents for {}. Run `tome research sync {} --filings-only` first.",
+                asset.ticker(),
+                asset.ticker()
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Search mode
+    if let Some(raw_query) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let q = raw_query.to_ascii_lowercase();
+        let matches: Vec<&SecFilingDocument> = docs
+            .iter()
+            .filter(|d| {
+                d.plain_text.to_ascii_lowercase().contains(&q)
+                    || d.excerpt.to_ascii_lowercase().contains(&q)
+                    || d.accession_number.to_ascii_lowercase().contains(&q)
+            })
+            .take(limit.max(1))
+            .collect();
+
+        if as_json {
+            let payload: Vec<CliFilingDocRecord> = matches
+                .into_iter()
+                .map(|d| to_cli_doc_record(d, &meta_map))
+                .collect();
+            writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+            return Ok(());
+        }
+
+        if matches.is_empty() {
+            writeln!(
+                out,
+                "No cached filing documents for {} matched '{raw_query}'.",
+                asset.ticker()
+            )?;
+            return Ok(());
+        }
+
+        writeln!(
+            out,
+            "Cached SEC Documents Matching '{raw_query}' — {} ({} hit(s))",
+            asset.ticker(),
+            matches.len()
+        )?;
+        for doc in matches {
+            let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
+            let fdate = meta
+                .and_then(|m| m.filing_date)
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "?".into());
+            writeln!(
+                out,
+                "\n[{fdate}] {} {} ({}) — {} chars",
+                doc.doc_type, doc.accession_number, doc.doc_role, doc.char_count
+            )?;
+            let mut shown = 0usize;
+            for line in doc.plain_text.lines() {
+                if line.to_ascii_lowercase().contains(&q) {
+                    writeln!(out, "  > {line}")?;
+                    shown += 1;
+                    if shown >= 5 {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Read mode (--accession or --latest)
+    if accession.is_some() || latest {
+        let role_filter = doc_role.map(|r| r.trim().to_ascii_lowercase());
+        let selected: Vec<&SecFilingDocument> = if let Some(acc_q) = accession {
+            let needle = acc_q.trim().to_ascii_lowercase();
+            let by_acc: Vec<&SecFilingDocument> = docs
+                .iter()
+                .filter(|d| {
+                    let a = d.accession_number.to_ascii_lowercase();
+                    a == needle || a.starts_with(&needle) || a.ends_with(&needle)
+                })
+                .filter(|d| {
+                    role_filter
+                        .as_deref()
+                        .is_none_or(|r| d.doc_role.to_ascii_lowercase() == r)
+                })
+                .collect();
+            if by_acc.is_empty() {
+                return Err(CliError::InvalidInput(format!(
+                    "no cached document found matching accession '{acc_q}' for {}",
+                    asset.ticker()
+                )));
+            }
+            by_acc
+        } else {
+            let filtered: Vec<&SecFilingDocument> = docs
+                .iter()
+                .filter(|d| {
+                    role_filter
+                        .as_deref()
+                        .is_none_or(|r| d.doc_role.to_ascii_lowercase() == r)
+                })
+                .collect();
+            match filtered.into_iter().next() {
+                Some(first) => vec![first],
+                None => {
+                    return Err(CliError::InvalidInput(format!(
+                        "no cached document matching requested --doc-role for {}",
+                        asset.ticker()
+                    )));
+                }
+            }
+        };
+
+        if as_json {
+            let payload: Vec<CliFilingDocRecord> = selected
+                .into_iter()
+                .map(|d| to_cli_doc_record(d, &meta_map))
+                .collect();
+            writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+            return Ok(());
+        }
+
+        for (idx, doc) in selected.into_iter().enumerate() {
+            if idx > 0 {
+                writeln!(out, "\n{}", "=".repeat(80))?;
+            }
+            let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
+            let fdate = meta
+                .and_then(|m| m.filing_date)
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "?".into());
+            let form = meta
+                .and_then(|m| m.form_type.as_deref())
+                .unwrap_or(&doc.doc_type);
+            writeln!(
+                out,
+                "{} | {form} | {} ({}) | {} | {} chars",
+                asset.ticker(),
+                doc.doc_type,
+                doc.doc_role,
+                fdate,
+                doc.char_count
+            )?;
+            writeln!(
+                out,
+                "Accession: {}  File: {}",
+                doc.accession_number, doc.filename
+            )?;
+            writeln!(out, "URL: {}", doc.sec_url)?;
+
+            let sig = extract_filing_signals(&doc.plain_text);
+            let has_any_signal = !sig.nct_ids.is_empty()
+                || !sig.p_values.is_empty()
+                || !sig.hazard_ratios.is_empty()
+                || !sig.pdufa_mentions.is_empty()
+                || !sig.cash_guidance_mentions.is_empty();
+            if show_signals || has_any_signal {
+                write_filing_signals_summary(out, &sig)?;
+            }
+            if show_signals {
+                let draft = build_readout_draft(
+                    doc,
+                    meta.and_then(|m| m.filing_date),
+                    meta.and_then(|m| m.form_type.as_deref()),
+                );
+                writeln!(
+                    out,
+                    "Readout Draft: trial={} | endpoint_type={} | pop={} | met={:?} | p={:?} | hr={:?}",
+                    draft.suggested_nct_id.as_deref().unwrap_or("—"),
+                    draft.endpoint_type,
+                    draft.analysis_population,
+                    draft.primary_endpoint_met,
+                    draft.p_value,
+                    draft.hazard_ratio
+                )?;
+            }
+
+            writeln!(out, "{}", "-".repeat(80))?;
+            let text_out = if max_chars == 0 || doc.plain_text.chars().count() <= max_chars {
+                doc.plain_text.as_str()
+            } else {
+                let cutoff = doc
+                    .plain_text
+                    .char_indices()
+                    .nth(max_chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(doc.plain_text.len());
+                &doc.plain_text[..cutoff]
+            };
+            writeln!(out, "{text_out}")?;
+            if max_chars > 0 && doc.plain_text.chars().count() > max_chars {
+                writeln!(
+                    out,
+                    "\n[... truncated at {max_chars} chars of {}; pass --max-chars 0 for full text]",
+                    doc.char_count
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Compact table mode (default)
+    if as_json {
+        let payload: Vec<CliFilingDocRecord> = docs
+            .iter()
+            .take(limit.max(1))
+            .map(|d| to_cli_doc_record(d, &meta_map))
+            .collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+        return Ok(());
+    }
+
+    writeln!(
+        out,
+        "Cached SEC 8-K / 6-K & Exhibit 99 Documents — {} ({} cached)",
+        asset.ticker(),
+        docs.len()
+    )?;
+    writeln!(
+        out,
+        "{:<10} {:<8} {:<8} {:<20} {:>7}  SIGNALS / EXCERPT",
+        "FILED", "TYPE", "ROLE", "ACCESSION", "CHARS"
+    )?;
+    writeln!(out, "{}", "-".repeat(104))?;
+    for doc in docs.iter().take(limit.max(1)) {
+        let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
+        let fdate = meta
+            .and_then(|m| m.filing_date)
+            .map(|d| d.to_string())
+            .unwrap_or_else(|| "?".into());
+        let sig = extract_filing_signals(&doc.plain_text);
+        let mut tags = Vec::new();
+        if !sig.nct_ids.is_empty() {
+            tags.push(sig.nct_ids.join(","));
+        }
+        if let Some(p) = sig.p_values.first() {
+            tags.push(p.clone());
+        }
+        if let Some(hr) = sig.hazard_ratios.first() {
+            tags.push(hr.clone());
+        }
+        let prefix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", tags.join(" · "))
+        };
+        let excerpt: String = doc.excerpt.chars().take(68).collect();
+        writeln!(
+            out,
+            "{:<10} {:<8} {:<8} {:<20} {:>7}  {}{}",
+            fdate,
+            doc.doc_type,
+            doc.doc_role,
+            doc.accession_number,
+            doc.char_count,
+            prefix,
+            excerpt
+        )?;
+    }
+    Ok(())
+}
+
+fn to_cli_doc_record(
+    doc: &SecFilingDocument,
+    meta_map: &HashMap<(String, String), crate::domain::research::SecFilingDocumentMeta>,
+) -> CliFilingDocRecord {
+    let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
+    let filing_date = meta.and_then(|m| m.filing_date);
+    let form_type = meta.and_then(|m| m.form_type.clone());
+    let signals = extract_filing_signals(&doc.plain_text);
+    let readout_draft = build_readout_draft(doc, filing_date, form_type.as_deref());
+    CliFilingDocRecord {
+        document: doc.clone(),
+        filing_date,
+        form_type,
+        signals,
+        readout_draft,
+    }
+}
+
+fn write_filing_signals_summary<W: Write>(
+    out: &mut W,
+    sig: &ExtractedFilingSignals,
+) -> Result<(), CliError> {
+    if !sig.nct_ids.is_empty() {
+        writeln!(out, "Signals — NCT IDs   : {}", sig.nct_ids.join(", "))?;
+    }
+    if !sig.p_values.is_empty() {
+        writeln!(out, "Signals — p-values  : {}", sig.p_values.join(", "))?;
+    }
+    if !sig.hazard_ratios.is_empty() {
+        writeln!(
+            out,
+            "Signals — HRs       : {}",
+            sig.hazard_ratios.join(", ")
+        )?;
+    }
+    for pm in &sig.pdufa_mentions {
+        writeln!(out, "Signals — PDUFA/Reg : {pm}")?;
+    }
+    for cm in &sig.cash_guidance_mentions {
+        writeln!(out, "Signals — Cash      : {cm}")?;
+    }
+    Ok(())
 }
 
 fn find_tracked_trial_by_nct(store: &Store, raw_nct: &str) -> Result<ClinicalTrial, CliError> {

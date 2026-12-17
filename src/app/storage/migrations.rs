@@ -1095,5 +1095,114 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 21 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE sec_filing_documents (
+                asset_id         TEXT NOT NULL,
+                accession_number TEXT NOT NULL,
+                doc_role         TEXT NOT NULL,
+                doc_type         TEXT NOT NULL,
+                filename         TEXT NOT NULL,
+                description      TEXT,
+                sec_url          TEXT NOT NULL,
+                plain_text       TEXT NOT NULL,
+                char_count       INTEGER NOT NULL,
+                excerpt          TEXT NOT NULL DEFAULT '',
+                fetched_at       TEXT NOT NULL,
+                PRIMARY KEY (asset_id, accession_number, doc_role),
+                FOREIGN KEY (asset_id, accession_number)
+                    REFERENCES sec_filings(asset_id, accession_number)
+                    ON DELETE CASCADE
+            );
+
+            CREATE INDEX idx_sec_filing_docs_asset
+                ON sec_filing_documents(asset_id, fetched_at DESC);
+
+            PRAGMA user_version = 21;",
+        )?;
+        tx.commit()?;
+    }
+
+    if version < 22 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE investment_scorecard_overrides (
+                asset_id                TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                rule_key                TEXT NOT NULL,
+                status_override         TEXT,
+                rationale               TEXT NOT NULL DEFAULT '',
+                named_competitors       TEXT,
+                cross_moa_note          TEXT,
+                acquirer_fit_note       TEXT,
+                competing_p23_count     INTEGER,
+                updated_at              TEXT NOT NULL,
+                PRIMARY KEY (asset_id, rule_key)
+            );
+
+            CREATE INDEX idx_scorecard_overrides_asset
+                ON investment_scorecard_overrides(asset_id);
+
+            PRAGMA user_version = 22;",
+        )?;
+        tx.commit()?;
+    }
+
+    if version < 23 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE discovery_candidate_states (
+                candidate_key TEXT PRIMARY KEY,
+                ticker        TEXT,
+                state         TEXT NOT NULL,
+                snooze_until  TEXT,
+                reason        TEXT NOT NULL DEFAULT '',
+                updated_at    TEXT NOT NULL
+            );
+
+            CREATE TABLE discovery_13dg_cache (
+                fund_id          TEXT NOT NULL REFERENCES tracked_funds(id) ON DELETE CASCADE,
+                accession_number TEXT NOT NULL,
+                fund_short_name  TEXT NOT NULL,
+                form_type        TEXT NOT NULL,
+                filing_date      TEXT NOT NULL,
+                subject_company  TEXT NOT NULL,
+                cusip            TEXT,
+                ticker           TEXT,
+                ownership_pct    TEXT,
+                is_activist      INTEGER NOT NULL DEFAULT 0,
+                sec_url          TEXT NOT NULL,
+                fetched_at       TEXT NOT NULL,
+                PRIMARY KEY (fund_id, accession_number)
+            );
+
+            CREATE INDEX idx_discovery_13dg_date
+                ON discovery_13dg_cache(filing_date DESC);
+
+            CREATE TABLE discovery_trial_inflections_cache (
+                nct_id                  TEXT PRIMARY KEY,
+                brief_title             TEXT NOT NULL,
+                sponsor_name            TEXT NOT NULL,
+                ticker                  TEXT,
+                phase                   TEXT NOT NULL,
+                overall_status          TEXT NOT NULL,
+                inflection_kind         TEXT NOT NULL,
+                conditions_json         TEXT NOT NULL DEFAULT '[]',
+                interventions_json      TEXT NOT NULL DEFAULT '[]',
+                enrollment              INTEGER,
+                start_date              TEXT,
+                primary_completion_date TEXT,
+                allocation              TEXT,
+                fetched_at              TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_discovery_trials_pcd
+                ON discovery_trial_inflections_cache(primary_completion_date ASC);
+
+            PRAGMA user_version = 23;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

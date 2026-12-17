@@ -4,6 +4,7 @@
 //! pipeline, clinical trial readout, 5-pillar translational matrix, pinned
 //! openFDA SoC label, and upcoming catalysts featured in `docs/assets/tome-demo.gif`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -18,16 +19,21 @@ use crate::domain::clinical_evidence::{
     FdaDrugLabel, ReadoutAnalysisPopulation, ReadoutArmResult, ReadoutEndpointType, ReadoutSource,
     TherapeuticArea, TranslationalAssessment, TrialReadout,
 };
+use crate::domain::discovery::{
+    Discovery13dgFiling, DiscoveryTrialInflection, TrialInflectionKind,
+};
+use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall, TrackedFund};
 use crate::domain::read_through::{EngineeredFixTag, ProgramMoaAttributes};
 use crate::domain::research::{
     AssetThesis, BiotechFinancials, Catalyst, CatalystImpact, CatalystOutcome, CatalystType,
     ClinicalTrial, Conviction, DatePrecision, DrugModality, DrugProgram, EndpointHardness,
-    FilingCategory, ProgramStage, SecFiling, ThesisStance, TrialArmGroup, TrialOutcome,
-    TrialProtocolDetails,
+    FilingCategory, ProgramStage, SecFiling, SecFilingDocument, ThesisStance, TrialArmGroup,
+    TrialOutcome, TrialProtocolDetails,
 };
 use crate::domain::safety_forensics::{
     ArmSafetySlice, CuratedControlBenchmark, TrialSafetyProfile,
 };
+use crate::domain::scorecard::{RuleStatus, ScorecardRuleKey, ScorecardRuleOverride};
 use crate::domain::target_biology::{
     BiologicalTarget, GeneticDirectionality, LiteraturePaper, ProgramTargetLink, PublicationSource,
     TargetActionType, TargetBiologyProfile, TargetDiseaseAssociation, TargetGeneticConstraint,
@@ -43,9 +49,10 @@ use crate::engine::translational_forensics::{
 use crate::errors::Error;
 use crate::ids::{
     BiologicalTargetId, CatalystId, CatalystRubricId, ClinicalTrialId, ControlBenchmarkId,
-    DrugProgramId, FdaLabelId, LiteraturePaperId, PortfolioId, TrialReadoutId,
+    DrugProgramId, FdaLabelId, LiteraturePaperId, PortfolioId, TrackedFundId, TrialReadoutId,
 };
 use crate::market_data::MarketDataProvider;
+use crate::research_data::{Fetched13fFiling, Fetched13fHolding};
 
 /// Result of opening and optionally seeding a demo [`Store`].
 pub struct DemoStoreInit {
@@ -901,6 +908,21 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     store.upsert_sec_filings_batch(&[
         SecFiling {
             asset_id: vktx.id(),
+            accession_number: "0001564590-26-004999".into(),
+            form_type: "8-K".into(),
+            category: FilingCategory::Material,
+            filing_date: today - Duration::days(6),
+            report_date: Some(today - Duration::days(6)),
+            primary_document: Some("vktx-8k-701.htm".into()),
+            description: Some("Current Report — Regulation FD & Clinical Update (Ex. 99.1)".into()),
+            sec_url:
+                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/vktx-8k-701.htm"
+                    .into(),
+            source: "manual".into(),
+            items: vec!["7.01".into(), "8.01".into(), "9.01".into()],
+        },
+        SecFiling {
+            asset_id: vktx.id(),
             accession_number: "0001564590-26-004120".into(),
             form_type: "8-K".into(),
             category: FilingCategory::Material,
@@ -930,6 +952,37 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                     .into(),
             source: "manual".into(),
             items: vec!["1.01".into(), "8.01".into()],
+        },
+    ])?;
+
+    let vktx_8k_body = "Item 7.01 Regulation FD Disclosure\nOn the date hereof, Viking Therapeutics, Inc. issued a press release announcing Phase 2b oral VK2735 clinical readout and corporate cash guidance.\nA copy of the press release is furnished as Exhibit 99.1 hereto.\n\nItem 8.01 Other Events\nCash, cash equivalents and short-term investments of $903 million are expected to fund operations into 2028.";
+    let vktx_ex99_1 = "Viking Therapeutics Announces Positive Phase 2b Oral VK2735 Topline Results from VENTURE Trial (NCT06068946)\n\nSAN DIEGO — Viking Therapeutics, Inc. reported that the randomized, double-blind, placebo-controlled Phase 2b trial (NCT06068946) met its primary endpoint in the intent-to-treat (ITT) population.\n\nDose Arm | Mean Weight Loss | Placebo-Adjusted | p-value\nVK2735 15mg | 14.7% | 13.0% | p < 0.0001\nVK2735 10mg | 12.1% | 10.4% | p < 0.0001\nPlacebo | 1.7% | — | —\n\nCash, cash equivalents and short-term investments of $903 million as of quarter-end are expected to fund operations into 2028 through Phase 3 initiation.";
+    store.upsert_sec_filing_documents_batch(&[
+        SecFilingDocument {
+            asset_id: vktx.id(),
+            accession_number: "0001564590-26-004999".into(),
+            doc_role: "primary".into(),
+            doc_type: "8-K".into(),
+            filename: "vktx-8k-701.htm".into(),
+            description: Some("Current Report Body".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/vktx-8k-701.htm".into(),
+            plain_text: vktx_8k_body.into(),
+            char_count: vktx_8k_body.chars().count(),
+            excerpt: "Item 7.01 Regulation FD Disclosure — Viking Therapeutics oral VK2735 readout & $903M cash runway into 2028".into(),
+            fetched_at: now,
+        },
+        SecFilingDocument {
+            asset_id: vktx.id(),
+            accession_number: "0001564590-26-004999".into(),
+            doc_role: "ex99_1".into(),
+            doc_type: "EX-99.1".into(),
+            filename: "ex99-1.htm".into(),
+            description: Some("Phase 2b VENTURE Press Release".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/ex99-1.htm".into(),
+            plain_text: vktx_ex99_1.into(),
+            char_count: vktx_ex99_1.chars().count(),
+            excerpt: "Viking Therapeutics Announces Positive Phase 2b Oral VK2735 Topline Results from VENTURE Trial (NCT06068946)".into(),
+            fetched_at: now,
         },
     ])?;
 
@@ -1429,6 +1482,294 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         updated_at: now,
     })?;
 
+    // 14. 7-Rule Biotech Investment Scorecard Demo Overrides (VKTX)
+    store.upsert_scorecard_override(&ScorecardRuleOverride {
+        asset_id: vktx.id(),
+        rule_key: ScorecardRuleKey::Rule2AcquirerValue,
+        status_override: Some(RuleStatus::Pass),
+        rationale: "Unpartnered dual GLP-1/GIP oral + subQ franchise attractive to big-pharma cardiometabolic acquirers.".into(),
+        named_competitors: None,
+        cross_moa_note: None,
+        acquirer_fit_note: Some("Pfizer / Roche / AstraZeneca obesity pipeline bolt-on".into()),
+        competing_p23_trial_count: None,
+        updated_at: now,
+    })?;
+    store.upsert_scorecard_override(&ScorecardRuleOverride {
+        asset_id: vktx.id(),
+        rule_key: ScorecardRuleKey::Rule6MinimalCompetition,
+        status_override: None,
+        rationale: "Crowded incretin space but differentiated oral GI tolerability & subQ maintenance durability.".into(),
+        named_competitors: Some("LLY orforglipron, NVO oral semaglutide, GPCR GSBR-1290".into()),
+        cross_moa_note: Some("Oral GLP-1/GIP dual agonist vs mono-GLP-1 small molecules".into()),
+        acquirer_fit_note: None,
+        competing_p23_trial_count: Some(4),
+        updated_at: now,
+    })?;
+
+    // 15. Opportunity Discovery Radar Demo Fixtures (4 High-Signal Feeds)
+    let baker_bros = match store.get_tracked_fund_by_cik("0001263508")? {
+        Some(existing) => existing,
+        None => {
+            let f = TrackedFund {
+                id: TrackedFundId::new(),
+                cik: "0001263508".into(),
+                name: "Baker Bros Advisors LP".into(),
+                short_name: "Baker Bros".into(),
+                category: FundCategory::BiotechSpecialist,
+                enabled: true,
+                created_at: now,
+            };
+            store.create_tracked_fund(&f)?;
+            f
+        }
+    };
+    let ra_capital = match store.get_tracked_fund_by_cik("0001346824")? {
+        Some(existing) => existing,
+        None => {
+            let f = TrackedFund {
+                id: TrackedFundId::new(),
+                cik: "0001346824".into(),
+                name: "RA Capital Management LP".into(),
+                short_name: "RA Capital".into(),
+                category: FundCategory::BiotechSpecialist,
+                enabled: true,
+                created_at: now,
+            };
+            store.create_tracked_fund(&f)?;
+            f
+        }
+    };
+
+    let cusip_mappings: Vec<CusipTickerMapping> = [
+        ("92686J106", "VKTX", "Viking Therapeutics Inc."),
+        ("92337R101", "VERA", "Vera Therapeutics Inc."),
+        ("86366E106", "GPCR", "Structure Therapeutics Inc."),
+    ]
+    .into_iter()
+    .map(|(cusip, sym, company)| CusipTickerMapping {
+        cusip: cusip.into(),
+        ticker: Some(sym.into()),
+        exchange: Some("NASDAQ".into()),
+        figi: None,
+        name: Some(company.into()),
+        source: "demo".into(),
+        updated_at: now,
+    })
+    .collect();
+    store.upsert_cusip_mappings(&cusip_mappings, true)?;
+    let cusip_lookup: HashMap<String, CusipTickerMapping> = cusip_mappings
+        .into_iter()
+        .map(|m| (m.cusip.clone(), m))
+        .collect();
+    let ticker_to_asset = HashMap::from([
+        ("VKTX".to_string(), vktx.id()),
+        ("GPCR".to_string(), gpcr.id()),
+    ]);
+
+    let q_prior = today - Duration::days(135);
+    let q_latest = today - Duration::days(45);
+
+    store.save_fund_13f_filings(
+        baker_bros.id,
+        &[
+            Fetched13fFiling {
+                accession_number: "0001263508-26-000101".into(),
+                period_of_report: q_prior,
+                filing_date: q_prior + Duration::days(40),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![
+                    Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Viking Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(900_000),
+                        value_usd: dec!(45_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: "86366E106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Structure Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(850_000),
+                        value_usd: dec!(31_000_000),
+                    },
+                ],
+            },
+            Fetched13fFiling {
+                accession_number: "0001263508-26-000202".into(),
+                period_of_report: q_latest,
+                filing_date: q_latest + Duration::days(35),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![
+                    Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Viking Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(1_100_000),
+                        value_usd: dec!(55_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: "86366E106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Structure Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(950_000),
+                        value_usd: dec!(31_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: "92337R101".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Vera Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(700_000),
+                        value_usd: dec!(28_000_000),
+                    },
+                ],
+            },
+        ],
+        &cusip_lookup,
+        &ticker_to_asset,
+    )?;
+
+    store.save_fund_13f_filings(
+        ra_capital.id,
+        &[
+            Fetched13fFiling {
+                accession_number: "0001346824-26-000101".into(),
+                period_of_report: q_prior,
+                filing_date: q_prior + Duration::days(40),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![
+                    Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Viking Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(750_000),
+                        value_usd: dec!(38_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: "92337R101".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Vera Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(400_000),
+                        value_usd: dec!(16_000_000),
+                    },
+                ],
+            },
+            Fetched13fFiling {
+                accession_number: "0001346824-26-000202".into(),
+                period_of_report: q_latest,
+                filing_date: q_latest + Duration::days(35),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![
+                    Fetched13fHolding {
+                        cusip: "92686J106".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Viking Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(850_000),
+                        value_usd: dec!(42_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: "92337R101".into(),
+                        put_call: PutCall::Equity,
+                        issuer_name: "Vera Therapeutics Inc.".into(),
+                        title_of_class: "COM".into(),
+                        shares: dec!(600_000),
+                        value_usd: dec!(24_000_000),
+                    },
+                ],
+            },
+        ],
+        &cusip_lookup,
+        &ticker_to_asset,
+    )?;
+
+    // Feed 2: Real-time Schedule 13G (>5% stake) on GPCR by RA Capital
+    store.upsert_discovery_13dg_batch(&[Discovery13dgFiling {
+        accession_number: "0001346824-26-000912".into(),
+        fund_id: ra_capital.id,
+        fund_short_name: ra_capital.short_name.clone(),
+        form_type: "SC 13G".into(),
+        filing_date: today - Duration::days(4),
+        subject_company: "Structure Therapeutics Inc.".into(),
+        cusip: Some("86366E106".into()),
+        ticker: Some("GPCR".into()),
+        ownership_pct: Some(dec!(7.4)),
+        is_activist: false,
+        sec_url: "https://www.sec.gov/Archives/edgar/data/1346824/000134682426000912/sc13g.htm"
+            .into(),
+        fetched_at: now,
+    }])?;
+
+    // Feed 3: Public-sponsor ClinicalTrials.gov inflections (VERA pivotal window + GPCR new P2b)
+    store.replace_discovery_trial_inflections(&[
+        DiscoveryTrialInflection {
+            nct_id: "NCT06412345".into(),
+            brief_title: "ORIGIN-3: Phase 3 Randomized Study of Atacicept in IgA Nephropathy"
+                .into(),
+            sponsor_name: "Vera Therapeutics Inc.".into(),
+            ticker: Some("VERA".into()),
+            phase: "PHASE3".into(),
+            overall_status: "ACTIVE_NOT_RECRUITING".into(),
+            inflection_kind: TrialInflectionKind::PivotalWindow3To12m,
+            conditions: vec!["IgA Nephropathy".into()],
+            interventions: vec!["Atacicept".into()],
+            enrollment: Some(376),
+            start_date: Some(today - Duration::days(420)),
+            primary_completion_date: Some(today + Duration::days(180)),
+            allocation: Some("RANDOMIZED".into()),
+            fetched_at: now,
+        },
+        DiscoveryTrialInflection {
+            nct_id: "NCT06598765".into(),
+            brief_title: "ACCESS-2: Randomized Phase 2b Trial of Oral GLP-1 Agonist GSBR-1290"
+                .into(),
+            sponsor_name: "Structure Therapeutics Inc.".into(),
+            ticker: Some("GPCR".into()),
+            phase: "PHASE2".into(),
+            overall_status: "RECRUITING".into(),
+            inflection_kind: TrialInflectionKind::NewRandomizedP2b3,
+            conditions: vec!["Obesity".into()],
+            interventions: vec!["GSBR-1290".into()],
+            enrollment: Some(210),
+            start_date: Some(today - Duration::days(42)),
+            primary_completion_date: Some(today + Duration::days(460)),
+            allocation: Some("RANDOMIZED".into()),
+            fetched_at: now,
+        },
+    ])?;
+
+    // Feed 4: GPCR 90-day dislocation (-34.0% vs SyntheticMarketDataProvider spot) with healthy runway & 0 distress
+    let gpcr_spot = SyntheticMarketDataProvider::base_price("GPCR");
+    let gpcr_90d_ago = (gpcr_spot / dec!(0.66)).round_dp(2);
+    let mut gpcr_prices = BTreeMap::new();
+    gpcr_prices.insert(today - Duration::days(90), gpcr_90d_ago);
+    gpcr_prices.insert(
+        today - Duration::days(60),
+        (gpcr_90d_ago * dec!(1.05)).round_dp(2),
+    );
+    gpcr_prices.insert(
+        today - Duration::days(30),
+        (gpcr_spot * dec!(1.12)).round_dp(2),
+    );
+    gpcr_prices.insert(today, gpcr_spot);
+    store.upsert_daily_prices(
+        gpcr.market_symbol(),
+        &gpcr_prices,
+        today - Duration::days(90),
+        today,
+        now,
+    )?;
+
     Ok(DemoSummary {
         portfolio_id: portfolio.id(),
         assets: assets.len(),
@@ -1495,6 +1836,13 @@ mod tests {
         assert_eq!(
             store
                 .list_sec_filings(vktx.id(), None, Some(10))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .list_sec_filing_document_metas(vktx.id())
                 .unwrap()
                 .len(),
             2
@@ -1566,6 +1914,37 @@ mod tests {
         );
         assert!(pos.evidence_pos_pct > pos.base_rate_pct);
         assert!(pos.evidence_streams_count >= 3);
+
+        // Verify Opportunity Discovery Radar fixtures cover all 4 feeds and exclude held VKTX from Feed 1.
+        let radar = crate::app::server::build_discovery_radar_from_store(
+            &store,
+            Utc::now().date_naive(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(radar.counts.conviction_cluster >= 1);
+        assert!(radar.counts.schedule_13dg >= 1);
+        assert!(radar.counts.trial_inflection >= 1);
+        assert!(radar.counts.specialist_dislocation >= 1);
+        assert!(
+            !radar
+                .candidates
+                .iter()
+                .any(|c| c.ticker.as_deref() == Some("VKTX") && c.conviction_cluster.is_some())
+        );
+        assert!(
+            radar
+                .candidates
+                .iter()
+                .any(|c| c.ticker.as_deref() == Some("VERA") && c.conviction_cluster.is_some())
+        );
+        assert!(
+            radar
+                .candidates
+                .iter()
+                .any(|c| c.ticker.as_deref() == Some("GPCR") && c.dislocation.is_some())
+        );
     }
 
     #[test]

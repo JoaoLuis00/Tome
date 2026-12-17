@@ -18,10 +18,13 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::app::research_providers::SecEdgarProvider;
+use crate::app::research_providers::sec_filings_alpha::parse_submissions_alpha_filings;
+use crate::domain::discovery::Discovery13dgFiling;
 use crate::domain::funds::{
-    AmendmentType, CusipTickerMapping, FundSearchHit, PutCall, normalize_cusip,
+    AmendmentType, CusipTickerMapping, FundSearchHit, PutCall, TrackedFund, normalize_cusip,
 };
 use crate::domain::research::normalize_sec_cik;
+use crate::engine::filing_extract::strip_edgar_html_to_text;
 use crate::research_data::{
     BoxFuture, Fetched13fFiling, Fetched13fHolding, InstitutionalHoldingsProvider,
     ResearchDataError,
@@ -410,6 +413,80 @@ impl Sec13fProvider {
         let json = self.sec.fetch_json(&url, user_agent).await?;
         Ok(parse_efts_manager_hits(&json, 20))
     }
+
+    async fn fetch_fund_beneficial_ownership_filings_inner(
+        &self,
+        fund: &TrackedFund,
+        since: NaiveDate,
+        known_accessions: &HashSet<String>,
+        user_agent: &str,
+    ) -> Result<Vec<Discovery13dgFiling>, ResearchDataError> {
+        let cik10 =
+            normalize_sec_cik(&fund.cik).map_err(|reason| ResearchDataError::FetchFailed {
+                provider: "sec_13f".into(),
+                reason,
+            })?;
+        let submissions_url = format!("{SUBMISSIONS_URL_PREFIX}{cik10}.json");
+        let submissions = self
+            .sec
+            .fetch_json_conditional(&submissions_url, user_agent)
+            .await?;
+        let alpha = parse_submissions_alpha_filings(&cik10, &submissions)?;
+
+        let mut candidates: Vec<_> = alpha
+            .beneficial_ownership_filings
+            .into_iter()
+            .filter(|f| f.filing_date >= since && !known_accessions.contains(&f.accession_number))
+            .collect();
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.filing_date));
+        candidates.truncate(8);
+
+        let mut out = Vec::with_capacity(candidates.len());
+        let now = Utc::now();
+        for f in candidates {
+            let mut subject_company = f.description.clone().unwrap_or_default();
+            let mut cusip = None;
+            let mut ownership_pct = None;
+
+            if let Ok(raw) = self
+                .sec
+                .fetch_text(
+                    &f.sec_url,
+                    user_agent,
+                    "text/html, text/plain, application/xml, */*",
+                )
+                .await
+            {
+                let plain = strip_edgar_html_to_text(&raw, 40_000);
+                let parsed = parse_13dg_document_summary(&plain);
+                if let Some(name) = parsed.subject_company {
+                    subject_company = name;
+                }
+                cusip = parsed.cusip;
+                ownership_pct = parsed.ownership_pct;
+            }
+
+            if subject_company.trim().is_empty() {
+                subject_company = format!("Issuer ({})", f.form_type);
+            }
+            let is_activist = f.form_type.to_ascii_uppercase().contains("13D");
+            out.push(Discovery13dgFiling {
+                accession_number: f.accession_number,
+                fund_id: fund.id,
+                fund_short_name: fund.short_name.clone(),
+                form_type: f.form_type,
+                filing_date: f.filing_date,
+                subject_company,
+                cusip,
+                ticker: None,
+                ownership_pct,
+                is_activist,
+                sec_url: f.sec_url,
+                fetched_at: now,
+            });
+        }
+        Ok(out)
+    }
 }
 
 impl InstitutionalHoldingsProvider for Sec13fProvider {
@@ -444,6 +521,24 @@ impl InstitutionalHoldingsProvider for Sec13fProvider {
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<FundSearchHit>, ResearchDataError>> {
         Box::pin(async move { self.search_managers_inner(query, user_agent).await })
+    }
+
+    fn fetch_fund_beneficial_ownership_filings<'a>(
+        &'a self,
+        fund: &'a TrackedFund,
+        since: NaiveDate,
+        known_accessions: &'a HashSet<String>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Discovery13dgFiling>, ResearchDataError>> {
+        Box::pin(async move {
+            self.fetch_fund_beneficial_ownership_filings_inner(
+                fund,
+                since,
+                known_accessions,
+                user_agent,
+            )
+            .await
+        })
     }
 }
 
@@ -1366,5 +1461,184 @@ mod tests {
         let hits = parse_efts_manager_hits(&json, 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "BAKER BROS. ADVISORS LP");
+    }
+
+    #[test]
+    fn parse_13dg_document_summary_extracts_issuer_cusip_and_pct() {
+        let sample = r#"
+SCHEDULE 13G
+Under the Securities Exchange Act of 1934
+Structure Therapeutics Inc.
+(Name of Issuer)
+Common Stock
+(Title of Class of Securities)
+86366E106
+(CUSIP Number)
+ITEM 4. OWNERSHIP
+(b) Percent of class: 7.4%
+"#;
+        let parsed = parse_13dg_document_summary(sample);
+        assert_eq!(
+            parsed.subject_company.as_deref(),
+            Some("Structure Therapeutics Inc.")
+        );
+        assert_eq!(parsed.cusip.as_deref(), Some("86366E106"));
+        assert_eq!(
+            parsed.ownership_pct,
+            Some(Decimal::from_str("7.4").unwrap())
+        );
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Parsed13dgSummary {
+    pub subject_company: Option<String>,
+    pub cusip: Option<String>,
+    pub ownership_pct: Option<Decimal>,
+}
+
+pub(crate) fn parse_13dg_document_summary(plain: &str) -> Parsed13dgSummary {
+    let lines: Vec<&str> = plain
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let mut subject_company = None;
+    let mut cusip = None;
+    let mut ownership_pct = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if subject_company.is_none()
+            && (lower.contains("(name of issuer)") || lower == "name of issuer")
+            && idx > 0
+        {
+            let prev = lines[idx - 1].trim();
+            if !prev.is_empty() && !prev.to_ascii_lowercase().contains("exchange act") {
+                subject_company = Some(prev.to_string());
+            }
+        }
+        if subject_company.is_none()
+            && (lower.starts_with("name of issuer:") || lower.starts_with("subject company:"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let trimmed = rhs.trim();
+            if !trimmed.is_empty() {
+                subject_company = Some(trimmed.to_string());
+            }
+        }
+        if cusip.is_none() && lower.contains("cusip") {
+            cusip = find_cusip_token(line)
+                .or_else(|| lines.get(idx + 1).and_then(|l| find_cusip_token(l)))
+                .or_else(|| lines.get(idx + 2).and_then(|l| find_cusip_token(l)))
+                .or_else(|| idx.checked_sub(1).and_then(|p| find_cusip_token(lines[p])));
+        }
+        if ownership_pct.is_none()
+            && (lower.contains("percent of class")
+                || lower.contains("percent of class represented")
+                || lower.contains("beneficially owned"))
+        {
+            ownership_pct = extract_first_ownership_pct(line).or_else(|| {
+                lines
+                    .get(idx + 1)
+                    .and_then(|next| extract_first_ownership_pct(next))
+            });
+        }
+    }
+
+    if ownership_pct.is_none() {
+        for line in &lines {
+            let lower = line.to_ascii_lowercase();
+            if (lower.contains("percent") || lower.contains("class") || lower.contains("aggregate"))
+                && let Some(p) = extract_first_ownership_pct(line)
+            {
+                ownership_pct = Some(p);
+                break;
+            }
+        }
+    }
+
+    Parsed13dgSummary {
+        subject_company,
+        cusip,
+        ownership_pct,
+    }
+}
+
+fn find_cusip_token(line: &str) -> Option<String> {
+    for raw in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let trimmed = raw.trim_matches('-');
+        if trimmed.len() >= 9
+            && let Ok(c) = normalize_cusip(trimmed)
+        {
+            let digit_count = c.chars().filter(|ch| ch.is_ascii_digit()).count();
+            let has_alpha = c.chars().any(|ch| ch.is_ascii_alphabetic());
+            let looks_like_prose = c.starts_with("SECTION")
+                || c.starts_with("EXHIBIT")
+                || c.starts_with("SCHEDULE")
+                || c.starts_with("ITEM");
+            if digit_count >= 4 && has_alpha && !looks_like_prose {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn extract_first_ownership_pct(line: &str) -> Option<Decimal> {
+    let bytes = line.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'%' {
+            let mut end = i;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_digit() || prev == b'.' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start < end
+                && let Ok(val) = Decimal::from_str(&line[start..end])
+                && val >= Decimal::ZERO
+                && val <= Decimal::from(100)
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests_13dg_parser {
+    use super::*;
+    use rust_decimal::dec;
+
+    #[test]
+    fn rejects_sec_prose_as_cusip_and_parses_spaced_and_exit_percentages() {
+        let exit_text = "\
+            Pursuant to Section13 and Exhibit99 of Schedule13G Item13d1b\n\
+            (Name of Issuer)\n\
+            Example Biotech Inc.\n\
+            Percent of class represented by amount in Row (9): 3.2 %\n";
+        let summary = parse_13dg_document_summary(exit_text);
+        assert_eq!(summary.cusip, None);
+        assert_eq!(summary.ownership_pct, Some(dec!(3.2)));
+
+        let entry_text = "\
+            Acme Bio Corp.\n\
+            (Name of Issuer)\n\
+            CUSIP Number\n\
+            00462M107\n\
+            Percent of class represented by amount in Row (9): 7.4 %\n";
+        let summary2 = parse_13dg_document_summary(entry_text);
+        assert_eq!(summary2.cusip.as_deref(), Some("00462M107"));
+        assert_eq!(summary2.ownership_pct, Some(dec!(7.4)));
     }
 }

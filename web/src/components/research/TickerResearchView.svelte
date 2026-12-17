@@ -20,8 +20,9 @@
   import TickerCatalystsView from './TickerCatalystsView.svelte';
   import TickerFilingsRunway from './TickerFilingsRunway.svelte';
   import TickerPipelineView from './TickerPipelineView.svelte';
+  import TickerScorecardPanel from './TickerScorecardPanel.svelte';
 
-  type SubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
+  type SubTab = 'thesis' | 'scorecard' | 'pipeline' | 'catalysts' | 'filings';
 
   interface Props {
     asset: Asset;
@@ -463,6 +464,14 @@
       onclick={() => (subTab = 'thesis')}
     >
       Thesis &amp; Journal
+    </button>
+    <button
+      type="button"
+      class="res-subtab"
+      class:active={subTab === 'scorecard'}
+      onclick={() => (subTab = 'scorecard')}
+    >
+      7-Rule Scorecard
     </button>
     <button
       type="button"
@@ -1067,6 +1076,8 @@
           </div>
         {/if}
       </section>
+    {:else if subTab === 'scorecard'}
+      <TickerScorecardPanel {asset} {onToast} />
     {:else if subTab === 'filings'}
       <TickerFilingsRunway {asset} {onToast} />
     {:else if subTab === 'pipeline'}

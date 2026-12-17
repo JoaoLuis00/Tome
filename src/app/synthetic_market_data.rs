@@ -30,7 +30,7 @@ impl SyntheticMarketDataProvider {
             })
     }
 
-    fn base_price(symbol: &str) -> Decimal {
+    pub(crate) fn base_price(symbol: &str) -> Decimal {
         let seed = Self::symbol_seed(symbol);
         let cents = 3_000 + i64::from(seed % 20_000); // $30.00 .. $229.99
         Decimal::new(cents, 2)
