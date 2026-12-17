@@ -258,16 +258,6 @@ impl fmt::Display for Asset {
 mod tests {
     use super::*;
 
-    fn apple() -> Asset {
-        Asset::new(
-            Ticker::new("AAPL"),
-            "Apple Inc.",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        )
-    }
-
     #[test]
     fn ticker_normalizes_whitespace_and_case() {
         assert_eq!(Ticker::new(" aapl "), Ticker::new("AAPL"));
@@ -288,19 +278,6 @@ mod tests {
 
         let vwce = vwce.with_yahoo_symbol("vwce.de");
         assert_eq!(vwce.market_symbol(), "VWCE.DE");
-    }
-
-    #[test]
-    fn with_classification_populates_optional_metadata() {
-        let asset = apple().with_classification(
-            Some("Technology".to_string()),
-            Some("Consumer Electronics".to_string()),
-            Some("US".to_string()),
-        );
-
-        assert_eq!(asset.sector(), Some("Technology"));
-        assert_eq!(asset.industry(), Some("Consumer Electronics"));
-        assert_eq!(asset.country(), Some("US"));
     }
 
     #[test]

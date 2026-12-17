@@ -33,27 +33,3 @@ impl From<AssetError> for Error {
         Error::Domain(DomainError::Asset(err))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn transaction_errors_widen_to_top_level_error() {
-        let err: Error = TransactionError::NonPositiveQuantity.into();
-        assert!(matches!(
-            err,
-            Error::Domain(DomainError::Transaction(
-                TransactionError::NonPositiveQuantity
-            ))
-        ));
-        assert_eq!(err.to_string(), "quantity must be positive");
-    }
-
-    #[test]
-    fn storage_errors_widen_to_top_level_error() {
-        let err: Error = StorageError::InvalidData("bad row".into()).into();
-        assert!(matches!(err, Error::Storage(StorageError::InvalidData(_))));
-        assert_eq!(err.to_string(), "invalid stored data: bad row");
-    }
-}

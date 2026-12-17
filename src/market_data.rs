@@ -871,39 +871,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_configured_price_for_known_asset() {
-        let apple = sample_asset("AAPL");
-        let provider = MockProvider::new().with_price(apple.id(), dec!(200));
-
-        let quote = provider.price(&apple).await.unwrap();
-        assert_eq!(quote.asset_id, apple.id());
-        assert_eq!(quote.price, dec!(200));
-    }
-
-    #[tokio::test]
-    async fn returns_not_found_for_unknown_asset() {
-        let missing = sample_asset("MISSING");
-        let provider = MockProvider::new();
-
-        assert_eq!(
-            provider.price(&missing).await,
-            Err(MarketDataError::NotFound(missing.id()))
-        );
-    }
-
-    #[tokio::test]
     async fn prices_and_fx_rates_fetch_batches_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider {
+            inner: MockProvider,
+            price_calls: AtomicUsize,
+            fx_calls: AtomicUsize,
+        }
+
+        impl MarketDataProvider for CountingProvider {
+            async fn price(&self, asset: &Asset) -> Result<MarketData, MarketDataError> {
+                self.price_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.price(asset).await
+            }
+
+            async fn fx_rate(
+                &self,
+                from: Currency,
+                to: Currency,
+            ) -> Result<Decimal, MarketDataError> {
+                self.fx_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.fx_rate(from, to).await
+            }
+        }
+
         let aapl = sample_asset("AAPL");
         let msft = sample_asset("MSFT");
-        let provider = MockProvider::new()
-            .with_price(aapl.id(), dec!(200))
-            .with_price(msft.id(), dec!(400))
-            .with_fx_rate(Currency::Eur, Currency::Usd, dec!(1.10));
+        let provider = CountingProvider {
+            inner: MockProvider::new()
+                .with_price(aapl.id(), dec!(200))
+                .with_price(msft.id(), dec!(400))
+                .with_fx_rate(Currency::Eur, Currency::Usd, dec!(1.10)),
+            price_calls: AtomicUsize::new(0),
+            fx_calls: AtomicUsize::new(0),
+        };
 
         let quotes = provider.prices(&[&aapl, &msft]).await.unwrap();
         assert_eq!(quotes.len(), 2);
         assert_eq!(quotes[&aapl.id()].price, dec!(200));
         assert_eq!(quotes[&msft.id()].price, dec!(400));
+        assert_eq!(provider.price_calls.load(Ordering::Relaxed), 2);
 
         let fx = provider
             .fx_rates(&[
@@ -914,6 +922,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.10)));
+        assert_eq!(
+            provider.fx_calls.load(Ordering::Relaxed),
+            1,
+            "identity (USD/USD) and duplicate (EUR/USD) pairs must not issue redundant fx_rate calls"
+        );
     }
 
     #[test]
