@@ -14,3 +14,6 @@
 # Playwright E2E reports & traces
 /web/playwright-report
 /web/test-results
+
+# Local dev issue queue
+/.tome-dev

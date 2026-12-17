@@ -21,3 +21,9 @@ if (!target) {
 }
 
 mount(App, { target });
+
+if (import.meta.env.DEV) {
+  void import('./dev/mountDevIssues').then(({ mountDevIssues }) => {
+    mountDevIssues();
+  });
+}
