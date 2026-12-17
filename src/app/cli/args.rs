@@ -473,6 +473,67 @@ pub enum ResearchCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect cached SEC 8-K / 6-K and Exhibit 99.1 / 99.2 plain-text documents (offline).
+    Filings {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Accession number (exact or unique prefix/suffix) to read full document text.
+        #[arg(long)]
+        accession: Option<String>,
+        /// Specific document role within the accession (primary, ex99_1, ex99_2).
+        #[arg(long)]
+        doc_role: Option<String>,
+        /// Read the newest cached filing/exhibit document text directly.
+        #[arg(long)]
+        latest: bool,
+        /// Case-insensitive search query across cached filing/exhibit plain text.
+        #[arg(long)]
+        search: Option<String>,
+        /// Print extracted clinical signals (NCT IDs, p-values, HRs, PDUFA, cash guidance, draft).
+        #[arg(long)]
+        signals: bool,
+        /// Maximum plain-text characters to print when reading a document (0 = unlimited).
+        #[arg(long, default_value_t = 4000)]
+        max_chars: usize,
+        /// Maximum cached documents to list or search (default 15).
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Automated 7-Rule Biotech Investment Scorecard for a ticker (offline).
+    Scorecard {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Opportunity Discovery Radar across 13F clusters, real-time 13D/13G, trial inflections, and dislocations.
+    Discover {
+        /// Feed filter: all, 13f, 13dg, trials, or dislocations.
+        #[arg(long, default_value = "all")]
+        feed: String,
+        /// Sync live SEC Schedule 13D/13G filings (for tracked specialist funds) and ClinicalTrials.gov inflections first.
+        #[arg(long)]
+        sync: bool,
+        /// Include dismissed/snoozed candidates.
+        #[arg(long)]
+        include_hidden: bool,
+        /// Maximum candidates to print (default 50).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

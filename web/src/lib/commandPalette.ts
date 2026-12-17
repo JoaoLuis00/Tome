@@ -18,7 +18,14 @@ import type {
 } from './types';
 
 export type PaletteMode = 'all' | 'portfolio' | 'watchlist';
-export type HubTab = 'matrix' | 'targets' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
+export type HubTab =
+  | 'matrix'
+  | 'discover'
+  | 'targets'
+  | 'catalysts'
+  | 'funds'
+  | 'alerts'
+  | 'coverage';
 
 export type PaletteSectionId =
   | 'portfolios'
@@ -608,6 +615,19 @@ function buildResearchSection(
         { text: 'research hub clinical phase runway pipeline ev valuation', weight: 1.0 },
       ],
       onPrimary: () => actions.openHubTab('matrix'),
+    },
+    {
+      id: 'hub:discover',
+      kind: 'action',
+      icon: 'search',
+      title: 'Open Opportunity Discovery Radar',
+      badgeText: 'Research Hub',
+      defaultVisible: true,
+      fields: [
+        { text: 'Open Opportunity Discovery Radar', weight: 1.5 },
+        { text: 'discover 13f cluster 13g 13d stake trial inflection dislocation quick screen', weight: 1.0 },
+      ],
+      onPrimary: () => actions.openHubTab('discover'),
     },
     {
       id: 'hub:targets',

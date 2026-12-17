@@ -125,12 +125,108 @@ export interface SecFiling {
   items?: string[];
 }
 
+export interface SecFilingDocumentMeta {
+  asset_id: string;
+  accession_number: string;
+  doc_role: string;
+  doc_type: string;
+  filename: string;
+  description?: string | null;
+  sec_url: string;
+  char_count: number;
+  excerpt: string;
+  fetched_at: string;
+  filing_date?: string | null;
+  form_type?: string | null;
+}
+
+export interface SecFilingDocument extends SecFilingDocumentMeta {
+  plain_text: string;
+}
+
+export interface ExtractedFilingSignals {
+  nct_ids: string[];
+  p_values: string[];
+  hazard_ratios: string[];
+  endpoint_met?: boolean | null;
+  is_interim: boolean;
+  analysis_population: string;
+  pdufa_mentions: string[];
+  cash_guidance_mentions: string[];
+  clinical_highlights: string[];
+}
+
+export interface FilingReadoutDraft {
+  suggested_nct_id?: string | null;
+  title: string;
+  readout_date?: string | null;
+  source_url: string;
+  is_interim: boolean;
+  primary_endpoint_name: string;
+  endpoint_type: string;
+  analysis_population: string;
+  effect_size_label: string;
+  hazard_ratio?: string | null;
+  ci_lower?: string | null;
+  ci_upper?: string | null;
+  p_value?: string | null;
+  p_value_is_nominal: boolean;
+  primary_endpoint_met?: boolean | null;
+  raw_notes: string;
+}
+
+export interface FilingDocumentDetail extends SecFilingDocument {
+  signals: ExtractedFilingSignals;
+  readout_draft: FilingReadoutDraft;
+}
+
+export interface TrackedTrialRef {
+  id: string;
+  nct_id: string;
+  title: string;
+  program_id?: string | null;
+}
+
+export interface FilingDocumentsResponse {
+  asset_id: string;
+  accession_number: string;
+  filing?: SecFiling | null;
+  documents: FilingDocumentDetail[];
+  tracked_trials: TrackedTrialRef[];
+}
+
+export interface ExtractFilingReadoutRequest {
+  doc_role: string;
+  trial_id: string;
+  title?: string | null;
+  readout_date?: string | null;
+  primary_endpoint_name?: string | null;
+  endpoint_type?: string | null;
+  analysis_population?: string | null;
+  effect_size_label?: string | null;
+  hazard_ratio?: string | null;
+  ci_lower?: string | null;
+  ci_upper?: string | null;
+  p_value?: string | null;
+  p_value_is_nominal?: boolean | null;
+  primary_endpoint_met?: boolean | null;
+  is_interim?: boolean | null;
+  raw_notes?: string | null;
+  create_endpoint?: boolean;
+}
+
+export interface ExtractFilingReadoutResponse {
+  readout: TrialReadout;
+  endpoint?: unknown;
+}
+
 export interface AssetFilingsResponse {
   asset_id: string;
   cik?: string | null;
   entity_name?: string | null;
   synced_at?: string | null;
   filings: SecFiling[];
+  document_metas?: SecFilingDocumentMeta[];
 }
 
 export interface FilingsSyncResponse {
@@ -139,7 +235,9 @@ export interface FilingsSyncResponse {
   entity_name?: string | null;
   total_filings: number;
   new_filings: number;
+  docs_cached?: number;
   filings: SecFiling[];
+  document_metas?: SecFilingDocumentMeta[];
 }
 
 export interface BiotechFinancials {
@@ -553,7 +651,77 @@ export interface CrossPortfolioCatalystRow {
   days_until: number;
 }
 
-export type ResearchSubTab = 'thesis' | 'pipeline' | 'catalysts' | 'filings';
+export type ResearchSubTab = 'thesis' | 'scorecard' | 'pipeline' | 'catalysts' | 'filings';
+
+export type RuleStatus = 'pass' | 'watch' | 'fail' | 'needs_data';
+export type RuleAutomation = 'auto' | 'semi_auto' | 'qualitative';
+export type ScorecardRuleKey =
+  | 'rule_1_dominance'
+  | 'rule_2_acquirer_value'
+  | 'rule_3_specialist_funds'
+  | 'rule_4_cash_runway'
+  | 'rule_5_tam_over_1b'
+  | 'rule_6_minimal_competition'
+  | 'rule_7_valuation_asymmetry';
+
+export interface ScorecardRuleOverride {
+  asset_id: string;
+  rule_key: ScorecardRuleKey;
+  status_override?: RuleStatus | null;
+  rationale: string;
+  named_competitors?: string | null;
+  cross_moa_note?: string | null;
+  acquirer_fit_note?: string | null;
+  competing_p23_trial_count?: number | null;
+  updated_at: string;
+}
+
+export interface ScorecardRuleResult {
+  rule_key: ScorecardRuleKey;
+  rule_number: number;
+  title: string;
+  automation: RuleAutomation;
+  auto_status: RuleStatus;
+  effective_status: RuleStatus;
+  is_overridden: boolean;
+  evidence: string;
+  flags: string[];
+  manual_override?: ScorecardRuleOverride | null;
+}
+
+export interface InvestmentScorecard {
+  asset_id: string;
+  ticker: string;
+  evaluated_at: string;
+  rules: ScorecardRuleResult[];
+  pass_count: number;
+  watch_count: number;
+  fail_count: number;
+  needs_data_count: number;
+  evaluated_count: number;
+  overall_score_pct?: string | null;
+  overall_grade: string;
+  summary_verdict: string;
+}
+
+export interface ScorecardCompactSummary {
+  pass_count: number;
+  watch_count: number;
+  fail_count: number;
+  needs_data_count: number;
+  overall_score_pct?: string | null;
+  overall_grade: string;
+  rule_statuses: RuleStatus[];
+}
+
+export interface UpsertScorecardOverrideRequest {
+  status_override?: RuleStatus | null;
+  rationale?: string;
+  named_competitors?: string | null;
+  cross_moa_note?: string | null;
+  acquirer_fit_note?: string | null;
+  competing_p23_trial_count?: number | null;
+}
 
 export interface TickerNavTarget {
   viewMode?: 'chart' | 'research';
@@ -617,6 +785,7 @@ export interface BiotechMatrixRow {
   mispricing_signals?: MispricingSignal[];
   smart_money_filing_age_days?: number | null;
   operational_distress_level?: 'high' | 'medium' | null;
+  scorecard?: ScorecardCompactSummary;
 }
 
 // ---- Phase 6D: Specialist Hedge Funds (SEC Form 13F-HR) ----
@@ -1549,4 +1718,174 @@ export interface PosCalibration {
   confidence: string;
   evidence_streams_count: number;
   adjustments: PosAdjustment[];
+}
+
+// ---- Opportunity Discovery Radar ----
+
+export type DiscoveryFeedKind =
+  | 'conviction_cluster'
+  | 'schedule_13dg'
+  | 'trial_inflection'
+  | 'specialist_dislocation';
+
+export type DiscoveryStateKind = 'dismissed' | 'snoozed';
+
+export type TrialInflectionKind = 'new_randomized_p2b3' | 'pivotal_window_3_to_12m';
+
+export interface DiscoveryCandidateState {
+  candidate_key: string;
+  ticker: string | null;
+  state: DiscoveryStateKind;
+  snooze_until: string | null;
+  reason: string;
+  updated_at: string;
+}
+
+export interface Discovery13dgFiling {
+  accession_number: string;
+  fund_id: string;
+  fund_short_name: string;
+  form_type: string;
+  filing_date: string;
+  subject_company: string;
+  cusip: string | null;
+  ticker: string | null;
+  ownership_pct: string | null;
+  is_activist: boolean;
+  sec_url: string;
+  fetched_at: string;
+}
+
+export interface DiscoveryTrialInflection {
+  nct_id: string;
+  brief_title: string;
+  sponsor_name: string;
+  ticker: string | null;
+  phase: string;
+  overall_status: string;
+  inflection_kind: TrialInflectionKind;
+  conditions: string[];
+  interventions: string[];
+  enrollment: number | null;
+  start_date: string | null;
+  primary_completion_date: string | null;
+  allocation: string | null;
+  fetched_at: string;
+}
+
+export interface ConvictionClusterDetail {
+  cusip: string;
+  specialist_holders_count: number;
+  new_or_big_add_count: number;
+  high_conviction_count: number;
+  max_fund_weight_pct: string;
+  total_specialist_value_usd: string;
+  funds: ConsensusFundBrief[];
+}
+
+export interface Schedule13dgDetail {
+  filings: Discovery13dgFiling[];
+  latest_filing_date: string;
+  max_ownership_pct: string | null;
+  has_activist_13d: boolean;
+  days_since_latest: number;
+}
+
+export interface TrialInflectionDetail {
+  trials: DiscoveryTrialInflection[];
+  nearest_primary_completion: string | null;
+  has_new_randomized_p2b3: boolean;
+  has_pivotal_window: boolean;
+}
+
+export interface DislocationDetail {
+  return_90d_pct: string;
+  drawdown_from_90d_high_pct: string | null;
+  latest_price: string;
+  price_90d_ago: string;
+  runway_months: string | null;
+  is_cash_flow_positive: boolean;
+  specialist_holders_count: number;
+  max_fund_weight_pct: string;
+  forensics_distress: string;
+}
+
+export interface DiscoveryCandidate {
+  candidate_key: string;
+  ticker: string | null;
+  cusip: string | null;
+  name: string;
+  asset_id: string | null;
+  is_held: boolean;
+  in_watchlist: boolean;
+  primary_feed: DiscoveryFeedKind;
+  feeds: DiscoveryFeedKind[];
+  signal_score: number;
+  headline: string;
+  conviction_cluster: ConvictionClusterDetail | null;
+  schedule_13dg: Schedule13dgDetail | null;
+  trial_inflection: TrialInflectionDetail | null;
+  dislocation: DislocationDetail | null;
+  hidden_state: DiscoveryCandidateState | null;
+  scorecard: ScorecardCompactSummary | null;
+}
+
+export interface DiscoveryFeedCounts {
+  total: number;
+  conviction_cluster: number;
+  schedule_13dg: number;
+  trial_inflection: number;
+  specialist_dislocation: number;
+  hidden_count: number;
+}
+
+export interface DiscoveryRadarResponse {
+  as_of: string;
+  last_13dg_sync_at: string | null;
+  last_trials_sync_at: string | null;
+  counts: DiscoveryFeedCounts;
+  candidates: DiscoveryCandidate[];
+}
+
+export interface DiscoverySyncResponse {
+  synced_13dg_count: number;
+  synced_trials_count: number;
+  warnings: string[];
+  radar: DiscoveryRadarResponse;
+}
+
+export interface UpsertDiscoveryStateRequest {
+  state: DiscoveryStateKind;
+  snooze_days?: number;
+  snooze_until?: string;
+  ticker?: string;
+  reason?: string;
+}
+
+export interface QuickScreenRequest {
+  ticker: string;
+  exchange?: string;
+  asset_id?: string;
+  watchlist_id?: string;
+  cik?: string;
+  sponsor_name?: string;
+  nct_id?: string;
+}
+
+export interface QuickScreenSyncSummary {
+  quote_synced: boolean;
+  fundamentals_synced: boolean;
+  filings_count: number;
+  filing_docs_cached: number;
+  xbrl_synced: boolean;
+  trials_tracked: number;
+  warnings: string[];
+}
+
+export interface QuickScreenResponse {
+  asset: Asset;
+  watchlist_id: string;
+  watchlist_name: string;
+  scorecard: InvestmentScorecard;
+  sync_summary: QuickScreenSyncSummary;
 }

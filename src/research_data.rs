@@ -15,10 +15,15 @@ use thiserror::Error;
 use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
-use crate::domain::funds::{AmendmentType, CusipTickerMapping, FundSearchHit, PutCall};
+use crate::domain::discovery::Discovery13dgFiling;
+use crate::domain::funds::{
+    AmendmentType, CusipTickerMapping, FundSearchHit, PutCall, TrackedFund,
+};
 use crate::domain::modality_fit::PathwayInteractionEdge;
 use crate::domain::read_through::ChEmblTargetBenchmark;
-use crate::domain::research::{AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling};
+use crate::domain::research::{
+    AnalystRating, ClinicalTrialSearchHit, LandscapeQuery, SecFiling, SecFilingDocument,
+};
 use crate::domain::safety_forensics::{
     FaersReactionCount, NormalTissueExpression, TrialSafetyProfile,
 };
@@ -145,6 +150,15 @@ pub trait FilingsProvider: Send + Sync {
         cik_override: Option<&'a str>,
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>>;
+
+    fn fetch_filing_documents<'a>(
+        &'a self,
+        _cik: &'a str,
+        _filings: &'a [SecFiling],
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SecFilingDocument>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// XBRL / fundamental cash & burn provider (Day 1: free `SecEdgarProvider`; future: paid biotech vendor).
@@ -246,6 +260,16 @@ pub trait ClinicalTrialsProvider: Send + Sync {
             Ok((readouts, None))
         })
     }
+
+    /// Search industry/public-sponsor Phase 2/3 trials entering pivotal windows or
+    /// recently starting randomized Phase 2b/3 arms.
+    fn search_trial_inflections<'a>(
+        &'a self,
+        _today: NaiveDate,
+        _limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op clinical trials provider used when no live trials source is wired.
@@ -339,6 +363,18 @@ pub trait InstitutionalHoldingsProvider: Send + Sync {
         query: &'a str,
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<FundSearchHit>, ResearchDataError>>;
+
+    /// Poll EDGAR submissions for a tracked fund CIK to catch recent Schedule 13D/13G
+    /// (>5% beneficial ownership) filings since `since`.
+    fn fetch_fund_beneficial_ownership_filings<'a>(
+        &'a self,
+        _fund: &'a TrackedFund,
+        _since: NaiveDate,
+        _known_accessions: &'a HashSet<String>,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Discovery13dgFiling>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op institutional holdings provider when no 13F source is configured.
@@ -709,12 +745,15 @@ impl OpenFdaProvider for NoopOpenFdaProvider {
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
+    filing_documents: HashMap<AssetId, Vec<SecFilingDocument>>,
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
     trial_results: HashMap<String, Vec<CtGovResultReadout>>,
     trial_safety_profiles: HashMap<String, TrialSafetyProfile>,
     trial_searches: HashMap<String, Vec<ClinicalTrialSearchHit>>,
+    trial_inflection_hits: Vec<ClinicalTrialSearchHit>,
     fund_13f: HashMap<String, Vec<Fetched13fFiling>>,
+    fund_13dg: HashMap<String, Vec<Discovery13dgFiling>>,
     cusip_mappings: HashMap<String, CusipTickerMapping>,
     cusip_error: Option<String>,
     manager_hits: Vec<FundSearchHit>,
@@ -741,6 +780,15 @@ impl MockResearchProvider {
 
     pub fn with_filings(mut self, asset_id: AssetId, result: FilingsSyncResult) -> Self {
         self.filings.insert(asset_id, result);
+        self
+    }
+
+    pub fn with_filing_documents(
+        mut self,
+        asset_id: AssetId,
+        docs: Vec<SecFilingDocument>,
+    ) -> Self {
+        self.filing_documents.insert(asset_id, docs);
         self
     }
 
@@ -831,6 +879,22 @@ impl MockResearchProvider {
         self
     }
 
+    pub fn with_beneficial_ownership_filings(
+        mut self,
+        cik: impl Into<String>,
+        filings: Vec<Discovery13dgFiling>,
+    ) -> Self {
+        let normalized = crate::domain::research::normalize_sec_cik(&cik.into())
+            .unwrap_or_else(|_| String::new());
+        self.fund_13dg.insert(normalized, filings);
+        self
+    }
+
+    pub fn with_inflection_hits(mut self, hits: Vec<ClinicalTrialSearchHit>) -> Self {
+        self.trial_inflection_hits = hits;
+        self
+    }
+
     pub fn with_cusip_mapping(mut self, mapping: CusipTickerMapping) -> Self {
         self.cusip_mappings
             .insert(mapping.cusip.to_ascii_uppercase(), mapping);
@@ -903,6 +967,35 @@ impl FilingsProvider for MockResearchProvider {
                 provider: "mock_sec".into(),
                 reason: format!("no mock filings configured for {ticker}"),
             })
+        })
+    }
+
+    fn fetch_filing_documents<'a>(
+        &'a self,
+        _cik: &'a str,
+        filings: &'a [SecFiling],
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SecFilingDocument>, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let wanted_accs: HashSet<String> =
+            filings.iter().map(|f| f.accession_number.clone()).collect();
+        let mut matched = Vec::new();
+        if let Some(first) = filings.first()
+            && let Some(docs) = self.filing_documents.get(&first.asset_id)
+        {
+            for d in docs {
+                if wanted_accs.contains(&d.accession_number) {
+                    matched.push(d.clone());
+                }
+            }
+        }
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            Ok(matched)
         })
     }
 }
@@ -1102,6 +1195,19 @@ impl ClinicalTrialsProvider for MockResearchProvider {
         });
         Box::pin(async move { Ok((readouts, safety)) })
     }
+
+    fn search_trial_inflections<'a>(
+        &'a self,
+        _today: NaiveDate,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        let mut hits = self.trial_inflection_hits.clone();
+        let page_size = if limit == 0 { 40 } else { limit };
+        if hits.len() > page_size {
+            hits.truncate(page_size);
+        }
+        Box::pin(async move { Ok(hits) })
+    }
 }
 
 impl InstitutionalHoldingsProvider for MockResearchProvider {
@@ -1191,6 +1297,39 @@ impl InstitutionalHoldingsProvider for MockResearchProvider {
                 ));
             }
             Ok(hits)
+        })
+    }
+
+    fn fetch_fund_beneficial_ownership_filings<'a>(
+        &'a self,
+        fund: &'a TrackedFund,
+        since: NaiveDate,
+        known_accessions: &'a HashSet<String>,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Discovery13dgFiling>, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let norm = crate::domain::research::normalize_sec_cik(&fund.cik)
+            .unwrap_or_else(|_| fund.cik.clone());
+        let rows: Vec<Discovery13dgFiling> = self
+            .fund_13dg
+            .get(&norm)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.filing_date >= since && !known_accessions.contains(&f.accession_number))
+            .map(|mut f| {
+                f.fund_id = fund.id;
+                f.fund_short_name = fund.short_name.clone();
+                f
+            })
+            .collect();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            Ok(rows)
         })
     }
 }

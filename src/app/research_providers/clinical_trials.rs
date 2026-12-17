@@ -9,7 +9,7 @@ use std::collections::hash_map::Entry;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -267,6 +267,73 @@ impl ClinicalTrialsProvider for ClinicalTrialsGovProvider {
             Ok((readouts, safety))
         })
     }
+
+    fn search_trial_inflections<'a>(
+        &'a self,
+        today: NaiveDate,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<ClinicalTrialSearchHit>, ResearchDataError>> {
+        Box::pin(async move {
+            let (win_params, start_params) = build_inflection_query_params(today, limit);
+            let mut seen = std::collections::HashSet::new();
+            let mut combined = Vec::new();
+            for params in [win_params, start_params] {
+                let json = self.fetch_json(STUDIES_API_BASE, &params).await?;
+                for hit in parse_search_response_json(&json)? {
+                    if seen.insert(hit.nct_id.clone()) {
+                        combined.push(hit);
+                    }
+                }
+            }
+            Ok(combined)
+        })
+    }
+}
+
+pub(crate) type CtGovQueryParams = Vec<(&'static str, String)>;
+
+pub(crate) fn build_inflection_query_params(
+    today: NaiveDate,
+    limit: usize,
+) -> (CtGovQueryParams, CtGovQueryParams) {
+    let page_size = limit.clamp(10, MAX_PAGE_SIZE);
+    let win_start = today + ChronoDuration::days(90);
+    let win_end = today + ChronoDuration::days(365);
+    let recent_start = today - ChronoDuration::days(180);
+
+    let win_params = vec![
+        ("pageSize", page_size.to_string()),
+        ("sort", "LastUpdatePostDate:desc".to_string()),
+        ("fields", STUDY_FIELDS.to_string()),
+        (
+            "filter.overallStatus",
+            "RECRUITING,ACTIVE_NOT_RECRUITING,NOT_YET_RECRUITING".to_string(),
+        ),
+        (
+            "filter.advanced",
+            format!(
+                "AREA[LeadSponsorClass]INDUSTRY AND AREA[Phase](PHASE2 OR PHASE3) AND AREA[PrimaryCompletionDate]RANGE[{win_start},{win_end}]"
+            ),
+        ),
+    ];
+
+    let start_params = vec![
+        ("pageSize", page_size.to_string()),
+        ("sort", "LastUpdatePostDate:desc".to_string()),
+        ("fields", STUDY_FIELDS.to_string()),
+        (
+            "filter.overallStatus",
+            "RECRUITING,ACTIVE_NOT_RECRUITING,NOT_YET_RECRUITING".to_string(),
+        ),
+        (
+            "filter.advanced",
+            format!(
+                "AREA[LeadSponsorClass]INDUSTRY AND AREA[Phase](PHASE2 OR PHASE3) AND AREA[DesignAllocation]RANDOMIZED AND AREA[StartDate]RANGE[{recent_start},MAX]"
+            ),
+        ),
+    ];
+
+    (win_params, start_params)
 }
 
 pub(crate) fn build_landscape_query_params(query: &LandscapeQuery) -> Vec<(&'static str, String)> {
@@ -2519,5 +2586,28 @@ mod tests {
         let proto = hit.protocol.expect("live protocol should populate");
         assert!(!proto.primary_outcomes.is_empty());
         assert!(proto.study_type.is_some());
+    }
+
+    #[test]
+    fn build_inflection_query_params_targets_industry_p23_windows() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let (win, start) = build_inflection_query_params(today, 25);
+        let win_adv = win
+            .iter()
+            .find(|(k, _)| *k == "filter.advanced")
+            .unwrap()
+            .1
+            .as_str();
+        assert!(win_adv.contains("AREA[LeadSponsorClass]INDUSTRY"));
+        assert!(win_adv.contains("RANGE[2027-03-17,2027-12-17]"));
+
+        let start_adv = start
+            .iter()
+            .find(|(k, _)| *k == "filter.advanced")
+            .unwrap()
+            .1
+            .as_str();
+        assert!(start_adv.contains("AREA[DesignAllocation]RANDOMIZED"));
+        assert!(start_adv.contains("RANGE[2026-06-20,MAX]"));
     }
 }

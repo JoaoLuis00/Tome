@@ -521,6 +521,52 @@ impl Store {
         }
     }
 
+    pub fn list_all_program_commercial_models(
+        &self,
+    ) -> Result<std::collections::HashMap<crate::ids::DrugProgramId, CommercialModel>, StorageError>
+    {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT program_id, model_json FROM program_commercial_models")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (pid_raw, model_json) = row?;
+            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
+                && let Ok(model) = serde_json::from_str::<CommercialModel>(&model_json)
+            {
+                out.insert(pid, model);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_program_ip_exclusivities(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<crate::ids::DrugProgramId, IpExclusivityProfile>,
+        StorageError,
+    > {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT program_id, ip_json FROM program_ip_exclusivity")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (pid_raw, ip_json) = row?;
+            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
+                && let Ok(ip) = serde_json::from_str::<IpExclusivityProfile>(&ip_json)
+            {
+                out.insert(pid, ip);
+            }
+        }
+        Ok(out)
+    }
+
     // -----------------------------------------------------------------------
     // Safety Maturity Lookup Helpers (by NCT ID)
     // -----------------------------------------------------------------------

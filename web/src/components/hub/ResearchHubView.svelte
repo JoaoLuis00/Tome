@@ -10,13 +10,13 @@
     WatchlistSummary,
   } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
+  import type { HubTab } from '../../lib/commandPalette';
   import AlertsInbox from './AlertsInbox.svelte';
   import BiotechMatrix from './BiotechMatrix.svelte';
   import CatalystCalendar from './CatalystCalendar.svelte';
+  import DiscoveryRadar from './DiscoveryRadar.svelte';
   import HedgeFundsView from './HedgeFundsView.svelte';
   import TargetHubView from './TargetHubView.svelte';
-
-  type HubTab = 'matrix' | 'targets' | 'catalysts' | 'funds' | 'alerts' | 'coverage';
 
   interface Props {
     refreshTick: number;
@@ -260,6 +260,16 @@
       <button
         type="button"
         role="tab"
+        aria-selected={hubTab === 'discover'}
+        class="hub-tab"
+        class:active={hubTab === 'discover'}
+        onclick={() => selectHubTab('discover')}
+      >
+        Discovery Radar
+      </button>
+      <button
+        type="button"
+        role="tab"
         aria-selected={hubTab === 'targets'}
         class="hub-tab"
         class:active={hubTab === 'targets'}
@@ -323,6 +333,14 @@
       {watchlists}
       {activeWatchlistId}
       {onOpenAsset}
+    />
+  {:else if hubTab === 'discover'}
+    <DiscoveryRadar
+      {refreshTick}
+      {watchlists}
+      {activeWatchlistId}
+      {onOpenAsset}
+      {onToast}
     />
   {:else if hubTab === 'targets'}
     <TargetHubView

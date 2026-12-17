@@ -11,6 +11,7 @@ mod catalyst_sizing;
 mod causal_synthesis;
 mod clinical_evidence;
 mod command_palette;
+mod discovery;
 mod filings;
 mod forensics;
 mod funds;
@@ -25,6 +26,7 @@ mod pipeline;
 mod portfolios;
 mod protocol_forensics;
 mod research;
+mod scorecard;
 mod snapshot;
 mod target_biology;
 #[cfg(test)]
@@ -38,13 +40,18 @@ pub(crate) use causal_synthesis::{
     build_offline_program_pk_pd,
 };
 pub(crate) use clinical_evidence::assemble_asset_program_evidence;
-pub(crate) use filings::{extract_cik_info, resolve_sec_user_agent, sync_asset_filings_inner};
+pub(crate) use discovery::{NameTickerLookup, build_discovery_radar_from_store};
+pub(crate) use filings::{
+    extract_cik_info, resolve_sec_user_agent, select_material_uncached_filings,
+    sync_asset_filings_inner,
+};
 pub(crate) use forensics::build_asset_forensics;
 pub(crate) use funds::sync_fund_inner;
 pub(crate) use moa_exposure::build_portfolio_moa_exposure;
 pub(crate) use moa_radar::build_offline_targets_radar;
 pub(crate) use pipeline::load_cached_usd_fx_rates;
 pub(crate) use protocol_forensics::build_offline_trial_safety_forensics;
+pub(crate) use scorecard::build_asset_scorecard;
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -525,6 +532,18 @@ where
             post(filings::sync_filings::<P>),
         )
         .route(
+            "/api/assets/{id}/filings/{accession}/documents",
+            get(filings::get_filing_documents::<P>),
+        )
+        .route(
+            "/api/assets/{id}/filings/{accession}/fetch-documents",
+            post(filings::fetch_filing_documents::<P>),
+        )
+        .route(
+            "/api/assets/{id}/filings/{accession}/extract-readout",
+            post(filings::extract_filing_readout::<P>),
+        )
+        .route(
             "/api/assets/{id}/external-ids/sec-cik",
             put(filings::put_sec_cik::<P>),
         )
@@ -758,6 +777,8 @@ where
         .merge(phase9a::routes::<P>())
         .merge(phase9b::routes::<P>())
         .merge(phase9c::routes::<P>())
+        .merge(scorecard::routes::<P>())
+        .merge(discovery::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)
@@ -877,7 +898,7 @@ fn ensure_portfolio_exists(store: &Store, id: PortfolioId) -> Result<(), ApiErro
     require_portfolio(store, id).map(|_| ())
 }
 
-async fn resolve_asset_for_tx<P: MarketDataProvider>(
+pub(super) async fn resolve_asset_for_tx<P: MarketDataProvider>(
     state: &AppState<P>,
     asset_id: Option<AssetId>,
     symbol: Option<&str>,

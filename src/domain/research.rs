@@ -335,6 +335,96 @@ pub struct SecFiling {
     pub items: Vec<String>,
 }
 
+/// Stripped plain-text cache of an SEC Form 8-K / 6-K primary filing body or
+/// Exhibit 99.1 / 99.2 document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecFilingDocument {
+    pub asset_id: AssetId,
+    pub accession_number: String,
+    /// Document role within the filing: `"primary"`, `"ex99_1"`, or `"ex99_2"`.
+    pub doc_role: String,
+    /// SEC document type label (e.g. `"8-K"`, `"6-K"`, `"EX-99.1"`, `"EX-99.2"`).
+    pub doc_type: String,
+    pub filename: String,
+    pub description: Option<String>,
+    pub sec_url: String,
+    pub plain_text: String,
+    pub char_count: usize,
+    pub excerpt: String,
+    pub fetched_at: DateTime<Utc>,
+}
+
+/// Lightweight metadata view of a cached `SecFilingDocument` (omits `plain_text` blob).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecFilingDocumentMeta {
+    pub asset_id: AssetId,
+    pub accession_number: String,
+    pub doc_role: String,
+    pub doc_type: String,
+    pub filename: String,
+    pub description: Option<String>,
+    pub sec_url: String,
+    pub char_count: usize,
+    pub excerpt: String,
+    pub fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    pub filing_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub form_type: Option<String>,
+}
+
+/// Deterministically extracted clinical, regulatory, and cash-runway signals
+/// from a cached SEC filing or exhibit plain-text document.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExtractedFilingSignals {
+    #[serde(default)]
+    pub nct_ids: Vec<String>,
+    #[serde(default)]
+    pub p_values: Vec<String>,
+    #[serde(default)]
+    pub hazard_ratios: Vec<String>,
+    #[serde(default)]
+    pub endpoint_met: Option<bool>,
+    #[serde(default)]
+    pub is_interim: bool,
+    pub analysis_population: String,
+    #[serde(default)]
+    pub pdufa_mentions: Vec<String>,
+    #[serde(default)]
+    pub cash_guidance_mentions: Vec<String>,
+    #[serde(default)]
+    pub clinical_highlights: Vec<String>,
+}
+
+/// Pre-populated draft payload for creating a `TrialReadout` (and optional
+/// `ReadoutEndpoint`) from a cached SEC filing or Exhibit 99.1 / 99.2 document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilingReadoutDraft {
+    #[serde(default)]
+    pub suggested_nct_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub readout_date: Option<NaiveDate>,
+    pub source_url: String,
+    pub is_interim: bool,
+    pub primary_endpoint_name: String,
+    pub endpoint_type: String,
+    pub analysis_population: String,
+    pub effect_size_label: String,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub hazard_ratio: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ci_lower: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub ci_upper: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub p_value: Option<Decimal>,
+    pub p_value_is_nominal: bool,
+    #[serde(default)]
+    pub primary_endpoint_met: Option<bool>,
+    pub raw_notes: String,
+}
+
 /// Cached XBRL financials paired with optional manual / pro-forma overrides.
 ///
 /// Sign convention for `quarterly_operating_burn` and `override_quarterly_burn`:

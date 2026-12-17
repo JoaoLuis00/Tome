@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use reqwest::header::{
     ACCEPT, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
     USER_AGENT,
@@ -20,7 +20,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::domain::asset::Asset;
-use crate::domain::research::{FilingCategory, SecFiling, normalize_sec_cik};
+use crate::domain::research::{FilingCategory, SecFiling, SecFilingDocument, normalize_sec_cik};
+use crate::engine::filing_extract::{build_document_excerpt, strip_edgar_html_to_text};
 use crate::ids::AssetId;
 use crate::research_data::{
     BoxFuture, FilingsProvider, FilingsSyncResult, ResearchDataError, XbrlFinancialsProvider,
@@ -35,6 +36,10 @@ const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RECENT_FILINGS: usize = 250;
 const MAX_SUBMISSIONS_CACHE_ENTRIES: usize = 128;
+pub(crate) const MATERIAL_8K_TEXT_ITEMS: &[&str] = &["1.01", "2.02", "7.01", "8.01"];
+pub(crate) const MAX_MATERIAL_DOCS_PER_SYNC: usize = 10;
+pub(crate) const MAX_FILING_TEXT_CHARS: usize = 120_000;
+const MAX_RAW_DOC_BYTES: u64 = 5 * 1024 * 1024;
 
 type TickerCikMap = HashMap<String, (String, String)>;
 
@@ -109,6 +114,7 @@ impl SecEdgarProvider {
         url: &str,
         user_agent: &str,
     ) -> Result<Value, ResearchDataError> {
+        validate_sec_url(url)?;
         let ua = validate_user_agent(user_agent)?;
         let cached = {
             let guard = self.submissions_cache.read().await;
@@ -246,6 +252,7 @@ impl SecEdgarProvider {
         user_agent: &str,
         accept: &'static str,
     ) -> Result<String, ResearchDataError> {
+        validate_sec_url(url)?;
         let ua = validate_user_agent(user_agent)?;
         self.wait_rate_limit().await;
 
@@ -258,7 +265,7 @@ impl SecEdgarProvider {
         );
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
 
-        let resp = self
+        let mut resp = self
             .client
             .get(url)
             .headers(headers)
@@ -294,12 +301,43 @@ impl SecEdgarProvider {
             });
         }
 
-        resp.text()
+        if let Some(len) = resp.content_length()
+            && len > MAX_RAW_DOC_BYTES
+        {
+            return Err(ResearchDataError::FetchFailed {
+                provider: "sec_edgar".into(),
+                reason: format!(
+                    "SEC EDGAR response exceeds maximum allowed size ({len} > {MAX_RAW_DOC_BYTES} bytes)"
+                ),
+            });
+        }
+
+        let cap = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(16 * 1024)
+            .min(MAX_RAW_DOC_BYTES as usize);
+        let mut buf = Vec::with_capacity(cap);
+        while let Some(chunk) = resp
+            .chunk()
             .await
             .map_err(|e| ResearchDataError::FetchFailed {
                 provider: "sec_edgar".into(),
                 reason: format!("failed to read SEC EDGAR response body: {e}"),
-            })
+            })?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_RAW_DOC_BYTES as usize {
+                return Err(ResearchDataError::FetchFailed {
+                    provider: "sec_edgar".into(),
+                    reason: format!(
+                        "SEC EDGAR response exceeds maximum allowed size ({MAX_RAW_DOC_BYTES} bytes)"
+                    ),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     async fn resolve_cik(
@@ -365,6 +403,457 @@ impl FilingsProvider for SecEdgarProvider {
             Ok(res)
         })
     }
+
+    fn fetch_filing_documents<'a>(
+        &'a self,
+        cik: &'a str,
+        filings: &'a [SecFiling],
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SecFilingDocument>, ResearchDataError>> {
+        Box::pin(async move {
+            validate_user_agent(user_agent)?;
+            let cik_num = cik.trim().trim_start_matches('0');
+            let cik_path = if cik_num.is_empty() { "0" } else { cik_num };
+            let mut out = Vec::new();
+
+            for filing in filings {
+                let acc_nodash = filing.accession_number.replace('-', "");
+                let base_url =
+                    format!("https://www.sec.gov/Archives/edgar/data/{cik_path}/{acc_nodash}");
+                let index_htm_url = format!("{base_url}/{}-index.htm", filing.accession_number);
+
+                let mut targets = match self
+                    .fetch_text(&index_htm_url, user_agent, "text/html, */*")
+                    .await
+                {
+                    Ok(index_html) => {
+                        let entries = parse_filing_index_html(&index_html, &base_url);
+                        select_target_documents(&entries, filing, &base_url)
+                    }
+                    Err(_) => Vec::new(),
+                };
+
+                if targets.is_empty()
+                    && let Ok(index_json) = self
+                        .fetch_json(&format!("{base_url}/index.json"), user_agent)
+                        .await
+                {
+                    targets = select_targets_from_index_json(&index_json, filing, &base_url);
+                }
+
+                if targets.is_empty()
+                    && let Some(primary_doc) = filing.primary_document.as_deref()
+                    && is_readable_doc_filename(primary_doc)
+                {
+                    let clean_name = primary_doc
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(primary_doc)
+                        .to_string();
+                    targets.push(TargetFilingDoc {
+                        doc_role: "primary".to_string(),
+                        doc_type: filing.form_type.clone(),
+                        filename: clean_name.clone(),
+                        description: filing.description.clone(),
+                        url: unwrap_ixbrl_url(&filing.sec_url),
+                    });
+                }
+
+                for target in targets {
+                    let Ok(raw_body) = self
+                        .fetch_text(&target.url, user_agent, "text/html, text/plain, */*")
+                        .await
+                    else {
+                        continue;
+                    };
+                    let plain_text = if target.filename.to_ascii_lowercase().ends_with(".txt")
+                        && !raw_body.trim_start().starts_with('<')
+                    {
+                        strip_edgar_html_to_text(
+                            &raw_body.replace('\n', "<br>"),
+                            MAX_FILING_TEXT_CHARS,
+                        )
+                    } else {
+                        strip_edgar_html_to_text(&raw_body, MAX_FILING_TEXT_CHARS)
+                    };
+                    if plain_text.trim().is_empty() {
+                        continue;
+                    }
+                    let char_count = plain_text.chars().count();
+                    let excerpt = build_document_excerpt(&plain_text, 220);
+                    out.push(SecFilingDocument {
+                        asset_id: filing.asset_id,
+                        accession_number: filing.accession_number.clone(),
+                        doc_role: target.doc_role,
+                        doc_type: target.doc_type,
+                        filename: target.filename,
+                        description: target.description,
+                        sec_url: target.url,
+                        plain_text,
+                        char_count,
+                        excerpt,
+                        fetched_at: Utc::now(),
+                    });
+                }
+            }
+
+            Ok(out)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecIndexDocEntry {
+    pub description: Option<String>,
+    pub filename: String,
+    pub url: String,
+    pub doc_type: String,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetFilingDoc {
+    pub doc_role: String,
+    pub doc_type: String,
+    pub filename: String,
+    pub description: Option<String>,
+    pub url: String,
+}
+
+/// Returns `true` for Form 6-K / 6-K/A (foreign private issuers) and Form 8-K / 8-K/A
+/// filings containing material corporate/clinical disclosure items (`1.01`, `2.02`,
+/// `7.01`, `8.01`).
+pub(crate) fn is_material_text_candidate(filing: &SecFiling) -> bool {
+    let norm = filing.form_type.trim().to_ascii_uppercase();
+    let base = norm.strip_suffix("/A").unwrap_or(&norm);
+    if base == "6-K" {
+        return true;
+    }
+    if base == "8-K" {
+        return filing.items.iter().any(|item| {
+            let trimmed = item.trim();
+            MATERIAL_8K_TEXT_ITEMS.contains(&trimmed)
+        });
+    }
+    false
+}
+
+/// Unwraps SEC inline XBRL viewer links (`/ix?doc=/Archives/...`) to raw document URLs.
+pub(crate) fn unwrap_ixbrl_url(href: &str) -> String {
+    let trimmed = href.trim();
+    if let Some(idx) = trimmed.find("doc=") {
+        let doc_path = &trimmed[idx + 4..];
+        let clean = doc_path.split('&').next().unwrap_or(doc_path).trim();
+        if clean.starts_with('/') {
+            return format!("https://www.sec.gov{clean}");
+        }
+        return clean.to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("https://www.sec.gov{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_readable_doc_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.ends_with(".htm") || lower.ends_with(".html") || lower.ends_with(".txt")
+}
+
+/// Parses SEC EDGAR `{accession}-index.htm` document table rows into `SecIndexDocEntry`.
+pub(crate) fn parse_filing_index_html(html: &str, base_url: &str) -> Vec<SecIndexDocEntry> {
+    let mut entries = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+
+    while let Some(rel_tr) = lower[pos..].find("<tr") {
+        let tr_start = pos + rel_tr;
+        let Some(rel_end) = lower[tr_start..].find("</tr>") else {
+            break;
+        };
+        let tr_end = tr_start + rel_end + 5;
+        let row_html = &html[tr_start..tr_end];
+        pos = tr_end;
+
+        if row_html.to_ascii_lowercase().contains("<th") {
+            continue;
+        }
+        let cells = extract_td_cells(row_html);
+        if cells.len() < 4 {
+            continue;
+        }
+
+        // Standard SEC index table columns: Seq | Description | Document | Type | Size
+        let desc_raw = strip_edgar_html_to_text(&cells[1], 300);
+        let description = (!desc_raw.is_empty()).then_some(desc_raw);
+        let doc_type = strip_edgar_html_to_text(&cells[3], 64)
+            .trim()
+            .to_ascii_uppercase();
+        let size_bytes = cells
+            .get(4)
+            .map(|c| strip_edgar_html_to_text(c, 64))
+            .and_then(|s| s.trim().replace(',', "").parse::<u64>().ok());
+
+        let href = extract_first_href(&cells[2]);
+        let doc_text = strip_edgar_html_to_text(&cells[2], 256);
+        let raw_link = href.unwrap_or_else(|| doc_text.clone());
+        let unwrapped = unwrap_ixbrl_url(&raw_link);
+        let url = if unwrapped.starts_with("http://") || unwrapped.starts_with("https://") {
+            unwrapped
+        } else {
+            let clean_rel = unwrapped.trim_start_matches('/');
+            format!("{}/{}", base_url.trim_end_matches('/'), clean_rel)
+        };
+        let filename = url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&doc_text)
+            .trim()
+            .to_string();
+
+        if filename.is_empty() || doc_type.is_empty() {
+            continue;
+        }
+
+        entries.push(SecIndexDocEntry {
+            description,
+            filename,
+            url,
+            doc_type,
+            size_bytes,
+        });
+    }
+
+    entries
+}
+
+fn extract_td_cells(row_html: &str) -> Vec<String> {
+    let lower = row_html.to_ascii_lowercase();
+    let mut cells = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<td") {
+        let td_start = pos + rel;
+        let Some(gt_rel) = lower[td_start..].find('>') else {
+            break;
+        };
+        let content_start = td_start + gt_rel + 1;
+        let Some(end_rel) = lower[content_start..].find("</td>") else {
+            break;
+        };
+        let content_end = content_start + end_rel;
+        cells.push(row_html[content_start..content_end].to_string());
+        pos = content_end + 5;
+    }
+    cells
+}
+
+fn extract_first_href(cell_html: &str) -> Option<String> {
+    let lower = cell_html.to_ascii_lowercase();
+    let href_idx = lower.find("href=")?;
+    let rest = cell_html[href_idx + 5..].trim_start();
+    let quote = rest.as_bytes().first().copied()?;
+    if quote == b'"' || quote == b'\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote as char)?;
+        Some(inner[..end].trim().to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
+}
+
+/// Selects readable HTML/TXT primary body + Exhibit 99.1 + Exhibit 99.2 targets
+/// from parsed SEC index entries, skipping PDFs, images, XMLs, and >5MB files.
+pub(crate) fn select_target_documents(
+    entries: &[SecIndexDocEntry],
+    filing: &SecFiling,
+    base_url: &str,
+) -> Vec<TargetFilingDoc> {
+    let readable: Vec<&SecIndexDocEntry> = entries
+        .iter()
+        .filter(|e| {
+            is_readable_doc_filename(&e.filename)
+                && e.size_bytes.is_none_or(|sz| sz <= MAX_RAW_DOC_BYTES)
+                && !e.doc_type.starts_with("COMPLETE SUBMISSION")
+        })
+        .collect();
+
+    let mut targets: Vec<TargetFilingDoc> = Vec::new();
+    let form_upper = filing.form_type.trim().to_ascii_uppercase();
+    let form_base = form_upper.strip_suffix("/A").unwrap_or(&form_upper);
+    let primary_hint = filing
+        .primary_document
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(p) = readable
+        .iter()
+        .find(|e| {
+            let dt = e.doc_type.trim_end_matches("/A");
+            dt == form_base || dt == "8-K" || dt == "6-K"
+        })
+        .or_else(|| {
+            readable.iter().find(|e| {
+                primary_hint
+                    .as_deref()
+                    .is_some_and(|h| e.filename.to_ascii_lowercase() == h)
+            })
+        })
+    {
+        targets.push(TargetFilingDoc {
+            doc_role: "primary".to_string(),
+            doc_type: p.doc_type.clone(),
+            filename: p.filename.clone(),
+            description: p.description.clone().or_else(|| filing.description.clone()),
+            url: p.url.clone(),
+        });
+    } else if let Some(primary_doc) = filing.primary_document.as_deref()
+        && is_readable_doc_filename(primary_doc)
+    {
+        let fname = primary_doc
+            .rsplit('/')
+            .next()
+            .unwrap_or(primary_doc)
+            .to_string();
+        targets.push(TargetFilingDoc {
+            doc_role: "primary".to_string(),
+            doc_type: filing.form_type.clone(),
+            filename: fname.clone(),
+            description: filing.description.clone(),
+            url: format!("{}/{}", base_url.trim_end_matches('/'), fname),
+        });
+    }
+
+    let ex99_entries: Vec<&&SecIndexDocEntry> = readable
+        .iter()
+        .filter(|e| e.doc_type.starts_with("EX-99"))
+        .collect();
+
+    let is_ex99_2_candidate = |e: &&SecIndexDocEntry| {
+        let fname = e.filename.to_ascii_lowercase();
+        matches!(e.doc_type.as_str(), "EX-99.2" | "EX-99.02" | "EX-99.2A")
+            || fname.contains("99-2")
+            || fname.contains("99_2")
+            || fname.contains("992")
+    };
+
+    if let Some(ex1) = ex99_entries
+        .iter()
+        .find(|e| matches!(e.doc_type.as_str(), "EX-99.1" | "EX-99.01" | "EX-99.1A"))
+        .or_else(|| {
+            ex99_entries.iter().find(|e| {
+                let fname = e.filename.to_ascii_lowercase();
+                fname.contains("99-1") || fname.contains("99_1") || fname.contains("991")
+            })
+        })
+        .or_else(|| {
+            (ex99_entries.len() == 1)
+                .then(|| ex99_entries.first())
+                .flatten()
+                .filter(|e| !is_ex99_2_candidate(e))
+        })
+    {
+        targets.push(TargetFilingDoc {
+            doc_role: "ex99_1".to_string(),
+            doc_type: if ex1.doc_type == "EX-99" {
+                "EX-99.1".to_string()
+            } else {
+                ex1.doc_type.clone()
+            },
+            filename: ex1.filename.clone(),
+            description: ex1.description.clone(),
+            url: ex1.url.clone(),
+        });
+    }
+
+    if let Some(ex2) = ex99_entries
+        .iter()
+        .find(|e| {
+            !targets
+                .iter()
+                .any(|t| t.url == e.url || t.filename == e.filename)
+                && matches!(e.doc_type.as_str(), "EX-99.2" | "EX-99.02" | "EX-99.2A")
+        })
+        .or_else(|| {
+            ex99_entries.iter().find(|e| {
+                if targets
+                    .iter()
+                    .any(|t| t.url == e.url || t.filename == e.filename)
+                {
+                    return false;
+                }
+                let fname = e.filename.to_ascii_lowercase();
+                fname.contains("99-2") || fname.contains("99_2") || fname.contains("992")
+            })
+        })
+    {
+        targets.push(TargetFilingDoc {
+            doc_role: "ex99_2".to_string(),
+            doc_type: ex2.doc_type.clone(),
+            filename: ex2.filename.clone(),
+            description: ex2.description.clone(),
+            url: ex2.url.clone(),
+        });
+    }
+
+    targets
+}
+
+fn select_targets_from_index_json(
+    index_json: &Value,
+    filing: &SecFiling,
+    base_url: &str,
+) -> Vec<TargetFilingDoc> {
+    let Some(items) = index_json
+        .pointer("/directory/item")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !is_readable_doc_filename(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let size_bytes = item.get("size").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let doc_type = if lower.contains("99-1") || lower.contains("99_1") || lower.contains("991")
+        {
+            "EX-99.1".to_string()
+        } else if lower.contains("99-2") || lower.contains("99_2") || lower.contains("992") {
+            "EX-99.2".to_string()
+        } else if filing
+            .primary_document
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .is_some_and(|p| p.eq_ignore_ascii_case(name))
+        {
+            filing.form_type.clone()
+        } else {
+            continue;
+        };
+        entries.push(SecIndexDocEntry {
+            description: None,
+            filename: name.to_string(),
+            url: format!("{}/{}", base_url.trim_end_matches('/'), name),
+            doc_type,
+            size_bytes,
+        });
+    }
+    select_target_documents(&entries, filing, base_url)
 }
 
 impl XbrlFinancialsProvider for SecEdgarProvider {
@@ -1300,6 +1789,30 @@ fn json_number_to_decimal(v: &Value) -> Option<Decimal> {
     }
 }
 
+pub(crate) fn validate_sec_url(raw: &str) -> Result<url::Url, ResearchDataError> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| ResearchDataError::FetchFailed {
+        provider: "sec_edgar".into(),
+        reason: format!("invalid SEC EDGAR URL: {e}"),
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(ResearchDataError::FetchFailed {
+            provider: "sec_edgar".into(),
+            reason: format!("disallowed SEC URL scheme '{}'", parsed.scheme()),
+        });
+    }
+    let host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if host != "sec.gov" && !host.ends_with(".sec.gov") {
+        return Err(ResearchDataError::FetchFailed {
+            provider: "sec_edgar".into(),
+            reason: format!("disallowed SEC host '{host}'"),
+        });
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1761,5 +2274,170 @@ mod tests {
         assert_eq!(res.filings.len(), 2);
         assert_eq!(res.filings[0].items, vec!["5.02", "8.01"]);
         assert!(res.filings[1].items.is_empty());
+    }
+
+    #[test]
+    fn material_text_candidate_matches_6k_and_material_8k_items() {
+        let base_filing = |form: &str, items: Vec<&str>| SecFiling {
+            asset_id: AssetId::new(),
+            accession_number: "0001234567-26-000010".into(),
+            form_type: form.into(),
+            category: FilingCategory::from_form_type(form),
+            filing_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            report_date: None,
+            primary_document: Some("doc.htm".into()),
+            description: None,
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/000123456726000010/doc.htm".into(),
+            source: "sec_edgar".into(),
+            items: items.into_iter().map(str::to_string).collect(),
+        };
+
+        assert!(is_material_text_candidate(&base_filing("6-K", vec![])));
+        assert!(is_material_text_candidate(&base_filing("6-K/A", vec![])));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["7.01", "9.01"]
+        )));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["2.02"]
+        )));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["8.01"]
+        )));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["1.01"]
+        )));
+        assert!(!is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["5.07"]
+        )));
+        assert!(!is_material_text_candidate(&base_filing("10-Q", vec![])));
+    }
+
+    #[test]
+    fn unwrap_ixbrl_and_parse_index_html_selects_primary_and_ex99_only() {
+        assert_eq!(
+            unwrap_ixbrl_url("/ix?doc=/Archives/edgar/data/1607678/000156459026004999/vktx-8k.htm"),
+            "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/vktx-8k.htm"
+        );
+
+        let index_html = r#"
+        <table class="tableFile">
+          <tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
+          <tr>
+            <td>1</td>
+            <td>8-K</td>
+            <td><a href="/ix?doc=/Archives/edgar/data/1607678/000156459026004999/vktx-8k.htm">vktx-8k.htm</a></td>
+            <td>8-K</td>
+            <td>45,120</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td>Press Release</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026004999/ex99-1.htm">ex99-1.htm</a></td>
+            <td>EX-99.1</td>
+            <td>28,400</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td>Investor Deck</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026004999/ex99-2.htm">ex99-2.htm</a></td>
+            <td>EX-99.2</td>
+            <td>91,000</td>
+          </tr>
+          <tr>
+            <td>4</td>
+            <td>Slide PDF</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026004999/deck.pdf">deck.pdf</a></td>
+            <td>EX-99.3</td>
+            <td>2,100,000</td>
+          </tr>
+          <tr>
+            <td>5</td>
+            <td>Giant Exhibit</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026004999/huge.htm">huge.htm</a></td>
+            <td>EX-99.4</td>
+            <td>9,500,000</td>
+          </tr>
+        </table>
+        "#;
+        let base_url = "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999";
+        let entries = parse_filing_index_html(index_html, base_url);
+        assert_eq!(entries.len(), 5);
+
+        let filing = SecFiling {
+            asset_id: AssetId::new(),
+            accession_number: "0001564590-26-004999".into(),
+            form_type: "8-K".into(),
+            category: FilingCategory::Material,
+            filing_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            report_date: None,
+            primary_document: Some("vktx-8k.htm".into()),
+            description: Some("Current Report".into()),
+            sec_url: format!("{base_url}/vktx-8k.htm"),
+            source: "sec_edgar".into(),
+            items: vec!["7.01".into(), "9.01".into()],
+        };
+
+        let targets = select_target_documents(&entries, &filing, base_url);
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].doc_role, "primary");
+        assert_eq!(targets[0].url, format!("{base_url}/vktx-8k.htm"));
+        assert_eq!(targets[1].doc_role, "ex99_1");
+        assert_eq!(targets[1].doc_type, "EX-99.1");
+        assert_eq!(targets[2].doc_role, "ex99_2");
+        assert_eq!(targets[2].doc_type, "EX-99.2");
+    }
+
+    #[test]
+    fn validate_sec_url_restricts_to_https_sec_gov_hosts() {
+        assert!(validate_sec_url("https://www.sec.gov/Archives/edgar/data/1/a.htm").is_ok());
+        assert!(validate_sec_url("https://data.sec.gov/submissions/CIK0001234567.json").is_ok());
+        assert!(validate_sec_url("https://sec.gov/files/company_tickers.json").is_ok());
+        assert!(validate_sec_url("http://www.sec.gov/Archives/edgar/data/1/a.htm").is_err());
+        assert!(validate_sec_url("https://evil.com/sec.gov").is_err());
+        assert!(validate_sec_url("https://sec.gov.evil.com/test").is_err());
+    }
+
+    #[test]
+    fn single_ex99_2_is_not_duplicated_as_ex99_1() {
+        let base_url = "https://www.sec.gov/Archives/edgar/data/1607678/000156459026005000";
+        let index_html = r#"
+        <table class="tableFile">
+          <tr><th>Seq</th><th>Description</th><th>Document</th><th>Type</th><th>Size</th></tr>
+          <tr>
+            <td>1</td><td>8-K</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026005000/main-8k.htm">main-8k.htm</a></td>
+            <td>8-K</td><td>12,000</td>
+          </tr>
+          <tr>
+            <td>2</td><td>Investor Slides</td>
+            <td><a href="/Archives/edgar/data/1607678/000156459026005000/ex99-2.htm">ex99-2.htm</a></td>
+            <td>EX-99.2</td><td>85,000</td>
+          </tr>
+        </table>
+        "#;
+        let entries = parse_filing_index_html(index_html, base_url);
+        let filing = SecFiling {
+            asset_id: AssetId::new(),
+            accession_number: "0001564590-26-005000".into(),
+            form_type: "8-K".into(),
+            category: FilingCategory::Material,
+            filing_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            report_date: None,
+            primary_document: Some("main-8k.htm".into()),
+            description: None,
+            sec_url: format!("{base_url}/main-8k.htm"),
+            source: "sec_edgar".into(),
+            items: vec!["7.01".into()],
+        };
+        let targets = select_target_documents(&entries, &filing, base_url);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].doc_role, "primary");
+        assert_eq!(targets[1].doc_role, "ex99_2");
+        assert!(!targets.iter().any(|t| t.doc_role == "ex99_1"));
     }
 }

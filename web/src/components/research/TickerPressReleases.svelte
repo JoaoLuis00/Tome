@@ -1,14 +1,19 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
-  import type { AssetPressReleasesResponse } from '../../lib/researchTypes';
+  import type {
+    AssetPressReleasesResponse,
+    SecFilingDocumentMeta,
+  } from '../../lib/researchTypes';
   import type { Asset } from '../../lib/types';
 
   interface Props {
     asset: Asset;
+    secExhibits?: SecFilingDocumentMeta[];
+    onOpenFilingDoc?: (accession: string, docRole?: string) => void;
     onToast?: (msg: string) => void;
   }
 
-  let { asset, onToast }: Props = $props();
+  let { asset, secExhibits = [], onOpenFilingDoc, onToast }: Props = $props();
 
   let data = $state<AssetPressReleasesResponse | null>(null);
   let loading = $state(true);
@@ -64,6 +69,59 @@
   const visiblePrs = $derived.by(() => {
     const list = data?.press_releases ?? [];
     return materialOnly ? list.filter((p) => p.is_material_pr) : list;
+  });
+
+  type UnifiedPrRow =
+    | {
+        kind: 'sec';
+        key: string;
+        date: string;
+        sourceLabel: string;
+        headline: string;
+        url: string | null;
+        accession: string;
+        docRole: string;
+        charCount: number;
+      }
+    | {
+        kind: 'wire';
+        key: string;
+        date: string;
+        sourceLabel: string;
+        isMaterial: boolean;
+        headline: string;
+        url: string | null;
+      };
+
+  const combinedRows = $derived.by<UnifiedPrRow[]>(() => {
+    const rows: UnifiedPrRow[] = [];
+    for (const ex of secExhibits) {
+      const date = ex.filing_date ?? ex.fetched_at.slice(0, 10);
+      rows.push({
+        kind: 'sec',
+        key: `sec-${ex.accession_number}-${ex.doc_role}`,
+        date,
+        sourceLabel: `SEC ${ex.doc_type}`,
+        headline: ex.excerpt || ex.description || ex.filename,
+        url: safeHttpUrl(ex.sec_url),
+        accession: ex.accession_number,
+        docRole: ex.doc_role,
+        charCount: ex.char_count,
+      });
+    }
+    for (const pr of visiblePrs) {
+      rows.push({
+        kind: 'wire',
+        key: `wire-${pr.guid}`,
+        date: pr.published_at.slice(0, 10),
+        sourceLabel: pr.source,
+        isMaterial: pr.is_material_pr,
+        headline: pr.title,
+        url: safeHttpUrl(pr.url),
+      });
+    }
+    rows.sort((a, b) => b.date.localeCompare(a.date));
+    return rows;
   });
 
   async function handleSync() {
@@ -180,13 +238,13 @@
     </div>
   {/if}
 
-  {#if loading}
+  {#if loading && secExhibits.length === 0}
     <div class="muted" style="font-size:12.5px">Loading press releases…</div>
-  {:else if visiblePrs.length === 0}
+  {:else if combinedRows.length === 0}
     <div class="empty-state" style="padding:18px;font-size:12.5px">
       {data?.press_releases.length
         ? 'No press releases match the material keyword filter.'
-        : 'No press releases cached yet. Click Sync PRs to pull official newswire releases (GlobeNewswire, Business Wire, PR Newswire) or add a direct Company IR RSS feed.'}
+        : 'No press releases or SEC 8-K/6-K exhibits cached yet. Click Sync SEC All or Sync PRs to pull official releases.'}
     </div>
   {:else}
     <div style="overflow-x:auto">
@@ -195,29 +253,49 @@
           <tr>
             <th>Published</th>
             <th>Source</th>
-            <th>Headline</th>
-            <th class="num">Link</th>
+            <th>Headline / Excerpt</th>
+            <th class="num">Actions</th>
           </tr>
         </thead>
         <tbody>
-          {#each visiblePrs as pr (pr.guid)}
-            {@const safeHref = safeHttpUrl(pr.url)}
+          {#each combinedRows as row (row.key)}
             <tr>
               <td class="mono muted" style="white-space:nowrap">
-                {pr.published_at.slice(0, 10)}
+                {row.date}
               </td>
               <td style="white-space:nowrap">
-                <span class="ccy-tag mono">{pr.source}</span>
-                {#if pr.is_material_pr}
+                <span class="ccy-tag mono">{row.sourceLabel}</span>
+                {#if row.kind === 'sec'}
+                  <span class="pr-material-pill">8-K/6-K</span>
+                {:else if row.isMaterial}
                   <span class="pr-material-pill">MATERIAL</span>
                 {/if}
               </td>
-              <td style="color:var(--fg)">{pr.title}</td>
+              <td style="color:var(--fg)">{row.headline}</td>
               <td class="num" style="white-space:nowrap">
-                {#if safeHref}
+                {#if row.kind === 'sec'}
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    style="margin-right:6px"
+                    onclick={() => onOpenFilingDoc?.(row.accession, row.docRole)}
+                  >
+                    Read text
+                  </button>
+                  {#if row.url}
+                    <a
+                      class="insp-link mono"
+                      href={row.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      SEC ↗
+                    </a>
+                  {/if}
+                {:else if row.url}
                   <a
                     class="insp-link mono"
-                    href={safeHref}
+                    href={row.url}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
