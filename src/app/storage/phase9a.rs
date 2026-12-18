@@ -20,7 +20,7 @@ use crate::domain::competitive_matrix::{
 use crate::domain::safety_forensics::TrialSafetyProfile;
 use crate::ids::ClinicalTrialId;
 
-use super::{StorageError, Store, invalid};
+use super::{StorageError, Store, from_json, invalid, parse_dt};
 
 /// Persisted `ReadoutEndpoint` row enriched with `nct_id`, optional `program_id`, and timestamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,14 +61,31 @@ pub struct CompetitiveMatrixSet {
     pub updated_at: DateTime<Utc>,
 }
 
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
 fn normalize_nct(nct_id: &str) -> String {
     nct_id.trim().to_ascii_uppercase()
+}
+
+fn parse_matrix_set_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<CompetitiveMatrixSet, StorageError>> {
+    let id_str: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let target_or_indication: String = row.get(2)?;
+    let ta_raw: String = row.get(3)?;
+    let entries_json: String = row.get(4)?;
+    let created_raw: String = row.get(5)?;
+    let updated_raw: String = row.get(6)?;
+    Ok((|| {
+        Ok(CompetitiveMatrixSet {
+            id: Uuid::from_str(&id_str).map_err(invalid)?,
+            name,
+            target_or_indication,
+            therapeutic_area: parse_ta(&ta_raw),
+            entries: from_json(&entries_json)?,
+            created_at: parse_dt(&created_raw)?,
+            updated_at: parse_dt(&updated_raw)?,
+        })
+    })())
 }
 
 fn ta_as_str(ta: TherapeuticAreaWeighting) -> &'static str {
@@ -335,104 +352,30 @@ impl Store {
                FROM competitive_matrix_sets
               ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        })?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            let (
-                id_str,
-                name,
-                target_or_indication,
-                ta_raw,
-                entries_json,
-                created_raw,
-                updated_raw,
-            ) = r?;
-            let id = Uuid::from_str(&id_str).map_err(invalid)?;
-            let entries: Vec<CompetitiveProgramEntry> =
-                serde_json::from_str(&entries_json).map_err(invalid)?;
-            out.push(CompetitiveMatrixSet {
-                id,
-                name,
-                target_or_indication,
-                therapeutic_area: parse_ta(&ta_raw),
-                entries,
-                created_at: parse_dt(&created_raw)?,
-                updated_at: parse_dt(&updated_raw)?,
-            });
-        }
-        Ok(out)
+        stmt.query_map([], parse_matrix_set_row)?
+            .map(|r| r?)
+            .collect()
     }
 
     pub fn get_competitive_matrix_set(
         &self,
         id: Uuid,
     ) -> Result<Option<CompetitiveMatrixSet>, StorageError> {
-        let raw = self
-            .conn
+        self.conn
             .query_row(
                 "SELECT id, name, target_or_indication, therapeutic_area, entries_json,
                         created_at, updated_at
                    FROM competitive_matrix_sets
                   WHERE id = ?1",
                 params![id.to_string()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                },
+                parse_matrix_set_row,
             )
-            .optional()?;
-
-        match raw {
-            Some((
-                id_str,
-                name,
-                target_or_indication,
-                ta_raw,
-                entries_json,
-                created_raw,
-                updated_raw,
-            )) => {
-                let id = Uuid::from_str(&id_str).map_err(invalid)?;
-                let entries: Vec<CompetitiveProgramEntry> =
-                    serde_json::from_str(&entries_json).map_err(invalid)?;
-                Ok(Some(CompetitiveMatrixSet {
-                    id,
-                    name,
-                    target_or_indication,
-                    therapeutic_area: parse_ta(&ta_raw),
-                    entries,
-                    created_at: parse_dt(&created_raw)?,
-                    updated_at: parse_dt(&updated_raw)?,
-                }))
-            }
-            None => Ok(None),
-        }
+            .optional()?
+            .transpose()
     }
 
     pub fn delete_competitive_matrix_set(&self, id: Uuid) -> Result<bool, StorageError> {
-        let affected = self.conn.execute(
-            "DELETE FROM competitive_matrix_sets WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        Ok(affected > 0)
+        self.delete_by_key("competitive_matrix_sets", "id", &id.to_string())
     }
 
     // -----------------------------------------------------------------------
@@ -444,40 +387,27 @@ impl Store {
         program_id: &str,
         model: &CommercialModel,
     ) -> Result<DateTime<Utc>, StorageError> {
-        let now = Utc::now();
-        let model_json = serde_json::to_string(model).map_err(invalid)?;
-        self.conn.execute(
-            "INSERT INTO program_commercial_models (program_id, model_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                model_json = excluded.model_json,
-                updated_at = excluded.updated_at",
-            params![program_id, model_json, now.to_rfc3339()],
-        )?;
-        Ok(now)
+        self.upsert_json_doc(
+            "program_commercial_models",
+            "program_id",
+            program_id,
+            "model_json",
+            "updated_at",
+            model,
+        )
     }
 
     pub fn get_program_commercial_model(
         &self,
         program_id: &str,
     ) -> Result<Option<(CommercialModel, DateTime<Utc>)>, StorageError> {
-        let raw = self
-            .conn
-            .query_row(
-                "SELECT model_json, updated_at
-                   FROM program_commercial_models
-                  WHERE program_id = ?1",
-                params![program_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        match raw {
-            Some((model_json, updated_raw)) => {
-                let model: CommercialModel = serde_json::from_str(&model_json).map_err(invalid)?;
-                Ok(Some((model, parse_dt(&updated_raw)?)))
-            }
-            None => Ok(None),
-        }
+        self.get_json_doc(
+            "program_commercial_models",
+            "program_id",
+            program_id,
+            "model_json",
+            "updated_at",
+        )
     }
 
     pub fn upsert_program_ip_exclusivity(
@@ -485,62 +415,56 @@ impl Store {
         program_id: &str,
         ip: &IpExclusivityProfile,
     ) -> Result<DateTime<Utc>, StorageError> {
-        let now = Utc::now();
-        let ip_json = serde_json::to_string(ip).map_err(invalid)?;
-        self.conn.execute(
-            "INSERT INTO program_ip_exclusivity (program_id, ip_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                ip_json = excluded.ip_json,
-                updated_at = excluded.updated_at",
-            params![program_id, ip_json, now.to_rfc3339()],
-        )?;
-        Ok(now)
+        self.upsert_json_doc(
+            "program_ip_exclusivity",
+            "program_id",
+            program_id,
+            "ip_json",
+            "updated_at",
+            ip,
+        )
     }
 
     pub fn get_program_ip_exclusivity(
         &self,
         program_id: &str,
     ) -> Result<Option<(IpExclusivityProfile, DateTime<Utc>)>, StorageError> {
-        let raw = self
-            .conn
-            .query_row(
-                "SELECT ip_json, updated_at
-                   FROM program_ip_exclusivity
-                  WHERE program_id = ?1",
-                params![program_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        match raw {
-            Some((ip_json, updated_raw)) => {
-                let ip: IpExclusivityProfile = serde_json::from_str(&ip_json).map_err(invalid)?;
-                Ok(Some((ip, parse_dt(&updated_raw)?)))
+        self.get_json_doc(
+            "program_ip_exclusivity",
+            "program_id",
+            program_id,
+            "ip_json",
+            "updated_at",
+        )
+    }
+
+    fn list_all_program_json_map<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+    ) -> Result<std::collections::HashMap<crate::ids::DrugProgramId, T>, StorageError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (pid_raw, json) = row?;
+            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
+                && let Ok(val) = serde_json::from_str::<T>(&json)
+            {
+                out.insert(pid, val);
             }
-            None => Ok(None),
         }
+        Ok(out)
     }
 
     pub fn list_all_program_commercial_models(
         &self,
     ) -> Result<std::collections::HashMap<crate::ids::DrugProgramId, CommercialModel>, StorageError>
     {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT program_id, model_json FROM program_commercial_models")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = std::collections::HashMap::new();
-        for row in rows {
-            let (pid_raw, model_json) = row?;
-            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
-                && let Ok(model) = serde_json::from_str::<CommercialModel>(&model_json)
-            {
-                out.insert(pid, model);
-            }
-        }
-        Ok(out)
+        self.list_all_program_json_map(
+            "SELECT program_id, model_json FROM program_commercial_models",
+        )
     }
 
     pub fn list_all_program_ip_exclusivities(
@@ -549,22 +473,7 @@ impl Store {
         std::collections::HashMap<crate::ids::DrugProgramId, IpExclusivityProfile>,
         StorageError,
     > {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT program_id, ip_json FROM program_ip_exclusivity")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut out = std::collections::HashMap::new();
-        for row in rows {
-            let (pid_raw, ip_json) = row?;
-            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
-                && let Ok(ip) = serde_json::from_str::<IpExclusivityProfile>(&ip_json)
-            {
-                out.insert(pid, ip);
-            }
-        }
-        Ok(out)
+        self.list_all_program_json_map("SELECT program_id, ip_json FROM program_ip_exclusivity")
     }
 
     // -----------------------------------------------------------------------

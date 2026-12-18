@@ -96,11 +96,97 @@ fn parse_optional_decimal(opt: Option<String>) -> Result<Option<Decimal>, Storag
         .transpose()
 }
 
+pub(super) fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(invalid)
+}
+
+pub(super) fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>, StorageError> {
+    raw.as_deref().map(parse_dt).transpose()
+}
+
+pub(super) fn parse_date(raw: &str) -> Result<NaiveDate, StorageError> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(invalid)
+}
+
+pub(super) fn parse_opt_date(raw: Option<String>) -> Result<Option<NaiveDate>, StorageError> {
+    raw.filter(|v| !v.trim().is_empty())
+        .as_deref()
+        .map(parse_date)
+        .transpose()
+}
+
+pub(super) fn to_json<T: Serialize + ?Sized>(val: &T) -> Result<String, StorageError> {
+    serde_json::to_string(val).map_err(invalid)
+}
+
+pub(super) fn to_opt_json<T: Serialize>(val: Option<&T>) -> Result<Option<String>, StorageError> {
+    val.map(to_json).transpose()
+}
+
+pub(super) fn from_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, StorageError> {
+    serde_json::from_str(raw).map_err(invalid)
+}
+
+pub(super) fn from_opt_json<T: serde::de::DeserializeOwned>(
+    raw: Option<String>,
+) -> Result<Option<T>, StorageError> {
+    raw.as_deref().map(from_json).transpose()
+}
+
 pub struct Store {
     conn: Connection,
 }
 
 impl Store {
+    pub(super) fn upsert_json_doc<T: Serialize + ?Sized>(
+        &self,
+        table: &'static str,
+        key_col: &'static str,
+        key: &str,
+        json_col: &'static str,
+        ts_col: &'static str,
+        payload: &T,
+    ) -> Result<DateTime<Utc>, StorageError> {
+        let now = Utc::now();
+        let json = to_json(payload)?;
+        let sql = format!(
+            "INSERT INTO {table} ({key_col}, {json_col}, {ts_col}) VALUES (?1, ?2, ?3)
+             ON CONFLICT({key_col}) DO UPDATE SET {json_col} = excluded.{json_col}, {ts_col} = excluded.{ts_col}"
+        );
+        self.conn
+            .execute(&sql, rusqlite::params![key, json, now.to_rfc3339()])?;
+        Ok(now)
+    }
+
+    pub(super) fn get_json_doc<T: serde::de::DeserializeOwned>(
+        &self,
+        table: &'static str,
+        key_col: &'static str,
+        key: &str,
+        json_col: &'static str,
+        ts_col: &'static str,
+    ) -> Result<Option<(T, DateTime<Utc>)>, StorageError> {
+        let sql = format!("SELECT {json_col}, {ts_col} FROM {table} WHERE {key_col} = ?1");
+        let row = rusqlite::OptionalExtension::optional(self.conn.query_row(
+            &sql,
+            rusqlite::params![key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ))?;
+        row.map(|(json, ts)| Ok((from_json(&json)?, parse_dt(&ts)?)))
+            .transpose()
+    }
+
+    pub(super) fn delete_by_key(
+        &self,
+        table: &'static str,
+        key_col: &'static str,
+        key: &str,
+    ) -> Result<bool, StorageError> {
+        let sql = format!("DELETE FROM {table} WHERE {key_col} = ?1");
+        Ok(self.conn.execute(&sql, rusqlite::params![key])? > 0)
+    }
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(

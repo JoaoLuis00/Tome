@@ -8,11 +8,10 @@
 
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 
 use crate::app::storage::{
-    StorageError, Store, invalid, parse_optional_decimal, parse_required_decimal,
+    StorageError, Store, invalid, parse_dt, parse_optional_decimal, parse_required_decimal,
 };
 use crate::domain::conviction::{CausalFactorKey, HypothesisUpdateRecord, MoaHypothesis};
 use crate::domain::read_through::{ChEmblTargetBenchmark, EngineeredFixTag, ProgramMoaAttributes};
@@ -23,12 +22,6 @@ use crate::domain::translational_forensics::{
 };
 use crate::engine::translational_forensics::{compute_pk_pd_coverage, score_cmc_checklist};
 use crate::ids::{BiologicalTargetId, DrugProgramId, HypothesisUpdateId, MoaHypothesisId};
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
 
 fn parse_hypothesis_row(
     row: &rusqlite::Row<'_>,

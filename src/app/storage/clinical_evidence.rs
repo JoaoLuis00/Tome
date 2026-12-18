@@ -4,32 +4,16 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use rust_decimal::Decimal;
 
-use crate::app::storage::{StorageError, Store};
+use crate::app::storage::{StorageError, Store, invalid, parse_dt, parse_opt_date};
 use crate::domain::clinical_evidence::{
     FdaDrugLabel, ReadoutAnalysisPopulation, ReadoutArmResult, ReadoutEndpointType, ReadoutSource,
     TranslationalAssessment, TrialReadout,
 };
 use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
-
-fn invalid(err: impl std::fmt::Display) -> StorageError {
-    StorageError::InvalidData(err.to_string())
-}
-
-fn parse_dt(s: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
-fn parse_opt_date(s: Option<String>) -> Result<Option<NaiveDate>, StorageError> {
-    s.filter(|v| !v.trim().is_empty())
-        .map(|v| NaiveDate::parse_from_str(&v, "%Y-%m-%d").map_err(invalid))
-        .transpose()
-}
 
 fn parse_opt_decimal(s: Option<String>) -> Result<Option<Decimal>, StorageError> {
     s.filter(|v| !v.trim().is_empty())
@@ -663,6 +647,8 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+
     use super::*;
     use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
     use crate::domain::clinical_evidence::TherapeuticArea;

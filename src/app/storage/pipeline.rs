@@ -4,10 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 
-use super::{StorageError, Store, invalid, parse_optional_decimal};
+use super::{
+    StorageError, Store, invalid, parse_date, parse_dt, parse_opt_date, parse_opt_dt,
+    parse_optional_decimal,
+};
 use crate::domain::clinical_evidence::TherapeuticArea;
 use crate::domain::research::{
     Catalyst, CatalystImpact, CatalystOutcome, CatalystType, ClinicalTrial, DatePrecision,
@@ -26,24 +29,6 @@ pub struct CatalystFilter {
     pub outcome: Option<CatalystOutcome>,
     pub from_date: Option<NaiveDate>,
     pub to_date: Option<NaiveDate>,
-}
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
-fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>, StorageError> {
-    raw.map(|s| parse_dt(&s)).transpose()
-}
-
-fn parse_date(raw: &str) -> Result<NaiveDate, StorageError> {
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(invalid)
-}
-
-fn parse_opt_date(raw: Option<String>) -> Result<Option<NaiveDate>, StorageError> {
-    raw.map(|s| parse_date(&s)).transpose()
 }
 
 fn parse_string_vec(raw: &str) -> Result<Vec<String>, StorageError> {

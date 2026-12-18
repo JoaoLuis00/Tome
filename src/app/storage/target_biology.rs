@@ -4,10 +4,10 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::{StorageError, Store, invalid};
+use super::{StorageError, Store, from_opt_json, invalid, parse_dt, parse_opt_date, parse_opt_dt};
 use crate::domain::research::DrugProgram;
 use crate::domain::target_biology::{
     BiologicalTarget, GeneticDirectionality, LiteraturePaper, PreclinicalRigorChecklist,
@@ -29,27 +29,10 @@ pub struct LiteratureFilter {
 /// pairs referencing it.
 pub type LinkedAssetTarget = (BiologicalTarget, Vec<(String, TargetActionType)>);
 
-fn parse_dt(raw: String) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(&raw)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
-fn parse_opt_dt(raw: Option<String>) -> Result<Option<DateTime<Utc>>, StorageError> {
-    raw.map(parse_dt).transpose()
-}
-
-fn parse_opt_date(raw: Option<String>) -> Result<Option<NaiveDate>, StorageError> {
-    raw.map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(invalid))
-        .transpose()
-}
-
 fn row_to_target(row: &Row<'_>) -> Result<BiologicalTarget, StorageError> {
     let id = BiologicalTargetId::from_str(&row.get::<_, String>(0)?).map_err(invalid)?;
     let profile_json: Option<String> = row.get(8)?;
-    let open_targets_profile: Option<TargetBiologyProfile> = profile_json
-        .map(|raw| serde_json::from_str(&raw).map_err(invalid))
-        .transpose()?;
+    let open_targets_profile: Option<TargetBiologyProfile> = from_opt_json(profile_json)?;
     let directionality_raw: Option<String> = row.get(12)?;
     let directionality_verified = directionality_raw
         .map(|s| GeneticDirectionality::from_str(&s).map_err(invalid))
@@ -67,8 +50,8 @@ fn row_to_target(row: &Row<'_>) -> Result<BiologicalTarget, StorageError> {
         directionality_verified,
         open_targets_profile,
         synced_at: parse_opt_dt(row.get(9)?)?,
-        created_at: parse_dt(row.get(10)?)?,
-        updated_at: parse_dt(row.get(11)?)?,
+        created_at: parse_dt(&row.get::<_, String>(10)?)?,
+        updated_at: parse_dt(&row.get::<_, String>(11)?)?,
     })
 }
 
@@ -88,9 +71,7 @@ fn row_to_literature(row: &Row<'_>) -> Result<LiteraturePaper, StorageError> {
         .transpose()?;
     let source = PublicationSource::from_str(&row.get::<_, String>(9)?).map_err(invalid)?;
     let rigor_json: Option<String> = row.get(20)?;
-    let preclinical_rigor: Option<PreclinicalRigorChecklist> = rigor_json
-        .map(|raw| serde_json::from_str(&raw).map_err(invalid))
-        .transpose()?;
+    let preclinical_rigor: Option<PreclinicalRigorChecklist> = from_opt_json(rigor_json)?;
 
     Ok(LiteraturePaper {
         id,
@@ -115,8 +96,8 @@ fn row_to_literature(row: &Row<'_>) -> Result<LiteraturePaper, StorageError> {
         url: row.get(19)?,
         query_tag: row.get(21)?,
         preclinical_rigor,
-        created_at: parse_dt(row.get(22)?)?,
-        updated_at: parse_dt(row.get(23)?)?,
+        created_at: parse_dt(&row.get::<_, String>(22)?)?,
+        updated_at: parse_dt(&row.get::<_, String>(23)?)?,
     })
 }
 
@@ -485,7 +466,7 @@ impl Store {
                 target_id: BiologicalTargetId::from_str(&tgt_s).map_err(invalid)?,
                 action_type: TargetActionType::from_str(&act_s).map_err(invalid)?,
                 notes,
-                created_at: parse_dt(created_s)?,
+                created_at: parse_dt(&created_s)?,
             });
         }
         Ok(out)

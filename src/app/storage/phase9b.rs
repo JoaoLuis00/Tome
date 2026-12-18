@@ -17,7 +17,7 @@ use crate::domain::translational_forensics::{
     ChEmblAssayPotencySplit, ModalityPkPdSpec, PubChemCompoundProperties,
 };
 
-use super::{StorageError, Store, invalid};
+use super::{StorageError, Store, from_opt_json, parse_dt, to_json, to_opt_json};
 
 /// Persisted modality PK/PD spec and optional compound/assay metadata for a program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,12 +65,6 @@ pub struct CachedPathwayEdges {
     pub fetched_at: DateTime<Utc>,
 }
 
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
 fn normalize_symbol(symbol: &str) -> String {
     symbol.trim().to_ascii_uppercase()
 }
@@ -89,15 +83,9 @@ impl Store {
     ) -> Result<StoredProgramPkPdSpec, StorageError> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let spec_json = serde_json::to_string(spec).map_err(invalid)?;
-        let pubchem_json = pubchem
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(invalid)?;
-        let chembl_split_json = chembl_split
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(invalid)?;
+        let spec_json = to_json(spec)?;
+        let pubchem_json = to_opt_json(pubchem)?;
+        let chembl_split_json = to_opt_json(chembl_split)?;
 
         self.conn.execute(
             "INSERT INTO program_pkpd_specs (
@@ -152,17 +140,9 @@ impl Store {
         let Some((pid, spec_json, pubchem_json, chembl_split_json, updated_str)) = row else {
             return Ok(None);
         };
-        let spec: ModalityPkPdSpec = serde_json::from_str(&spec_json).map_err(invalid)?;
-        let pubchem: Option<PubChemCompoundProperties> = pubchem_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(invalid)?;
-        let chembl_split: Option<ChEmblAssayPotencySplit> = chembl_split_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(invalid)?;
+        let spec: ModalityPkPdSpec = super::from_json(&spec_json)?;
+        let pubchem: Option<PubChemCompoundProperties> = from_opt_json(pubchem_json)?;
+        let chembl_split: Option<ChEmblAssayPotencySplit> = from_opt_json(chembl_split_json)?;
         let updated_at = parse_dt(&updated_str)?;
 
         Ok(Some(StoredProgramPkPdSpec {
@@ -183,23 +163,18 @@ impl Store {
         program_id: &str,
         input: &PreclinicalStudyInput,
     ) -> Result<StoredPreclinicalStudyAudit, StorageError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO preclinical_study_audits (program_id, input_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![program_id, input_json, now_str],
+        let updated_at = self.upsert_json_doc(
+            "preclinical_study_audits",
+            "program_id",
+            program_id,
+            "input_json",
+            "updated_at",
+            input,
         )?;
-
         Ok(StoredPreclinicalStudyAudit {
             program_id: program_id.to_string(),
             input: input.clone(),
-            updated_at: now,
+            updated_at,
         })
     }
 
@@ -207,34 +182,19 @@ impl Store {
         &self,
         program_id: &str,
     ) -> Result<Option<StoredPreclinicalStudyAudit>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT program_id, input_json, updated_at
-                 FROM preclinical_study_audits
-                 WHERE program_id = ?1",
-                params![program_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((pid, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        let input: PreclinicalStudyInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
-        Ok(Some(StoredPreclinicalStudyAudit {
-            program_id: pid,
-            input,
-            updated_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "preclinical_study_audits",
+                "program_id",
+                program_id,
+                "input_json",
+                "updated_at",
+            )?
+            .map(|(input, updated_at)| StoredPreclinicalStudyAudit {
+                program_id: program_id.to_string(),
+                input,
+                updated_at,
+            }))
     }
 
     // -----------------------------------------------------------------------
@@ -246,23 +206,18 @@ impl Store {
         program_id: &str,
         input: &TranslationalChainInput,
     ) -> Result<StoredTranslationalChain, StorageError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO program_translational_chains (program_id, input_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![program_id, input_json, now_str],
+        let updated_at = self.upsert_json_doc(
+            "program_translational_chains",
+            "program_id",
+            program_id,
+            "input_json",
+            "updated_at",
+            input,
         )?;
-
         Ok(StoredTranslationalChain {
             program_id: program_id.to_string(),
             input: input.clone(),
-            updated_at: now,
+            updated_at,
         })
     }
 
@@ -270,34 +225,19 @@ impl Store {
         &self,
         program_id: &str,
     ) -> Result<Option<StoredTranslationalChain>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT program_id, input_json, updated_at
-                 FROM program_translational_chains
-                 WHERE program_id = ?1",
-                params![program_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((pid, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        let input: TranslationalChainInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
-        Ok(Some(StoredTranslationalChain {
-            program_id: pid,
-            input,
-            updated_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "program_translational_chains",
+                "program_id",
+                program_id,
+                "input_json",
+                "updated_at",
+            )?
+            .map(|(input, updated_at)| StoredTranslationalChain {
+                program_id: program_id.to_string(),
+                input,
+                updated_at,
+            }))
     }
 
     // -----------------------------------------------------------------------
@@ -311,12 +251,8 @@ impl Store {
         escape_input: Option<&EscapeStressTestInput>,
     ) -> Result<StoredModalityAudit, StorageError> {
         let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-        let escape_input_json = escape_input
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(invalid)?;
+        let input_json = to_json(input)?;
+        let escape_input_json = to_opt_json(escape_input)?;
 
         self.conn.execute(
             "INSERT INTO program_modality_audits (
@@ -326,7 +262,7 @@ impl Store {
                 input_json = excluded.input_json,
                 escape_input_json = excluded.escape_input_json,
                 updated_at = excluded.updated_at",
-            params![program_id, input_json, escape_input_json, now_str],
+            params![program_id, input_json, escape_input_json, now.to_rfc3339()],
         )?;
 
         Ok(StoredModalityAudit {
@@ -362,19 +298,11 @@ impl Store {
         let Some((pid, input_json, escape_input_json, updated_str)) = row else {
             return Ok(None);
         };
-        let input: ModalityFitInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let escape_input: Option<EscapeStressTestInput> = escape_input_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
         Ok(Some(StoredModalityAudit {
             program_id: pid,
-            input,
-            escape_input,
-            updated_at,
+            input: super::from_json(&input_json)?,
+            escape_input: from_opt_json(escape_input_json)?,
+            updated_at: parse_dt(&updated_str)?,
         }))
     }
 
@@ -388,23 +316,18 @@ impl Store {
         edges: &[PathwayInteractionEdge],
     ) -> Result<CachedPathwayEdges, StorageError> {
         let symbol = normalize_symbol(target_symbol);
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let edges_json = serde_json::to_string(edges).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO target_pathway_edges_cache (target_symbol, edges_json, fetched_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(target_symbol) DO UPDATE SET
-                edges_json = excluded.edges_json,
-                fetched_at = excluded.fetched_at",
-            params![symbol, edges_json, now_str],
+        let fetched_at = self.upsert_json_doc(
+            "target_pathway_edges_cache",
+            "target_symbol",
+            &symbol,
+            "edges_json",
+            "fetched_at",
+            edges,
         )?;
-
         Ok(CachedPathwayEdges {
             target_symbol: symbol,
             edges: edges.to_vec(),
-            fetched_at: now,
+            fetched_at,
         })
     }
 
@@ -413,35 +336,19 @@ impl Store {
         target_symbol: &str,
     ) -> Result<Option<CachedPathwayEdges>, StorageError> {
         let symbol = normalize_symbol(target_symbol);
-        let row = self
-            .conn
-            .query_row(
-                "SELECT target_symbol, edges_json, fetched_at
-                 FROM target_pathway_edges_cache
-                 WHERE target_symbol = ?1",
-                params![symbol],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((sym, edges_json, fetched_str)) = row else {
-            return Ok(None);
-        };
-        let edges: Vec<PathwayInteractionEdge> =
-            serde_json::from_str(&edges_json).map_err(invalid)?;
-        let fetched_at = parse_dt(&fetched_str)?;
-
-        Ok(Some(CachedPathwayEdges {
-            target_symbol: sym,
-            edges,
-            fetched_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "target_pathway_edges_cache",
+                "target_symbol",
+                &symbol,
+                "edges_json",
+                "fetched_at",
+            )?
+            .map(|(edges, fetched_at)| CachedPathwayEdges {
+                target_symbol: symbol,
+                edges,
+                fetched_at,
+            }))
     }
 }
 

@@ -3,7 +3,6 @@
 
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::domain::catalyst_rubric::{CatalystKillSwitchRubric, RubricRevision};
@@ -11,13 +10,7 @@ use crate::ids::{
     AssetId, CatalystId, CatalystRubricId, ClinicalTrialId, DrugProgramId, RubricRevisionId,
 };
 
-use super::{StorageError, Store, invalid, parse_optional_decimal};
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
+use super::{StorageError, Store, invalid, parse_dt, parse_optional_decimal};
 
 impl Store {
     pub fn get_catalyst_rubric_by_catalyst(

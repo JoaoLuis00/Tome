@@ -12,7 +12,7 @@ use crate::domain::captable_forensics::CapTableForensicsInput;
 use crate::domain::shockwave_arbitrage::{ShelfProvenanceInput, ShockwaveEventInput};
 use crate::domain::silent_conviction::SilentConvictionInput;
 
-use super::{StorageError, Store, invalid};
+use super::{StorageError, Store, from_json, parse_dt, to_json};
 
 /// Persisted silent conviction signal bundle for a program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,12 +47,6 @@ pub struct StoredShelfProvenance {
     pub updated_at: DateTime<Utc>,
 }
 
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
-
 fn normalize_ticker(ticker: &str) -> String {
     ticker.trim().to_ascii_uppercase()
 }
@@ -67,23 +61,18 @@ impl Store {
         program_id: &str,
         input: &SilentConvictionInput,
     ) -> Result<StoredSilentConviction, StorageError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO program_silent_conviction (program_id, input_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![program_id, input_json, now_str],
+        let updated_at = self.upsert_json_doc(
+            "program_silent_conviction",
+            "program_id",
+            program_id,
+            "input_json",
+            "updated_at",
+            input,
         )?;
-
         Ok(StoredSilentConviction {
             program_id: program_id.to_string(),
             input: input.clone(),
-            updated_at: now,
+            updated_at,
         })
     }
 
@@ -91,42 +80,23 @@ impl Store {
         &self,
         program_id: &str,
     ) -> Result<Option<StoredSilentConviction>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT program_id, input_json, updated_at
-                 FROM program_silent_conviction
-                 WHERE program_id = ?1",
-                params![program_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((pid, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        let input: SilentConvictionInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
-        Ok(Some(StoredSilentConviction {
-            program_id: pid,
-            input,
-            updated_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "program_silent_conviction",
+                "program_id",
+                program_id,
+                "input_json",
+                "updated_at",
+            )?
+            .map(|(input, updated_at)| StoredSilentConviction {
+                program_id: program_id.to_string(),
+                input,
+                updated_at,
+            }))
     }
 
     pub fn delete_program_silent_conviction(&self, program_id: &str) -> Result<bool, StorageError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM program_silent_conviction WHERE program_id = ?1",
-            params![program_id],
-        )?;
-        Ok(deleted > 0)
+        self.delete_by_key("program_silent_conviction", "program_id", program_id)
     }
 
     // -----------------------------------------------------------------------
@@ -139,23 +109,18 @@ impl Store {
         input: &CapTableForensicsInput,
     ) -> Result<StoredCapTableForensics, StorageError> {
         let norm_ticker = normalize_ticker(ticker);
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO company_captable_forensics (ticker, input_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(ticker) DO UPDATE SET
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![norm_ticker, input_json, now_str],
+        let updated_at = self.upsert_json_doc(
+            "company_captable_forensics",
+            "ticker",
+            &norm_ticker,
+            "input_json",
+            "updated_at",
+            input,
         )?;
-
         Ok(StoredCapTableForensics {
             ticker: norm_ticker,
             input: input.clone(),
-            updated_at: now,
+            updated_at,
         })
     }
 
@@ -164,43 +129,27 @@ impl Store {
         ticker: &str,
     ) -> Result<Option<StoredCapTableForensics>, StorageError> {
         let norm_ticker = normalize_ticker(ticker);
-        let row = self
-            .conn
-            .query_row(
-                "SELECT ticker, input_json, updated_at
-                 FROM company_captable_forensics
-                 WHERE ticker = ?1",
-                params![norm_ticker],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((tkr, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        let input: CapTableForensicsInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
-        Ok(Some(StoredCapTableForensics {
-            ticker: tkr,
-            input,
-            updated_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "company_captable_forensics",
+                "ticker",
+                &norm_ticker,
+                "input_json",
+                "updated_at",
+            )?
+            .map(|(input, updated_at)| StoredCapTableForensics {
+                ticker: norm_ticker,
+                input,
+                updated_at,
+            }))
     }
 
     pub fn delete_company_captable_forensics(&self, ticker: &str) -> Result<bool, StorageError> {
-        let norm_ticker = normalize_ticker(ticker);
-        let deleted = self.conn.execute(
-            "DELETE FROM company_captable_forensics WHERE ticker = ?1",
-            params![norm_ticker],
-        )?;
-        Ok(deleted > 0)
+        self.delete_by_key(
+            "company_captable_forensics",
+            "ticker",
+            &normalize_ticker(ticker),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -214,8 +163,7 @@ impl Store {
         input: &ShockwaveEventInput,
     ) -> Result<StoredShockwaveScan, StorageError> {
         let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
+        let input_json = to_json(input)?;
 
         self.conn.execute(
             "INSERT INTO shockwave_event_scans (id, label, input_json, updated_at)
@@ -224,7 +172,7 @@ impl Store {
                 label = excluded.label,
                 input_json = excluded.input_json,
                 updated_at = excluded.updated_at",
-            params![id, label, input_json, now_str],
+            params![id, label, input_json, now.to_rfc3339()],
         )?;
 
         Ok(StoredShockwaveScan {
@@ -260,14 +208,11 @@ impl Store {
         let Some((scan_id, label, input_json, updated_str)) = row else {
             return Ok(None);
         };
-        let input: ShockwaveEventInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
         Ok(Some(StoredShockwaveScan {
             id: scan_id,
             label,
-            input,
-            updated_at,
+            input: from_json(&input_json)?,
+            updated_at: parse_dt(&updated_str)?,
         }))
     }
 
@@ -289,24 +234,18 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, label, input_json, updated_str) = row?;
-            let input: ShockwaveEventInput = serde_json::from_str(&input_json).map_err(invalid)?;
-            let updated_at = parse_dt(&updated_str)?;
             out.push(StoredShockwaveScan {
                 id,
                 label,
-                input,
-                updated_at,
+                input: from_json(&input_json)?,
+                updated_at: parse_dt(&updated_str)?,
             });
         }
         Ok(out)
     }
 
     pub fn delete_shockwave_event_scan(&self, id: &str) -> Result<bool, StorageError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM shockwave_event_scans WHERE id = ?1",
-            params![id],
-        )?;
-        Ok(deleted > 0)
+        self.delete_by_key("shockwave_event_scans", "id", id)
     }
 
     // -----------------------------------------------------------------------
@@ -318,23 +257,18 @@ impl Store {
         program_id: &str,
         input: &ShelfProvenanceInput,
     ) -> Result<StoredShelfProvenance, StorageError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let input_json = serde_json::to_string(input).map_err(invalid)?;
-
-        self.conn.execute(
-            "INSERT INTO program_shelf_provenance (program_id, input_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(program_id) DO UPDATE SET
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![program_id, input_json, now_str],
+        let updated_at = self.upsert_json_doc(
+            "program_shelf_provenance",
+            "program_id",
+            program_id,
+            "input_json",
+            "updated_at",
+            input,
         )?;
-
         Ok(StoredShelfProvenance {
             program_id: program_id.to_string(),
             input: input.clone(),
-            updated_at: now,
+            updated_at,
         })
     }
 
@@ -342,42 +276,23 @@ impl Store {
         &self,
         program_id: &str,
     ) -> Result<Option<StoredShelfProvenance>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT program_id, input_json, updated_at
-                 FROM program_shelf_provenance
-                 WHERE program_id = ?1",
-                params![program_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((pid, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        let input: ShelfProvenanceInput = serde_json::from_str(&input_json).map_err(invalid)?;
-        let updated_at = parse_dt(&updated_str)?;
-
-        Ok(Some(StoredShelfProvenance {
-            program_id: pid,
-            input,
-            updated_at,
-        }))
+        Ok(self
+            .get_json_doc(
+                "program_shelf_provenance",
+                "program_id",
+                program_id,
+                "input_json",
+                "updated_at",
+            )?
+            .map(|(input, updated_at)| StoredShelfProvenance {
+                program_id: program_id.to_string(),
+                input,
+                updated_at,
+            }))
     }
 
     pub fn delete_program_shelf_provenance(&self, program_id: &str) -> Result<bool, StorageError> {
-        let deleted = self.conn.execute(
-            "DELETE FROM program_shelf_provenance WHERE program_id = ?1",
-            params![program_id],
-        )?;
-        Ok(deleted > 0)
+        self.delete_by_key("program_shelf_provenance", "program_id", program_id)
     }
 }
 

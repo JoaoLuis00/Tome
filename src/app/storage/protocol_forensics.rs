@@ -5,20 +5,16 @@
 
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::domain::protocol_forensics::ProtocolCrossExamResult;
 use crate::domain::safety_forensics::{CuratedControlBenchmark, TrialSafetyProfile};
 use crate::ids::{ClinicalTrialId, ControlBenchmarkId, DrugProgramId, ProtocolComparisonId};
 
-use super::{StorageError, Store, invalid, parse_optional_decimal, parse_required_decimal};
-
-fn parse_dt(raw: &str) -> Result<DateTime<Utc>, StorageError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(invalid)
-}
+use super::{
+    StorageError, Store, from_opt_json, invalid, parse_dt, parse_optional_decimal,
+    parse_required_decimal,
+};
 
 impl Store {
     // -----------------------------------------------------------------------
@@ -129,8 +125,7 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        raw.map(|s| serde_json::from_str(&s).map_err(invalid))
-            .transpose()
+        from_opt_json(raw)
     }
 
     // -----------------------------------------------------------------------
