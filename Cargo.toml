@@ -4,22 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-axum = "0.8"
-chrono = { version = "0.4.45", features = ["serde"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+chrono = { version = "0.4.45", default-features = false, features = ["now", "std", "serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-mime_guess = "2"
 quick-xml = "0.37"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
-rust-embed = "8"
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 rust_decimal = { version = "1.42.1", features = ["macros", "serde-with-str"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 url = "2"
 uuid = { version = "1.24.0", features = ["v7", "serde"] }
 yahoo_finance_api = { version = "4.2.0", default-features = false, features = ["decimal"] }
@@ -32,3 +30,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+panic = "abort"

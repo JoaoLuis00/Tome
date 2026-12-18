@@ -63,14 +63,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Duration;
-use rust_embed::Embed;
 use serde::Serialize;
 use thiserror::Error;
 use tower_http::cors::{Any, CorsLayer};
 
-#[derive(Embed)]
-#[folder = "web/dist"]
-struct WebAssets;
+mod web_assets {
+    include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+}
 
 use crate::app::notifier::Notifier;
 use crate::app::poller::spawn_background_poller;
@@ -848,15 +847,15 @@ async fn serve_static(uri: Uri) -> Response {
 
     let path = if raw.is_empty() { "index.html" } else { raw };
 
-    if let Some(file) = WebAssets::get(path) {
-        return embedded_file_response(path, file.data.into_owned());
+    if let Some((mime, bytes)) = web_assets::get_web_asset(path) {
+        return embedded_file_response(path, mime, bytes);
     }
 
     // SPA fallback: serve index.html for client-side routes if the web bundle was built.
     if !path.contains('.')
-        && let Some(index) = WebAssets::get("index.html")
+        && let Some((mime, bytes)) = web_assets::get_web_asset("index.html")
     {
-        return embedded_file_response("index.html", index.data.into_owned());
+        return embedded_file_response("index.html", mime, bytes);
     }
 
     if raw.is_empty() {
@@ -870,8 +869,7 @@ async fn serve_static(uri: Uri) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-fn embedded_file_response(path: &str, bytes: Vec<u8>) -> Response {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
+fn embedded_file_response(path: &str, mime: &'static str, bytes: &'static [u8]) -> Response {
     let cache = if path.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
@@ -880,7 +878,7 @@ fn embedded_file_response(path: &str, bytes: Vec<u8>) -> Response {
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime.as_ref())
+        .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache)
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
