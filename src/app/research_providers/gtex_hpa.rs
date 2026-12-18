@@ -7,31 +7,26 @@
 //! liabilities without any API key.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
-use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use url::Url;
 
+use super::http::{ThrottledClient, url_with_params};
 use crate::domain::safety_forensics::{ExpressionLevel, NormalTissueExpression};
 use crate::engine::safety_forensics::normalize_tissue_to_organ;
 use crate::research_data::{BoxFuture, ResearchDataError, TissueExpressionProvider};
 
 const GTEX_BASE_URL: &str = "https://gtexportal.org/api/v2";
 const HPA_BASE_URL: &str = "https://www.proteinatlas.org";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; GTEx/HPA Expression Client)";
 
 /// Rate-limited GTEx v2 + Human Protein Atlas JSON client implementing
 /// [`TissueExpressionProvider`].
 pub struct GtexHpaProvider {
-    client: Client,
+    http: ThrottledClient,
     gtex_base_url: String,
     hpa_base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for GtexHpaProvider {
@@ -42,87 +37,40 @@ impl Default for GtexHpaProvider {
 
 impl GtexHpaProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for GTEx/HPA");
         Self {
-            client,
+            http: ThrottledClient::new("gtex_hpa", USER_AGENT, 20, 250),
             gtex_base_url: GTEX_BASE_URL.to_string(),
             hpa_base_url: HPA_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     async fn get_json(&self, provider: &str, url: &str) -> Result<Value, ResearchDataError> {
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
+        self.http
+            .get_json_with(provider, url, &[], false, false)
             .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: provider.into(),
-                reason: e.to_string(),
-            })?;
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ResearchDataError::ProviderUnavailable(format!(
-                "{provider} rate limited (HTTP 429)"
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: provider.into(),
-                reason: format!("HTTP {}", resp.status()),
-            });
-        }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: provider.into(),
-                reason: format!("invalid JSON: {e}"),
-            })
+            .map(|opt| opt.expect("get_json_with without allow_404 returns Some"))
     }
 
     async fn fetch_gtex_expression(
         &self,
         gene_symbol: &str,
     ) -> Result<Vec<NormalTissueExpression>, ResearchDataError> {
-        let lookup_url = Url::parse_with_params(
+        let lookup_url = url_with_params(
+            "gtex_v2",
             &format!("{}/reference/gene", self.gtex_base_url),
             &[("geneId", gene_symbol), ("genomeBuild", "GRCh38/hg38")],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "gtex_v2".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        let lookup_json = self.get_json("gtex_v2", lookup_url.as_str()).await?;
+        )?;
+        let lookup_json = self.get_json("gtex_v2", &lookup_url).await?;
         let Some(gencode_id) = parse_gtex_gene_lookup(&lookup_json, gene_symbol) else {
             return Ok(Vec::new());
         };
 
-        let expr_url = Url::parse_with_params(
+        let expr_url = url_with_params(
+            "gtex_v2",
             &format!("{}/expression/medianGeneExpression", self.gtex_base_url),
             &[("gencodeId", gencode_id.as_str()), ("datasetId", "gtex_v8")],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "gtex_v2".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        let expr_json = self.get_json("gtex_v2", expr_url.as_str()).await?;
+        )?;
+        let expr_json = self.get_json("gtex_v2", &expr_url).await?;
         Ok(parse_gtex_median_expression(&expr_json, gene_symbol))
     }
 
@@ -130,7 +78,8 @@ impl GtexHpaProvider {
         &self,
         gene_symbol: &str,
     ) -> Result<Vec<NormalTissueExpression>, ResearchDataError> {
-        let url = Url::parse_with_params(
+        let url = url_with_params(
+            "hpa",
             &format!("{}/api/search_download.php", self.hpa_base_url),
             &[
                 ("search", gene_symbol),
@@ -138,12 +87,8 @@ impl GtexHpaProvider {
                 ("columns", "g,eg,rnatsm,t_RNA_tissue_specificity"),
                 ("compress", "no"),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "hpa".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        let json = self.get_json("hpa", url.as_str()).await?;
+        )?;
+        let json = self.get_json("hpa", &url).await?;
         Ok(parse_hpa_search_json(&json, gene_symbol))
     }
 }

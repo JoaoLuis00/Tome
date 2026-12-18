@@ -6,24 +6,20 @@
 //! (NCE 5yr, Orphan 7yr, Biologic 12yr).
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
-use reqwest::Client;
 use serde_json::Value;
-use tokio::sync::Mutex;
 
+use super::http::{ThrottledClient, encode_openfda_phrase};
 use crate::domain::commercial_ip::{ExclusivityType, FdaApplicationRecord, IpExclusivityProfile};
 use crate::research_data::ResearchDataError;
 
 const OPENFDA_DRUGSFDA_ENDPOINT: &str = "https://api.fda.gov/drug/drugsfda.json";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; openFDA Drugs@FDA Client)";
 
 pub struct OpenFdaRegulatoryProvider {
-    client: Client,
+    http: ThrottledClient,
     endpoint: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for OpenFdaRegulatoryProvider {
@@ -34,31 +30,15 @@ impl Default for OpenFdaRegulatoryProvider {
 
 impl OpenFdaRegulatoryProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for openFDA Drugs@FDA");
         Self {
-            client,
+            http: ThrottledClient::new("openfda_drugsfda", USER_AGENT, 20, 250)
+                .with_rate_limit_fetch_failed(),
             endpoint: OPENFDA_DRUGSFDA_ENDPOINT.to_string(),
-            last_request: Mutex::new(None),
         }
     }
 
     pub fn provider_key(&self) -> &'static str {
         "openfda_drugsfda"
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     /// Searches openFDA Drugs@FDA by brand name, generic name, active ingredient, or NDA/BLA number.
@@ -71,66 +51,17 @@ impl OpenFdaRegulatoryProvider {
             return Ok(Vec::new());
         };
         let lim = limit.clamp(1, 25);
-        self.throttle().await;
         let url = format!("{}?search={}&limit={}", self.endpoint, expr, lim);
-        let resp =
-            self.client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| ResearchDataError::FetchFailed {
-                    provider: "openfda_drugsfda".into(),
-                    reason: e.to_string(),
-                })?;
-
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let Some(val) = self.http.get_json_allow_404(&url).await? else {
             return Ok(Vec::new());
-        }
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "openfda_drugsfda".into(),
-                reason: "openFDA rate limit exceeded (HTTP 429); retry shortly".into(),
-            });
-        }
-        if !resp.status().is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "openfda_drugsfda".into(),
-                reason: format!("HTTP {}", resp.status()),
-            });
-        }
-
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "openfda_drugsfda".into(),
-                reason: format!("invalid JSON: {e}"),
-            })?;
+        };
         Ok(parse_drugsfda_json(&val))
     }
 }
 
 /// Builds a quoted, URL-encoded openFDA Lucene search expression for `drug/drugsfda.json`.
 pub fn build_drugsfda_search_expr(query: &str) -> Option<String> {
-    let cleaned: String = query
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == ' ' || c == '-' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let mut trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.len() > 120 {
-        trimmed.truncate(120);
-        trimmed = trimmed.trim().to_string();
-    }
-    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    let encoded_term = format!("%22{}%22", trimmed.replace(' ', "+"));
+    let encoded_term = encode_openfda_phrase(query, 120)?;
     Some(format!(
         "application_number:{encoded_term}+OR+openfda.brand_name:{encoded_term}+OR+openfda.generic_name:{encoded_term}+OR+products.brand_name:{encoded_term}+OR+products.active_ingredients.name:{encoded_term}"
     ))

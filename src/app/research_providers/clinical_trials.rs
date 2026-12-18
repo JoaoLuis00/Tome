@@ -7,14 +7,12 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use tokio::sync::Mutex;
 
+use super::http::{ThrottledClient, url_with_params};
 use crate::domain::clinical_evidence::{CtGovResultReadout, ReadoutArmResult, ReadoutEndpointType};
 use crate::domain::research::{
     ClinicalTrialSearchHit, DatePrecision, LandscapeQuery, TrialArmGroup, TrialOutcome,
@@ -29,7 +27,6 @@ use crate::research_data::{
 };
 
 const STUDIES_API_BASE: &str = "https://clinicaltrials.gov/api/v2/studies";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_PAGE_SIZE: usize = 50;
 const STUDY_FIELDS: &str = "protocolSection.identificationModule.nctId,protocolSection.identificationModule.briefTitle,protocolSection.identificationModule.officialTitle,protocolSection.identificationModule.acronym,protocolSection.sponsorCollaboratorsModule.leadSponsor,protocolSection.sponsorCollaboratorsModule.collaborators,protocolSection.statusModule.overallStatus,protocolSection.statusModule.startDateStruct,protocolSection.statusModule.primaryCompletionDateStruct,protocolSection.statusModule.completionDateStruct,protocolSection.statusModule.lastUpdatePostDateStruct,protocolSection.statusModule.whyStopped,protocolSection.oversightModule,protocolSection.designModule,protocolSection.conditionsModule.conditions,protocolSection.armsInterventionsModule,protocolSection.outcomesModule,protocolSection.eligibilityModule,protocolSection.contactsLocationsModule.locations,hasResults";
@@ -38,8 +35,7 @@ const MAX_ELIGIBILITY_CRITERIA_CHARS: usize = 16_000;
 
 /// Rate-limited ClinicalTrials.gov v2 HTTP client implementing `ClinicalTrialsProvider`.
 pub struct ClinicalTrialsGovProvider {
-    client: reqwest::Client,
-    last_request: Mutex<Option<Instant>>,
+    http: ThrottledClient,
 }
 
 impl Default for ClinicalTrialsGovProvider {
@@ -50,32 +46,10 @@ impl Default for ClinicalTrialsGovProvider {
 
 impl ClinicalTrialsGovProvider {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to construct reqwest HTTP client");
         Self {
-            client,
-            last_request: Mutex::new(None),
+            http: ThrottledClient::new("clinicaltrials_gov", DEFAULT_USER_AGENT, 30, 200)
+                .with_rate_limit_fetch_failed(),
         }
-    }
-
-    async fn wait_rate_limit(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
-    fn default_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers
     }
 
     async fn fetch_json(
@@ -83,45 +57,13 @@ impl ClinicalTrialsGovProvider {
         url: &str,
         query_params: &[(&str, String)],
     ) -> Result<Value, ResearchDataError> {
-        self.wait_rate_limit().await;
-
-        let full_url = build_url_with_params(url, query_params);
-        let req = self.client.get(&full_url).headers(Self::default_headers());
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "clinicaltrials_gov".into(),
-                reason: format!("request to {url} failed: {e}"),
-            })?;
-
-        let status = resp.status();
-        if status.as_u16() == 404 {
-            return Err(ResearchDataError::NotFound {
-                provider: "clinicaltrials_gov".into(),
-                resource: url.to_string(),
-            });
-        }
-        if status.as_u16() == 429 {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "clinicaltrials_gov".into(),
-                reason: "ClinicalTrials.gov rate limit exceeded (HTTP 429); retry shortly".into(),
-            });
-        }
-        if !status.is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "clinicaltrials_gov".into(),
-                reason: format!("ClinicalTrials.gov returned HTTP {}", status.as_u16()),
-            });
-        }
-
-        resp.json::<Value>()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "clinicaltrials_gov".into(),
-                reason: format!("failed to decode ClinicalTrials.gov JSON: {e}"),
-            })
+        let pairs: Vec<(&str, &str)> = query_params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let full_url = if pairs.is_empty() {
+            url.to_string()
+        } else {
+            url_with_params("clinicaltrials_gov", url, &pairs)?
+        };
+        self.http.get_json_404_err(&full_url).await
     }
 }
 
@@ -392,40 +334,6 @@ pub(crate) fn build_landscape_query_params(query: &LandscapeQuery) -> Vec<(&'sta
         }
     }
     params
-}
-
-/// Builds a URL with RFC-3986 percent-encoded query parameters without requiring
-/// extra `reqwest` feature flags.
-fn build_url_with_params(base: &str, params: &[(&str, String)]) -> String {
-    if params.is_empty() {
-        return base.to_string();
-    }
-    let mut out = String::from(base);
-    out.push('?');
-    for (i, (k, v)) in params.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        percent_encode_into(k, &mut out);
-        out.push('=');
-        percent_encode_into(v, &mut out);
-    }
-    out
-}
-
-fn percent_encode_into(raw: &str, out: &mut String) {
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push_str("%20"),
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
 }
 
 /// Parses a ClinicalTrials.gov v2 date string (`YYYY-MM-DD`, `YYYY-MM`, or `YYYY`)

@@ -17,7 +17,9 @@ use reqwest::header::{
 };
 use rust_decimal::{Decimal, dec};
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
+
+use super::http::{DEFAULT_USER_AGENT, ThrottledClient};
 
 use crate::domain::asset::Asset;
 use crate::domain::research::{FilingCategory, SecFiling, SecFilingDocument, normalize_sec_cik};
@@ -32,9 +34,8 @@ const COMPANY_TICKERS_URL: &str = "https://www.sec.gov/files/company_tickers.jso
 const SUBMISSIONS_URL_PREFIX: &str = "https://data.sec.gov/submissions/CIK";
 const COMPANY_FACTS_URL_PREFIX: &str = "https://data.sec.gov/api/xbrl/companyfacts/CIK";
 
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
-const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RECENT_FILINGS: usize = 250;
+const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SUBMISSIONS_CACHE_ENTRIES: usize = 128;
 pub(crate) const MATERIAL_8K_TEXT_ITEMS: &[&str] = &["1.01", "2.02", "7.01", "8.01"];
 pub(crate) const MAX_MATERIAL_DOCS_PER_SYNC: usize = 10;
@@ -54,8 +55,7 @@ struct ConditionalCacheEntry {
 /// Rate-limited SEC EDGAR client implementing both `FilingsProvider` and
 /// `XbrlFinancialsProvider`.
 pub struct SecEdgarProvider {
-    client: reqwest::Client,
-    last_request: Mutex<Option<Instant>>,
+    http: ThrottledClient,
     ticker_cache: RwLock<Option<(Instant, TickerCikMap)>>,
     submissions_cache: RwLock<HashMap<String, ConditionalCacheEntry>>,
 }
@@ -68,31 +68,16 @@ impl Default for SecEdgarProvider {
 
 impl SecEdgarProvider {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to construct reqwest HTTP client");
         Self {
-            client,
-            last_request: Mutex::new(None),
+            http: ThrottledClient::new("sec_edgar", DEFAULT_USER_AGENT, 30, 200)
+                .with_rate_limit_fetch_failed(),
             ticker_cache: RwLock::new(None),
             submissions_cache: RwLock::new(HashMap::new()),
         }
     }
 
-    async fn wait_rate_limit(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
     pub(crate) fn http_client(&self) -> &reqwest::Client {
-        &self.client
+        self.http.client()
     }
 
     pub(crate) async fn fetch_json(
@@ -121,7 +106,7 @@ impl SecEdgarProvider {
             guard.get(url).cloned()
         };
 
-        self.wait_rate_limit().await;
+        self.http.throttle().await;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -145,7 +130,8 @@ impl SecEdgarProvider {
         }
 
         let resp = self
-            .client
+            .http
+            .client()
             .get(url)
             .headers(headers)
             .send()
@@ -254,7 +240,7 @@ impl SecEdgarProvider {
     ) -> Result<String, ResearchDataError> {
         validate_sec_url(url)?;
         let ua = validate_user_agent(user_agent)?;
-        self.wait_rate_limit().await;
+        self.http.throttle().await;
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -266,7 +252,8 @@ impl SecEdgarProvider {
         headers.insert(ACCEPT, HeaderValue::from_static(accept));
 
         let mut resp = self
-            .client
+            .http
+            .client()
             .get(url)
             .headers(headers)
             .send()

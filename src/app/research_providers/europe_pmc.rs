@@ -2,28 +2,25 @@
 //! (`https://www.ebi.ac.uk/europepmc/webservices/rest/search`) for searching
 //! and syncing PubMed, PMC, bioRxiv, and medRxiv papers by drug, target, or NCT ID.
 
-use std::time::{Duration, Instant};
-
 use chrono::NaiveDate;
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, HeaderValue};
 use serde_json::Value;
-use tokio::sync::Mutex;
 
+use super::http::{
+    DEFAULT_USER_AGENT, ThrottledClient, truncate_ellipsis as truncate, url_with_params,
+};
 use crate::domain::target_biology::{LiteratureSearchHit, PublicationSource};
 use crate::domain::translational_forensics::MethodsHint;
 use crate::research_data::{BoxFuture, LiteratureProvider, ResearchDataError};
 
 const EUROPE_PMC_SEARCH_URL: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest/search";
 const EUROPE_PMC_REST_BASE: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
-const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_ABSTRACT_CHARS: usize = 3_000;
 
 /// Rate-limited Europe PMC REST client implementing [`LiteratureProvider`].
 pub struct EuropePmcProvider {
-    client: reqwest::Client,
+    http: ThrottledClient,
     endpoint: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for EuropePmcProvider {
@@ -34,33 +31,10 @@ impl Default for EuropePmcProvider {
 
 impl EuropePmcProvider {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to construct reqwest HTTP client");
         Self {
-            client,
+            http: ThrottledClient::new("europe_pmc", DEFAULT_USER_AGENT, 30, 200),
             endpoint: EUROPE_PMC_SEARCH_URL.to_string(),
-            last_request: Mutex::new(None),
         }
-    }
-
-    async fn wait_rate_limit(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
-    fn default_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers
     }
 }
 
@@ -80,56 +54,19 @@ impl LiteratureProvider for EuropePmcProvider {
             if q.is_empty() {
                 return Ok(Vec::new());
             }
-            self.wait_rate_limit().await;
-
-            let url = reqwest::Url::parse_with_params(
+            let page_str = page_size.to_string();
+            let url = url_with_params(
+                "europe_pmc",
                 &self.endpoint,
                 &[
                     ("query", q.as_str()),
                     ("resultType", "core"),
                     ("format", "json"),
-                    ("pageSize", &page_size.to_string()),
+                    ("pageSize", page_str.as_str()),
                     ("sort", "P_PDATE_D desc"),
                 ],
-            )
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "europe_pmc".into(),
-                reason: format!("invalid query URL: {e}"),
-            })?;
-
-            let resp = self
-                .client
-                .get(url)
-                .headers(Self::default_headers())
-                .send()
-                .await
-                .map_err(|e| ResearchDataError::FetchFailed {
-                    provider: "europe_pmc".into(),
-                    reason: format!("request failed: {e}"),
-                })?;
-
-            let status = resp.status();
-            if status.as_u16() == 429 {
-                return Err(ResearchDataError::ProviderUnavailable(
-                    "europe_pmc rate limited (HTTP 429)".into(),
-                ));
-            }
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ResearchDataError::FetchFailed {
-                    provider: "europe_pmc".into(),
-                    reason: format!("HTTP {}: {}", status.as_u16(), truncate(&body, 240)),
-                });
-            }
-
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| ResearchDataError::FetchFailed {
-                    provider: "europe_pmc".into(),
-                    reason: format!("invalid JSON: {e}"),
-                })?;
-
+            )?;
+            let body = self.http.get_json(&url).await?;
             parse_europe_pmc_response(&body)
         })
     }
@@ -150,12 +87,12 @@ impl LiteratureProvider for EuropePmcProvider {
 
         Box::pin(async move {
             if let Some(ref cid) = pmcid_opt {
-                self.wait_rate_limit().await;
+                self.http.throttle().await;
                 let url = format!("{EUROPE_PMC_REST_BASE}/{cid}/fullTextXML");
                 if let Ok(resp) = self
-                    .client
+                    .http
+                    .client()
                     .get(&url)
-                    .header(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT))
                     .header(
                         ACCEPT,
                         HeaderValue::from_static("application/xml, text/xml"),
@@ -581,16 +518,6 @@ fn strip_inline_html(raw: &str) -> String {
         .replace("&nbsp;", " ");
 
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }
 
 #[cfg(test)]

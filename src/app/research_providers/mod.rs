@@ -5,6 +5,7 @@ pub mod clinical_trials;
 pub mod europe_pmc;
 pub mod fda_regulatory;
 pub mod gtex_hpa;
+mod http;
 pub mod open_targets;
 pub mod openfda;
 pub mod press_releases;

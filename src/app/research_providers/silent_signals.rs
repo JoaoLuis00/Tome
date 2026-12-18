@@ -6,14 +6,11 @@
 //!   polymorph / crystalline / formulation patent lock-in signals
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate};
-use reqwest::Client;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use url::Url;
 
+use super::http::{ThrottledClient, is_safe_path_segment, url_with_params};
 use crate::domain::silent_conviction::{
     AcademicWorkRecord, AtsProvider, JobPostingRecord, PatentFilingRecord,
 };
@@ -26,7 +23,6 @@ const LEVER_BASE_URL: &str = "https://api.lever.co";
 const ASHBY_BASE_URL: &str = "https://api.ashbyhq.com";
 const PATENTSVIEW_BASE_URL: &str = "https://search.patentsview.org/api/v1/patent/";
 
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; Silent Conviction Signals)";
 
 // ---------------------------------------------------------------------------
@@ -37,18 +33,6 @@ fn parse_iso_date_prefix(raw: Option<&str>) -> Option<NaiveDate> {
     let s = raw?.trim();
     let prefix = s.get(..10)?;
     NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
-}
-
-fn is_safe_path_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && !segment.contains('/')
-        && !segment.contains('\\')
-        && !segment.contains("..")
-        && !segment.contains('?')
-        && !segment.contains('#')
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 fn parse_epoch_ms_date(ms: Option<i64>) -> Option<NaiveDate> {
@@ -188,9 +172,8 @@ pub fn parse_openalex_works(json: &Value) -> Vec<AcademicWorkRecord> {
 
 /// Rate-limited zero-key OpenAlex API client (`https://api.openalex.org/works`).
 pub struct OpenAlexClient {
-    client: Client,
+    http: ThrottledClient,
     base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for OpenAlexClient {
@@ -201,32 +184,15 @@ impl Default for OpenAlexClient {
 
 impl OpenAlexClient {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for OpenAlex");
         Self {
-            client,
+            http: ThrottledClient::new("openalex", USER_AGENT, 20, 250),
             base_url: OPENALEX_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     /// Fetch academic works matching a drug/target/program search query.
@@ -240,33 +206,16 @@ impl OpenAlexClient {
             return Ok(Vec::new());
         }
         let per_page = limit.clamp(1, 50).to_string();
-        let endpoint = format!("{}/works", self.base_url);
-        let url = Url::parse_with_params(
-            &endpoint,
+        let url = url_with_params(
+            "openalex",
+            &format!("{}/works", self.base_url),
             &[
                 ("search", trimmed),
                 ("per-page", per_page.as_str()),
                 ("sort", "publication_date:desc"),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "openalex".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "openalex".into(),
-                reason: e.to_string(),
-            })?;
-
-        let json = decode_json_response(resp, "openalex").await?;
+        )?;
+        let json = self.http.get_json_404_err(&url).await?;
         Ok(parse_openalex_works(&json))
     }
 }
@@ -480,11 +429,10 @@ pub fn parse_ashby_jobs(json: &Value) -> Vec<JobPostingRecord> {
 
 /// Rate-limited zero-key public ATS client for Greenhouse, Lever, and Ashby.
 pub struct AtsJobBoardClient {
-    client: Client,
+    http: ThrottledClient,
     greenhouse_base_url: String,
     lever_base_url: String,
     ashby_base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for AtsJobBoardClient {
@@ -495,17 +443,11 @@ impl Default for AtsJobBoardClient {
 
 impl AtsJobBoardClient {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for ATS boards");
         Self {
-            client,
+            http: ThrottledClient::new("ats", USER_AGENT, 20, 250),
             greenhouse_base_url: GREENHOUSE_BASE_URL.to_string(),
             lever_base_url: LEVER_BASE_URL.to_string(),
             ashby_base_url: ASHBY_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
     }
 
@@ -521,15 +463,26 @@ impl AtsJobBoardClient {
         self
     }
 
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
+    async fn fetch_board_json(
+        &self,
+        provider: &str,
+        raw_slug: &str,
+        invalid_msg: &str,
+        url: String,
+    ) -> Result<Option<Value>, ResearchDataError> {
+        let slug = raw_slug.trim();
+        if slug.is_empty() {
+            return Ok(None);
         }
-        *guard = Some(Instant::now());
+        if !is_safe_path_segment(slug) {
+            return Err(ResearchDataError::FetchFailed {
+                provider: provider.into(),
+                reason: invalid_msg.into(),
+            });
+        }
+        self.http
+            .get_json_with(provider, &url, &[], false, true)
+            .await
     }
 
     pub async fn fetch_greenhouse_jobs(
@@ -537,35 +490,13 @@ impl AtsJobBoardClient {
         board_token: &str,
     ) -> Result<Vec<JobPostingRecord>, ResearchDataError> {
         let token = board_token.trim();
-        if token.is_empty() {
+        let url = format!("{}/v1/boards/{}/jobs", self.greenhouse_base_url, token);
+        let Some(json) = self
+            .fetch_board_json("greenhouse", token, "invalid board token", url)
+            .await?
+        else {
             return Ok(Vec::new());
-        }
-        if !is_safe_path_segment(token) {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "greenhouse".into(),
-                reason: "invalid board token".into(),
-            });
-        }
-        let url = Url::parse(&format!(
-            "{}/v1/boards/{}/jobs",
-            self.greenhouse_base_url, token
-        ))
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "greenhouse".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "greenhouse".into(),
-                reason: e.to_string(),
-            })?;
-        let json = decode_json_response(resp, "greenhouse").await?;
+        };
         Ok(parse_greenhouse_jobs(&json))
     }
 
@@ -583,26 +514,17 @@ impl AtsJobBoardClient {
                 reason: "invalid site identifier".into(),
             });
         }
-        let url = Url::parse_with_params(
+        let url = url_with_params(
+            "lever",
             &format!("{}/v0/postings/{}", self.lever_base_url, slug),
             &[("mode", "json")],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "lever".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "lever".into(),
-                reason: e.to_string(),
-            })?;
-        let json = decode_json_response(resp, "lever").await?;
+        )?;
+        let Some(json) = self
+            .fetch_board_json("lever", slug, "invalid site identifier", url)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
         Ok(parse_lever_jobs(&json))
     }
 
@@ -611,35 +533,13 @@ impl AtsJobBoardClient {
         board_name: &str,
     ) -> Result<Vec<JobPostingRecord>, ResearchDataError> {
         let slug = board_name.trim();
-        if slug.is_empty() {
+        let url = format!("{}/posting-api/job-board/{}", self.ashby_base_url, slug);
+        let Some(json) = self
+            .fetch_board_json("ashby", slug, "invalid board name", url)
+            .await?
+        else {
             return Ok(Vec::new());
-        }
-        if !is_safe_path_segment(slug) {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "ashby".into(),
-                reason: "invalid board name".into(),
-            });
-        }
-        let url = Url::parse(&format!(
-            "{}/posting-api/job-board/{}",
-            self.ashby_base_url, slug
-        ))
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "ashby".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "ashby".into(),
-                reason: e.to_string(),
-            })?;
-        let json = decode_json_response(resp, "ashby").await?;
+        };
         Ok(parse_ashby_jobs(&json))
     }
 }
@@ -729,10 +629,9 @@ pub fn parse_patentsview_response(json: &Value) -> Vec<PatentFilingRecord> {
 /// Rate-limited USPTO PatentsView client for polymorph / formulation / CMC
 /// patent discovery.
 pub struct UsptoPatentsViewClient {
-    client: Client,
+    http: ThrottledClient,
     base_url: String,
     api_key: Option<String>,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for UsptoPatentsViewClient {
@@ -743,16 +642,10 @@ impl Default for UsptoPatentsViewClient {
 
 impl UsptoPatentsViewClient {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for USPTO PatentsView");
         Self {
-            client,
+            http: ThrottledClient::new("uspto_patentsview", USER_AGENT, 20, 250),
             base_url: PATENTSVIEW_BASE_URL.to_string(),
             api_key: None,
-            last_request: Mutex::new(None),
         }
     }
 
@@ -767,17 +660,6 @@ impl UsptoPatentsViewClient {
             self.api_key = Some(key);
         }
         self
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     /// Query PatentsView for patents matching a sponsor/assignee organization
@@ -816,68 +698,30 @@ impl UsptoPatentsViewClient {
             "size": limit.clamp(1, 100)
         });
 
-        let url = Url::parse_with_params(
+        let q_str = query_json.to_string();
+        let f_str = fields_json.to_string();
+        let o_str = options_json.to_string();
+        let url = url_with_params(
+            "uspto_patentsview",
             &self.base_url,
             &[
-                ("q", query_json.to_string()),
-                ("f", fields_json.to_string()),
-                ("o", options_json.to_string()),
+                ("q", q_str.as_str()),
+                ("f", f_str.as_str()),
+                ("o", o_str.as_str()),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "uspto_patentsview".into(),
-            reason: format!("invalid URL: {e}"),
-        })?;
-
-        self.throttle().await;
-        let mut req = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(ref key) = self.api_key {
-            req = req.header("X-Api-Key", key);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "uspto_patentsview".into(),
-                reason: e.to_string(),
-            })?;
-        let json = decode_json_response(resp, "uspto_patentsview").await?;
+        )?;
+        let extra: Vec<(&str, &str)> = self
+            .api_key
+            .as_deref()
+            .map(|k| vec![("X-Api-Key", k)])
+            .unwrap_or_default();
+        let json = self
+            .http
+            .get_json_with("uspto_patentsview", &url, &extra, false, true)
+            .await?
+            .expect("get_json_with without allow_404 returns Some");
         Ok(parse_patentsview_response(&json))
     }
-}
-
-async fn decode_json_response(
-    resp: reqwest::Response,
-    provider: &str,
-) -> Result<Value, ResearchDataError> {
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(ResearchDataError::NotFound {
-            provider: provider.to_string(),
-            resource: resp.url().to_string(),
-        });
-    }
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(ResearchDataError::ProviderUnavailable(format!(
-            "{provider} rate limited (HTTP 429)"
-        )));
-    }
-    if !status.is_success() {
-        return Err(ResearchDataError::FetchFailed {
-            provider: provider.to_string(),
-            reason: format!("HTTP {status}"),
-        });
-    }
-    resp.json::<Value>()
-        .await
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: provider.to_string(),
-            reason: format!("invalid JSON: {e}"),
-        })
 }
 
 #[cfg(test)]

@@ -2,29 +2,25 @@
 //! properties (MW, XLogP, TPSA, HBD, HBA, CanonicalSMILES, InChIKey) with
 //! deterministic CNS MPO and BBB permeability heuristic scoring.
 
-use std::str::FromStr;
-use std::time::{Duration, Instant};
-
-use reqwest::Client;
-use rust_decimal::Decimal;
 use serde_json::Value;
-use tokio::sync::Mutex;
 
+use super::http::{
+    ThrottledClient, json_decimal as parse_decimal_field, json_str as parse_nonempty_str,
+    json_u32 as parse_u32_field,
+};
 use crate::domain::translational_forensics::PubChemCompoundProperties;
 use crate::engine::translational_forensics::compute_cns_mpo_and_bbb;
 use crate::research_data::ResearchDataError;
 
 const PUBCHEM_BASE_URL: &str = "https://pubchem.ncbi.nlm.nih.gov/rest/pug";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; PubChem PUG-REST Client)";
 const PROPERTY_FIELDS: &str =
     "MolecularWeight,XLogP,TPSA,HBondDonorCount,HBondAcceptorCount,CanonicalSMILES,InChIKey";
 
 /// Rate-limited zero-key PubChem PUG-REST client.
 pub struct PubChemProvider {
-    client: Client,
+    http: ThrottledClient,
     base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for PubChemProvider {
@@ -35,31 +31,14 @@ impl Default for PubChemProvider {
 
 impl PubChemProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for PubChem");
         Self {
-            client,
+            http: ThrottledClient::new("pubchem", USER_AGENT, 20, 250),
             base_url: PUBCHEM_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
     }
 
     pub fn provider_key(&self) -> &'static str {
         "pubchem_pug_rest"
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     /// Fetch physicochemical properties for a compound by generic/brand name
@@ -73,7 +52,6 @@ impl PubChemProvider {
             return Ok(None);
         }
 
-        self.throttle().await;
         let encoded_name: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -82,70 +60,11 @@ impl PubChemProvider {
             self.base_url, encoded_name, PROPERTY_FIELDS
         );
 
-        let resp = self
-            .client
-            .get(&url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "pubchem".into(),
-                reason: e.to_string(),
-            })?;
-
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let Some(json) = self.http.get_json_allow_404(&url).await? else {
             return Ok(None);
-        }
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        {
-            return Err(ResearchDataError::ProviderUnavailable(format!(
-                "PubChem rate limited / unavailable (HTTP {})",
-                resp.status()
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "pubchem".into(),
-                reason: format!("HTTP {}", resp.status()),
-            });
-        }
-
-        let json = resp
-            .json::<Value>()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "pubchem".into(),
-                reason: format!("invalid JSON: {e}"),
-            })?;
-
+        };
         Ok(parse_pubchem_properties(trimmed, &json))
     }
-}
-
-fn parse_decimal_field(obj: &Value, key: &str) -> Option<Decimal> {
-    let v = obj.get(key)?;
-    if let Some(s) = v.as_str() {
-        Decimal::from_str(s.trim()).ok()
-    } else if let Some(f) = v.as_f64() {
-        Decimal::from_str(&f.to_string()).ok()
-    } else {
-        v.as_i64().map(Decimal::from)
-    }
-}
-
-fn parse_u32_field(obj: &Value, key: &str) -> Option<u32> {
-    let v = obj.get(key)?;
-    v.as_u64()
-        .and_then(|n| u32::try_from(n).ok())
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
-}
-
-fn parse_nonempty_str(obj: &Value, key: &str) -> Option<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Parse a PubChem PUG-REST `PropertyTable` JSON payload into [`PubChemCompoundProperties`]

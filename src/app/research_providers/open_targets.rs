@@ -4,15 +4,13 @@
 //! pathways, and target safety liabilities.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
+use super::http::{DEFAULT_USER_AGENT, ThrottledClient, truncate_ellipsis as truncate};
 use crate::domain::target_biology::{
     DepMapLineageDependency, OpenTargetsSearchHit, TargetBaselineExpression, TargetBiologyProfile,
     TargetDiseaseAssociation, TargetGeneticConstraint, TargetInteractionEdge, TargetKnownDrugRef,
@@ -21,8 +19,6 @@ use crate::domain::target_biology::{
 use crate::research_data::{BoxFuture, ResearchDataError, TargetBiologyProvider};
 
 const OPEN_TARGETS_GRAPHQL_URL: &str = "https://api.platform.opentargets.org/api/v4/graphql";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
-const DEFAULT_USER_AGENT: &str = "Tome/0.1 (+https://github.com/JoaoLuis00/Tome)";
 const MAX_EXPRESSION_ROWS: usize = 16;
 
 const SEARCH_TARGETS_QUERY: &str = r#"
@@ -233,9 +229,8 @@ query TargetProfileCore($ensemblId: String!) {
 
 /// Rate-limited Open Targets GraphQL v4 client implementing [`TargetBiologyProvider`].
 pub struct OpenTargetsProvider {
-    client: reqwest::Client,
+    http: ThrottledClient,
     endpoint: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for OpenTargetsProvider {
@@ -246,34 +241,10 @@ impl Default for OpenTargetsProvider {
 
 impl OpenTargetsProvider {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to construct reqwest HTTP client");
         Self {
-            client,
+            http: ThrottledClient::new("open_targets", DEFAULT_USER_AGENT, 30, 200),
             endpoint: OPEN_TARGETS_GRAPHQL_URL.to_string(),
-            last_request: Mutex::new(None),
         }
-    }
-
-    async fn wait_rate_limit(&self) {
-        let mut last = self.last_request.lock().await;
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
-    fn default_headers() -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers
     }
 
     async fn post_graphql(
@@ -281,46 +252,11 @@ impl OpenTargetsProvider {
         query: &str,
         variables: Value,
     ) -> Result<Value, ResearchDataError> {
-        self.wait_rate_limit().await;
-
         let payload = json!({
             "query": query,
             "variables": variables,
         });
-
-        let resp = self
-            .client
-            .post(&self.endpoint)
-            .headers(Self::default_headers())
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "open_targets".into(),
-                reason: format!("request failed: {e}"),
-            })?;
-
-        let status = resp.status();
-        if status.as_u16() == 429 {
-            return Err(ResearchDataError::ProviderUnavailable(
-                "open_targets rate limited (HTTP 429)".into(),
-            ));
-        }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ResearchDataError::FetchFailed {
-                provider: "open_targets".into(),
-                reason: format!("HTTP {}: {}", status.as_u16(), truncate(&body, 240)),
-            });
-        }
-
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "open_targets".into(),
-                reason: format!("invalid JSON: {e}"),
-            })?;
+        let body = self.http.post_json(&self.endpoint, &payload).await?;
 
         if let Some(errors) = body.get("errors").and_then(Value::as_array)
             && !errors.is_empty()
@@ -1006,16 +942,6 @@ fn json_to_decimal(val: Option<&Value>) -> Option<Decimal> {
         return None;
     }
     Decimal::from_f64(f).map(|d| d.round_dp(4))
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
 }
 
 #[cfg(test)]

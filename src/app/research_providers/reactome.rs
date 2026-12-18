@@ -7,30 +7,25 @@
 //! for [`crate::engine::modality_fit::stress_test_escape_pathways`].
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
 
-use reqwest::Client;
 use rust_decimal::Decimal;
 use rust_decimal::dec;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use url::Url;
 
+use super::http::{ThrottledClient, is_safe_path_segment, url_with_params};
 use crate::domain::modality_fit::{PathwayEdgeKind, PathwayInteractionEdge};
 use crate::research_data::{BoxFuture, PathwayInteractionProvider, ResearchDataError};
 
 const REACTOME_BASE_URL: &str = "https://reactome.org/ContentService";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; Reactome Content Service Client)";
 const MAX_PATHWAYS_PER_QUERY: usize = 3;
 
 /// Rate-limited Reactome Content Service client implementing
 /// [`PathwayInteractionProvider`].
 pub struct ReactomePathwayProvider {
-    client: Client,
+    http: ThrottledClient,
     base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for ReactomePathwayProvider {
@@ -41,69 +36,15 @@ impl Default for ReactomePathwayProvider {
 
 impl ReactomePathwayProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for Reactome");
         Self {
-            client,
+            http: ThrottledClient::new("reactome", USER_AGENT, 20, 250),
             base_url: REACTOME_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
-    }
-
-    async fn get_json(&self, url: &str) -> Result<Value, ResearchDataError> {
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "reactome".into(),
-                reason: e.to_string(),
-            })?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(ResearchDataError::NotFound {
-                provider: "reactome".into(),
-                resource: url.to_string(),
-            });
-        }
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ResearchDataError::ProviderUnavailable(
-                "reactome rate limited (HTTP 429)".into(),
-            ));
-        }
-        if !resp.status().is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "reactome".into(),
-                reason: format!("HTTP {}", resp.status()),
-            });
-        }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "reactome".into(),
-                reason: format!("invalid JSON: {e}"),
-            })
     }
 
     async fn fetch_for_gene(
@@ -122,7 +63,8 @@ impl ReactomePathwayProvider {
             });
         }
 
-        let search_url = Url::parse_with_params(
+        let search_url = url_with_params(
+            "reactome",
             &format!("{}/search/query", self.base_url),
             &[
                 ("query", symbol.as_str()),
@@ -130,12 +72,8 @@ impl ReactomePathwayProvider {
                 ("types", "Pathway"),
                 ("cluster", "true"),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "reactome".into(),
-            reason: format!("invalid search URL: {e}"),
-        })?;
-        let pathways = match self.get_json(search_url.as_str()).await {
+        )?;
+        let pathways = match self.http.get_json_404_err(&search_url).await {
             Ok(json) => parse_reactome_pathway_search(&json, MAX_PATHWAYS_PER_QUERY),
             Err(ResearchDataError::NotFound { .. }) => Vec::new(),
             Err(err) => return Err(err),
@@ -150,7 +88,7 @@ impl ReactomePathwayProvider {
                 "{}/data/participants/{}/referenceEntities",
                 self.base_url, st_id
             );
-            if let Ok(part_json) = self.get_json(&part_url).await {
+            if let Ok(part_json) = self.http.get_json_404_err(&part_url).await {
                 edges.extend(parse_reactome_participants(
                     &part_json, &symbol, &st_id, &name,
                 ));
@@ -162,24 +100,12 @@ impl ReactomePathwayProvider {
             "{}/interactors/static/molecule/{}/details",
             self.base_url, symbol
         );
-        if let Ok(inter_json) = self.get_json(&interactors_url).await {
+        if let Ok(inter_json) = self.http.get_json_404_err(&interactors_url).await {
             edges.extend(parse_reactome_interactors(&inter_json, &symbol));
         }
 
         Ok(dedup_and_truncate_edges(edges, limit))
     }
-}
-
-fn is_safe_path_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && !segment.contains('/')
-        && !segment.contains('\\')
-        && !segment.contains("..")
-        && !segment.contains('?')
-        && !segment.contains('#')
-        && segment
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 impl PathwayInteractionProvider for ReactomePathwayProvider {

@@ -4,28 +4,23 @@
 //! known class drug warnings.
 
 use std::str::FromStr;
-use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use url::Url;
 
+use super::http::{ThrottledClient, url_with_params};
 use crate::domain::read_through::{ChEmblDrugWarning, ChEmblTargetBenchmark};
 use crate::domain::translational_forensics::ChEmblAssayPotencySplit;
 use crate::research_data::{BoxFuture, ChEmblProvider, ResearchDataError};
 
 const CHEMBL_BASE_URL: &str = "https://www.ebi.ac.uk/chembl/api/data";
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(300);
 const USER_AGENT: &str = "Tome/0.1 (Personal Investment Platform; EBI ChEMBL Client)";
 
 /// Rate-limited EBI ChEMBL REST client implementing [`ChEmblProvider`].
 pub struct EbiChEmblProvider {
-    client: Client,
+    http: ThrottledClient,
     base_url: String,
-    last_request: Mutex<Option<Instant>>,
 }
 
 impl Default for EbiChEmblProvider {
@@ -36,58 +31,14 @@ impl Default for EbiChEmblProvider {
 
 impl EbiChEmblProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("failed to build reqwest client for EBI ChEMBL");
         Self {
-            client,
+            http: ThrottledClient::new("chembl", USER_AGENT, 20, 300),
             base_url: CHEMBL_BASE_URL.to_string(),
-            last_request: Mutex::new(None),
         }
-    }
-
-    async fn throttle(&self) {
-        let mut guard = self.last_request.lock().await;
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < MIN_REQUEST_INTERVAL {
-                tokio::time::sleep(MIN_REQUEST_INTERVAL - elapsed).await;
-            }
-        }
-        *guard = Some(Instant::now());
     }
 
     async fn get_json(&self, url: &str) -> Result<Value, ResearchDataError> {
-        self.throttle().await;
-        let resp = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "chembl".into(),
-                reason: e.to_string(),
-            })?;
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(ResearchDataError::ProviderUnavailable(
-                "EBI ChEMBL rate limited (HTTP 429)".into(),
-            ));
-        }
-        if !resp.status().is_success() {
-            return Err(ResearchDataError::FetchFailed {
-                provider: "chembl".into(),
-                reason: format!("HTTP {}", resp.status()),
-            });
-        }
-        resp.json::<Value>()
-            .await
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "chembl".into(),
-                reason: format!("invalid JSON: {e}"),
-            })
+        self.http.get_json(url).await
     }
 
     /// Fetch IC50 activities for a human target and separate biochemical (`B`/binding)
@@ -101,24 +52,22 @@ impl EbiChEmblProvider {
             return Ok(None);
         }
 
-        let target_url = Url::parse_with_params(
+        let target_url = url_with_params(
+            "chembl",
             &format!("{}/target.json", self.base_url),
             &[
                 ("target_synonym__iexact", symbol.as_str()),
                 ("organism__iexact", "Homo sapiens"),
                 ("limit", "5"),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "chembl".into(),
-            reason: format!("invalid target URL: {e}"),
-        })?;
-        let target_json = self.get_json(target_url.as_str()).await?;
+        )?;
+        let target_json = self.get_json(&target_url).await?;
         let Some((target_chembl_id, _pref_name)) = parse_chembl_target(&target_json) else {
             return Ok(None);
         };
 
-        let act_url = Url::parse_with_params(
+        let act_url = url_with_params(
+            "chembl",
             &format!("{}/activity.json", self.base_url),
             &[
                 ("target_chembl_id", target_chembl_id.as_str()),
@@ -126,12 +75,8 @@ impl EbiChEmblProvider {
                 ("standard_units", "nM"),
                 ("limit", "100"),
             ],
-        )
-        .map_err(|e| ResearchDataError::FetchFailed {
-            provider: "chembl".into(),
-            reason: format!("invalid activity URL: {e}"),
-        })?;
-        let act_json = self.get_json(act_url.as_str()).await?;
+        )?;
+        let act_json = self.get_json(&act_url).await?;
         Ok(Some(parse_chembl_assay_potency_split(
             &act_json,
             Some(target_chembl_id),
@@ -154,7 +99,8 @@ impl ChEmblProvider for EbiChEmblProvider {
                 return Ok(None);
             }
 
-            let target_url = Url::parse_with_params(
+            let target_url = url_with_params(
+                "chembl",
                 &format!("{}/target.json", self.base_url),
                 &[
                     ("target_synonym__iexact", symbol.as_str()),
@@ -166,28 +112,23 @@ impl ChEmblProvider for EbiChEmblProvider {
                 provider: "chembl".into(),
                 reason: format!("invalid target URL: {e}"),
             })?;
-            let target_json = self.get_json(target_url.as_str()).await?;
+            let target_json = self.get_json(&target_url).await?;
             let Some((target_chembl_id, pref_name)) = parse_chembl_target(&target_json) else {
                 return Ok(None);
             };
 
-            let mech_url = Url::parse_with_params(
+            let mech_url = url_with_params(
+                "chembl",
                 &format!("{}/mechanism.json", self.base_url),
                 &[
                     ("target_chembl_id", target_chembl_id.as_str()),
                     ("limit", "50"),
                 ],
-            )
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "chembl".into(),
-                reason: format!("invalid mechanism URL: {e}"),
-            })?;
-            let mech_json = self
-                .get_json(mech_url.as_str())
-                .await
-                .unwrap_or(Value::Null);
+            )?;
+            let mech_json = self.get_json(&mech_url).await.unwrap_or(Value::Null);
 
-            let act_url = Url::parse_with_params(
+            let act_url = url_with_params(
+                "chembl",
                 &format!("{}/activity.json", self.base_url),
                 &[
                     ("target_chembl_id", target_chembl_id.as_str()),
@@ -195,12 +136,8 @@ impl ChEmblProvider for EbiChEmblProvider {
                     ("standard_units", "nM"),
                     ("limit", "50"),
                 ],
-            )
-            .map_err(|e| ResearchDataError::FetchFailed {
-                provider: "chembl".into(),
-                reason: format!("invalid activity URL: {e}"),
-            })?;
-            let act_json = self.get_json(act_url.as_str()).await.unwrap_or(Value::Null);
+            )?;
+            let act_json = self.get_json(&act_url).await.unwrap_or(Value::Null);
 
             let (approved_drug_count, clinical_mechanism_count, mechanism_actions, molecule_ids) =
                 parse_chembl_mechanisms(&mech_json);
@@ -213,13 +150,14 @@ impl ChEmblProvider for EbiChEmblProvider {
                     .take(10)
                     .collect::<Vec<_>>()
                     .join(",");
-                if let Ok(warn_url) = Url::parse_with_params(
+                if let Ok(warn_url) = url_with_params(
+                    "chembl",
                     &format!("{}/drug_warning.json", self.base_url),
                     &[
                         ("molecule_chembl_id__in", ids_csv.as_str()),
                         ("limit", "20"),
                     ],
-                ) && let Ok(warn_json) = self.get_json(warn_url.as_str()).await
+                ) && let Ok(warn_json) = self.get_json(&warn_url).await
                 {
                     drug_warnings = parse_chembl_drug_warnings(&warn_json);
                 }
