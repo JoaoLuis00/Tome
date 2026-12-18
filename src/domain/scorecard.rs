@@ -2,7 +2,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -11,100 +10,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::AssetId;
 
-/// Evaluation status for an individual scorecard rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleStatus {
-    Pass,
-    Watch,
-    Fail,
-    #[default]
-    NeedsData,
-}
-
-impl RuleStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Watch => "watch",
-            Self::Fail => "fail",
-            Self::NeedsData => "needs_data",
-        }
+string_enum! {
+    /// Evaluation status for an individual scorecard rule.
+    #[derive(Default)]
+    pub enum RuleStatus {
+        Pass => ("pass", "Pass"),
+        Watch => ("watch", "Watch"),
+        Fail => ("fail", "Fail"),
+        #[default]
+        NeedsData => ("needs_data", "Needs Data") | "needs_review" | "unknown",
     }
+    from_str_quoted: "invalid scorecard rule status:";
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "Pass",
-            Self::Watch => "Watch",
-            Self::Fail => "Fail",
-            Self::NeedsData => "Needs Data",
-        }
+string_enum! {
+    /// Degree of automation for evaluating a scorecard rule.
+    pub enum RuleAutomation {
+        Auto => "auto",
+        SemiAuto => "semi_auto",
+        Qualitative => "qualitative",
     }
+    no_display;
 }
 
-impl fmt::Display for RuleStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Canonical identifier for each of the 7 biotech investment scorecard rules.
+    #[derive(PartialOrd, Ord)]
+    pub enum ScorecardRuleKey {
+        Rule1Dominance => "rule_1_dominance",
+        Rule2AcquirerValue => "rule_2_acquirer_value",
+        Rule3SpecialistFunds => "rule_3_specialist_funds",
+        Rule4CashRunway => "rule_4_cash_runway",
+        Rule5TamOver1b => "rule_5_tam_over_1b",
+        Rule6MinimalCompetition => "rule_6_minimal_competition",
+        Rule7ValuationAsymmetry => "rule_7_valuation_asymmetry",
     }
-}
-
-impl FromStr for RuleStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pass" => Ok(Self::Pass),
-            "watch" => Ok(Self::Watch),
-            "fail" => Ok(Self::Fail),
-            "needs_data" | "needs_review" | "unknown" => Ok(Self::NeedsData),
-            other => Err(format!("invalid scorecard rule status: '{other}'")),
-        }
-    }
-}
-
-/// Degree of automation for evaluating a scorecard rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleAutomation {
-    Auto,
-    SemiAuto,
-    Qualitative,
-}
-
-impl RuleAutomation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::SemiAuto => "semi_auto",
-            Self::Qualitative => "qualitative",
-        }
-    }
-}
-
-/// Canonical identifier for each of the 7 biotech investment scorecard rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScorecardRuleKey {
-    Rule1Dominance,
-    Rule2AcquirerValue,
-    Rule3SpecialistFunds,
-    Rule4CashRunway,
-    Rule5TamOver1b,
-    Rule6MinimalCompetition,
-    Rule7ValuationAsymmetry,
+    all;
 }
 
 impl ScorecardRuleKey {
-    pub const ALL: [ScorecardRuleKey; 7] = [
-        Self::Rule1Dominance,
-        Self::Rule2AcquirerValue,
-        Self::Rule3SpecialistFunds,
-        Self::Rule4CashRunway,
-        Self::Rule5TamOver1b,
-        Self::Rule6MinimalCompetition,
-        Self::Rule7ValuationAsymmetry,
-    ];
-
     pub fn number(self) -> u8 {
         match self {
             Self::Rule1Dominance => 1,
@@ -114,18 +58,6 @@ impl ScorecardRuleKey {
             Self::Rule5TamOver1b => 5,
             Self::Rule6MinimalCompetition => 6,
             Self::Rule7ValuationAsymmetry => 7,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Rule1Dominance => "rule_1_dominance",
-            Self::Rule2AcquirerValue => "rule_2_acquirer_value",
-            Self::Rule3SpecialistFunds => "rule_3_specialist_funds",
-            Self::Rule4CashRunway => "rule_4_cash_runway",
-            Self::Rule5TamOver1b => "rule_5_tam_over_1b",
-            Self::Rule6MinimalCompetition => "rule_6_minimal_competition",
-            Self::Rule7ValuationAsymmetry => "rule_7_valuation_asymmetry",
         }
     }
 
@@ -151,12 +83,6 @@ impl ScorecardRuleKey {
                 RuleAutomation::Auto
             }
         }
-    }
-}
-
-impl fmt::Display for ScorecardRuleKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

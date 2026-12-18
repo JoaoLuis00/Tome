@@ -2,8 +2,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -11,53 +9,23 @@ use serde::{Deserialize, Serialize};
 use crate::domain::research::EndpointHardness;
 use crate::ids::{ClinicalTrialId, ProtocolComparisonId};
 
-/// Shared 3-level risk tier used across protocol cross-exam and safety forensics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskTier {
-    Low,
-    Moderate,
-    High,
-}
-
-impl RiskTier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Moderate => "moderate",
-            Self::High => "high",
-        }
+string_enum! {
+    /// Shared 3-level risk tier used across protocol cross-exam and safety forensics.
+    #[derive(PartialOrd, Ord)]
+    pub enum RiskTier {
+        Low => "low",
+        Moderate => "moderate",
+        High => "high",
     }
 }
 
-impl fmt::Display for RiskTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Severity tag for individual protocol predicate diffs and forensics flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForensicsSeverity {
-    Info,
-    Warning,
-    Critical,
-}
-
-impl ForensicsSeverity {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Warning => "warning",
-            Self::Critical => "critical",
-        }
-    }
-}
-
-impl fmt::Display for ForensicsSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Severity tag for individual protocol predicate diffs and forensics flags.
+    #[derive(PartialOrd, Ord)]
+    pub enum ForensicsSeverity {
+        Info => "info",
+        Warning => "warning",
+        Critical => "critical",
     }
 }
 
@@ -112,33 +80,19 @@ pub struct ProtocolPredicateDiff {
     pub severity: ForensicsSeverity,
 }
 
-/// Structured translation-risk drift flag produced by `cross_examine_protocols`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProtocolDriftFlagKind {
-    EligibilityBroadening,
-    EligibilityNarrowing,
-    EndpointHardnessJump,
-    TimeframeExtension,
-    GeoMixDilution,
-    ComparatorUpgrade,
-    BiomarkerEnrichmentShift,
-    SmallNOverfittingRisk,
-}
-
-impl ProtocolDriftFlagKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::EligibilityBroadening => "eligibility_broadening",
-            Self::EligibilityNarrowing => "eligibility_narrowing",
-            Self::EndpointHardnessJump => "endpoint_hardness_jump",
-            Self::TimeframeExtension => "timeframe_extension",
-            Self::GeoMixDilution => "geo_mix_dilution",
-            Self::ComparatorUpgrade => "comparator_upgrade",
-            Self::BiomarkerEnrichmentShift => "biomarker_enrichment_shift",
-            Self::SmallNOverfittingRisk => "small_n_overfitting_risk",
-        }
+string_enum! {
+    /// Structured translation-risk drift flag produced by `cross_examine_protocols`.
+    pub enum ProtocolDriftFlagKind {
+        EligibilityBroadening => "eligibility_broadening",
+        EligibilityNarrowing => "eligibility_narrowing",
+        EndpointHardnessJump => "endpoint_hardness_jump",
+        TimeframeExtension => "timeframe_extension",
+        GeoMixDilution => "geo_mix_dilution",
+        ComparatorUpgrade => "comparator_upgrade",
+        BiomarkerEnrichmentShift => "biomarker_enrichment_shift",
+        SmallNOverfittingRisk => "small_n_overfitting_risk",
     }
+    no_display;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

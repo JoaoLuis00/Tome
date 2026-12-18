@@ -5,6 +5,9 @@
 //! `PositionValuation`, `PortfolioSnapshot`). Nothing in this module knows
 //! about SQL, HTTP, or the CLI.
 
+#[macro_use]
+mod macros;
+
 pub mod alerts;
 pub mod asset;
 pub mod captable_forensics;

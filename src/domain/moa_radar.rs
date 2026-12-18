@@ -2,9 +2,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -13,78 +10,23 @@ use crate::domain::clinical_evidence::TherapeuticArea;
 use crate::domain::target_biology::GeneticDirectionality;
 use crate::ids::BiologicalTargetId;
 
-/// Strategic MoA archetype positioned in Causal Biology × Industry Crowding × Modality Unlock space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MoaArchetype {
-    ValidatedWhiteSpace,
-    ModalityUnlockInflection,
-    BestInClassFastFollower,
-    CrowdedMeToo,
-}
-
-impl MoaArchetype {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ValidatedWhiteSpace => "validated_white_space",
-            Self::ModalityUnlockInflection => "modality_unlock_inflection",
-            Self::BestInClassFastFollower => "best_in_class_fast_follower",
-            Self::CrowdedMeToo => "crowded_me_too",
-        }
+string_enum! {
+    /// Strategic MoA archetype positioned in Causal Biology × Industry Crowding × Modality Unlock space.
+    pub enum MoaArchetype {
+        ValidatedWhiteSpace => ("validated_white_space", "Validated White Space") | "white_space",
+        ModalityUnlockInflection => ("modality_unlock_inflection", "Modality Unlock Inflection") | "modality_unlock",
+        BestInClassFastFollower => ("best_in_class_fast_follower", "Best-in-Class Fast Follower") | "fast_follower",
+        CrowdedMeToo => ("crowded_me_too", "Crowded Me-Too") | "crowded",
     }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::ValidatedWhiteSpace => "Validated White Space",
-            Self::ModalityUnlockInflection => "Modality Unlock Inflection",
-            Self::BestInClassFastFollower => "Best-in-Class Fast Follower",
-            Self::CrowdedMeToo => "Crowded Me-Too",
-        }
-    }
+    from_str: "unknown MoA archetype";
 }
 
-impl fmt::Display for MoaArchetype {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for MoaArchetype {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "validated_white_space" | "white_space" => Ok(Self::ValidatedWhiteSpace),
-            "modality_unlock_inflection" | "modality_unlock" => Ok(Self::ModalityUnlockInflection),
-            "best_in_class_fast_follower" | "fast_follower" => Ok(Self::BestInClassFastFollower),
-            "crowded_me_too" | "crowded" => Ok(Self::CrowdedMeToo),
-            other => Err(format!("unknown MoA archetype: {other}")),
-        }
-    }
-}
-
-/// Source used to measure active industry competitive crowding for a target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrowdingSource {
-    CtgovIndustryLive,
-    OpenTargetsFallback,
-    LocalTracked,
-}
-
-impl CrowdingSource {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::CtgovIndustryLive => "ctgov_industry_live",
-            Self::OpenTargetsFallback => "open_targets_fallback",
-            Self::LocalTracked => "local_tracked",
-        }
-    }
-}
-
-impl fmt::Display for CrowdingSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Source used to measure active industry competitive crowding for a target.
+    pub enum CrowdingSource {
+        CtgovIndustryLive => "ctgov_industry_live",
+        OpenTargetsFallback => "open_targets_fallback",
+        LocalTracked => "local_tracked",
     }
 }
 

@@ -3,9 +3,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -13,126 +10,35 @@ use serde::{Deserialize, Serialize};
 // 1. Surrogate Calibration Registry
 // ---------------------------------------------------------------------------
 
-/// Broad therapeutic area for surrogate biomarker calibration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SurrogateTherapeuticArea {
-    Oncology,
-    CnsNeurology,
-    Cardiometabolic,
-    Immunology,
-    RareDisease,
-    LiverMash,
+string_enum! {
+    /// Broad therapeutic area for surrogate biomarker calibration.
+    pub enum SurrogateTherapeuticArea {
+        Oncology => ("oncology", "Oncology"),
+        CnsNeurology => ("cns_neurology", "CNS / Neurology") | "cns" | "neurology",
+        Cardiometabolic => ("cardiometabolic", "Cardiometabolic") | "cardiovascular" | "metabolic",
+        Immunology => ("immunology", "Immunology") | "inflammation",
+        RareDisease => ("rare_disease", "Rare Disease") | "rare",
+        LiverMash => ("liver_mash", "Liver / MASH") | "mash" | "nash" | "liver",
+    }
+    all;
+    from_str: "unknown surrogate therapeutic area";
 }
 
-impl SurrogateTherapeuticArea {
-    pub const ALL: [Self; 6] = [
-        Self::Oncology,
-        Self::CnsNeurology,
-        Self::Cardiometabolic,
-        Self::Immunology,
-        Self::RareDisease,
-        Self::LiverMash,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Oncology => "oncology",
-            Self::CnsNeurology => "cns_neurology",
-            Self::Cardiometabolic => "cardiometabolic",
-            Self::Immunology => "immunology",
-            Self::RareDisease => "rare_disease",
-            Self::LiverMash => "liver_mash",
-        }
+string_enum! {
+    /// Strength of FDA / regulatory precedent for a surrogate endpoint.
+    #[derive(Default)]
+    pub enum FdaPrecedentStrength {
+        /// Accepted for traditional (full) approval across multiple programs.
+        Validated => ("validated", "Validated"),
+        /// Accepted as "reasonably likely to predict clinical benefit" (Accelerated Approval).
+        ReasonablyLikely => ("reasonably_likely", "Reasonably Likely (AA)"),
+        /// Used in Phase 1/2 proof-of-concept; not accepted as a registrational surrogate.
+        #[default]
+        Exploratory => ("exploratory", "Exploratory"),
+        /// Prior drugs hit the biomarker decisively yet failed clinical outcome trials.
+        FailedHistorical => ("failed_historical", "Failed Historical"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Oncology => "Oncology",
-            Self::CnsNeurology => "CNS / Neurology",
-            Self::Cardiometabolic => "Cardiometabolic",
-            Self::Immunology => "Immunology",
-            Self::RareDisease => "Rare Disease",
-            Self::LiverMash => "Liver / MASH",
-        }
-    }
-}
-
-impl fmt::Display for SurrogateTherapeuticArea {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for SurrogateTherapeuticArea {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "oncology" => Ok(Self::Oncology),
-            "cns_neurology" | "cns" | "neurology" => Ok(Self::CnsNeurology),
-            "cardiometabolic" | "cardiovascular" | "metabolic" => Ok(Self::Cardiometabolic),
-            "immunology" | "inflammation" => Ok(Self::Immunology),
-            "rare_disease" | "rare" => Ok(Self::RareDisease),
-            "liver_mash" | "mash" | "nash" | "liver" => Ok(Self::LiverMash),
-            other => Err(format!("unknown surrogate therapeutic area: {other}")),
-        }
-    }
-}
-
-/// Strength of FDA / regulatory precedent for a surrogate endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FdaPrecedentStrength {
-    /// Accepted for traditional (full) approval across multiple programs.
-    Validated,
-    /// Accepted as "reasonably likely to predict clinical benefit" (Accelerated Approval).
-    ReasonablyLikely,
-    /// Used in Phase 1/2 proof-of-concept; not accepted as a registrational surrogate.
-    #[default]
-    Exploratory,
-    /// Prior drugs hit the biomarker decisively yet failed clinical outcome trials.
-    FailedHistorical,
-}
-
-impl FdaPrecedentStrength {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Validated => "validated",
-            Self::ReasonablyLikely => "reasonably_likely",
-            Self::Exploratory => "exploratory",
-            Self::FailedHistorical => "failed_historical",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Validated => "Validated",
-            Self::ReasonablyLikely => "Reasonably Likely (AA)",
-            Self::Exploratory => "Exploratory",
-            Self::FailedHistorical => "Failed Historical",
-        }
-    }
-}
-
-impl fmt::Display for FdaPrecedentStrength {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for FdaPrecedentStrength {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "validated" => Ok(Self::Validated),
-            "reasonably_likely" => Ok(Self::ReasonablyLikely),
-            "exploratory" => Ok(Self::Exploratory),
-            "failed_historical" => Ok(Self::FailedHistorical),
-            other => Err(format!("unknown FDA precedent strength: {other}")),
-        }
-    }
+    from_str: "unknown FDA precedent strength";
 }
 
 /// Documented historical case where a drug or class hit the biomarker but
@@ -169,104 +75,39 @@ pub struct SurrogateCalibrationEntry {
 // 2. 4-Link Translational Chain Auditor
 // ---------------------------------------------------------------------------
 
-/// The four sequential links of the Morgan/Pfizer-style translational chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranslationalLink {
-    FreeDrugExposure,
-    TargetEngagement,
-    PdBiomarkerModulation,
-    BiomarkerToClinicalSurrogacy,
+string_enum! {
+    /// The four sequential links of the Morgan/Pfizer-style translational chain.
+    pub enum TranslationalLink {
+        FreeDrugExposure => ("free_drug_exposure", "Link 1: Free Drug Exposure"),
+        TargetEngagement => ("target_engagement", "Link 2: Disease-Tissue Target Engagement / RO"),
+        PdBiomarkerModulation => ("pd_biomarker_modulation", "Link 3: PD Biomarker Modulation"),
+        BiomarkerToClinicalSurrogacy => ("biomarker_to_clinical_surrogacy", "Link 4: Biomarker-to-Clinical Surrogacy"),
+    }
+    all;
 }
 
-impl TranslationalLink {
-    pub const ALL: [Self; 4] = [
-        Self::FreeDrugExposure,
-        Self::TargetEngagement,
-        Self::PdBiomarkerModulation,
-        Self::BiomarkerToClinicalSurrogacy,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FreeDrugExposure => "free_drug_exposure",
-            Self::TargetEngagement => "target_engagement",
-            Self::PdBiomarkerModulation => "pd_biomarker_modulation",
-            Self::BiomarkerToClinicalSurrogacy => "biomarker_to_clinical_surrogacy",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FreeDrugExposure => "Link 1: Free Drug Exposure",
-            Self::TargetEngagement => "Link 2: Disease-Tissue Target Engagement / RO",
-            Self::PdBiomarkerModulation => "Link 3: PD Biomarker Modulation",
-            Self::BiomarkerToClinicalSurrogacy => "Link 4: Biomarker-to-Clinical Surrogacy",
-        }
+string_enum! {
+    /// Qualitative status for a single link in the 4-link translational chain.
+    #[derive(Default)]
+    pub enum LinkStatus {
+        Strong => "strong",
+        Moderate => "moderate",
+        Weak => "weak",
+        Broken => "broken",
+        #[default]
+        Unverified => "unverified",
     }
 }
 
-impl fmt::Display for TranslationalLink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Qualitative status for a single link in the 4-link translational chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkStatus {
-    Strong,
-    Moderate,
-    Weak,
-    Broken,
-    #[default]
-    Unverified,
-}
-
-impl LinkStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Strong => "strong",
-            Self::Moderate => "moderate",
-            Self::Weak => "weak",
-            Self::Broken => "broken",
-            Self::Unverified => "unverified",
-        }
-    }
-}
-
-impl fmt::Display for LinkStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Overall translational confidence tier derived from the 4-link audit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TranslationalConfidenceTier {
-    High,
-    Moderate,
-    Low,
-    #[default]
-    CriticalRisk,
-}
-
-impl TranslationalConfidenceTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Moderate => "moderate",
-            Self::Low => "low",
-            Self::CriticalRisk => "critical_risk",
-        }
-    }
-}
-
-impl fmt::Display for TranslationalConfidenceTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Overall translational confidence tier derived from the 4-link audit.
+    #[derive(Default)]
+    pub enum TranslationalConfidenceTier {
+        High => "high",
+        Moderate => "moderate",
+        Low => "low",
+        #[default]
+        CriticalRisk => "critical_risk",
     }
 }
 
@@ -373,28 +214,12 @@ pub struct TranslationalLinkAssessment {
     pub gaps: Vec<String>,
 }
 
-/// Severity level for translational alerts and preclinical trap flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertSeverity {
-    Critical,
-    High,
-    Moderate,
-}
-
-impl AlertSeverity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::High => "high",
-            Self::Moderate => "moderate",
-        }
-    }
-}
-
-impl fmt::Display for AlertSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Severity level for translational alerts and preclinical trap flags.
+    pub enum AlertSeverity {
+        Critical => "critical",
+        High => "high",
+        Moderate => "moderate",
     }
 }
 
@@ -439,70 +264,34 @@ pub struct TranslationalChainAudit {
 // 3. Structured Preclinical Study Trap Rubric
 // ---------------------------------------------------------------------------
 
-/// Timing of drug administration relative to disease establishment in preclinical studies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreclinicalDosingRegimen {
-    /// Dosing begins only after established, measurable disease pathology.
-    TherapeuticEstablishedDisease,
-    /// Dosing begins at early/minimal disease onset.
-    EarlyIntervention,
-    /// Dosing begins before or concurrent with disease induction (major translational trap).
-    Prophylactic,
-    #[default]
-    Unknown,
-}
-
-impl PreclinicalDosingRegimen {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TherapeuticEstablishedDisease => "therapeutic_established_disease",
-            Self::EarlyIntervention => "early_intervention",
-            Self::Prophylactic => "prophylactic",
-            Self::Unknown => "unknown",
-        }
+string_enum! {
+    /// Timing of drug administration relative to disease establishment in preclinical studies.
+    #[derive(Default)]
+    pub enum PreclinicalDosingRegimen {
+        /// Dosing begins only after established, measurable disease pathology.
+        TherapeuticEstablishedDisease => "therapeutic_established_disease",
+        /// Dosing begins at early/minimal disease onset.
+        EarlyIntervention => "early_intervention",
+        /// Dosing begins before or concurrent with disease induction (major translational trap).
+        Prophylactic => "prophylactic",
+        #[default]
+        Unknown => "unknown",
     }
 }
 
-impl fmt::Display for PreclinicalDosingRegimen {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Preclinical disease model class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreclinicalAnimalModel {
-    HumanizedTransgenic,
-    Pdx,
-    Syngeneic,
-    Orthotopic,
-    SubcutaneousXenograft,
-    ChemicalInduced,
-    InVitroOnly,
-    #[default]
-    Unknown,
-}
-
-impl PreclinicalAnimalModel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HumanizedTransgenic => "humanized_transgenic",
-            Self::Pdx => "pdx",
-            Self::Syngeneic => "syngeneic",
-            Self::Orthotopic => "orthotopic",
-            Self::SubcutaneousXenograft => "subcutaneous_xenograft",
-            Self::ChemicalInduced => "chemical_induced",
-            Self::InVitroOnly => "in_vitro_only",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl fmt::Display for PreclinicalAnimalModel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Preclinical disease model class.
+    #[derive(Default)]
+    pub enum PreclinicalAnimalModel {
+        HumanizedTransgenic => "humanized_transgenic",
+        Pdx => "pdx",
+        Syngeneic => "syngeneic",
+        Orthotopic => "orthotopic",
+        SubcutaneousXenograft => "subcutaneous_xenograft",
+        ChemicalInduced => "chemical_induced",
+        InVitroOnly => "in_vitro_only",
+        #[default]
+        Unknown => "unknown",
     }
 }
 
@@ -538,34 +327,15 @@ pub struct PreclinicalStudyInput {
     pub vehicle_notes: String,
 }
 
-/// Categories of preclinical translational traps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreclinicalTrapKind {
-    ProphylacticDosing,
-    ExcessiveExposureMultiple,
-    WeakAnimalModel,
-    SpeciesHomologyMismatch,
-    ExperimentalRigorDeficit,
-    VehicleFormulationArtifact,
-}
-
-impl PreclinicalTrapKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ProphylacticDosing => "prophylactic_dosing",
-            Self::ExcessiveExposureMultiple => "excessive_exposure_multiple",
-            Self::WeakAnimalModel => "weak_animal_model",
-            Self::SpeciesHomologyMismatch => "species_homology_mismatch",
-            Self::ExperimentalRigorDeficit => "experimental_rigor_deficit",
-            Self::VehicleFormulationArtifact => "vehicle_formulation_artifact",
-        }
-    }
-}
-
-impl fmt::Display for PreclinicalTrapKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Categories of preclinical translational traps.
+    pub enum PreclinicalTrapKind {
+        ProphylacticDosing => "prophylactic_dosing",
+        ExcessiveExposureMultiple => "excessive_exposure_multiple",
+        WeakAnimalModel => "weak_animal_model",
+        SpeciesHomologyMismatch => "species_homology_mismatch",
+        ExperimentalRigorDeficit => "experimental_rigor_deficit",
+        VehicleFormulationArtifact => "vehicle_formulation_artifact",
     }
 }
 
@@ -590,31 +360,15 @@ pub struct PreclinicalDomainScore {
     pub assessment: String,
 }
 
-/// Overall translatability tier for a preclinical study.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PreclinicalTranslatabilityTier {
-    High,
-    Moderate,
-    Low,
-    #[default]
-    HighTrapRisk,
-}
-
-impl PreclinicalTranslatabilityTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Moderate => "moderate",
-            Self::Low => "low",
-            Self::HighTrapRisk => "high_trap_risk",
-        }
-    }
-}
-
-impl fmt::Display for PreclinicalTranslatabilityTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Overall translatability tier for a preclinical study.
+    #[derive(Default)]
+    pub enum PreclinicalTranslatabilityTier {
+        High => "high",
+        Moderate => "moderate",
+        Low => "low",
+        #[default]
+        HighTrapRisk => "high_trap_risk",
     }
 }
 

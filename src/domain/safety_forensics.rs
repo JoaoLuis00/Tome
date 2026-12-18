@@ -143,31 +143,18 @@ impl TrialSafetyProfile {
     }
 }
 
-/// Category of intra-trial safety / disposition forensic signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SafetyForensicsFlagKind {
-    ToxicityCliff,
-    NonMonotonicDoseResponse,
-    AeDropoutAsymmetry,
-    LoeDropoutSurge,
-    BaselineArmImbalance,
-    TargetOrganOverlap,
-    ImmatureSafetyWindow,
-}
-
-impl SafetyForensicsFlagKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::ToxicityCliff => "toxicity_cliff",
-            Self::NonMonotonicDoseResponse => "non_monotonic_dose_response",
-            Self::AeDropoutAsymmetry => "ae_dropout_asymmetry",
-            Self::LoeDropoutSurge => "loe_dropout_surge",
-            Self::BaselineArmImbalance => "baseline_arm_imbalance",
-            Self::TargetOrganOverlap => "target_organ_overlap",
-            Self::ImmatureSafetyWindow => "immature_safety_window",
-        }
+string_enum! {
+    /// Category of intra-trial safety / disposition forensic signal.
+    pub enum SafetyForensicsFlagKind {
+        ToxicityCliff => "toxicity_cliff",
+        NonMonotonicDoseResponse => "non_monotonic_dose_response",
+        AeDropoutAsymmetry => "ae_dropout_asymmetry",
+        LoeDropoutSurge => "loe_dropout_surge",
+        BaselineArmImbalance => "baseline_arm_imbalance",
+        TargetOrganOverlap => "target_organ_overlap",
+        ImmatureSafetyWindow => "immature_safety_window",
     }
+    no_display;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

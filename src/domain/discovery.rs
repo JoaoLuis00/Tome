@@ -2,9 +2,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -13,133 +10,34 @@ use crate::domain::funds::ConsensusFundBrief;
 use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::ids::{AssetId, TrackedFundId};
 
-/// High-signal discovery feed category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryFeedKind {
-    ConvictionCluster,
-    Schedule13dg,
-    TrialInflection,
-    SpecialistDislocation,
+string_enum! {
+    /// High-signal discovery feed category.
+    #[derive(PartialOrd, Ord)]
+    pub enum DiscoveryFeedKind {
+        ConvictionCluster => ("conviction_cluster", "13F Conviction") | "13f" | "conviction",
+        Schedule13dg => ("schedule_13dg", "13G/13D >5%") | "13dg" | "13d" | "13g",
+        TrialInflection => ("trial_inflection", "Trial Inflection") | "trials" | "trial" | "inflections",
+        SpecialistDislocation => ("specialist_dislocation", "Dislocation") | "dislocations" | "dislocation",
+    }
+    from_str_quoted: "unknown discovery feed";
 }
 
-impl DiscoveryFeedKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ConvictionCluster => "conviction_cluster",
-            Self::Schedule13dg => "schedule_13dg",
-            Self::TrialInflection => "trial_inflection",
-            Self::SpecialistDislocation => "specialist_dislocation",
-        }
+string_enum! {
+    /// Persistent triage state for a candidate in SQLite.
+    pub enum DiscoveryStateKind {
+        Dismissed => "dismissed" | "dismiss",
+        Snoozed => "snoozed" | "snooze",
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ConvictionCluster => "13F Conviction",
-            Self::Schedule13dg => "13G/13D >5%",
-            Self::TrialInflection => "Trial Inflection",
-            Self::SpecialistDislocation => "Dislocation",
-        }
-    }
+    from_str_quoted: "unknown discovery state";
 }
 
-impl fmt::Display for DiscoveryFeedKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Classification for public-sponsor clinical trial inflections.
+    pub enum TrialInflectionKind {
+        NewRandomizedP2b3 => ("new_randomized_p2b3", "New Randomized P2b/3"),
+        PivotalWindow3To12m => ("pivotal_window_3_to_12m", "Pivotal Window (3-12m)"),
     }
-}
-
-impl FromStr for DiscoveryFeedKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "13f" | "conviction" | "conviction_cluster" => Ok(Self::ConvictionCluster),
-            "13dg" | "13d" | "13g" | "schedule_13dg" => Ok(Self::Schedule13dg),
-            "trials" | "trial" | "trial_inflection" | "inflections" => Ok(Self::TrialInflection),
-            "dislocations" | "dislocation" | "specialist_dislocation" => {
-                Ok(Self::SpecialistDislocation)
-            }
-            other => Err(format!("unknown discovery feed '{other}'")),
-        }
-    }
-}
-
-/// Persistent triage state for a candidate in SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiscoveryStateKind {
-    Dismissed,
-    Snoozed,
-}
-
-impl DiscoveryStateKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dismissed => "dismissed",
-            Self::Snoozed => "snoozed",
-        }
-    }
-}
-
-impl fmt::Display for DiscoveryStateKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DiscoveryStateKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "dismissed" | "dismiss" => Ok(Self::Dismissed),
-            "snoozed" | "snooze" => Ok(Self::Snoozed),
-            other => Err(format!("unknown discovery state '{other}'")),
-        }
-    }
-}
-
-/// Classification for public-sponsor clinical trial inflections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrialInflectionKind {
-    NewRandomizedP2b3,
-    PivotalWindow3To12m,
-}
-
-impl TrialInflectionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NewRandomizedP2b3 => "new_randomized_p2b3",
-            Self::PivotalWindow3To12m => "pivotal_window_3_to_12m",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NewRandomizedP2b3 => "New Randomized P2b/3",
-            Self::PivotalWindow3To12m => "Pivotal Window (3-12m)",
-        }
-    }
-}
-
-impl fmt::Display for TrialInflectionKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TrialInflectionKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "new_randomized_p2b3" => Ok(Self::NewRandomizedP2b3),
-            "pivotal_window_3_to_12m" => Ok(Self::PivotalWindow3To12m),
-            other => Err(format!("unknown trial inflection kind '{other}'")),
-        }
-    }
+    from_str_quoted: "unknown trial inflection kind";
 }
 
 /// Canonical candidate deduplication key across feeds and persistent dismiss/snooze state.

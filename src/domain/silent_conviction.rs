@@ -2,9 +2,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -13,107 +10,38 @@ use serde::{Deserialize, Serialize};
 // Top-Level Conviction Tier & Signal Taxonomy
 // ---------------------------------------------------------------------------
 
-/// Overall conviction tier synthesized from the five silent buildout pillars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConvictionTier {
-    BreakoutBuildout,
-    QuietAccumulation,
-    #[default]
-    Neutral,
-    RetrenchmentWarning,
+string_enum! {
+    /// Overall conviction tier synthesized from the five silent buildout pillars.
+    #[derive(Default)]
+    pub enum ConvictionTier {
+        BreakoutBuildout => ("breakout_buildout", "Breakout Buildout"),
+        QuietAccumulation => ("quiet_accumulation", "Quiet Accumulation"),
+        #[default]
+        Neutral => ("neutral", "Neutral"),
+        RetrenchmentWarning => ("retrenchment_warning", "Retrenchment Warning"),
+    }
+    from_str: "unknown conviction tier";
 }
 
-impl ConvictionTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BreakoutBuildout => "breakout_buildout",
-            Self::QuietAccumulation => "quiet_accumulation",
-            Self::Neutral => "neutral",
-            Self::RetrenchmentWarning => "retrenchment_warning",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::BreakoutBuildout => "Breakout Buildout",
-            Self::QuietAccumulation => "Quiet Accumulation",
-            Self::Neutral => "Neutral",
-            Self::RetrenchmentWarning => "Retrenchment Warning",
-        }
+string_enum! {
+    /// Polarity of a silent conviction signal card.
+    #[derive(Default)]
+    pub enum SignalDirection {
+        Bullish => "bullish",
+        #[default]
+        Neutral => "neutral",
+        Bearish => "bearish",
     }
 }
 
-impl fmt::Display for ConvictionTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ConvictionTier {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "breakout_buildout" => Ok(Self::BreakoutBuildout),
-            "quiet_accumulation" => Ok(Self::QuietAccumulation),
-            "neutral" => Ok(Self::Neutral),
-            "retrenchment_warning" => Ok(Self::RetrenchmentWarning),
-            other => Err(format!("unknown conviction tier: {other}")),
-        }
-    }
-}
-
-/// Polarity of a silent conviction signal card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignalDirection {
-    Bullish,
-    #[default]
-    Neutral,
-    Bearish,
-}
-
-impl SignalDirection {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Bullish => "bullish",
-            Self::Neutral => "neutral",
-            Self::Bearish => "bearish",
-        }
-    }
-}
-
-/// Which of the five silent conviction pillars a signal card represents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignalCategory {
-    OleEapSpawn,
-    PullInUpsizeDivergence,
-    AcademicIitVelocity,
-    CommercialCmcHiring,
-    PolymorphFormulationPatent,
-}
-
-impl SignalCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OleEapSpawn => "ole_eap_spawn",
-            Self::PullInUpsizeDivergence => "pull_in_upsize_divergence",
-            Self::AcademicIitVelocity => "academic_iit_velocity",
-            Self::CommercialCmcHiring => "commercial_cmc_hiring",
-            Self::PolymorphFormulationPatent => "polymorph_formulation_patent",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OleEapSpawn => "Mid-Trial OLE / EAP Spawn",
-            Self::PullInUpsizeDivergence => "Pull-In + Upsize Divergence",
-            Self::AcademicIitVelocity => "Academic IIT & Tier-1 Center Velocity",
-            Self::CommercialCmcHiring => "Pre-Readout Commercial / CMC Hiring",
-            Self::PolymorphFormulationPatent => "Polymorph / Formulation Patent Lock-In",
-        }
+string_enum! {
+    /// Which of the five silent conviction pillars a signal card represents.
+    pub enum SignalCategory {
+        OleEapSpawn => ("ole_eap_spawn", "Mid-Trial OLE / EAP Spawn"),
+        PullInUpsizeDivergence => ("pull_in_upsize_divergence", "Pull-In + Upsize Divergence"),
+        AcademicIitVelocity => ("academic_iit_velocity", "Academic IIT & Tier-1 Center Velocity"),
+        CommercialCmcHiring => ("commercial_cmc_hiring", "Pre-Readout Commercial / CMC Hiring"),
+        PolymorphFormulationPatent => ("polymorph_formulation_patent", "Polymorph / Formulation Patent Lock-In"),
     }
 }
 
@@ -226,43 +154,18 @@ pub struct TrialTrajectoryDelta {
     pub amended_date: Option<NaiveDate>,
 }
 
-/// Classification of a trial's timeline + enrollment + phase trajectory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DivergenceClassification {
-    BullishPullInUpsize,
-    BullishPhaseExpansion,
-    BullishSingleSignal,
-    #[default]
-    Neutral,
-    MixedSignal,
-    BearishSingleSignal,
-    BearishPushOutDownsize,
-}
-
-impl DivergenceClassification {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BullishPullInUpsize => "bullish_pull_in_upsize",
-            Self::BullishPhaseExpansion => "bullish_phase_expansion",
-            Self::BullishSingleSignal => "bullish_single_signal",
-            Self::Neutral => "neutral",
-            Self::MixedSignal => "mixed_signal",
-            Self::BearishSingleSignal => "bearish_single_signal",
-            Self::BearishPushOutDownsize => "bearish_push_out_downsize",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::BullishPullInUpsize => "Bullish Pull-In + Upsize",
-            Self::BullishPhaseExpansion => "Bullish Phase Expansion",
-            Self::BullishSingleSignal => "Bullish Single Signal",
-            Self::Neutral => "Neutral",
-            Self::MixedSignal => "Mixed Signal",
-            Self::BearishSingleSignal => "Bearish Single Signal",
-            Self::BearishPushOutDownsize => "Bearish Push-Out + Downsize",
-        }
+string_enum! {
+    /// Classification of a trial's timeline + enrollment + phase trajectory.
+    #[derive(Default)]
+    pub enum DivergenceClassification {
+        BullishPullInUpsize => ("bullish_pull_in_upsize", "Bullish Pull-In + Upsize"),
+        BullishPhaseExpansion => ("bullish_phase_expansion", "Bullish Phase Expansion"),
+        BullishSingleSignal => ("bullish_single_signal", "Bullish Single Signal"),
+        #[default]
+        Neutral => ("neutral", "Neutral"),
+        MixedSignal => ("mixed_signal", "Mixed Signal"),
+        BearishSingleSignal => ("bearish_single_signal", "Bearish Single Signal"),
+        BearishPushOutDownsize => ("bearish_push_out_downsize", "Bearish Push-Out + Downsize"),
     }
 }
 
@@ -331,49 +234,28 @@ pub struct AcademicVelocityAssessment {
 // Pillar 4: Pre-Readout Commercial / CMC Hiring Buildout
 // ---------------------------------------------------------------------------
 
-/// Public ATS source for a job posting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AtsProvider {
-    Greenhouse,
-    Lever,
-    Ashby,
-    #[default]
-    Manual,
-}
-
-impl AtsProvider {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Greenhouse => "greenhouse",
-            Self::Lever => "lever",
-            Self::Ashby => "ashby",
-            Self::Manual => "manual",
-        }
+string_enum! {
+    /// Public ATS source for a job posting.
+    #[derive(Default)]
+    pub enum AtsProvider {
+        Greenhouse => "greenhouse",
+        Lever => "lever",
+        Ashby => "ashby",
+        #[default]
+        Manual => "manual",
     }
 }
 
-/// Functional classification of a biotech job requisition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobFunctionCategory {
-    CommercialLaunch,
-    CmcManufacturing,
-    RegulatoryMedicalAffairs,
-    ResearchDevelopment,
-    #[default]
-    GeneralAdmin,
-}
-
-impl JobFunctionCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CommercialLaunch => "commercial_launch",
-            Self::CmcManufacturing => "cmc_manufacturing",
-            Self::RegulatoryMedicalAffairs => "regulatory_medical_affairs",
-            Self::ResearchDevelopment => "research_development",
-            Self::GeneralAdmin => "general_admin",
-        }
+string_enum! {
+    /// Functional classification of a biotech job requisition.
+    #[derive(Default)]
+    pub enum JobFunctionCategory {
+        CommercialLaunch => "commercial_launch",
+        CmcManufacturing => "cmc_manufacturing",
+        RegulatoryMedicalAffairs => "regulatory_medical_affairs",
+        ResearchDevelopment => "research_development",
+        #[default]
+        GeneralAdmin => "general_admin",
     }
 }
 
@@ -410,31 +292,21 @@ pub struct HiringBuildoutAssessment {
 // Pillar 5: Late-Stage Polymorph / Formulation Patent Signal
 // ---------------------------------------------------------------------------
 
-/// Classification of a patent filing for CMC lock-in detection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PatentSignalKind {
-    PolymorphCrystalline,
-    FormulationDosing,
-    SaltCocrystal,
-    ProcessChemistryCmc,
-    CompositionOfMatter,
-    #[default]
-    Other,
+string_enum! {
+    /// Classification of a patent filing for CMC lock-in detection.
+    #[derive(Default)]
+    pub enum PatentSignalKind {
+        PolymorphCrystalline => "polymorph_crystalline",
+        FormulationDosing => "formulation_dosing",
+        SaltCocrystal => "salt_cocrystal",
+        ProcessChemistryCmc => "process_chemistry_cmc",
+        CompositionOfMatter => "composition_of_matter",
+        #[default]
+        Other => "other",
+    }
 }
 
 impl PatentSignalKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PolymorphCrystalline => "polymorph_crystalline",
-            Self::FormulationDosing => "formulation_dosing",
-            Self::SaltCocrystal => "salt_cocrystal",
-            Self::ProcessChemistryCmc => "process_chemistry_cmc",
-            Self::CompositionOfMatter => "composition_of_matter",
-            Self::Other => "other",
-        }
-    }
-
     pub fn is_late_stage_cmc_lockin(self) -> bool {
         matches!(
             self,

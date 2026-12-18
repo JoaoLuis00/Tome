@@ -7,46 +7,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::AssetId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationalClusterKind {
-    GovernanceTrialDrift,
-    SerialSlippageShelf,
-    SmartMoneyFlightWeakTrial,
+string_enum! {
+    pub enum OperationalClusterKind {
+        GovernanceTrialDrift => ("governance_trial_drift", "Governance + Trial Drift"),
+        SerialSlippageShelf => ("serial_slippage_shelf", "Serial Slippage + Shelf Filing"),
+        SmartMoneyFlightWeakTrial => ("smart_money_flight_weak_trial", "Smart-Money Flight into Weak Trial"),
+    }
+    no_display;
 }
 
-impl OperationalClusterKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::GovernanceTrialDrift => "governance_trial_drift",
-            Self::SerialSlippageShelf => "serial_slippage_shelf",
-            Self::SmartMoneyFlightWeakTrial => "smart_money_flight_weak_trial",
-        }
+string_enum! {
+    #[derive(PartialOrd, Ord)]
+    pub enum DistressLevel {
+        Medium => "medium",
+        High => "high",
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::GovernanceTrialDrift => "Governance + Trial Drift",
-            Self::SerialSlippageShelf => "Serial Slippage + Shelf Filing",
-            Self::SmartMoneyFlightWeakTrial => "Smart-Money Flight into Weak Trial",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DistressLevel {
-    Medium,
-    High,
-}
-
-impl DistressLevel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Medium => "medium",
-        }
-    }
+    no_display;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

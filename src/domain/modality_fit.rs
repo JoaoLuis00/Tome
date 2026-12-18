@@ -4,9 +4,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -22,55 +19,17 @@ use crate::domain::target_biology::{
 // Modality-to-Target Fit Enums & Inputs
 // ---------------------------------------------------------------------------
 
-/// Overall verdict from the Modality-to-Target Fit Kill-Switch Matrix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModalityFitVerdict {
-    StrongFit,
-    ConditionalFit,
-    KillSwitchTriggered,
-    #[default]
-    InsufficientData,
-}
-
-impl ModalityFitVerdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::StrongFit => "strong_fit",
-            Self::ConditionalFit => "conditional_fit",
-            Self::KillSwitchTriggered => "kill_switch_triggered",
-            Self::InsufficientData => "insufficient_data",
-        }
+string_enum! {
+    /// Overall verdict from the Modality-to-Target Fit Kill-Switch Matrix.
+    #[derive(Default)]
+    pub enum ModalityFitVerdict {
+        StrongFit => ("strong_fit", "Strong Fit"),
+        ConditionalFit => ("conditional_fit", "Conditional Fit"),
+        KillSwitchTriggered => ("kill_switch_triggered", "Kill-Switch Triggered"),
+        #[default]
+        InsufficientData => ("insufficient_data", "Insufficient Data"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::StrongFit => "Strong Fit",
-            Self::ConditionalFit => "Conditional Fit",
-            Self::KillSwitchTriggered => "Kill-Switch Triggered",
-            Self::InsufficientData => "Insufficient Data",
-        }
-    }
-}
-
-impl fmt::Display for ModalityFitVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ModalityFitVerdict {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "strong_fit" => Ok(Self::StrongFit),
-            "conditional_fit" => Ok(Self::ConditionalFit),
-            "kill_switch_triggered" => Ok(Self::KillSwitchTriggered),
-            "insufficient_data" => Ok(Self::InsufficientData),
-            other => Err(format!("unknown modality fit verdict: {other}")),
-        }
-    }
+    from_str: "unknown modality fit verdict";
 }
 
 /// Primary subcellular compartment of the biological target.
@@ -113,41 +72,20 @@ pub enum TargetFunctionClass {
     Unknown,
 }
 
-/// ADC cytotoxic or immunomodulatory payload family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AdcPayloadClass {
-    Topo1Inhibitor,
-    MicrotubuleMmae,
-    MicrotubuleDm1,
-    DnaAlkylatorPbd,
-    Immunostimulatory,
-    Other,
+string_enum! {
+    /// ADC cytotoxic or immunomodulatory payload family.
+    pub enum AdcPayloadClass {
+        Topo1Inhibitor => ("topo1_inhibitor", "Topo1 Inhibitor (DXd/SN-38)"),
+        MicrotubuleMmae => ("microtubule_mmae", "Microtubule (MMAE)"),
+        MicrotubuleDm1 => ("microtubule_dm1", "Microtubule (DM1/DM4)"),
+        DnaAlkylatorPbd => ("dna_alkylator_pbd", "DNA Alkylator (PBD)"),
+        Immunostimulatory => ("immunostimulatory", "Immunostimulatory"),
+        Other => ("other", "Other Payload"),
+    }
+    no_display;
 }
 
 impl AdcPayloadClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Topo1Inhibitor => "topo1_inhibitor",
-            Self::MicrotubuleMmae => "microtubule_mmae",
-            Self::MicrotubuleDm1 => "microtubule_dm1",
-            Self::DnaAlkylatorPbd => "dna_alkylator_pbd",
-            Self::Immunostimulatory => "immunostimulatory",
-            Self::Other => "other",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Topo1Inhibitor => "Topo1 Inhibitor (DXd/SN-38)",
-            Self::MicrotubuleMmae => "Microtubule (MMAE)",
-            Self::MicrotubuleDm1 => "Microtubule (DM1/DM4)",
-            Self::DnaAlkylatorPbd => "DNA Alkylator (PBD)",
-            Self::Immunostimulatory => "Immunostimulatory",
-            Self::Other => "Other Payload",
-        }
-    }
-
     /// Whether this payload belongs to the microtubule-disrupting tubulin family
     /// (MMAE/DM1 share P-gp/MDR1 efflux and tubulin cross-resistance).
     pub fn is_microtubule_family(self) -> bool {
@@ -446,58 +384,25 @@ pub struct PathwayInteractionEdge {
     pub source_database: String,
 }
 
-/// Mechanistic category of a ranked oncology bypass / escape route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EscapeRouteCategory {
-    ParallelCompensatory,
-    DownstreamReactivation,
-    UpstreamFeedback,
+string_enum! {
+    /// Mechanistic category of a ranked oncology bypass / escape route.
+    #[derive(PartialOrd, Ord)]
+    pub enum EscapeRouteCategory {
+        ParallelCompensatory => ("parallel_compensatory", "Parallel Compensatory Bypass"),
+        DownstreamReactivation => ("downstream_reactivation", "Downstream Reactivation"),
+        UpstreamFeedback => ("upstream_feedback", "Upstream Feedback Relief"),
+    }
+    no_display;
 }
 
-impl EscapeRouteCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ParallelCompensatory => "parallel_compensatory",
-            Self::DownstreamReactivation => "downstream_reactivation",
-            Self::UpstreamFeedback => "upstream_feedback",
-        }
+string_enum! {
+    /// Whether the trial regimen or eligibility criteria defend against a ranked escape route.
+    pub enum EscapeDefenseStatus {
+        ComboDefended => ("combo_defended", "Combo-Defended"),
+        BiomarkerExcluded => ("biomarker_excluded", "Biomarker-Excluded"),
+        UndefendedEscape => ("undefended_escape", "Undefended Escape"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ParallelCompensatory => "Parallel Compensatory Bypass",
-            Self::DownstreamReactivation => "Downstream Reactivation",
-            Self::UpstreamFeedback => "Upstream Feedback Relief",
-        }
-    }
-}
-
-/// Whether the trial regimen or eligibility criteria defend against a ranked escape route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EscapeDefenseStatus {
-    ComboDefended,
-    BiomarkerExcluded,
-    UndefendedEscape,
-}
-
-impl EscapeDefenseStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ComboDefended => "combo_defended",
-            Self::BiomarkerExcluded => "biomarker_excluded",
-            Self::UndefendedEscape => "undefended_escape",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ComboDefended => "Combo-Defended",
-            Self::BiomarkerExcluded => "Biomarker-Excluded",
-            Self::UndefendedEscape => "Undefended Escape",
-        }
-    }
+    no_display;
 }
 
 /// Execution status of `stress_test_escape_pathways`.

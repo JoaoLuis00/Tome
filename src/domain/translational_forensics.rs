@@ -4,9 +4,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -14,55 +11,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::research::DrugModality;
 use crate::ids::{DrugProgramId, LiteraturePaperId};
 
-/// Translational PK/PD target-coverage tier derived from unbound trough vs IC90/IC50.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PkPdCoverageTier {
-    SubTherapeutic,
-    Marginal,
-    Robust,
-    #[default]
-    Incomplete,
-}
-
-impl PkPdCoverageTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SubTherapeutic => "sub_therapeutic",
-            Self::Marginal => "marginal",
-            Self::Robust => "robust",
-            Self::Incomplete => "incomplete",
-        }
+string_enum! {
+    /// Translational PK/PD target-coverage tier derived from unbound trough vs IC90/IC50.
+    #[derive(Default)]
+    pub enum PkPdCoverageTier {
+        SubTherapeutic => ("sub_therapeutic", "Sub-Therapeutic"),
+        Marginal => ("marginal", "Marginal"),
+        Robust => ("robust", "Robust"),
+        #[default]
+        Incomplete => ("incomplete", "Incomplete"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SubTherapeutic => "Sub-Therapeutic",
-            Self::Marginal => "Marginal",
-            Self::Robust => "Robust",
-            Self::Incomplete => "Incomplete",
-        }
-    }
-}
-
-impl fmt::Display for PkPdCoverageTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PkPdCoverageTier {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "sub_therapeutic" => Ok(Self::SubTherapeutic),
-            "marginal" => Ok(Self::Marginal),
-            "robust" => Ok(Self::Robust),
-            "incomplete" => Ok(Self::Incomplete),
-            other => Err(format!("unknown PK/PD coverage tier: {other}")),
-        }
-    }
+    from_str: "unknown PK/PD coverage tier";
 }
 
 /// Persisted & computed unbound `Cmin,u / IC90` PK/PD profile for a `DrugProgram`.
@@ -96,49 +55,18 @@ pub struct ProgramPkPdProfile {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Readiness status of an individual pre-BLA CMC checklist item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CmcItemStatus {
-    Pass,
-    InProgress,
-    Risk,
-    NotApplicable,
-    #[default]
-    Unknown,
-}
-
-impl CmcItemStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::InProgress => "in_progress",
-            Self::Risk => "risk",
-            Self::NotApplicable => "not_applicable",
-            Self::Unknown => "unknown",
-        }
+string_enum! {
+    /// Readiness status of an individual pre-BLA CMC checklist item.
+    #[derive(Default)]
+    pub enum CmcItemStatus {
+        Pass => "pass",
+        InProgress => "in_progress",
+        Risk => "risk",
+        NotApplicable => "not_applicable",
+        #[default]
+        Unknown => "unknown",
     }
-}
-
-impl fmt::Display for CmcItemStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CmcItemStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pass" => Ok(Self::Pass),
-            "in_progress" => Ok(Self::InProgress),
-            "risk" => Ok(Self::Risk),
-            "not_applicable" => Ok(Self::NotApplicable),
-            "unknown" => Ok(Self::Unknown),
-            other => Err(format!("unknown CMC item status: {other}")),
-        }
-    }
+    from_str: "unknown CMC item status";
 }
 
 /// Single weighted item in a program's modality-specific CMC readiness checklist.

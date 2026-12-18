@@ -5,9 +5,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -15,56 +12,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::target_biology::TargetActionType;
 use crate::ids::{BiologicalTargetId, DrugProgramId, HypothesisUpdateId, MoaHypothesisId};
 
-/// One of the four multiplicative causal factors in Tome's PoS decomposition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CausalFactorKey {
-    HBio,
-    HDrug,
-    HTrial,
-    HReg,
-}
-
-impl CausalFactorKey {
-    pub const ALL: [CausalFactorKey; 4] = [Self::HBio, Self::HDrug, Self::HTrial, Self::HReg];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HBio => "h_bio",
-            Self::HDrug => "h_drug",
-            Self::HTrial => "h_trial",
-            Self::HReg => "h_reg",
-        }
+string_enum! {
+    /// One of the four multiplicative causal factors in Tome's PoS decomposition.
+    #[derive(PartialOrd, Ord)]
+    pub enum CausalFactorKey {
+        HBio => ("h_bio", "Target Biology (H_bio)") | "bio" | "biology",
+        HDrug => ("h_drug", "Drug / Modality (H_drug)") | "drug" | "modality",
+        HTrial => ("h_trial", "Trial Execution (H_trial)") | "trial",
+        HReg => ("h_reg", "Regulatory / CMC (H_reg)") | "reg" | "regulatory",
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::HBio => "Target Biology (H_bio)",
-            Self::HDrug => "Drug / Modality (H_drug)",
-            Self::HTrial => "Trial Execution (H_trial)",
-            Self::HReg => "Regulatory / CMC (H_reg)",
-        }
-    }
-}
-
-impl fmt::Display for CausalFactorKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CausalFactorKey {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "h_bio" | "bio" | "biology" => Ok(Self::HBio),
-            "h_drug" | "drug" | "modality" => Ok(Self::HDrug),
-            "h_trial" | "trial" => Ok(Self::HTrial),
-            "h_reg" | "reg" | "regulatory" => Ok(Self::HReg),
-            other => Err(format!("unknown causal factor key: {other}")),
-        }
-    }
+    all;
+    from_str: "unknown causal factor key";
 }
 
 /// Persisted 4-factor causal hypothesis for a program (with `H_bio` keyed by
@@ -161,45 +119,17 @@ pub struct WhatIfSimulationResponse {
     pub persisted_update: Option<HypothesisUpdateRecord>,
 }
 
-/// Coarse calibration scorecard bucket key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CalibrationBucketKey {
-    Global,
-    Early,
-    Pivotal,
-    Oncology,
-    NonOncology,
-}
-
-impl CalibrationBucketKey {
-    pub const ALL: [CalibrationBucketKey; 5] = [
-        Self::Global,
-        Self::Early,
-        Self::Pivotal,
-        Self::Oncology,
-        Self::NonOncology,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Early => "early",
-            Self::Pivotal => "pivotal",
-            Self::Oncology => "oncology",
-            Self::NonOncology => "non_oncology",
-        }
+string_enum! {
+    /// Coarse calibration scorecard bucket key.
+    pub enum CalibrationBucketKey {
+        Global => ("global", "Global"),
+        Early => ("early", "Early (Preclin / Ph1–2)"),
+        Pivotal => ("pivotal", "Pivotal (Ph2/3–Filed)"),
+        Oncology => ("oncology", "Oncology"),
+        NonOncology => ("non_oncology", "Non-Oncology"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Global => "Global",
-            Self::Early => "Early (Preclin / Ph1–2)",
-            Self::Pivotal => "Pivotal (Ph2/3–Filed)",
-            Self::Oncology => "Oncology",
-            Self::NonOncology => "Non-Oncology",
-        }
-    }
+    all;
+    no_display;
 }
 
 /// One coarse bucket in the Brier Calibration Scorecard (`N >= 10` gated).

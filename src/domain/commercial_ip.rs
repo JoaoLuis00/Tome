@@ -26,22 +26,15 @@ pub struct AnnualRdSpend {
     pub spend_usd: Decimal,
 }
 
-/// Commercial revenue ramp shape from launch year to peak sales.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RampCurve {
-    #[default]
-    SCurve,
-    Linear,
-}
-
-impl RampCurve {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SCurve => "s_curve",
-            Self::Linear => "linear",
-        }
+string_enum! {
+    /// Commercial revenue ramp shape from launch year to peak sales.
+    #[derive(Default)]
+    pub enum RampCurve {
+        #[default]
+        SCurve => "s_curve",
+        Linear => "linear",
     }
+    no_display;
 }
 
 /// Multi-year commercial and development assumptions for deterministic Decimal rNPV.
@@ -79,28 +72,18 @@ pub struct CommercialModel {
     pub ramp_curve: RampCurve,
 }
 
-/// Statutory FDA market exclusivity category (Orange Book / Purple Book).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExclusivityType {
-    Nce,
-    #[serde(rename = "biologic_12yr", alias = "biologic12_yr")]
-    Biologic12Yr,
-    #[serde(rename = "orphan_7yr", alias = "orphan7_yr")]
-    Orphan7Yr,
-    #[serde(rename = "pediatric_6mo", alias = "pediatric6_mo")]
-    Pediatric6Mo,
-}
-
-impl ExclusivityType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Nce => "nce",
-            Self::Biologic12Yr => "biologic_12yr",
-            Self::Orphan7Yr => "orphan_7yr",
-            Self::Pediatric6Mo => "pediatric_6mo",
-        }
+string_enum! {
+    /// Statutory FDA market exclusivity category (Orange Book / Purple Book).
+    pub enum ExclusivityType {
+        Nce => "nce",
+        #[serde(rename = "biologic_12yr", alias = "biologic12_yr")]
+        Biologic12Yr => "biologic_12yr",
+        #[serde(rename = "orphan_7yr", alias = "orphan7_yr")]
+        Orphan7Yr => "orphan_7yr",
+        #[serde(rename = "pediatric_6mo", alias = "pediatric6_mo")]
+        Pediatric6Mo => "pediatric_6mo",
     }
+    no_display;
 }
 
 /// Patent and FDA statutory exclusivity dates governing effective Loss of Exclusivity (LOE).
@@ -162,52 +145,29 @@ pub struct RnpvValuation {
     pub sensitivity_wacc_high: Decimal,
 }
 
-/// FDA CDER/CBER review division buckets for Accelerated Approval precedent matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FdaReviewDivision {
-    Oncology,
-    Neurology,
-    RareDisease,
-    CardioRenal,
-    Immunology,
-    Infectious,
-}
-
-impl FdaReviewDivision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Oncology => "oncology",
-            Self::Neurology => "neurology",
-            Self::RareDisease => "rare_disease",
-            Self::CardioRenal => "cardio_renal",
-            Self::Immunology => "immunology",
-            Self::Infectious => "infectious",
-        }
+string_enum! {
+    /// FDA CDER/CBER review division buckets for Accelerated Approval precedent matching.
+    pub enum FdaReviewDivision {
+        Oncology => "oncology",
+        Neurology => "neurology",
+        RareDisease => "rare_disease",
+        CardioRenal => "cardio_renal",
+        Immunology => "immunology",
+        Infectious => "infectious",
     }
+    no_display;
 }
 
-/// FDA expedited development and review designations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExpeditedDesignation {
-    Btd,
-    Rmat,
-    Orphan,
-    Rpdd,
-    FastTrack,
-}
-
-impl ExpeditedDesignation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Btd => "btd",
-            Self::Rmat => "rmat",
-            Self::Orphan => "orphan",
-            Self::Rpdd => "rpdd",
-            Self::FastTrack => "fast_track",
-        }
+string_enum! {
+    /// FDA expedited development and review designations.
+    pub enum ExpeditedDesignation {
+        Btd => "btd",
+        Rmat => "rmat",
+        Orphan => "orphan",
+        Rpdd => "rpdd",
+        FastTrack => "fast_track",
     }
+    no_display;
 }
 
 /// Historical FDA Accelerated Approval precedent used for stealth-registrational scoring.

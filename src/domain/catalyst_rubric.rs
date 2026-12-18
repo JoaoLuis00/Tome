@@ -12,34 +12,16 @@ use crate::ids::{
     TrialReadoutId,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RubricVerdict {
-    #[default]
-    Pending,
-    ThesisConfirmed,
-    MixedBoundary,
-    KillSwitchTripped,
-}
-
-impl RubricVerdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::ThesisConfirmed => "thesis_confirmed",
-            Self::MixedBoundary => "mixed_boundary",
-            Self::KillSwitchTripped => "kill_switch_tripped",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum RubricVerdict {
+        #[default]
+        Pending => ("pending", "Pending Readout"),
+        ThesisConfirmed => ("thesis_confirmed", "Thesis Confirmed"),
+        MixedBoundary => ("mixed_boundary", "Mixed / Boundary"),
+        KillSwitchTripped => ("kill_switch_tripped", "Kill-Switch Tripped"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pending => "Pending Readout",
-            Self::ThesisConfirmed => "Thesis Confirmed",
-            Self::MixedBoundary => "Mixed / Boundary",
-            Self::KillSwitchTripped => "Kill-Switch Tripped",
-        }
-    }
+    no_display;
 }
 
 /// Pre-catalyst Target Product Profile (TPP) & Kill-Switch rubric locked before readout.

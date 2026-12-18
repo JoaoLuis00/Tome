@@ -36,40 +36,23 @@ impl Default for BinaryRiskSettings {
     }
 }
 
-/// Deterministic financing / attribution risk flags around an upcoming catalyst.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinancingTrapFlag {
-    PreCatalystDilutionCliff,
-    FakeBelowCashMirage,
-    MultiAssetAttributionAmbiguity,
-}
-
-impl FinancingTrapFlag {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PreCatalystDilutionCliff => "pre_catalyst_dilution_cliff",
-            Self::FakeBelowCashMirage => "fake_below_cash_mirage",
-            Self::MultiAssetAttributionAmbiguity => "multi_asset_attribution_ambiguity",
-        }
+string_enum! {
+    /// Deterministic financing / attribution risk flags around an upcoming catalyst.
+    pub enum FinancingTrapFlag {
+        PreCatalystDilutionCliff => "pre_catalyst_dilution_cliff",
+        FakeBelowCashMirage => "fake_below_cash_mirage",
+        MultiAssetAttributionAmbiguity => "multi_asset_attribution_ambiguity",
     }
+    no_display;
 }
 
-/// Deterministic market-vs-evidence mispricing signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MispricingSignal {
-    FreeOptionMoa,
-    SilentSmartMoneyAccumulation,
-}
-
-impl MispricingSignal {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FreeOptionMoa => "free_option_moa",
-            Self::SilentSmartMoneyAccumulation => "silent_smart_money_accumulation",
-        }
+string_enum! {
+    /// Deterministic market-vs-evidence mispricing signals.
+    pub enum MispricingSignal {
+        FreeOptionMoa => "free_option_moa",
+        SilentSmartMoneyAccumulation => "silent_smart_money_accumulation",
     }
+    no_display;
 }
 
 /// Reverse-implied PoS band (Bear / Base / Bull) and implied peak sales backed out

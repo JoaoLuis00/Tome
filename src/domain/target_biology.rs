@@ -2,7 +2,6 @@
 //! preclinical rigor domain types (Phase 7B).
 
 use std::fmt;
-use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -45,158 +44,46 @@ pub fn normalize_ensembl_id(raw: Option<&str>) -> Option<String> {
 // Target Action Type & BiologicalTarget
 // ---------------------------------------------------------------------------
 
-/// Pharmacological mechanism by which a [`crate::domain::research::DrugProgram`]
-/// engages a [`BiologicalTarget`]. Lives on the many-to-many join so bispecifics,
-/// ADCs, and agonist-vs-antagonist rivalries on the same target are cleanly modeled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetActionType {
-    #[default]
-    Inhibitor,
-    Agonist,
-    Antagonist,
-    Degrader,
-    Modulator,
-    Binder,
-    Antibody,
-    GeneSilencer,
-    Other,
+string_enum! {
+    /// Pharmacological mechanism by which a [`crate::domain::research::DrugProgram`]
+    /// engages a [`BiologicalTarget`]. Lives on the many-to-many join so bispecifics,
+    /// ADCs, and agonist-vs-antagonist rivalries on the same target are cleanly modeled.
+    #[derive(Default)]
+    pub enum TargetActionType {
+        #[default]
+        Inhibitor => ("inhibitor", "Inhibitor"),
+        Agonist => ("agonist", "Agonist"),
+        Antagonist => ("antagonist", "Antagonist"),
+        Degrader => ("degrader", "Degrader / PROTAC") | "protac",
+        Modulator => ("modulator", "Modulator"),
+        Binder => ("binder", "Binder / ADC Target") | "adc_target",
+        Antibody => ("antibody", "Blocking Antibody"),
+        GeneSilencer => ("gene_silencer", "Gene Silencer (RNAi/ASO)") | "silencer" | "rnai" | "aso",
+        Other => ("other", "Other"),
+    }
+    all;
+    from_str: "unknown target action type";
 }
 
-impl TargetActionType {
-    pub const ALL: [TargetActionType; 9] = [
-        TargetActionType::Inhibitor,
-        TargetActionType::Agonist,
-        TargetActionType::Antagonist,
-        TargetActionType::Degrader,
-        TargetActionType::Modulator,
-        TargetActionType::Binder,
-        TargetActionType::Antibody,
-        TargetActionType::GeneSilencer,
-        TargetActionType::Other,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TargetActionType::Inhibitor => "inhibitor",
-            TargetActionType::Agonist => "agonist",
-            TargetActionType::Antagonist => "antagonist",
-            TargetActionType::Degrader => "degrader",
-            TargetActionType::Modulator => "modulator",
-            TargetActionType::Binder => "binder",
-            TargetActionType::Antibody => "antibody",
-            TargetActionType::GeneSilencer => "gene_silencer",
-            TargetActionType::Other => "other",
-        }
+string_enum! {
+    /// Human genetic directionality verification for a [`BiologicalTarget`].
+    /// Prevents investing behind a high-GWAS target whose causal direction is
+    /// unverified or misaligned with inhibition/activation.
+    #[derive(Default)]
+    pub enum GeneticDirectionality {
+        GainOfFunctionInhibit => ("gain_of_function_inhibit", "GoF (Inhibit)") | "gof_inhibit" | "gof",
+        LossOfFunctionProtect => ("loss_of_function_protect", "LoF (Protective)") | "lof_protect",
+        LossOfFunctionDisease => ("loss_of_function_disease", "LoF (Disease-Causing)") | "lof_disease",
+        #[default]
+        Unverified => ("unverified", "Unverified"),
     }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            TargetActionType::Inhibitor => "Inhibitor",
-            TargetActionType::Agonist => "Agonist",
-            TargetActionType::Antagonist => "Antagonist",
-            TargetActionType::Degrader => "Degrader / PROTAC",
-            TargetActionType::Modulator => "Modulator",
-            TargetActionType::Binder => "Binder / ADC Target",
-            TargetActionType::Antibody => "Blocking Antibody",
-            TargetActionType::GeneSilencer => "Gene Silencer (RNAi/ASO)",
-            TargetActionType::Other => "Other",
-        }
-    }
-}
-
-impl fmt::Display for TargetActionType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TargetActionType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "inhibitor" => Ok(TargetActionType::Inhibitor),
-            "agonist" => Ok(TargetActionType::Agonist),
-            "antagonist" => Ok(TargetActionType::Antagonist),
-            "degrader" | "protac" => Ok(TargetActionType::Degrader),
-            "modulator" => Ok(TargetActionType::Modulator),
-            "binder" | "adc_target" => Ok(TargetActionType::Binder),
-            "antibody" => Ok(TargetActionType::Antibody),
-            "gene_silencer" | "silencer" | "rnai" | "aso" => Ok(TargetActionType::GeneSilencer),
-            "other" => Ok(TargetActionType::Other),
-            other => Err(format!("unknown target action type: {other}")),
-        }
-    }
-}
-
-/// Human genetic directionality verification for a [`BiologicalTarget`].
-/// Prevents investing behind a high-GWAS target whose causal direction is
-/// unverified or misaligned with inhibition/activation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GeneticDirectionality {
-    GainOfFunctionInhibit,
-    LossOfFunctionProtect,
-    LossOfFunctionDisease,
-    #[default]
-    Unverified,
+    all;
+    from_str: "unknown genetic directionality";
 }
 
 impl GeneticDirectionality {
-    pub const ALL: [GeneticDirectionality; 4] = [
-        GeneticDirectionality::GainOfFunctionInhibit,
-        GeneticDirectionality::LossOfFunctionProtect,
-        GeneticDirectionality::LossOfFunctionDisease,
-        GeneticDirectionality::Unverified,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            GeneticDirectionality::GainOfFunctionInhibit => "gain_of_function_inhibit",
-            GeneticDirectionality::LossOfFunctionProtect => "loss_of_function_protect",
-            GeneticDirectionality::LossOfFunctionDisease => "loss_of_function_disease",
-            GeneticDirectionality::Unverified => "unverified",
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            GeneticDirectionality::GainOfFunctionInhibit => "GoF (Inhibit)",
-            GeneticDirectionality::LossOfFunctionProtect => "LoF (Protective)",
-            GeneticDirectionality::LossOfFunctionDisease => "LoF (Disease-Causing)",
-            GeneticDirectionality::Unverified => "Unverified",
-        }
-    }
-
     pub fn is_verified(&self) -> bool {
         !matches!(self, GeneticDirectionality::Unverified)
-    }
-}
-
-impl fmt::Display for GeneticDirectionality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for GeneticDirectionality {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "gain_of_function_inhibit" | "gof_inhibit" | "gof" => {
-                Ok(GeneticDirectionality::GainOfFunctionInhibit)
-            }
-            "loss_of_function_protect" | "lof_protect" => {
-                Ok(GeneticDirectionality::LossOfFunctionProtect)
-            }
-            "loss_of_function_disease" | "lof_disease" => {
-                Ok(GeneticDirectionality::LossOfFunctionDisease)
-            }
-            "unverified" => Ok(GeneticDirectionality::Unverified),
-            other => Err(format!("unknown genetic directionality: {other}")),
-        }
     }
 }
 
@@ -446,29 +333,12 @@ pub struct TargetBiologyProfile {
 // Engine Summaries for Target Biology
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GeneticValidationTier {
-    Strong,
-    Moderate,
-    Weak,
-    None,
-}
-
-impl GeneticValidationTier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            GeneticValidationTier::Strong => "strong",
-            GeneticValidationTier::Moderate => "moderate",
-            GeneticValidationTier::Weak => "weak",
-            GeneticValidationTier::None => "none",
-        }
-    }
-}
-
-impl fmt::Display for GeneticValidationTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    pub enum GeneticValidationTier {
+        Strong => "strong",
+        Moderate => "moderate",
+        Weak => "weak",
+        None => "none",
     }
 }
 
@@ -523,68 +393,26 @@ pub struct DossierTargetSummary {
 // Literature (Europe PMC) & Preclinical Rigor Checklist
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PublicationSource {
-    #[default]
-    PubMed,
-    Pmc,
-    BioRxiv,
-    MedRxiv,
-    Preprint,
-    Other,
+string_enum! {
+    #[derive(Default)]
+    pub enum PublicationSource {
+        #[default]
+        PubMed => ("pub_med", "PubMed") | "pubmed" | "med",
+        Pmc => ("pmc", "PMC"),
+        BioRxiv => ("bio_rxiv", "bioRxiv") | "biorxiv",
+        MedRxiv => ("med_rxiv", "medRxiv") | "medrxiv",
+        Preprint => ("preprint", "Preprint") | "ppr",
+        Other => ("other", "Journal"),
+    }
+    from_str: "unknown publication source";
 }
 
 impl PublicationSource {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            PublicationSource::PubMed => "pub_med",
-            PublicationSource::Pmc => "pmc",
-            PublicationSource::BioRxiv => "bio_rxiv",
-            PublicationSource::MedRxiv => "med_rxiv",
-            PublicationSource::Preprint => "preprint",
-            PublicationSource::Other => "other",
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            PublicationSource::PubMed => "PubMed",
-            PublicationSource::Pmc => "PMC",
-            PublicationSource::BioRxiv => "bioRxiv",
-            PublicationSource::MedRxiv => "medRxiv",
-            PublicationSource::Preprint => "Preprint",
-            PublicationSource::Other => "Journal",
-        }
-    }
-
     pub fn is_preprint(&self) -> bool {
         matches!(
             self,
             PublicationSource::BioRxiv | PublicationSource::MedRxiv | PublicationSource::Preprint
         )
-    }
-}
-
-impl fmt::Display for PublicationSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PublicationSource {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pub_med" | "pubmed" | "med" => Ok(PublicationSource::PubMed),
-            "pmc" => Ok(PublicationSource::Pmc),
-            "bio_rxiv" | "biorxiv" => Ok(PublicationSource::BioRxiv),
-            "med_rxiv" | "medrxiv" => Ok(PublicationSource::MedRxiv),
-            "preprint" | "ppr" => Ok(PublicationSource::Preprint),
-            "other" => Ok(PublicationSource::Other),
-            other => Err(format!("unknown publication source: {other}")),
-        }
     }
 }
 
@@ -746,6 +574,8 @@ impl LiteraturePaper {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]

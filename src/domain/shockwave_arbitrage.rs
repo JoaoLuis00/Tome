@@ -3,9 +3,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -15,108 +12,37 @@ use crate::domain::research::{DrugModality, ProgramStage};
 // Part A: Event-Driven Shockwave Hunter
 // ---------------------------------------------------------------------------
 
-/// Outcome category of a catalyst clinical readout event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadoutOutcome {
-    PositiveEfficacy,
-    EfficacyFailure,
-    OnTargetSafetyBlowup,
-    OffTargetSafetyBlowup,
-    PkFormulationFailure,
+string_enum! {
+    /// Outcome category of a catalyst clinical readout event.
+    pub enum ReadoutOutcome {
+        PositiveEfficacy => ("positive_efficacy", "Positive Efficacy"),
+        EfficacyFailure => ("efficacy_failure", "Efficacy Failure"),
+        OnTargetSafetyBlowup => ("on_target_safety_blowup", "On-Target Safety Blowup"),
+        OffTargetSafetyBlowup => ("off_target_safety_blowup", "Off-Target Safety Blowup"),
+        PkFormulationFailure => ("pk_formulation_failure", "PK / Formulation Failure"),
+    }
+    from_str: "unknown readout outcome";
 }
 
-impl ReadoutOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PositiveEfficacy => "positive_efficacy",
-            Self::EfficacyFailure => "efficacy_failure",
-            Self::OnTargetSafetyBlowup => "on_target_safety_blowup",
-            Self::OffTargetSafetyBlowup => "off_target_safety_blowup",
-            Self::PkFormulationFailure => "pk_formulation_failure",
-        }
+string_enum! {
+    /// Route of administration and tissue-distribution / PK profile.
+    #[derive(Default)]
+    pub enum DeliveryPkProfile {
+        OralSystemic => ("oral_systemic", "Oral Systemic"),
+        OralCnsPenetrant => ("oral_cns_penetrant", "Oral CNS-Penetrant"),
+        OralGutRestricted => ("oral_gut_restricted", "Oral Gut-Restricted"),
+        IvSystemic => ("iv_systemic", "IV Systemic"),
+        SubcutaneousDepot => ("subcutaneous_depot", "Subcutaneous Depot"),
+        IntrathecalCns => ("intrathecal_cns", "Intrathecal CNS"),
+        InhaledLocal => ("inhaled_local", "Inhaled Local"),
+        TargetedAdcConjugate => ("targeted_adc_conjugate", "Targeted ADC Conjugate"),
+        LipidNanoparticle => ("lipid_nanoparticle", "Lipid Nanoparticle"),
+        #[default]
+        Other => ("other", "Other"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PositiveEfficacy => "Positive Efficacy",
-            Self::EfficacyFailure => "Efficacy Failure",
-            Self::OnTargetSafetyBlowup => "On-Target Safety Blowup",
-            Self::OffTargetSafetyBlowup => "Off-Target Safety Blowup",
-            Self::PkFormulationFailure => "PK / Formulation Failure",
-        }
-    }
-}
-
-impl fmt::Display for ReadoutOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReadoutOutcome {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "positive_efficacy" => Ok(Self::PositiveEfficacy),
-            "efficacy_failure" => Ok(Self::EfficacyFailure),
-            "on_target_safety_blowup" => Ok(Self::OnTargetSafetyBlowup),
-            "off_target_safety_blowup" => Ok(Self::OffTargetSafetyBlowup),
-            "pk_formulation_failure" => Ok(Self::PkFormulationFailure),
-            other => Err(format!("unknown readout outcome: {other}")),
-        }
-    }
-}
-
-/// Route of administration and tissue-distribution / PK profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryPkProfile {
-    OralSystemic,
-    OralCnsPenetrant,
-    OralGutRestricted,
-    IvSystemic,
-    SubcutaneousDepot,
-    IntrathecalCns,
-    InhaledLocal,
-    TargetedAdcConjugate,
-    LipidNanoparticle,
-    #[default]
-    Other,
 }
 
 impl DeliveryPkProfile {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OralSystemic => "oral_systemic",
-            Self::OralCnsPenetrant => "oral_cns_penetrant",
-            Self::OralGutRestricted => "oral_gut_restricted",
-            Self::IvSystemic => "iv_systemic",
-            Self::SubcutaneousDepot => "subcutaneous_depot",
-            Self::IntrathecalCns => "intrathecal_cns",
-            Self::InhaledLocal => "inhaled_local",
-            Self::TargetedAdcConjugate => "targeted_adc_conjugate",
-            Self::LipidNanoparticle => "lipid_nanoparticle",
-            Self::Other => "other",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OralSystemic => "Oral Systemic",
-            Self::OralCnsPenetrant => "Oral CNS-Penetrant",
-            Self::OralGutRestricted => "Oral Gut-Restricted",
-            Self::IvSystemic => "IV Systemic",
-            Self::SubcutaneousDepot => "Subcutaneous Depot",
-            Self::IntrathecalCns => "Intrathecal CNS",
-            Self::InhaledLocal => "Inhaled Local",
-            Self::TargetedAdcConjugate => "Targeted ADC Conjugate",
-            Self::LipidNanoparticle => "Lipid Nanoparticle",
-            Self::Other => "Other",
-        }
-    }
-
     /// True when the profile restricts exposure to a local compartment rather
     /// than broad systemic circulation.
     pub fn is_tissue_restricted(self) -> bool {
@@ -127,74 +53,27 @@ impl DeliveryPkProfile {
     }
 }
 
-impl fmt::Display for DeliveryPkProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Degree of biological target/pathway overlap between the readout program and a peer.
+    #[derive(Default)]
+    pub enum TargetPathwayOverlap {
+        #[default]
+        ExactTarget => "exact_target",
+        SameTargetDistinctBinding => "same_target_distinct_binding",
+        SamePathwayUpstreamDownstream => "same_pathway_upstream_downstream",
+        RelatedIndicationDistinctTarget => "related_indication_distinct_target",
     }
 }
 
-/// Degree of biological target/pathway overlap between the readout program and a peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetPathwayOverlap {
-    #[default]
-    ExactTarget,
-    SameTargetDistinctBinding,
-    SamePathwayUpstreamDownstream,
-    RelatedIndicationDistinctTarget,
-}
-
-impl TargetPathwayOverlap {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ExactTarget => "exact_target",
-            Self::SameTargetDistinctBinding => "same_target_distinct_binding",
-            Self::SamePathwayUpstreamDownstream => "same_pathway_upstream_downstream",
-            Self::RelatedIndicationDistinctTarget => "related_indication_distinct_target",
-        }
-    }
-}
-
-impl fmt::Display for TargetPathwayOverlap {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Classification of a peer program following a catalyst readout shockwave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShockwavePeerClassification {
-    SympathyCrashOpportunity,
-    ValidationTailwind,
-    ReadThroughRisk,
-    #[default]
-    NeutralPeer,
-}
-
-impl ShockwavePeerClassification {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SympathyCrashOpportunity => "sympathy_crash_opportunity",
-            Self::ValidationTailwind => "validation_tailwind",
-            Self::ReadThroughRisk => "read_through_risk",
-            Self::NeutralPeer => "neutral_peer",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SympathyCrashOpportunity => "Sympathy-Crash Opportunity",
-            Self::ValidationTailwind => "Validation Tailwind",
-            Self::ReadThroughRisk => "Read-Through Risk",
-            Self::NeutralPeer => "Neutral Peer",
-        }
-    }
-}
-
-impl fmt::Display for ShockwavePeerClassification {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Classification of a peer program following a catalyst readout shockwave.
+    #[derive(Default)]
+    pub enum ShockwavePeerClassification {
+        SympathyCrashOpportunity => ("sympathy_crash_opportunity", "Sympathy-Crash Opportunity"),
+        ValidationTailwind => ("validation_tailwind", "Validation Tailwind"),
+        ReadThroughRisk => ("read_through_risk", "Read-Through Risk"),
+        #[default]
+        NeutralPeer => ("neutral_peer", "Neutral Peer"),
     }
 }
 
@@ -275,34 +154,17 @@ pub struct ShockwaveScanReport {
 // Part B: Big Pharma Shelf-Arbitrage Provenance Auditor
 // ---------------------------------------------------------------------------
 
-/// Source channel that linked a clinical asset to an ancestral Big Pharma originator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProvenanceSignalSource {
-    #[serde(rename = "pubchem_inchikey")]
-    PubChemInchiKey,
-    #[serde(rename = "pubchem_synonym")]
-    PubChemSynonym,
-    ClinicalTrialsOtherName,
-    ClinicalTrialsPriorSponsor,
-    UsptoPatentAssignment,
-}
-
-impl ProvenanceSignalSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PubChemInchiKey => "pubchem_inchikey",
-            Self::PubChemSynonym => "pubchem_synonym",
-            Self::ClinicalTrialsOtherName => "clinical_trials_other_name",
-            Self::ClinicalTrialsPriorSponsor => "clinical_trials_prior_sponsor",
-            Self::UsptoPatentAssignment => "uspto_patent_assignment",
-        }
-    }
-}
-
-impl fmt::Display for ProvenanceSignalSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Source channel that linked a clinical asset to an ancestral Big Pharma originator.
+    #[derive(PartialOrd, Ord)]
+    pub enum ProvenanceSignalSource {
+        #[serde(rename = "pubchem_inchikey")]
+        PubChemInchiKey => "pubchem_inchikey",
+        #[serde(rename = "pubchem_synonym")]
+        PubChemSynonym => "pubchem_synonym",
+        ClinicalTrialsOtherName => "clinical_trials_other_name",
+        ClinicalTrialsPriorSponsor => "clinical_trials_prior_sponsor",
+        UsptoPatentAssignment => "uspto_patent_assignment",
     }
 }
 
@@ -316,66 +178,26 @@ pub struct ProvenanceEvidence {
     pub detail: String,
 }
 
-/// Primary reason an ancestral Big Pharma originator shelved or out-licensed an asset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShelvingReason {
-    NonScientificShelving,
-    ScientificFailure,
-    #[default]
-    Unknown,
-}
-
-impl ShelvingReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NonScientificShelving => "non_scientific_shelving",
-            Self::ScientificFailure => "scientific_failure",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::NonScientificShelving => "Non-Scientific Shelving",
-            Self::ScientificFailure => "Scientific Failure",
-            Self::Unknown => "Unknown",
-        }
+string_enum! {
+    /// Primary reason an ancestral Big Pharma originator shelved or out-licensed an asset.
+    #[derive(Default)]
+    pub enum ShelvingReason {
+        NonScientificShelving => ("non_scientific_shelving", "Non-Scientific Shelving"),
+        ScientificFailure => ("scientific_failure", "Scientific Failure"),
+        #[default]
+        Unknown => ("unknown", "Unknown"),
     }
 }
 
-impl fmt::Display for ShelvingReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Specific non-scientific corporate driver behind Big Pharma shelving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NonScientificDriver {
-    MergerPortfolioOverlap,
-    TherapeuticAreaExit,
-    FtcDivestiture,
-    CommercialSizingOrPatentLife,
-    StrategicReprioritization,
-}
-
-impl NonScientificDriver {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MergerPortfolioOverlap => "merger_portfolio_overlap",
-            Self::TherapeuticAreaExit => "therapeutic_area_exit",
-            Self::FtcDivestiture => "ftc_divestiture",
-            Self::CommercialSizingOrPatentLife => "commercial_sizing_or_patent_life",
-            Self::StrategicReprioritization => "strategic_reprioritization",
-        }
-    }
-}
-
-impl fmt::Display for NonScientificDriver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Specific non-scientific corporate driver behind Big Pharma shelving.
+    #[derive(PartialOrd, Ord)]
+    pub enum NonScientificDriver {
+        MergerPortfolioOverlap => "merger_portfolio_overlap",
+        TherapeuticAreaExit => "therapeutic_area_exit",
+        FtcDivestiture => "ftc_divestiture",
+        CommercialSizingOrPatentLife => "commercial_sizing_or_patent_life",
+        StrategicReprioritization => "strategic_reprioritization",
     }
 }
 

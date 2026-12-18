@@ -1,8 +1,5 @@
 //! Research hub domain types (zero I/O, exact `Decimal`).
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -21,89 +18,29 @@ pub struct Watchlist {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThesisStance {
-    Bullish,
-    Neutral,
-    Bearish,
-    #[default]
-    Watching,
-}
-
-impl ThesisStance {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Bullish => "bullish",
-            Self::Neutral => "neutral",
-            Self::Bearish => "bearish",
-            Self::Watching => "watching",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum ThesisStance {
+        Bullish => "bullish",
+        Neutral => "neutral",
+        Bearish => "bearish",
+        #[default]
+        Watching => "watching",
     }
+    from_str_quoted: "invalid thesis stance:";
 }
 
-impl fmt::Display for ThesisStance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    #[derive(Default)]
+    pub enum Conviction {
+        High => "high",
+        #[default]
+        Medium => "medium",
+        Low => "low",
+        Speculative => "speculative",
+        Pass => "pass",
     }
-}
-
-impl FromStr for ThesisStance {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "bullish" => Ok(Self::Bullish),
-            "neutral" => Ok(Self::Neutral),
-            "bearish" => Ok(Self::Bearish),
-            "watching" => Ok(Self::Watching),
-            other => Err(format!("invalid thesis stance: '{other}'")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Conviction {
-    High,
-    #[default]
-    Medium,
-    Low,
-    Speculative,
-    Pass,
-}
-
-impl Conviction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Low => "low",
-            Self::Speculative => "speculative",
-            Self::Pass => "pass",
-        }
-    }
-}
-
-impl fmt::Display for Conviction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Conviction {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "high" => Ok(Self::High),
-            "medium" => Ok(Self::Medium),
-            "low" => Ok(Self::Low),
-            "speculative" => Ok(Self::Speculative),
-            "pass" => Ok(Self::Pass),
-            other => Err(format!("invalid conviction: '{other}'")),
-        }
-    }
+    from_str_quoted: "invalid conviction:";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,54 +54,19 @@ pub struct AssetThesis {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteCategory {
-    TrialData,
-    Filing,
-    Dilution,
-    Conference,
-    Earnings,
-    ThesisUpdate,
-    #[default]
-    General,
-}
-
-impl NoteCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TrialData => "trial_data",
-            Self::Filing => "filing",
-            Self::Dilution => "dilution",
-            Self::Conference => "conference",
-            Self::Earnings => "earnings",
-            Self::ThesisUpdate => "thesis_update",
-            Self::General => "general",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum NoteCategory {
+        TrialData => "trial_data" | "trialdata",
+        Filing => "filing",
+        Dilution => "dilution",
+        Conference => "conference",
+        Earnings => "earnings",
+        ThesisUpdate => "thesis_update" | "thesisupdate",
+        #[default]
+        General => "general",
     }
-}
-
-impl fmt::Display for NoteCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for NoteCategory {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "trial_data" | "trialdata" => Ok(Self::TrialData),
-            "filing" => Ok(Self::Filing),
-            "dilution" => Ok(Self::Dilution),
-            "conference" => Ok(Self::Conference),
-            "earnings" => Ok(Self::Earnings),
-            "thesis_update" | "thesisupdate" => Ok(Self::ThesisUpdate),
-            "general" => Ok(Self::General),
-            other => Err(format!("invalid note category: '{other}'")),
-        }
-    }
+    from_str_quoted: "invalid note category:";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,48 +84,17 @@ pub struct ResearchNote {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnalystAction {
-    Initiated,
-    Upgraded,
-    Downgraded,
-    #[default]
-    Maintained,
-    Reiterated,
-}
-
-impl AnalystAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Initiated => "initiated",
-            Self::Upgraded => "upgraded",
-            Self::Downgraded => "downgraded",
-            Self::Maintained => "maintained",
-            Self::Reiterated => "reiterated",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum AnalystAction {
+        Initiated => "initiated",
+        Upgraded => "upgraded",
+        Downgraded => "downgraded",
+        #[default]
+        Maintained => "maintained",
+        Reiterated => "reiterated",
     }
-}
-
-impl fmt::Display for AnalystAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for AnalystAction {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "initiated" => Ok(Self::Initiated),
-            "upgraded" => Ok(Self::Upgraded),
-            "downgraded" => Ok(Self::Downgraded),
-            "maintained" => Ok(Self::Maintained),
-            "reiterated" => Ok(Self::Reiterated),
-            other => Err(format!("invalid analyst action: '{other}'")),
-        }
-    }
+    from_str_quoted: "invalid analyst action:";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,28 +129,20 @@ pub struct AssetExternalId {
     pub synced_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilingCategory {
-    Financial,
-    Material,
-    Dilution,
-    Ownership,
-    #[default]
-    Other,
+string_enum! {
+    #[derive(Default)]
+    pub enum FilingCategory {
+        Financial => "financial" | "10-k" | "10-q",
+        Material => "material" | "8-k",
+        Dilution => "dilution",
+        Ownership => "ownership",
+        #[default]
+        Other => "other",
+    }
+    from_str_quoted: "invalid filing category:";
 }
 
 impl FilingCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Financial => "financial",
-            Self::Material => "material",
-            Self::Dilution => "dilution",
-            Self::Ownership => "ownership",
-            Self::Other => "other",
-        }
-    }
-
     /// Classifies an SEC form type (e.g. `10-Q`, `8-K`, `S-3ASR`, `424B5`, `SC 13D/A`)
     /// into a research-focused filing category.
     pub fn from_form_type(form: &str) -> Self {
@@ -294,27 +157,6 @@ impl FilingCategory {
                 Self::Ownership
             }
             _ => Self::Other,
-        }
-    }
-}
-
-impl fmt::Display for FilingCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for FilingCategory {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "financial" | "10-k" | "10-q" => Ok(Self::Financial),
-            "material" | "8-k" => Ok(Self::Material),
-            "dilution" => Ok(Self::Dilution),
-            "ownership" => Ok(Self::Ownership),
-            "other" => Ok(Self::Other),
-            other => Err(format!("invalid filing category: '{other}'")),
         }
     }
 }
@@ -570,128 +412,48 @@ pub fn normalize_sec_cik(raw: &str) -> Result<String, String> {
 // Phase 6C — Drug Pipeline, ClinicalTrials.gov v2 & Catalysts
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DrugModality {
-    SmallMolecule,
-    Antibody,
-    Bispecific,
-    Adc,
-    Degrader,
-    Radioligand,
-    Mrna,
-    Aso,
-    GeneTherapy,
-    GeneEditing,
-    CellTherapy,
-    Peptide,
-    Rnai,
-    #[default]
-    Other,
+string_enum! {
+    #[derive(Default)]
+    pub enum DrugModality {
+        SmallMolecule => ("small_molecule", "Small Molecule") | "small molecule",
+        Antibody => ("antibody", "Antibody") | "mab",
+        Bispecific => ("bispecific", "Bispecific") | "bsab" | "multispecific",
+        Adc => ("adc", "ADC"),
+        Degrader => ("degrader", "Degrader / Glue") | "protac" | "molecular_glue" | "molecular glue",
+        Radioligand => ("radioligand", "Radioligand") | "rlt" | "radiopharmaceutical",
+        Mrna => ("mrna", "mRNA"),
+        Aso => ("aso", "ASO") | "antisense",
+        GeneTherapy => ("gene_therapy", "Gene Therapy") | "gene therapy",
+        GeneEditing => ("gene_editing", "Gene Editing") | "gene editing" | "crispr",
+        CellTherapy => ("cell_therapy", "Cell Therapy") | "cell therapy",
+        Peptide => ("peptide", "Peptide"),
+        Rnai => ("rnai", "RNAi"),
+        #[default]
+        Other => ("other", "Other"),
+    }
+    from_str_quoted: "unknown drug modality";
 }
 
-impl DrugModality {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SmallMolecule => "small_molecule",
-            Self::Antibody => "antibody",
-            Self::Bispecific => "bispecific",
-            Self::Adc => "adc",
-            Self::Degrader => "degrader",
-            Self::Radioligand => "radioligand",
-            Self::Mrna => "mrna",
-            Self::Aso => "aso",
-            Self::GeneTherapy => "gene_therapy",
-            Self::GeneEditing => "gene_editing",
-            Self::CellTherapy => "cell_therapy",
-            Self::Peptide => "peptide",
-            Self::Rnai => "rnai",
-            Self::Other => "other",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum ProgramStage {
+        #[default]
+        Preclinical => "preclinical",
+        Phase1 => "phase1" | "phase_1" | "phase 1",
+        #[serde(rename = "phase1_2")]
+        Phase1_2 => "phase1_2" | "phase_1_2" | "phase 1/2" | "phase1/2",
+        Phase2 => "phase2" | "phase_2" | "phase 2",
+        #[serde(rename = "phase2_3")]
+        Phase2_3 => "phase2_3" | "phase_2_3" | "phase 2/3" | "phase2/3",
+        Phase3 => "phase3" | "phase_3" | "phase 3",
+        Filed => "filed" | "nda_bla" | "nda/bla",
+        Approved => "approved",
+        Discontinued => "discontinued",
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SmallMolecule => "Small Molecule",
-            Self::Antibody => "Antibody",
-            Self::Bispecific => "Bispecific",
-            Self::Adc => "ADC",
-            Self::Degrader => "Degrader / Glue",
-            Self::Radioligand => "Radioligand",
-            Self::Mrna => "mRNA",
-            Self::Aso => "ASO",
-            Self::GeneTherapy => "Gene Therapy",
-            Self::GeneEditing => "Gene Editing",
-            Self::CellTherapy => "Cell Therapy",
-            Self::Peptide => "Peptide",
-            Self::Rnai => "RNAi",
-            Self::Other => "Other",
-        }
-    }
-}
-
-impl fmt::Display for DrugModality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DrugModality {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "small_molecule" | "small molecule" => Ok(Self::SmallMolecule),
-            "antibody" | "mab" => Ok(Self::Antibody),
-            "bispecific" | "bsab" | "multispecific" => Ok(Self::Bispecific),
-            "adc" => Ok(Self::Adc),
-            "degrader" | "protac" | "molecular_glue" | "molecular glue" => Ok(Self::Degrader),
-            "radioligand" | "rlt" | "radiopharmaceutical" => Ok(Self::Radioligand),
-            "mrna" => Ok(Self::Mrna),
-            "aso" | "antisense" => Ok(Self::Aso),
-            "gene_therapy" | "gene therapy" => Ok(Self::GeneTherapy),
-            "gene_editing" | "gene editing" | "crispr" => Ok(Self::GeneEditing),
-            "cell_therapy" | "cell therapy" => Ok(Self::CellTherapy),
-            "peptide" => Ok(Self::Peptide),
-            "rnai" => Ok(Self::Rnai),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown drug modality '{other}'")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProgramStage {
-    #[default]
-    Preclinical,
-    Phase1,
-    #[serde(rename = "phase1_2")]
-    Phase1_2,
-    Phase2,
-    #[serde(rename = "phase2_3")]
-    Phase2_3,
-    Phase3,
-    Filed,
-    Approved,
-    Discontinued,
+    from_str_quoted: "unknown program stage";
 }
 
 impl ProgramStage {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Preclinical => "preclinical",
-            Self::Phase1 => "phase1",
-            Self::Phase1_2 => "phase1_2",
-            Self::Phase2 => "phase2",
-            Self::Phase2_3 => "phase2_3",
-            Self::Phase3 => "phase3",
-            Self::Filed => "filed",
-            Self::Approved => "approved",
-            Self::Discontinued => "discontinued",
-        }
-    }
-
     /// Sort key for selecting the most advanced active stage in an asset's pipeline.
     pub fn rank(self) -> u8 {
         match self {
@@ -704,31 +466,6 @@ impl ProgramStage {
             Self::Phase3 => 6,
             Self::Filed => 7,
             Self::Approved => 8,
-        }
-    }
-}
-
-impl fmt::Display for ProgramStage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ProgramStage {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "preclinical" => Ok(Self::Preclinical),
-            "phase1" | "phase_1" | "phase 1" => Ok(Self::Phase1),
-            "phase1_2" | "phase_1_2" | "phase 1/2" | "phase1/2" => Ok(Self::Phase1_2),
-            "phase2" | "phase_2" | "phase 2" => Ok(Self::Phase2),
-            "phase2_3" | "phase_2_3" | "phase 2/3" | "phase2/3" => Ok(Self::Phase2_3),
-            "phase3" | "phase_3" | "phase 3" => Ok(Self::Phase3),
-            "filed" | "nda_bla" | "nda/bla" => Ok(Self::Filed),
-            "approved" => Ok(Self::Approved),
-            "discontinued" => Ok(Self::Discontinued),
-            other => Err(format!("unknown program stage '{other}'")),
         }
     }
 }
@@ -808,48 +545,17 @@ pub struct PipelineValuationSummary {
     pub programs: Vec<ProgramValuation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DatePrecision {
-    #[default]
-    Exact,
-    Month,
-    Quarter,
-    Half,
-    Year,
-}
-
-impl DatePrecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::Month => "month",
-            Self::Quarter => "quarter",
-            Self::Half => "half",
-            Self::Year => "year",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum DatePrecision {
+        #[default]
+        Exact => "exact",
+        Month => "month",
+        Quarter => "quarter",
+        Half => "half",
+        Year => "year",
     }
-}
-
-impl fmt::Display for DatePrecision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for DatePrecision {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "exact" => Ok(Self::Exact),
-            "month" => Ok(Self::Month),
-            "quarter" => Ok(Self::Quarter),
-            "half" => Ok(Self::Half),
-            "year" => Ok(Self::Year),
-            other => Err(format!("unknown date precision '{other}'")),
-        }
-    }
+    from_str_quoted: "unknown date precision";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -872,58 +578,17 @@ pub struct TrialOutcome {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndpointHardness {
-    HardClinical,
-    ValidatedSurrogate,
-    ExploratoryBiomarker,
-    SafetyPk,
-    #[default]
-    Unknown,
-}
-
-impl EndpointHardness {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HardClinical => "hard_clinical",
-            Self::ValidatedSurrogate => "validated_surrogate",
-            Self::ExploratoryBiomarker => "exploratory_biomarker",
-            Self::SafetyPk => "safety_pk",
-            Self::Unknown => "unknown",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum EndpointHardness {
+        HardClinical => ("hard_clinical", "Hard Clinical"),
+        ValidatedSurrogate => ("validated_surrogate", "Validated Surrogate"),
+        ExploratoryBiomarker => ("exploratory_biomarker", "Exploratory / Biomarker"),
+        SafetyPk => ("safety_pk", "Safety / PK"),
+        #[default]
+        Unknown => ("unknown", "Unknown"),
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::HardClinical => "Hard Clinical",
-            Self::ValidatedSurrogate => "Validated Surrogate",
-            Self::ExploratoryBiomarker => "Exploratory / Biomarker",
-            Self::SafetyPk => "Safety / PK",
-            Self::Unknown => "Unknown",
-        }
-    }
-}
-
-impl fmt::Display for EndpointHardness {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for EndpointHardness {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "hard_clinical" => Ok(Self::HardClinical),
-            "validated_surrogate" => Ok(Self::ValidatedSurrogate),
-            "exploratory_biomarker" => Ok(Self::ExploratoryBiomarker),
-            "safety_pk" => Ok(Self::SafetyPk),
-            "unknown" => Ok(Self::Unknown),
-            other => Err(format!("unknown endpoint hardness '{other}'")),
-        }
-    }
+    from_str_quoted: "unknown endpoint hardness";
 }
 
 /// Deep ClinicalTrials.gov v2 protocol metadata captured during search and sync.
@@ -1195,154 +860,49 @@ pub struct ProgramLandscapeResponse {
     pub completed: Vec<ClinicalTrialSearchHit>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalystType {
-    Pdufa,
-    AdCom,
-    Phase1Readout,
-    Phase2Readout,
-    Phase3Readout,
-    IndFiling,
-    NdaBlaFiling,
-    Conference,
-    Earnings,
-    Financing,
-    #[default]
-    Other,
-}
-
-impl CatalystType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pdufa => "pdufa",
-            Self::AdCom => "ad_com",
-            Self::Phase1Readout => "phase1_readout",
-            Self::Phase2Readout => "phase2_readout",
-            Self::Phase3Readout => "phase3_readout",
-            Self::IndFiling => "ind_filing",
-            Self::NdaBlaFiling => "nda_bla_filing",
-            Self::Conference => "conference",
-            Self::Earnings => "earnings",
-            Self::Financing => "financing",
-            Self::Other => "other",
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum CatalystType {
+        Pdufa => "pdufa",
+        AdCom => "ad_com" | "adcom",
+        Phase1Readout => "phase1_readout" | "phase_1_readout",
+        Phase2Readout => "phase2_readout" | "phase_2_readout",
+        Phase3Readout => "phase3_readout" | "phase_3_readout",
+        IndFiling => "ind_filing",
+        NdaBlaFiling => "nda_bla_filing",
+        Conference => "conference",
+        Earnings => "earnings",
+        Financing => "financing",
+        #[default]
+        Other => "other",
     }
+    from_str_quoted: "unknown catalyst type";
 }
 
-impl fmt::Display for CatalystType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    #[derive(Default)]
+    pub enum CatalystImpact {
+        Binary => "binary",
+        High => "high",
+        #[default]
+        Medium => "medium",
+        Low => "low",
     }
+    from_str_quoted: "unknown catalyst impact";
 }
 
-impl FromStr for CatalystType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pdufa" => Ok(Self::Pdufa),
-            "ad_com" | "adcom" => Ok(Self::AdCom),
-            "phase1_readout" | "phase_1_readout" => Ok(Self::Phase1Readout),
-            "phase2_readout" | "phase_2_readout" => Ok(Self::Phase2Readout),
-            "phase3_readout" | "phase_3_readout" => Ok(Self::Phase3Readout),
-            "ind_filing" => Ok(Self::IndFiling),
-            "nda_bla_filing" => Ok(Self::NdaBlaFiling),
-            "conference" => Ok(Self::Conference),
-            "earnings" => Ok(Self::Earnings),
-            "financing" => Ok(Self::Financing),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown catalyst type '{other}'")),
-        }
+string_enum! {
+    #[derive(Default)]
+    pub enum CatalystOutcome {
+        #[default]
+        Upcoming => "upcoming",
+        Hit => "hit",
+        Mixed => "mixed",
+        Miss => "miss",
+        Delayed => "delayed",
+        Cancelled => "cancelled" | "canceled",
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalystImpact {
-    Binary,
-    High,
-    #[default]
-    Medium,
-    Low,
-}
-
-impl CatalystImpact {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Binary => "binary",
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Low => "low",
-        }
-    }
-}
-
-impl fmt::Display for CatalystImpact {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CatalystImpact {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "binary" => Ok(Self::Binary),
-            "high" => Ok(Self::High),
-            "medium" => Ok(Self::Medium),
-            "low" => Ok(Self::Low),
-            other => Err(format!("unknown catalyst impact '{other}'")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalystOutcome {
-    #[default]
-    Upcoming,
-    Hit,
-    Mixed,
-    Miss,
-    Delayed,
-    Cancelled,
-}
-
-impl CatalystOutcome {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Upcoming => "upcoming",
-            Self::Hit => "hit",
-            Self::Mixed => "mixed",
-            Self::Miss => "miss",
-            Self::Delayed => "delayed",
-            Self::Cancelled => "cancelled",
-        }
-    }
-}
-
-impl fmt::Display for CatalystOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for CatalystOutcome {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "upcoming" => Ok(Self::Upcoming),
-            "hit" => Ok(Self::Hit),
-            "mixed" => Ok(Self::Mixed),
-            "miss" => Ok(Self::Miss),
-            "delayed" => Ok(Self::Delayed),
-            "cancelled" | "canceled" => Ok(Self::Cancelled),
-            other => Err(format!("unknown catalyst outcome '{other}'")),
-        }
-    }
+    from_str_quoted: "unknown catalyst outcome";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

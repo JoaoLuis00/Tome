@@ -1,9 +1,6 @@
 //! Phase 6E domain types: Press Releases, Alert Policies, Notification Channels,
 //! Research Alerts, Weekly Digest, and Asset Dossier Export.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -241,162 +238,48 @@ fn is_valid_http_header_value(val: &str) -> bool {
 // Alert Enums & Policies
 // ---------------------------------------------------------------------------
 
-/// The 12 research alert categories configurable in the Held vs Watchlist matrix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertKind {
-    CatalystUpcoming,
-    PressRelease,
-    #[serde(rename = "sec_material_8k")]
-    SecMaterial8K,
-    SecDilution,
-    TrialShift,
-    ClassReadThrough,
-    OperationalConvergence,
-    PriceSpike,
-    LowRunway,
-    SecFinancial,
-    SecOwnership,
-    #[serde(rename = "fund_13f_update")]
-    Fund13fUpdate,
-}
-
-impl AlertKind {
-    pub const ALL: [AlertKind; 12] = [
-        AlertKind::CatalystUpcoming,
-        AlertKind::PressRelease,
-        AlertKind::SecMaterial8K,
-        AlertKind::SecDilution,
-        AlertKind::TrialShift,
-        AlertKind::ClassReadThrough,
-        AlertKind::OperationalConvergence,
-        AlertKind::PriceSpike,
-        AlertKind::LowRunway,
-        AlertKind::SecFinancial,
-        AlertKind::SecOwnership,
-        AlertKind::Fund13fUpdate,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AlertKind::CatalystUpcoming => "catalyst_upcoming",
-            AlertKind::PressRelease => "press_release",
-            AlertKind::SecMaterial8K => "sec_material_8k",
-            AlertKind::SecDilution => "sec_dilution",
-            AlertKind::TrialShift => "trial_shift",
-            AlertKind::ClassReadThrough => "class_read_through",
-            AlertKind::OperationalConvergence => "operational_convergence",
-            AlertKind::PriceSpike => "price_spike",
-            AlertKind::LowRunway => "low_runway",
-            AlertKind::SecFinancial => "sec_financial",
-            AlertKind::SecOwnership => "sec_ownership",
-            AlertKind::Fund13fUpdate => "fund_13f_update",
-        }
+string_enum! {
+    /// The 12 research alert categories configurable in the Held vs Watchlist matrix.
+    pub enum AlertKind {
+        CatalystUpcoming => ("catalyst_upcoming", "Upcoming Catalyst"),
+        PressRelease => ("press_release", "Material Press Release / IR RSS"),
+        #[serde(rename = "sec_material_8k")]
+        SecMaterial8K => ("sec_material_8k", "SEC Material Event (8-K / 6-K)"),
+        SecDilution => ("sec_dilution", "SEC Dilution Filing (S-3 / 424B5 / S-1)"),
+        TrialShift => ("trial_shift", "Clinical Trial Status / Date Shift"),
+        ClassReadThrough => ("class_read_through", "Class Read-Through (Shared Target)"),
+        OperationalConvergence => ("operational_convergence", "Operational Distress Convergence"),
+        PriceSpike => ("price_spike", "Intraday Price Spike"),
+        LowRunway => ("low_runway", "Low Cash Runway"),
+        SecFinancial => ("sec_financial", "SEC Financial Filing (10-K / 10-Q)"),
+        SecOwnership => ("sec_ownership", "SEC Ownership (Form 4 / 13D / 13G)"),
+        #[serde(rename = "fund_13f_update")]
+        Fund13fUpdate => ("fund_13f_update", "Tracked Hedge Fund 13F Update"),
     }
+    all;
+    from_str: "unknown alert kind";
+}
 
-    pub fn label(&self) -> &'static str {
-        match self {
-            AlertKind::CatalystUpcoming => "Upcoming Catalyst",
-            AlertKind::PressRelease => "Material Press Release / IR RSS",
-            AlertKind::SecMaterial8K => "SEC Material Event (8-K / 6-K)",
-            AlertKind::SecDilution => "SEC Dilution Filing (S-3 / 424B5 / S-1)",
-            AlertKind::TrialShift => "Clinical Trial Status / Date Shift",
-            AlertKind::ClassReadThrough => "Class Read-Through (Shared Target)",
-            AlertKind::OperationalConvergence => "Operational Distress Convergence",
-            AlertKind::PriceSpike => "Intraday Price Spike",
-            AlertKind::LowRunway => "Low Cash Runway",
-            AlertKind::SecFinancial => "SEC Financial Filing (10-K / 10-Q)",
-            AlertKind::SecOwnership => "SEC Ownership (Form 4 / 13D / 13G)",
-            AlertKind::Fund13fUpdate => "Tracked Hedge Fund 13F Update",
-        }
+string_enum! {
+    pub enum AlertDeliveryMode {
+        Off => "off",
+        InApp => "in_app",
+        WeeklyDigest => "weekly_digest",
+        InstantPush => "instant_push",
     }
+    from_str: "unknown alert delivery mode";
 }
 
-impl fmt::Display for AlertKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    pub enum AlertScope {
+        Held => "held",
+        Watchlist => "watchlist",
+        Fund => "fund",
     }
-}
-
-impl FromStr for AlertKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "catalyst_upcoming" => Ok(AlertKind::CatalystUpcoming),
-            "press_release" => Ok(AlertKind::PressRelease),
-            "sec_material_8k" => Ok(AlertKind::SecMaterial8K),
-            "sec_dilution" => Ok(AlertKind::SecDilution),
-            "trial_shift" => Ok(AlertKind::TrialShift),
-            "class_read_through" => Ok(AlertKind::ClassReadThrough),
-            "operational_convergence" => Ok(AlertKind::OperationalConvergence),
-            "price_spike" => Ok(AlertKind::PriceSpike),
-            "low_runway" => Ok(AlertKind::LowRunway),
-            "sec_financial" => Ok(AlertKind::SecFinancial),
-            "sec_ownership" => Ok(AlertKind::SecOwnership),
-            "fund_13f_update" => Ok(AlertKind::Fund13fUpdate),
-            other => Err(format!("unknown alert kind: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertDeliveryMode {
-    Off,
-    InApp,
-    WeeklyDigest,
-    InstantPush,
-}
-
-impl AlertDeliveryMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AlertDeliveryMode::Off => "off",
-            AlertDeliveryMode::InApp => "in_app",
-            AlertDeliveryMode::WeeklyDigest => "weekly_digest",
-            AlertDeliveryMode::InstantPush => "instant_push",
-        }
-    }
-}
-
-impl fmt::Display for AlertDeliveryMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for AlertDeliveryMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "off" => Ok(AlertDeliveryMode::Off),
-            "in_app" => Ok(AlertDeliveryMode::InApp),
-            "weekly_digest" => Ok(AlertDeliveryMode::WeeklyDigest),
-            "instant_push" => Ok(AlertDeliveryMode::InstantPush),
-            other => Err(format!("unknown alert delivery mode: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertScope {
-    Held,
-    Watchlist,
-    Fund,
+    from_str: "unknown alert scope";
 }
 
 impl AlertScope {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AlertScope::Held => "held",
-            AlertScope::Watchlist => "watchlist",
-            AlertScope::Fund => "fund",
-        }
-    }
-
     pub fn tag(&self) -> &'static str {
         match self {
             AlertScope::Held => "[HELD]",
@@ -406,60 +289,13 @@ impl AlertScope {
     }
 }
 
-impl fmt::Display for AlertScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    pub enum AlertSeverity {
+        Info => "info",
+        Warning => "warning",
+        Critical => "critical",
     }
-}
-
-impl FromStr for AlertScope {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "held" => Ok(AlertScope::Held),
-            "watchlist" => Ok(AlertScope::Watchlist),
-            "fund" => Ok(AlertScope::Fund),
-            other => Err(format!("unknown alert scope: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertSeverity {
-    Info,
-    Warning,
-    Critical,
-}
-
-impl AlertSeverity {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            AlertSeverity::Info => "info",
-            AlertSeverity::Warning => "warning",
-            AlertSeverity::Critical => "critical",
-        }
-    }
-}
-
-impl fmt::Display for AlertSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for AlertSeverity {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "info" => Ok(AlertSeverity::Info),
-            "warning" => Ok(AlertSeverity::Warning),
-            "critical" => Ok(AlertSeverity::Critical),
-            other => Err(format!("unknown alert severity: {other}")),
-        }
-    }
+    from_str: "unknown alert severity";
 }
 
 /// Per-alert-kind routing policy for Portfolio (Held) vs Watchlist assets.
@@ -543,44 +379,14 @@ pub fn default_alert_policies() -> Vec<AlertPolicy> {
 // Notification Channels
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NotificationChannelKind {
-    Ntfy,
-    Discord,
-    Telegram,
-    Webhook,
-}
-
-impl NotificationChannelKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            NotificationChannelKind::Ntfy => "ntfy",
-            NotificationChannelKind::Discord => "discord",
-            NotificationChannelKind::Telegram => "telegram",
-            NotificationChannelKind::Webhook => "webhook",
-        }
+string_enum! {
+    pub enum NotificationChannelKind {
+        Ntfy => "ntfy",
+        Discord => "discord",
+        Telegram => "telegram",
+        Webhook => "webhook",
     }
-}
-
-impl fmt::Display for NotificationChannelKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for NotificationChannelKind {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ntfy" => Ok(NotificationChannelKind::Ntfy),
-            "discord" => Ok(NotificationChannelKind::Discord),
-            "telegram" => Ok(NotificationChannelKind::Telegram),
-            "webhook" => Ok(NotificationChannelKind::Webhook),
-            other => Err(format!("unknown notification channel kind: {other}")),
-        }
-    }
+    from_str: "unknown notification channel kind";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1055,6 +861,8 @@ pub struct AssetDossier {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
 
     #[test]

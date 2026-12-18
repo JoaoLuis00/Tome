@@ -4,7 +4,6 @@
 //! CUSIP-to-ticker mappings, QoQ position diffs, per-ticker tracked fund
 //! ownership, and cross-fund smart money consensus.
 
-use core::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -13,118 +12,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AssetId, FundFilingId, TrackedFundId};
 
-/// Investment style category for a tracked institutional manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FundCategory {
-    #[default]
-    BiotechSpecialist,
-    HealthcareGeneralist,
-    Generalist,
-    Activist,
-    Other,
-}
-
-impl FundCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BiotechSpecialist => "biotech_specialist",
-            Self::HealthcareGeneralist => "healthcare_generalist",
-            Self::Generalist => "generalist",
-            Self::Activist => "activist",
-            Self::Other => "other",
-        }
+string_enum! {
+    /// Investment style category for a tracked institutional manager.
+    #[derive(Default)]
+    pub enum FundCategory {
+        #[default]
+        BiotechSpecialist => "biotech_specialist" | "biotech",
+        HealthcareGeneralist => "healthcare_generalist" | "healthcare",
+        Generalist => "generalist",
+        Activist => "activist",
+        Other => "other",
     }
+    from_str_quoted: "unknown fund category";
 }
 
-impl fmt::Display for FundCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Security leg type inside a 13F information table row.
+    #[derive(PartialOrd, Ord, Default)]
+    pub enum PutCall {
+        #[default]
+        Equity => "equity" | "" | "sh",
+        Call => "call",
+        Put => "put",
     }
-}
-
-impl FromStr for FundCategory {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "biotech_specialist" | "biotech" => Ok(Self::BiotechSpecialist),
-            "healthcare_generalist" | "healthcare" => Ok(Self::HealthcareGeneralist),
-            "generalist" => Ok(Self::Generalist),
-            "activist" => Ok(Self::Activist),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown fund category '{other}'")),
-        }
-    }
-}
-
-/// Security leg type inside a 13F information table row.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum PutCall {
-    #[default]
-    Equity,
-    Call,
-    Put,
+    from_str_quoted: "unknown put/call value";
 }
 
 impl PutCall {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Equity => "equity",
-            Self::Call => "call",
-            Self::Put => "put",
-        }
-    }
-
     pub fn is_option(self) -> bool {
         matches!(self, Self::Call | Self::Put)
     }
 }
 
-impl fmt::Display for PutCall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for PutCall {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "" | "equity" | "sh" => Ok(Self::Equity),
-            "call" => Ok(Self::Call),
-            "put" => Ok(Self::Put),
-            other => Err(format!("unknown put/call value '{other}'")),
-        }
-    }
-}
-
-/// Amendment type parsed from SEC Form 13F-HR/A `primary_doc.xml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AmendmentType {
-    /// Replaces the entire prior filing for the same period of report.
-    Restatement,
-    /// Adds new/previously omitted holdings on top of the base filing.
-    NewHoldings,
-}
-
-impl AmendmentType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Restatement => "restatement",
-            Self::NewHoldings => "new_holdings",
-        }
-    }
-}
-
-impl fmt::Display for AmendmentType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Amendment type parsed from SEC Form 13F-HR/A `primary_doc.xml`.
+    pub enum AmendmentType {
+        /// Replaces the entire prior filing for the same period of report.
+        Restatement => "restatement",
+        /// Adds new/previously omitted holdings on top of the base filing.
+        NewHoldings => "new_holdings",
     }
 }
 
@@ -146,32 +72,14 @@ impl FromStr for AmendmentType {
     }
 }
 
-/// Quarter-over-quarter classification of a fund position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FundPositionAction {
-    New,
-    Added,
-    Unchanged,
-    Trimmed,
-    Exited,
-}
-
-impl FundPositionAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::New => "new",
-            Self::Added => "added",
-            Self::Unchanged => "unchanged",
-            Self::Trimmed => "trimmed",
-            Self::Exited => "exited",
-        }
-    }
-}
-
-impl fmt::Display for FundPositionAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Quarter-over-quarter classification of a fund position.
+    pub enum FundPositionAction {
+        New => "new",
+        Added => "added",
+        Unchanged => "unchanged",
+        Trimmed => "trimmed",
+        Exited => "exited",
     }
 }
 

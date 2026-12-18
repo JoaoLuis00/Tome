@@ -3,50 +3,29 @@
 //! Pure data definitions only — zero I/O or business logic. All share counts,
 //! ownership percentages, prices, and scores use `rust_decimal::Decimal`.
 
-use core::fmt;
-
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use rust_decimal::dec;
 use serde::{Deserialize, Serialize};
 
-/// Tier classification for curated biotech specialist funds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApexTier {
-    /// Premier Tier-1 biotech specialist funds known for deep scientific diligence
-    /// and cornerstone cap-table positions.
-    Tier1Apex,
-    /// Premier Tier-2 healthcare/biotech specialist funds.
-    Tier2Specialist,
+string_enum! {
+    /// Tier classification for curated biotech specialist funds.
+    #[derive(PartialOrd, Ord)]
+    pub enum ApexTier {
+        /// Premier Tier-1 biotech specialist funds known for deep scientific diligence
+        /// and cornerstone cap-table positions.
+        Tier1Apex => ("tier1_apex", "Tier-1 Apex"),
+        /// Premier Tier-2 healthcare/biotech specialist funds.
+        Tier2Specialist => ("tier2_specialist", "Tier-2 Specialist"),
+    }
 }
 
 impl ApexTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Tier1Apex => "tier1_apex",
-            Self::Tier2Specialist => "tier2_specialist",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Tier1Apex => "Tier-1 Apex",
-            Self::Tier2Specialist => "Tier-2 Specialist",
-        }
-    }
-
     pub fn default_weight(self) -> Decimal {
         match self {
             Self::Tier1Apex => dec!(1.00),
             Self::Tier2Specialist => dec!(0.80),
         }
-    }
-}
-
-impl fmt::Display for ApexTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -148,44 +127,18 @@ pub struct TrueEconomicOwnership {
     pub blocker_cap_detected: bool,
 }
 
-/// Quality classification for an equity financing (PIPE, follow-on, ATM, etc.).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinancingQuality {
-    /// Zero kicker warrants, priced at-market or at a premium to prior close,
-    /// with at least one Apex specialist participating.
-    ApexZeroWarrantPremiumPipe,
-    /// Zero kicker warrants and modest institutional discount (< 15%).
-    CleanFollowOn,
-    /// Standard or mixed offering without clear premium or toxic overhang.
-    NeutralOffering,
-    /// Heavy warrant coverage (>= 50%), steep discount (>= 25%), or discounted warrant overhang.
-    ToxicWarrantOverhang,
-}
-
-impl FinancingQuality {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ApexZeroWarrantPremiumPipe => "apex_zero_warrant_premium_pipe",
-            Self::CleanFollowOn => "clean_follow_on",
-            Self::NeutralOffering => "neutral_offering",
-            Self::ToxicWarrantOverhang => "toxic_warrant_overhang",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ApexZeroWarrantPremiumPipe => "Apex Zero-Warrant Premium PIPE",
-            Self::CleanFollowOn => "Clean Follow-On",
-            Self::NeutralOffering => "Neutral Offering",
-            Self::ToxicWarrantOverhang => "Toxic Warrant Overhang",
-        }
-    }
-}
-
-impl fmt::Display for FinancingQuality {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Quality classification for an equity financing (PIPE, follow-on, ATM, etc.).
+    pub enum FinancingQuality {
+        /// Zero kicker warrants, priced at-market or at a premium to prior close,
+        /// with at least one Apex specialist participating.
+        ApexZeroWarrantPremiumPipe => ("apex_zero_warrant_premium_pipe", "Apex Zero-Warrant Premium PIPE"),
+        /// Zero kicker warrants and modest institutional discount (< 15%).
+        CleanFollowOn => ("clean_follow_on", "Clean Follow-On"),
+        /// Standard or mixed offering without clear premium or toxic overhang.
+        NeutralOffering => ("neutral_offering", "Neutral Offering"),
+        /// Heavy warrant coverage (>= 50%), steep discount (>= 25%), or discounted warrant overhang.
+        ToxicWarrantOverhang => ("toxic_warrant_overhang", "Toxic Warrant Overhang"),
     }
 }
 
@@ -228,30 +181,19 @@ pub struct FinancingQualityAssessment {
     pub rationale: String,
 }
 
-/// Executive or insider role for Form 4 and 8-K Item 5.02 signal weighting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutiveRole {
-    Ceo,
-    Cmo,
-    Cso,
-    Cfo,
-    BoardDirector,
-    OtherOfficer,
+string_enum! {
+    /// Executive or insider role for Form 4 and 8-K Item 5.02 signal weighting.
+    pub enum ExecutiveRole {
+        Ceo => "ceo",
+        Cmo => "cmo",
+        Cso => "cso",
+        Cfo => "cfo",
+        BoardDirector => "board_director",
+        OtherOfficer => "other_officer",
+    }
 }
 
 impl ExecutiveRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ceo => "ceo",
-            Self::Cmo => "cmo",
-            Self::Cso => "cso",
-            Self::Cfo => "cfo",
-            Self::BoardDirector => "board_director",
-            Self::OtherOfficer => "other_officer",
-        }
-    }
-
     pub fn is_scientific_or_chief_exec(self) -> bool {
         matches!(self, Self::Cmo | Self::Cso | Self::Ceo)
     }
@@ -290,42 +232,15 @@ pub struct CicRetention8kInput {
     pub summary: String,
 }
 
-/// Overall cap-table cornering tier derived from `cornering_score`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CorneringTier {
-    DilutiveOverhang,
-    Neutral,
-    EmergingSpecialistInterest,
-    HighConvictionCluster,
-    ApexCornered,
-}
-
-impl CorneringTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ApexCornered => "apex_cornered",
-            Self::HighConvictionCluster => "high_conviction_cluster",
-            Self::EmergingSpecialistInterest => "emerging_specialist_interest",
-            Self::Neutral => "neutral",
-            Self::DilutiveOverhang => "dilutive_overhang",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ApexCornered => "Apex Cornered",
-            Self::HighConvictionCluster => "High-Conviction Cluster",
-            Self::EmergingSpecialistInterest => "Emerging Specialist Interest",
-            Self::Neutral => "Neutral",
-            Self::DilutiveOverhang => "Dilutive Overhang",
-        }
-    }
-}
-
-impl fmt::Display for CorneringTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Overall cap-table cornering tier derived from `cornering_score`.
+    #[derive(PartialOrd, Ord)]
+    pub enum CorneringTier {
+        DilutiveOverhang => ("dilutive_overhang", "Dilutive Overhang"),
+        Neutral => ("neutral", "Neutral"),
+        EmergingSpecialistInterest => ("emerging_specialist_interest", "Emerging Specialist Interest"),
+        HighConvictionCluster => ("high_conviction_cluster", "High-Conviction Cluster"),
+        ApexCornered => ("apex_cornered", "Apex Cornered"),
     }
 }
 

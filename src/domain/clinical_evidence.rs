@@ -4,9 +4,6 @@
 //!
 //! Pure data definitions only — zero I/O or business logic.
 
-use std::fmt;
-use std::str::FromStr;
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -17,220 +14,64 @@ use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReado
 
 // ── Therapeutic Area (Phase × TA Base Rates) ───────────────────────────────
 
-/// Therapeutic area classification for historical phase-transition PoS base rates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TherapeuticArea {
-    Oncology,
-    NeurologyCns,
-    Immunology,
-    RareDisease,
-    Cardiometabolic,
-    InfectiousDisease,
-    Ophthalmology,
-    Hematology,
-    Other,
-}
-
-impl TherapeuticArea {
-    pub const ALL: [TherapeuticArea; 9] = [
-        TherapeuticArea::Oncology,
-        TherapeuticArea::NeurologyCns,
-        TherapeuticArea::Immunology,
-        TherapeuticArea::RareDisease,
-        TherapeuticArea::Cardiometabolic,
-        TherapeuticArea::InfectiousDisease,
-        TherapeuticArea::Ophthalmology,
-        TherapeuticArea::Hematology,
-        TherapeuticArea::Other,
-    ];
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TherapeuticArea::Oncology => "oncology",
-            TherapeuticArea::NeurologyCns => "neurology_cns",
-            TherapeuticArea::Immunology => "immunology",
-            TherapeuticArea::RareDisease => "rare_disease",
-            TherapeuticArea::Cardiometabolic => "cardiometabolic",
-            TherapeuticArea::InfectiousDisease => "infectious_disease",
-            TherapeuticArea::Ophthalmology => "ophthalmology",
-            TherapeuticArea::Hematology => "hematology",
-            TherapeuticArea::Other => "other",
-        }
+string_enum! {
+    /// Therapeutic area classification for historical phase-transition PoS base rates.
+    pub enum TherapeuticArea {
+        Oncology => ("oncology", "Oncology"),
+        NeurologyCns => ("neurology_cns", "Neurology / CNS") | "neurology" | "cns",
+        Immunology => ("immunology", "Immunology") | "autoimmune",
+        RareDisease => ("rare_disease", "Rare Disease") | "rare" | "orphan",
+        Cardiometabolic => ("cardiometabolic", "Cardiometabolic") | "cardiovascular" | "metabolic",
+        InfectiousDisease => ("infectious_disease", "Infectious Disease") | "infectious",
+        Ophthalmology => ("ophthalmology", "Ophthalmology"),
+        Hematology => ("hematology", "Hematology"),
+        Other => ("other", "Other / All-Indication"),
     }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            TherapeuticArea::Oncology => "Oncology",
-            TherapeuticArea::NeurologyCns => "Neurology / CNS",
-            TherapeuticArea::Immunology => "Immunology",
-            TherapeuticArea::RareDisease => "Rare Disease",
-            TherapeuticArea::Cardiometabolic => "Cardiometabolic",
-            TherapeuticArea::InfectiousDisease => "Infectious Disease",
-            TherapeuticArea::Ophthalmology => "Ophthalmology",
-            TherapeuticArea::Hematology => "Hematology",
-            TherapeuticArea::Other => "Other / All-Indication",
-        }
-    }
-}
-
-impl fmt::Display for TherapeuticArea {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TherapeuticArea {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "oncology" => Ok(Self::Oncology),
-            "neurology_cns" | "neurology" | "cns" => Ok(Self::NeurologyCns),
-            "immunology" | "autoimmune" => Ok(Self::Immunology),
-            "rare_disease" | "rare" | "orphan" => Ok(Self::RareDisease),
-            "cardiometabolic" | "cardiovascular" | "metabolic" => Ok(Self::Cardiometabolic),
-            "infectious_disease" | "infectious" => Ok(Self::InfectiousDisease),
-            "ophthalmology" => Ok(Self::Ophthalmology),
-            "hematology" => Ok(Self::Hematology),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown therapeutic area: {other}")),
-        }
-    }
+    all;
+    from_str: "unknown therapeutic area";
 }
 
 // ── Statistical Readout Auditor ────────────────────────────────────────────
 
-/// Provenance of a structured clinical trial readout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadoutSource {
-    CtgovResults,
-    PressRelease,
-    ConferencePoster,
-    Publication,
-    #[default]
-    Manual,
-}
-
-impl ReadoutSource {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::CtgovResults => "ctgov_results",
-            Self::PressRelease => "press_release",
-            Self::ConferencePoster => "conference_poster",
-            Self::Publication => "publication",
-            Self::Manual => "manual",
-        }
+string_enum! {
+    /// Provenance of a structured clinical trial readout.
+    #[derive(Default)]
+    pub enum ReadoutSource {
+        CtgovResults => "ctgov_results" | "ctgov",
+        PressRelease => "press_release" | "pr",
+        ConferencePoster => "conference_poster" | "poster",
+        Publication => "publication" | "paper",
+        #[default]
+        Manual => "manual",
     }
+    from_str: "unknown readout source";
 }
 
-impl fmt::Display for ReadoutSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Statistical structure of the primary readout endpoint.
+    #[derive(Default)]
+    pub enum ReadoutEndpointType {
+        Binary => "binary" | "proportion",
+        Continuous => "continuous" | "mean",
+        TimeToEvent => "time_to_event" | "tte" | "survival",
+        #[default]
+        Other => "other",
     }
+    from_str: "unknown readout endpoint type";
 }
 
-impl FromStr for ReadoutSource {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "ctgov_results" | "ctgov" => Ok(Self::CtgovResults),
-            "press_release" | "pr" => Ok(Self::PressRelease),
-            "conference_poster" | "poster" => Ok(Self::ConferencePoster),
-            "publication" | "paper" => Ok(Self::Publication),
-            "manual" => Ok(Self::Manual),
-            other => Err(format!("unknown readout source: {other}")),
-        }
+string_enum! {
+    /// Statistical analysis population reported for the readout.
+    #[derive(Default)]
+    pub enum ReadoutAnalysisPopulation {
+        Itt => "itt",
+        Mitt => "mitt",
+        PerProtocol => "per_protocol" | "pp",
+        PostHocSubgroup => "post_hoc_subgroup" | "post_hoc",
+        #[default]
+        Unknown => "unknown",
     }
-}
-
-/// Statistical structure of the primary readout endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadoutEndpointType {
-    Binary,
-    Continuous,
-    TimeToEvent,
-    #[default]
-    Other,
-}
-
-impl ReadoutEndpointType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Binary => "binary",
-            Self::Continuous => "continuous",
-            Self::TimeToEvent => "time_to_event",
-            Self::Other => "other",
-        }
-    }
-}
-
-impl fmt::Display for ReadoutEndpointType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReadoutEndpointType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "binary" | "proportion" => Ok(Self::Binary),
-            "continuous" | "mean" => Ok(Self::Continuous),
-            "time_to_event" | "tte" | "survival" => Ok(Self::TimeToEvent),
-            "other" => Ok(Self::Other),
-            other => Err(format!("unknown readout endpoint type: {other}")),
-        }
-    }
-}
-
-/// Statistical analysis population reported for the readout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadoutAnalysisPopulation {
-    Itt,
-    Mitt,
-    PerProtocol,
-    PostHocSubgroup,
-    #[default]
-    Unknown,
-}
-
-impl ReadoutAnalysisPopulation {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Itt => "itt",
-            Self::Mitt => "mitt",
-            Self::PerProtocol => "per_protocol",
-            Self::PostHocSubgroup => "post_hoc_subgroup",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl fmt::Display for ReadoutAnalysisPopulation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReadoutAnalysisPopulation {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "itt" => Ok(Self::Itt),
-            "mitt" => Ok(Self::Mitt),
-            "per_protocol" | "pp" => Ok(Self::PerProtocol),
-            "post_hoc_subgroup" | "post_hoc" => Ok(Self::PostHocSubgroup),
-            "unknown" => Ok(Self::Unknown),
-            other => Err(format!("unknown analysis population: {other}")),
-        }
-    }
+    from_str: "unknown analysis population";
 }
 
 /// Per-arm numerical result within a `TrialReadout`.
@@ -536,85 +377,29 @@ pub struct PosCalibration {
 
 // ── Phase 9A: Multi-Endpoint & Adversarial Statistical Forensics ───────────
 
-/// Hierarchical role of a clinical endpoint within a trial's statistical analysis plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndpointHierarchy {
-    #[default]
-    Primary,
-    CoPrimary,
-    KeySecondary,
-    BiomarkerSubgroup,
-}
-
-impl EndpointHierarchy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::CoPrimary => "co_primary",
-            Self::KeySecondary => "key_secondary",
-            Self::BiomarkerSubgroup => "biomarker_subgroup",
-        }
+string_enum! {
+    /// Hierarchical role of a clinical endpoint within a trial's statistical analysis plan.
+    #[derive(Default)]
+    pub enum EndpointHierarchy {
+        #[default]
+        Primary => "primary",
+        CoPrimary => "co_primary" | "coprimary",
+        KeySecondary => "key_secondary" | "secondary",
+        BiomarkerSubgroup => "biomarker_subgroup" | "subgroup" | "biomarker",
     }
+    from_str: "unknown endpoint hierarchy";
 }
 
-impl fmt::Display for EndpointHierarchy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Statistical data type of an individual `ReadoutEndpoint`.
+    #[derive(Default)]
+    pub enum EndpointType {
+        #[default]
+        Binary => "binary" | "proportion",
+        TimeToEvent => "time_to_event" | "tte" | "survival",
+        Continuous => "continuous" | "mean",
     }
-}
-
-impl FromStr for EndpointHierarchy {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "primary" => Ok(Self::Primary),
-            "co_primary" | "coprimary" => Ok(Self::CoPrimary),
-            "key_secondary" | "secondary" => Ok(Self::KeySecondary),
-            "biomarker_subgroup" | "subgroup" | "biomarker" => Ok(Self::BiomarkerSubgroup),
-            other => Err(format!("unknown endpoint hierarchy: {other}")),
-        }
-    }
-}
-
-/// Statistical data type of an individual `ReadoutEndpoint`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndpointType {
-    #[default]
-    Binary,
-    TimeToEvent,
-    Continuous,
-}
-
-impl EndpointType {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Binary => "binary",
-            Self::TimeToEvent => "time_to_event",
-            Self::Continuous => "continuous",
-        }
-    }
-}
-
-impl fmt::Display for EndpointType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for EndpointType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "binary" | "proportion" => Ok(Self::Binary),
-            "time_to_event" | "tte" | "survival" => Ok(Self::TimeToEvent),
-            "continuous" | "mean" => Ok(Self::Continuous),
-            other => Err(format!("unknown endpoint type: {other}")),
-        }
-    }
+    from_str: "unknown endpoint type";
 }
 
 fn default_true() -> bool {

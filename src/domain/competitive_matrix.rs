@@ -6,53 +6,35 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// Efficacy response assessment methodology.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssessmentMethod {
-    /// Investigator-assessed (historically 5–12 pts higher ORR than BICR in oncology).
-    Inv,
-    /// Blinded Independent Central Review (registrational gold standard).
-    Bicr,
-    Mixed,
-    #[default]
-    Unknown,
-}
-
-impl AssessmentMethod {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Inv => "INV",
-            Self::Bicr => "BICR",
-            Self::Mixed => "Mixed",
-            Self::Unknown => "Unknown",
-        }
+string_enum! {
+    /// Efficacy response assessment methodology.
+    #[derive(Default)]
+    pub enum AssessmentMethod {
+        /// Investigator-assessed (historically 5–12 pts higher ORR than BICR in oncology).
+        Inv => "INV",
+        /// Blinded Independent Central Review (registrational gold standard).
+        Bicr => "BICR",
+        Mixed => "Mixed",
+        #[default]
+        Unknown => "Unknown",
     }
+    no_display;
 }
 
-/// Study randomization / blinding design.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudyDesignType {
-    SingleArm,
-    RandomizedOpenLabel,
-    RandomizedDoubleBlind,
-    #[default]
-    Unknown,
+string_enum! {
+    /// Study randomization / blinding design.
+    #[derive(Default)]
+    pub enum StudyDesignType {
+        SingleArm => "Single-Arm",
+        RandomizedOpenLabel => "RCT (Open-Label)",
+        RandomizedDoubleBlind => "RCT (Double-Blind)",
+        #[default]
+        Unknown => "Unknown",
+    }
+    no_display;
 }
 
 impl StudyDesignType {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::SingleArm => "Single-Arm",
-            Self::RandomizedOpenLabel => "RCT (Open-Label)",
-            Self::RandomizedDoubleBlind => "RCT (Double-Blind)",
-            Self::Unknown => "Unknown",
-        }
-    }
-
     #[must_use]
     pub fn is_randomized(&self) -> bool {
         matches!(
@@ -62,29 +44,18 @@ impl StudyDesignType {
     }
 }
 
-/// Geographic enrollment mix of a clinical trial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GeographyMix {
-    Global,
-    UsEuMajority,
-    AsiaMajority,
-    SingleRegion,
-    #[default]
-    Unknown,
-}
-
-impl GeographyMix {
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Global => "Global",
-            Self::UsEuMajority => "US/EU Majority",
-            Self::AsiaMajority => "Asia Majority",
-            Self::SingleRegion => "Single-Region",
-            Self::Unknown => "Unknown",
-        }
+string_enum! {
+    /// Geographic enrollment mix of a clinical trial.
+    #[derive(Default)]
+    pub enum GeographyMix {
+        Global => "Global",
+        UsEuMajority => "US/EU Majority",
+        AsiaMajority => "Asia Majority",
+        SingleRegion => "Single-Region",
+        #[default]
+        Unknown => "Unknown",
     }
+    no_display;
 }
 
 /// Therapeutic area weighting profile for the Cross-Trial Confounder Ledger.
