@@ -227,9 +227,7 @@ fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn clamp_score(value: Decimal) -> Decimal {
-    value.max(Decimal::ZERO).min(dec!(100)).round_dp(2)
-}
+use crate::engine::math::clamp_score;
 
 // ---------------------------------------------------------------------------
 // Part A: Event-Driven Shockwave Hunter

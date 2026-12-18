@@ -592,6 +592,81 @@ fn normalize_and_dedupe_peers(
 }
 
 /// Evaluate [`AlertKind::ClassReadThrough`] alerts for peer assets sharing a
+#[allow(clippy::too_many_arguments)]
+fn build_class_read_through_alerts(
+    source_asset: &Asset,
+    source_program_name: Option<&str>,
+    peers: &[ClassReadThroughPeer],
+    policies: &HashMap<AlertKind, AlertPolicy>,
+    now: DateTime<Utc>,
+    base_severity: AlertSeverity,
+    default_signed: SignedReadThroughKind,
+    make_copy: impl Fn(&str, &str, &str, &str, &str) -> (String, String, String),
+) -> Vec<NewResearchAlert> {
+    let clean_prog_name = source_program_name.map(str::trim).filter(|s| !s.is_empty());
+    let deduped_peers = normalize_and_dedupe_peers(source_asset.id(), peers);
+
+    let mut out = Vec::new();
+    for peer in &deduped_peers {
+        let mode = resolve_delivery_mode(policies, AlertKind::ClassReadThrough, peer.scope);
+        if mode == AlertDeliveryMode::Off {
+            continue;
+        }
+
+        let targets_str = peer.shared_targets.join(", ");
+        let prog_str = clean_prog_name
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let affected_str = if peer.affected_programs.is_empty() {
+            peer.asset.ticker().to_string()
+        } else {
+            format!(
+                "{} ({})",
+                peer.asset.ticker(),
+                peer.affected_programs.join(", ")
+            )
+        };
+        let signed_outcome = peer.signed_outcome.unwrap_or(default_signed);
+        let peer_severity = match signed_outcome {
+            SignedReadThroughKind::ContagionRisk => base_severity,
+            SignedReadThroughKind::CompetitiveClearance
+            | SignedReadThroughKind::ValidationTailwind
+            | SignedReadThroughKind::OrthogonalNeutral => AlertSeverity::Info,
+        };
+        let signed_tag = signed_outcome.short_label();
+        let attr_suffix = peer
+            .attribution_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [{signed_tag}] {s}"))
+            .unwrap_or_else(|| format!(" [{signed_tag}]"));
+
+        let (dedupe_key, title, body) = make_copy(
+            &peer.asset.id().to_string(),
+            peer.scope.tag(),
+            signed_tag,
+            &targets_str,
+            &format!("{prog_str}|{affected_str}|{attr_suffix}"),
+        );
+        out.push(NewResearchAlert {
+            asset_id: Some(peer.asset.id()),
+            fund_id: None,
+            scope: peer.scope,
+            dedupe_key,
+            kind: AlertKind::ClassReadThrough,
+            delivery_mode: mode,
+            severity: peer_severity,
+            title,
+            body,
+            link_target: Some(format!("ticker:{}:pipeline", peer.asset.id())),
+            triggered_at: now,
+        });
+    }
+    out
+}
+
+/// Evaluate [`AlertKind::ClassReadThrough`] alerts for peer assets sharing a
 /// biological target when a competitor trial transitions into `TERMINATED`,
 /// `SUSPENDED`, or `WITHDRAWN`.
 #[allow(clippy::too_many_arguments)]
@@ -620,94 +695,49 @@ pub fn evaluate_class_read_through_trial_alerts(
     } else {
         AlertSeverity::Critical
     };
-
-    let why_stopped = source_trial
+    let reason_str = source_trial
         .protocol
         .as_ref()
         .and_then(|p| p.why_stopped.as_deref())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|w| format!(" Reason: {w}."))
+        .unwrap_or_default();
 
-    let clean_prog_name = source_program_name.map(str::trim).filter(|s| !s.is_empty());
-    let deduped_peers = normalize_and_dedupe_peers(source_asset.id(), peers);
-
-    let mut out = Vec::new();
-    for peer in &deduped_peers {
-        let mode = resolve_delivery_mode(policies, AlertKind::ClassReadThrough, peer.scope);
-        if mode == AlertDeliveryMode::Off {
-            continue;
-        }
-
-        let targets_str = peer.shared_targets.join(", ");
-        let prog_str = clean_prog_name
-            .map(|p| format!(" ({p})"))
-            .unwrap_or_default();
-        let affected_str = if peer.affected_programs.is_empty() {
-            peer.asset.ticker().to_string()
-        } else {
-            format!(
-                "{} ({})",
-                peer.asset.ticker(),
-                peer.affected_programs.join(", ")
+    build_class_read_through_alerts(
+        source_asset,
+        source_program_name,
+        peers,
+        policies,
+        now,
+        severity,
+        SignedReadThroughKind::ContagionRisk,
+        |peer_id, scope_tag, signed_tag, targets_str, packed| {
+            let mut parts = packed.splitn(3, '|');
+            let prog_str = parts.next().unwrap_or_default();
+            let affected_str = parts.next().unwrap_or_default();
+            let attr_suffix = parts.next().unwrap_or_default();
+            (
+                format!(
+                    "class_read_through:trial:{}:{peer_id}:{status_upper}:{}",
+                    source_trial.id,
+                    now.date_naive()
+                ),
+                format!(
+                    "{scope_tag} Class read-through [{signed_tag}] ({targets_str}): {} trial {} {status_upper}",
+                    source_asset.ticker(),
+                    source_trial.nct_id,
+                ),
+                format!(
+                    "Peer {}{} trial {} ({}) moved to {status_upper}.{reason_str} Shares target {targets_str} with {affected_str}.{attr_suffix}",
+                    source_asset.ticker(),
+                    prog_str,
+                    source_trial.nct_id,
+                    source_trial.brief_title,
+                ),
             )
-        };
-        let reason_str = why_stopped
-            .map(|w| format!(" Reason: {w}."))
-            .unwrap_or_default();
-
-        let signed_outcome = peer
-            .signed_outcome
-            .unwrap_or(SignedReadThroughKind::ContagionRisk);
-        let peer_severity = match signed_outcome {
-            SignedReadThroughKind::ContagionRisk => severity,
-            SignedReadThroughKind::CompetitiveClearance
-            | SignedReadThroughKind::ValidationTailwind
-            | SignedReadThroughKind::OrthogonalNeutral => AlertSeverity::Info,
-        };
-        let signed_tag = signed_outcome.short_label();
-        let attr_suffix = peer
-            .attribution_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" [{signed_tag}] {s}"))
-            .unwrap_or_else(|| format!(" [{signed_tag}]"));
-
-        out.push(NewResearchAlert {
-            asset_id: Some(peer.asset.id()),
-            fund_id: None,
-            scope: peer.scope,
-            dedupe_key: format!(
-                "class_read_through:trial:{}:{}:{}:{}",
-                source_trial.id,
-                peer.asset.id(),
-                status_upper,
-                now.date_naive()
-            ),
-            kind: AlertKind::ClassReadThrough,
-            delivery_mode: mode,
-            severity: peer_severity,
-            title: format!(
-                "{} Class read-through [{signed_tag}] ({targets_str}): {} trial {} {}",
-                peer.scope.tag(),
-                source_asset.ticker(),
-                source_trial.nct_id,
-                status_upper
-            ),
-            body: format!(
-                "Peer {}{} trial {} ({}) moved to {}.{reason_str} Shares target {targets_str} with {affected_str}.{attr_suffix}",
-                source_asset.ticker(),
-                prog_str,
-                source_trial.nct_id,
-                source_trial.brief_title,
-                status_upper,
-            ),
-            link_target: Some(format!("ticker:{}:pipeline", peer.asset.id())),
-            triggered_at: now,
-        });
-    }
-
-    out
+        },
+    )
 }
 
 /// Evaluate [`AlertKind::ClassReadThrough`] alerts for peer assets sharing a
@@ -738,93 +768,57 @@ pub fn evaluate_class_read_through_catalyst_alerts(
             _ => AlertSeverity::Critical,
         }
     };
-    let clean_prog_name = source_program_name.map(str::trim).filter(|s| !s.is_empty());
-    let deduped_peers = normalize_and_dedupe_peers(source_asset.id(), peers);
+    let notes_suffix = if catalyst.outcome_notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" Notes: {}", catalyst.outcome_notes.trim())
+    };
+    let default_signed = if is_hit {
+        SignedReadThroughKind::ValidationTailwind
+    } else {
+        SignedReadThroughKind::ContagionRisk
+    };
+    let event_verb = if is_hit { "hit" } else { "missed" };
+    let outcome_phrase = if is_hit {
+        "a positive catalyst outcome"
+    } else {
+        "a negative catalyst outcome"
+    };
 
-    let mut out = Vec::new();
-    for peer in &deduped_peers {
-        let mode = resolve_delivery_mode(policies, AlertKind::ClassReadThrough, peer.scope);
-        if mode == AlertDeliveryMode::Off {
-            continue;
-        }
-
-        let targets_str = peer.shared_targets.join(", ");
-        let prog_str = clean_prog_name
-            .map(|p| format!(" ({p})"))
-            .unwrap_or_default();
-        let affected_str = if peer.affected_programs.is_empty() {
-            peer.asset.ticker().to_string()
-        } else {
-            format!(
-                "{} ({})",
-                peer.asset.ticker(),
-                peer.affected_programs.join(", ")
+    build_class_read_through_alerts(
+        source_asset,
+        source_program_name,
+        peers,
+        policies,
+        now,
+        base_severity,
+        default_signed,
+        |peer_id, scope_tag, signed_tag, targets_str, packed| {
+            let mut parts = packed.splitn(3, '|');
+            let prog_str = parts.next().unwrap_or_default();
+            let affected_str = parts.next().unwrap_or_default();
+            let attr_suffix = parts.next().unwrap_or_default();
+            (
+                format!(
+                    "class_read_through:catalyst:{}:{peer_id}:{}",
+                    catalyst.id,
+                    catalyst.outcome.as_str(),
+                ),
+                format!(
+                    "{scope_tag} Class read-through [{signed_tag}] ({targets_str}): {} {event_verb} catalyst — {}",
+                    source_asset.ticker(),
+                    catalyst.title
+                ),
+                format!(
+                    "Peer {}{} recorded {outcome_phrase} ({}, {}).{notes_suffix} Shares target {targets_str} with {affected_str}.{attr_suffix}",
+                    source_asset.ticker(),
+                    prog_str,
+                    catalyst.title,
+                    catalyst.date_label,
+                ),
             )
-        };
-        let notes_suffix = if catalyst.outcome_notes.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" Notes: {}", catalyst.outcome_notes.trim())
-        };
-
-        let signed_outcome = peer.signed_outcome.unwrap_or(if is_hit {
-            SignedReadThroughKind::ValidationTailwind
-        } else {
-            SignedReadThroughKind::ContagionRisk
-        });
-        let signed_tag = signed_outcome.short_label();
-        let peer_severity = match signed_outcome {
-            SignedReadThroughKind::ContagionRisk => base_severity,
-            SignedReadThroughKind::CompetitiveClearance
-            | SignedReadThroughKind::ValidationTailwind
-            | SignedReadThroughKind::OrthogonalNeutral => AlertSeverity::Info,
-        };
-        let event_verb = if is_hit { "hit" } else { "missed" };
-        let outcome_phrase = if is_hit {
-            "a positive catalyst outcome"
-        } else {
-            "a negative catalyst outcome"
-        };
-        let attr_suffix = peer
-            .attribution_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" [{signed_tag}] {s}"))
-            .unwrap_or_else(|| format!(" [{signed_tag}]"));
-
-        out.push(NewResearchAlert {
-            asset_id: Some(peer.asset.id()),
-            fund_id: None,
-            scope: peer.scope,
-            dedupe_key: format!(
-                "class_read_through:catalyst:{}:{}:{}",
-                catalyst.id,
-                peer.asset.id(),
-                catalyst.outcome.as_str(),
-            ),
-            kind: AlertKind::ClassReadThrough,
-            delivery_mode: mode,
-            severity: peer_severity,
-            title: format!(
-                "{} Class read-through [{signed_tag}] ({targets_str}): {} {event_verb} catalyst — {}",
-                peer.scope.tag(),
-                source_asset.ticker(),
-                catalyst.title
-            ),
-            body: format!(
-                "Peer {}{} recorded {outcome_phrase} ({}, {}).{notes_suffix} Shares target {targets_str} with {affected_str}.{attr_suffix}",
-                source_asset.ticker(),
-                prog_str,
-                catalyst.title,
-                catalyst.date_label,
-            ),
-            link_target: Some(format!("ticker:{}:pipeline", peer.asset.id())),
-            triggered_at: now,
-        });
-    }
-
-    out
+        },
+    )
 }
 
 /// Evaluate [`AlertKind::OperationalConvergence`] alerts for 120-day multi-source
@@ -874,14 +868,7 @@ pub fn evaluate_operational_convergence_alerts(
         .collect()
 }
 
-fn fnv1a64_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x00000100000001B3);
-    }
-    format!("{hash:016x}")
-}
+use crate::engine::math::fnv1a64_hex;
 
 /// Evaluate an intraday price spike safety-net alert (`±X%` move).
 /// Skips quotes older than 24h and keys deduplication on `quote_as_of`'s trading date

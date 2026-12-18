@@ -30,17 +30,10 @@ pub fn material_8k_item_label(code: &str) -> Option<&'static str> {
     }
 }
 
+use crate::engine::math::fnv1a64_hex;
+
 fn is_governance_distress_8k_item(code: &str) -> bool {
     matches!(code.trim(), "1.02" | "2.05" | "3.01" | "5.02")
-}
-
-fn fnv1a64_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in input.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
 }
 
 fn revision_has_material_drift(rev: &TrialRevision) -> bool {

@@ -31,8 +31,6 @@ const WEIGHT_ACADEMIC: Decimal = dec!(0.15);
 const WEIGHT_PATENT: Decimal = dec!(0.15);
 
 const NEUTRAL_SCORE: Decimal = dec!(50);
-const MIN_SCORE: Decimal = dec!(0);
-const MAX_SCORE: Decimal = dec!(100);
 
 /// Curated Tier-1 academic medical / oncology / translational research centers.
 /// `(pattern_lowercase, canonical_display_name)`
@@ -71,9 +69,7 @@ const TIER1_CENTERS: &[(&str, &str)] = &[
     ("national institutes of health", "NIH / NCI"),
 ];
 
-fn clamp_score(score: Decimal) -> Decimal {
-    score.clamp(MIN_SCORE, MAX_SCORE).round_dp(2)
-}
+use crate::engine::math::clamp_score;
 
 fn direction_from_sub_score(sub_score: Decimal) -> SignalDirection {
     if sub_score >= dec!(60) {

@@ -12,6 +12,7 @@ pub mod dossier;
 pub mod errors;
 pub mod filing_extract;
 pub mod funds;
+pub(crate) mod math;
 pub mod moa_exposure;
 pub mod moa_radar;
 pub mod modality_fit;

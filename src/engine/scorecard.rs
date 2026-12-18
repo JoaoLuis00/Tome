@@ -138,18 +138,7 @@ pub fn evaluate_investment_scorecard(inputs: &ScorecardInputs<'_>) -> Investment
     }
 }
 
-fn select_lead_program(programs: &[DrugProgram]) -> Option<&DrugProgram> {
-    programs
-        .iter()
-        .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
-        .max_by_key(|p| p.stage.rank())
-        .or_else(|| {
-            programs
-                .iter()
-                .filter(|p| p.stage != ProgramStage::Discontinued)
-                .max_by_key(|p| p.stage.rank())
-        })
-}
+use crate::engine::math::select_lead_program;
 
 fn compute_max_peak_sales(
     programs: &[DrugProgram],

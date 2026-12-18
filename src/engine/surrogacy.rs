@@ -60,6 +60,12 @@ fn entry(
     }
 }
 
+macro_rules! surrogates {
+    ($(($id:expr, $name:expr, $aliases:expr, $area:expr, $ctx:expr, $ep:expr, $r2:expr, $str:expr, [$(($d:expr, $b:expr, $c:expr, $y:expr)),*], $rat:expr));* $(;)?) => {
+        vec![$(entry($id, $name, $aliases, $area, $ctx, $ep, $r2, $str, vec![$(miss($d, $b, $c, $y)),*], $rat)),*]
+    };
+}
+
 /// Returns the canonical seeded registry of 30 well-known clinical and PD
 /// biomarker surrogates across Oncology, CNS/Neurology, Cardiometabolic,
 /// Immunology, Rare Disease, and Liver/MASH.
@@ -69,445 +75,44 @@ pub fn seeded_surrogate_registry() -> Vec<SurrogateCalibrationEntry> {
         Cardiometabolic, CnsNeurology, Immunology, LiverMash, Oncology, RareDisease,
     };
 
-    vec![
+    surrogates! {
         // --- Oncology (6) ---
-        entry(
-            "mrd_hematology",
-            "Minimal Residual Disease (MRD) Negativity",
-            &["MRD", "MRD-CR", "uMRD"],
-            Oncology,
-            "Multiple myeloma, AML, ALL, CLL",
-            "PFS / EFS / OS",
-            dec!(0.78),
-            ReasonablyLikely,
-            vec![],
-            "FDA ODAC (2024) unanimously backed MRD-CR as an Accelerated Approval endpoint in multiple myeloma based on meta-analytic trial-level association with PFS/OS.",
-        ),
-        entry(
-            "pcr_early_breast",
-            "Pathologic Complete Response (pCR)",
-            &["pCR", "tpCR"],
-            Oncology,
-            "Neoadjuvant high-risk early breast cancer (HER2+, TNBC)",
-            "EFS / OS",
-            dec!(0.42),
-            ReasonablyLikely,
-            vec![miss(
-                "NeoALTTO (lapatinib + trastuzumab)",
-                "Doubled pCR rate vs trastuzumab alone",
-                "Failed to significantly improve EFS/OS in confirmatory ALTTO trial",
-                Some(2014),
-            )],
-            "Strong patient-level prognostic marker, but modest trial-level R^2 (CTNeoBC); FDA accepts pCR for Accelerated Approval only with mandatory EFS/OS confirmation.",
-        ),
-        entry(
-            "orr_solid_tumors",
-            "Objective Response Rate (ORR / RECIST)",
-            &["ORR", "RECIST ORR", "cORR"],
-            Oncology,
-            "Refractory solid tumors (single-arm / randomized Phase 2)",
-            "OS / PFS",
-            dec!(0.38),
-            ReasonablyLikely,
-            vec![miss(
-                "PI3K inhibitors in indolent NHL / multiple solid-tumor ORR withdrawals",
-                "High single-arm ORR (>40-60%)",
-                "Confirmatory randomized trials showed neutral or detrimental OS",
-                Some(2022),
-            )],
-            "Frequent Accelerated Approval endpoint when paired with durability (DoR), but weak trial-level correlation with OS across many solid tumors.",
-        ),
-        entry(
-            "psa50_mcrpc",
-            "PSA50 Response (>=50% PSA Decline)",
-            &["PSA50", "PSA90", "PSA response"],
-            Oncology,
-            "Metastatic castration-resistant prostate cancer (mCRPC)",
-            "rPFS / OS",
-            dec!(0.28),
-            Exploratory,
-            vec![miss(
-                "Prostate cancer vaccines & non-AR agents (e.g., cabozantinib COMET-1)",
-                "Discordant PSA declines or bone-scan shifts",
-                "Failed to improve OS in Phase 3",
-                Some(2014),
-            )],
-            "Useful early PD/activity signal for AR-axis therapies, but not accepted by FDA as a standalone registrational surrogate for OS.",
-        ),
-        entry(
-            "ctdna_clearance",
-            "Circulating Tumor DNA (ctDNA) Molecular Clearance",
-            &["ctDNA", "ctDNA clearance", "MRD solid"],
-            Oncology,
-            "Adjuvant & metastatic solid tumors (CRC, NSCLC, bladder)",
-            "DFS / OS",
-            dec!(0.52),
-            Exploratory,
-            vec![],
-            "Strong prognostic marker for recurrence and emerging enrichment biomarker, but lacks sufficient multi-trial R^2 for FDA registrational surrogacy.",
-        ),
-        entry(
-            "lugano_cr_lymphoma",
-            "Complete Metabolic Response (Lugano PET-CR)",
-            &["PET-CR", "Lugano CR", "CMR"],
-            Oncology,
-            "Aggressive and indolent non-Hodgkin lymphoma / Hodgkin lymphoma",
-            "PFS / OS",
-            dec!(0.64),
-            ReasonablyLikely,
-            vec![],
-            "End-of-induction PET-CR correlates meaningfully with durable remission and supports Accelerated Approval in relapsed/refractory lymphomas.",
-        ),
+        ("mrd_hematology", "Minimal Residual Disease (MRD) Negativity", &["MRD", "MRD-CR", "uMRD"], Oncology, "Multiple myeloma, AML, ALL, CLL", "PFS / EFS / OS", dec!(0.78), ReasonablyLikely, [], "FDA ODAC (2024) unanimously backed MRD-CR as an Accelerated Approval endpoint in multiple myeloma based on meta-analytic trial-level association with PFS/OS.");
+        ("pcr_early_breast", "Pathologic Complete Response (pCR)", &["pCR", "tpCR"], Oncology, "Neoadjuvant high-risk early breast cancer (HER2+, TNBC)", "EFS / OS", dec!(0.42), ReasonablyLikely, [("NeoALTTO (lapatinib + trastuzumab)", "Doubled pCR rate vs trastuzumab alone", "Failed to significantly improve EFS/OS in confirmatory ALTTO trial", Some(2014))], "Strong patient-level prognostic marker, but modest trial-level R^2 (CTNeoBC); FDA accepts pCR for Accelerated Approval only with mandatory EFS/OS confirmation.");
+        ("orr_solid_tumors", "Objective Response Rate (ORR / RECIST)", &["ORR", "RECIST ORR", "cORR"], Oncology, "Refractory solid tumors (single-arm / randomized Phase 2)", "OS / PFS", dec!(0.38), ReasonablyLikely, [("PI3K inhibitors in indolent NHL / multiple solid-tumor ORR withdrawals", "High single-arm ORR (>40-60%)", "Confirmatory randomized trials showed neutral or detrimental OS", Some(2022))], "Frequent Accelerated Approval endpoint when paired with durability (DoR), but weak trial-level correlation with OS across many solid tumors.");
+        ("psa50_mcrpc", "PSA50 Response (>=50% PSA Decline)", &["PSA50", "PSA90", "PSA response"], Oncology, "Metastatic castration-resistant prostate cancer (mCRPC)", "rPFS / OS", dec!(0.28), Exploratory, [("Prostate cancer vaccines & non-AR agents (e.g., cabozantinib COMET-1)", "Discordant PSA declines or bone-scan shifts", "Failed to improve OS in Phase 3", Some(2014))], "Useful early PD/activity signal for AR-axis therapies, but not accepted by FDA as a standalone registrational surrogate for OS.");
+        ("ctdna_clearance", "Circulating Tumor DNA (ctDNA) Molecular Clearance", &["ctDNA", "ctDNA clearance", "MRD solid"], Oncology, "Adjuvant & metastatic solid tumors (CRC, NSCLC, bladder)", "DFS / OS", dec!(0.52), Exploratory, [], "Strong prognostic marker for recurrence and emerging enrichment biomarker, but lacks sufficient multi-trial R^2 for FDA registrational surrogacy.");
+        ("lugano_cr_lymphoma", "Complete Metabolic Response (Lugano PET-CR)", &["PET-CR", "Lugano CR", "CMR"], Oncology, "Aggressive and indolent non-Hodgkin lymphoma / Hodgkin lymphoma", "PFS / OS", dec!(0.64), ReasonablyLikely, [], "End-of-induction PET-CR correlates meaningfully with durable remission and supports Accelerated Approval in relapsed/refractory lymphomas.");
         // --- CNS / Neurology (5) ---
-        entry(
-            "amyloid_pet_ad",
-            "Amyloid-Beta PET Plaque Clearance (Centiloids)",
-            &["amyloid PET", "Abeta PET", "Centiloid"],
-            CnsNeurology,
-            "Early Alzheimer's disease",
-            "CDR-SB / cognitive decline",
-            dec!(0.34),
-            ReasonablyLikely,
-            vec![
-                miss(
-                    "BACE inhibitors (verubecestat, atabecestat) & gantenerumab",
-                    "Substantial CSF Abeta lowering or partial amyloid plaque reduction",
-                    "Failed cognitive primary endpoints (some BACE inhibitors worsened cognition)",
-                    Some(2018),
-                ),
-                miss(
-                    "Bapineuzumab / solanezumab",
-                    "Target engagement and modest amyloid biomarker shifts",
-                    "Failed Phase 3 cognitive endpoints",
-                    Some(2012),
-                ),
-            ],
-            "FDA granted Accelerated Approval (aducanumab, lecanemab) on deep plaque clearance (<20-25 Centiloids), but historical partial-clearance misses show strict threshold dependence.",
-        ),
-        entry(
-            "p_tau217_ad",
-            "Plasma p-tau217 Reduction",
-            &["p-tau217", "ptau217", "plasma p-tau"],
-            CnsNeurology,
-            "Alzheimer's disease",
-            "CDR-SB / iADRS",
-            dec!(0.46),
-            Exploratory,
-            vec![],
-            "High diagnostic accuracy for amyloid/tau pathology and responsive to anti-amyloid antibodies, but not yet validated as a standalone registrational surrogate.",
-        ),
-        entry(
-            "nfl_neurodegeneration",
-            "Neurofilament Light Chain (NfL) Reduction",
-            &["NfL", "pNfL", "CSF NfL"],
-            CnsNeurology,
-            "SOD1-ALS and neurodegenerative disorders",
-            "ALSFRS-R / survival / disability progression",
-            dec!(0.58),
-            ReasonablyLikely,
-            vec![],
-            "FDA accepted plasma NfL reduction as reasonably likely to predict clinical benefit for tofersen in SOD1-ALS; broader sporadic neurodegeneration surrogacy remains indication-specific.",
-        ),
-        entry(
-            "mri_gd_lesions_ms",
-            "Brain MRI Gd+ T1 / New T2 Lesions",
-            &["MRI Gd+", "Gd+ lesions", "T2 lesions"],
-            CnsNeurology,
-            "Relapsing-remitting multiple sclerosis (RRMS)",
-            "Annualized relapse rate (ARR)",
-            dec!(0.81),
-            Validated,
-            vec![],
-            "Well-established meta-analytic trial-level correlation with relapse rate in RRMS; does not strongly predict non-relapsing progressive disability (SPMS/PPMS).",
-        ),
-        entry(
-            "csf_mhtt_hd",
-            "CSF Mutant Huntingtin (mHTT) Lowering",
-            &["mHTT", "CSF mHTT"],
-            CnsNeurology,
-            "Huntington's disease",
-            "cUHDRS / TFC",
-            dec!(0.15),
-            FailedHistorical,
-            vec![miss(
-                "Tominersen (GENERATION HD1)",
-                "Dose-dependent 40-60% reduction in CSF mHTT",
-                "Failed Phase 3 clinical endpoints; high-dose arm performed worse than placebo",
-                Some(2021),
-            )],
-            "Non-allele-selective ASO achieved robust CSF mHTT lowering yet worsened clinical outcomes, demonstrating major translational disconnect.",
-        ),
+        ("amyloid_pet_ad", "Amyloid-Beta PET Plaque Clearance (Centiloids)", &["amyloid PET", "Abeta PET", "Centiloid"], CnsNeurology, "Early Alzheimer's disease", "CDR-SB / cognitive decline", dec!(0.34), ReasonablyLikely, [("BACE inhibitors (verubecestat, atabecestat) & gantenerumab", "Substantial CSF Abeta lowering or partial amyloid plaque reduction", "Failed cognitive primary endpoints (some BACE inhibitors worsened cognition)", Some(2018)), ("Bapineuzumab / solanezumab", "Target engagement and modest amyloid biomarker shifts", "Failed Phase 3 cognitive endpoints", Some(2012))], "FDA granted Accelerated Approval (aducanumab, lecanemab) on deep plaque clearance (<20-25 Centiloids), but historical partial-clearance misses show strict threshold dependence.");
+        ("p_tau217_ad", "Plasma p-tau217 Reduction", &["p-tau217", "ptau217", "plasma p-tau"], CnsNeurology, "Alzheimer's disease", "CDR-SB / iADRS", dec!(0.46), Exploratory, [], "High diagnostic accuracy for amyloid/tau pathology and responsive to anti-amyloid antibodies, but not yet validated as a standalone registrational surrogate.");
+        ("nfl_neurodegeneration", "Neurofilament Light Chain (NfL) Reduction", &["NfL", "pNfL", "CSF NfL"], CnsNeurology, "SOD1-ALS and neurodegenerative disorders", "ALSFRS-R / survival / disability progression", dec!(0.58), ReasonablyLikely, [], "FDA accepted plasma NfL reduction as reasonably likely to predict clinical benefit for tofersen in SOD1-ALS; broader sporadic neurodegeneration surrogacy remains indication-specific.");
+        ("mri_gd_lesions_ms", "Brain MRI Gd+ T1 / New T2 Lesions", &["MRI Gd+", "Gd+ lesions", "T2 lesions"], CnsNeurology, "Relapsing-remitting multiple sclerosis (RRMS)", "Annualized relapse rate (ARR)", dec!(0.81), Validated, [], "Well-established meta-analytic trial-level correlation with relapse rate in RRMS; does not strongly predict non-relapsing progressive disability (SPMS/PPMS).");
+        ("csf_mhtt_hd", "CSF Mutant Huntingtin (mHTT) Lowering", &["mHTT", "CSF mHTT"], CnsNeurology, "Huntington's disease", "cUHDRS / TFC", dec!(0.15), FailedHistorical, [("Tominersen (GENERATION HD1)", "Dose-dependent 40-60% reduction in CSF mHTT", "Failed Phase 3 clinical endpoints; high-dose arm performed worse than placebo", Some(2021))], "Non-allele-selective ASO achieved robust CSF mHTT lowering yet worsened clinical outcomes, demonstrating major translational disconnect.");
         // --- Cardiometabolic (6) ---
-        entry(
-            "hba1c_t2d",
-            "Glycated Hemoglobin (HbA1c)",
-            &["HbA1c", "A1c"],
-            Cardiometabolic,
-            "Type 2 and Type 1 diabetes mellitus",
-            "Microvascular complications",
-            dec!(0.88),
-            Validated,
-            vec![miss(
-                "Rosiglitazone / muraglitazar",
-                "Robust HbA1c reduction",
-                "Elevated cardiovascular risk prompted FDA CVOT guidance",
-                Some(2007),
-            )],
-            "Gold-standard validated surrogate for glycemic control and microvascular risk; macrovascular CV safety still requires dedicated CVOT evaluation.",
-        ),
-        entry(
-            "ldl_c_ascvd",
-            "LDL Cholesterol (LDL-C) Lowering",
-            &["LDL-C", "LDL"],
-            Cardiometabolic,
-            "Hypercholesterolemia / ASCVD",
-            "MACE (CV death, MI, stroke)",
-            dec!(0.86),
-            Validated,
-            vec![],
-            "Extensive CTT meta-analyses and Mendelian randomization confirm ~22% MACE reduction per 1 mmol/L LDL-C lowering across statins, ezetimibe, and PCSK9i.",
-        ),
-        entry(
-            "lpa_cvd",
-            "Lipoprotein(a) [Lp(a)] Lowering",
-            &["Lp(a)", "Lpa", "lipoprotein(a)"],
-            Cardiometabolic,
-            "Elevated Lp(a) atherosclerotic cardiovascular disease",
-            "MACE",
-            dec!(0.48),
-            Exploratory,
-            vec![],
-            "Strong human genetic causality via LPA locus, but awaiting definitive Phase 3 CVOT confirmation (HORIZON / OCEAN(a)) to establish trial-level R^2.",
-        ),
-        entry(
-            "hdl_c_cetp",
-            "HDL Cholesterol (HDL-C) Elevation",
-            &["HDL-C", "HDL"],
-            Cardiometabolic,
-            "ASCVD (CETP inhibitors / niacin)",
-            "MACE",
-            dec!(0.08),
-            FailedHistorical,
-            vec![
-                miss(
-                    "Torcetrapib (ILLUMINATE)",
-                    "Raised HDL-C by ~72%",
-                    "Increased all-cause mortality and MACE; trial terminated early",
-                    Some(2006),
-                ),
-                miss(
-                    "Dalcetrapib / evacetrapib / niacin (AIM-HIGH, HPS2-THRIVE)",
-                    "Raised HDL-C by 30-130%",
-                    "No reduction in MACE in large Phase 3 outcomes trials",
-                    Some(2016),
-                ),
-            ],
-            "Classic cautionary example of a strong observational epidemiologic correlate that failed Mendelian randomization and multiple Phase 3 RCTs.",
-        ),
-        entry(
-            "sbp_hypertension",
-            "Systolic Blood Pressure (SBP)",
-            &["SBP", "BP", "blood pressure"],
-            Cardiometabolic,
-            "Essential hypertension",
-            "Stroke / MACE / CV mortality",
-            dec!(0.89),
-            Validated,
-            vec![],
-            "One of the most rigorously validated FDA surrogate endpoints for traditional approval across diverse antihypertensive classes.",
-        ),
-        entry(
-            "body_weight_obesity",
-            "Percent Body Weight Reduction",
-            &["body weight", "weight loss"],
-            Cardiometabolic,
-            "Chronic weight management / obesity",
-            "MACE / cardiometabolic morbidity",
-            dec!(0.74),
-            Validated,
-            vec![],
-            "Accepted FDA traditional approval endpoint for chronic weight management; SELECT confirmed MACE reduction with GLP-1RA weight loss.",
-        ),
+        ("hba1c_t2d", "Glycated Hemoglobin (HbA1c)", &["HbA1c", "A1c"], Cardiometabolic, "Type 2 and Type 1 diabetes mellitus", "Microvascular complications", dec!(0.88), Validated, [("Rosiglitazone / muraglitazar", "Robust HbA1c reduction", "Elevated cardiovascular risk prompted FDA CVOT guidance", Some(2007))], "Gold-standard validated surrogate for glycemic control and microvascular risk; macrovascular CV safety still requires dedicated CVOT evaluation.");
+        ("ldl_c_ascvd", "LDL Cholesterol (LDL-C) Lowering", &["LDL-C", "LDL"], Cardiometabolic, "Hypercholesterolemia / ASCVD", "MACE (CV death, MI, stroke)", dec!(0.86), Validated, [], "Extensive CTT meta-analyses and Mendelian randomization confirm ~22% MACE reduction per 1 mmol/L LDL-C lowering across statins, ezetimibe, and PCSK9i.");
+        ("lpa_cvd", "Lipoprotein(a) [Lp(a)] Lowering", &["Lp(a)", "Lpa", "lipoprotein(a)"], Cardiometabolic, "Elevated Lp(a) atherosclerotic cardiovascular disease", "MACE", dec!(0.48), Exploratory, [], "Strong human genetic causality via LPA locus, but awaiting definitive Phase 3 CVOT confirmation (HORIZON / OCEAN(a)) to establish trial-level R^2.");
+        ("hdl_c_cetp", "HDL Cholesterol (HDL-C) Elevation", &["HDL-C", "HDL"], Cardiometabolic, "ASCVD (CETP inhibitors / niacin)", "MACE", dec!(0.08), FailedHistorical, [("Torcetrapib (ILLUMINATE)", "Raised HDL-C by ~72%", "Increased all-cause mortality and MACE; trial terminated early", Some(2006)), ("Dalcetrapib / evacetrapib / niacin (AIM-HIGH, HPS2-THRIVE)", "Raised HDL-C by 30-130%", "No reduction in MACE in large Phase 3 outcomes trials", Some(2016))], "Classic cautionary example of a strong observational epidemiologic correlate that failed Mendelian randomization and multiple Phase 3 RCTs.");
+        ("sbp_hypertension", "Systolic Blood Pressure (SBP)", &["SBP", "BP", "blood pressure"], Cardiometabolic, "Essential hypertension", "Stroke / MACE / CV mortality", dec!(0.89), Validated, [], "One of the most rigorously validated FDA surrogate endpoints for traditional approval across diverse antihypertensive classes.");
+        ("body_weight_obesity", "Percent Body Weight Reduction", &["body weight", "weight loss"], Cardiometabolic, "Chronic weight management / obesity", "MACE / cardiometabolic morbidity", dec!(0.74), Validated, [], "Accepted FDA traditional approval endpoint for chronic weight management; SELECT confirmed MACE reduction with GLP-1RA weight loss.");
         // --- Immunology / Inflammation (5) ---
-        entry(
-            "acr50_ra",
-            "ACR50 / ACR20 Clinical Composite",
-            &["ACR50", "ACR20", "ACR70"],
-            Immunology,
-            "Rheumatoid arthritis & psoriatic arthritis",
-            "Long-term structural joint preservation / physical function",
-            dec!(0.79),
-            Validated,
-            vec![],
-            "Standard registrational primary endpoint in RA/PsA; validated against radiographic progression and HAQ-DI functional outcomes.",
-        ),
-        entry(
-            "pasi90_psoriasis",
-            "PASI 90 / PASI 75 Skin Clearance",
-            &["PASI90", "PASI 90", "PASI75"],
-            Immunology,
-            "Moderate-to-severe plaque psoriasis",
-            "Sustained disease remission & quality of life (DLQI)",
-            dec!(0.85),
-            Validated,
-            vec![],
-            "Direct, reproducible clinical-severity measure accepted by FDA/EMA for traditional approval in plaque psoriasis.",
-        ),
-        entry(
-            "easi75_ad",
-            "EASI-75 (Eczema Area and Severity Index)",
-            &["EASI-75", "EASI75"],
-            Immunology,
-            "Moderate-to-severe atopic dermatitis",
-            "Sustained itch/lesion control & QoL",
-            dec!(0.82),
-            Validated,
-            vec![],
-            "Established registrational endpoint paired with IGA 0/1 in atopic dermatitis trials.",
-        ),
-        entry(
-            "fev1_asthma_copd",
-            "Trough FEV1 (Forced Expiratory Volume in 1s)",
-            &["FEV1", "trough FEV1"],
-            Immunology,
-            "Asthma and COPD",
-            "Severe exacerbations / dyspnea",
-            dec!(0.62),
-            Validated,
-            vec![],
-            "Validated for bronchodilators and lung-function claims, though exacerbation reduction requires dedicated event-driven trials for anti-inflammatory biologics.",
-        ),
-        entry(
-            "endoscopic_remission_ibd",
-            "Endoscopic Remission / Mucosal Healing",
-            &["endoscopic remission", "mucosal healing", "SES-CD"],
-            Immunology,
-            "Ulcerative colitis and Crohn's disease",
-            "Colectomy-free survival / steroid-free clinical remission",
-            dec!(0.72),
-            Validated,
-            vec![],
-            "Co-primary registrational standard with symptomatic remission; strongly predicts durable steroid-free remission and reduced hospitalization.",
-        ),
+        ("acr50_ra", "ACR50 / ACR20 Clinical Composite", &["ACR50", "ACR20", "ACR70"], Immunology, "Rheumatoid arthritis & psoriatic arthritis", "Long-term structural joint preservation / physical function", dec!(0.79), Validated, [], "Standard registrational primary endpoint in RA/PsA; validated against radiographic progression and HAQ-DI functional outcomes.");
+        ("pasi90_psoriasis", "PASI 90 / PASI 75 Skin Clearance", &["PASI90", "PASI 90", "PASI75"], Immunology, "Moderate-to-severe plaque psoriasis", "Sustained disease remission & quality of life (DLQI)", dec!(0.85), Validated, [], "Direct, reproducible clinical-severity measure accepted by FDA/EMA for traditional approval in plaque psoriasis.");
+        ("easi75_ad", "EASI-75 (Eczema Area and Severity Index)", &["EASI-75", "EASI75"], Immunology, "Moderate-to-severe atopic dermatitis", "Sustained itch/lesion control & QoL", dec!(0.82), Validated, [], "Established registrational endpoint paired with IGA 0/1 in atopic dermatitis trials.");
+        ("fev1_asthma_copd", "Trough FEV1 (Forced Expiratory Volume in 1s)", &["FEV1", "trough FEV1"], Immunology, "Asthma and COPD", "Severe exacerbations / dyspnea", dec!(0.62), Validated, [], "Validated for bronchodilators and lung-function claims, though exacerbation reduction requires dedicated event-driven trials for anti-inflammatory biologics.");
+        ("endoscopic_remission_ibd", "Endoscopic Remission / Mucosal Healing", &["endoscopic remission", "mucosal healing", "SES-CD"], Immunology, "Ulcerative colitis and Crohn's disease", "Colectomy-free survival / steroid-free clinical remission", dec!(0.72), Validated, [], "Co-primary registrational standard with symptomatic remission; strongly predicts durable steroid-free remission and reduced hospitalization.");
         // --- Rare Disease / Neuromuscular / Renal (5) ---
-        entry(
-            "fvc_ipf_neuromuscular",
-            "Forced Vital Capacity (FVC) Decline",
-            &["FVC", "ppFVC"],
-            RareDisease,
-            "Idiopathic pulmonary fibrosis (IPF) & neuromuscular diseases",
-            "Respiratory failure / mortality",
-            dec!(0.76),
-            Validated,
-            vec![],
-            "Accepted FDA traditional approval endpoint in IPF (nintedanib, pirfenidone) and key respiratory functional endpoint in Pompe/DMD.",
-        ),
-        entry(
-            "six_mwd_pah_rare",
-            "6-Minute Walk Distance (6MWD)",
-            &["6MWD", "6MWT"],
-            RareDisease,
-            "Pulmonary arterial hypertension (PAH) & rare neuromuscular/LSD",
-            "Time to clinical worsening / mortality",
-            dec!(0.54),
-            Validated,
-            vec![miss(
-                "Multiple PAH vasodilator trials (meta-analysis)",
-                "Short-term 6MWD improvements of 20-40m",
-                "Modest trial-level correlation with long-term clinical worsening events",
-                Some(2012),
-            )],
-            "FDA-accepted functional endpoint in PAH and rare myopathies, though short-term 6MWD gains only moderately predict long-term morbidity/mortality.",
-        ),
-        entry(
-            "upcr_ckd_igan",
-            "Urine Protein-to-Creatinine Ratio (uPCR) Reduction",
-            &["uPCR", "proteinuria", "UPCR"],
-            RareDisease,
-            "IgA nephropathy (IgAN), FSGS, and proteinuric CKD",
-            "eGFR slope / ESKD",
-            dec!(0.71),
-            ReasonablyLikely,
-            vec![],
-            "FDA accepts 9-month proteinuria (uPCR) reduction for Accelerated Approval in IgAN based on strong trial-level meta-analyses linking proteinuria to eGFR slope.",
-        ),
-        entry(
-            "dystrophin_dmd",
-            "Micro-Dystrophin / Dystrophin Expression (Western Blot)",
-            &["dystrophin", "micro-dystrophin"],
-            RareDisease,
-            "Duchenne muscular dystrophy (DMD)",
-            "NSAA / time to rise / ambulation",
-            dec!(0.24),
-            ReasonablyLikely,
-            vec![miss(
-                "Elevidys (EMBARK Phase 3) & exon-skipping PMOs",
-                "Confirmed micro-dystrophin / dystrophin expression on muscle biopsy",
-                "EMBARK missed primary NSAA endpoint at Week 52 despite secondary motor signals",
-                Some(2023),
-            )],
-            "FDA granted Accelerated Approval on dystrophin expression as reasonably likely to predict benefit, but confirmatory functional trial concordance has been contentious.",
-        ),
-        entry(
-            "gb3_fabry",
-            "Renal Peritubular Capillary Gb3 Inclusions",
-            &["Gb3", "GL-3", "lyso-Gb3"],
-            RareDisease,
-            "Fabry disease",
-            "Renal/cardiac/cerebrovascular events",
-            dec!(0.61),
-            ReasonablyLikely,
-            vec![],
-            "Histologic clearance of microvascular Gb3 inclusions supported Accelerated Approval in Fabry disease (agalsidase beta, migalastat).",
-        ),
+        ("fvc_ipf_neuromuscular", "Forced Vital Capacity (FVC) Decline", &["FVC", "ppFVC"], RareDisease, "Idiopathic pulmonary fibrosis (IPF) & neuromuscular diseases", "Respiratory failure / mortality", dec!(0.76), Validated, [], "Accepted FDA traditional approval endpoint in IPF (nintedanib, pirfenidone) and key respiratory functional endpoint in Pompe/DMD.");
+        ("six_mwd_pah_rare", "6-Minute Walk Distance (6MWD)", &["6MWD", "6MWT"], RareDisease, "Pulmonary arterial hypertension (PAH) & rare neuromuscular/LSD", "Time to clinical worsening / mortality", dec!(0.54), Validated, [("Multiple PAH vasodilator trials (meta-analysis)", "Short-term 6MWD improvements of 20-40m", "Modest trial-level correlation with long-term clinical worsening events", Some(2012))], "FDA-accepted functional endpoint in PAH and rare myopathies, though short-term 6MWD gains only moderately predict long-term morbidity/mortality.");
+        ("upcr_ckd_igan", "Urine Protein-to-Creatinine Ratio (uPCR) Reduction", &["uPCR", "proteinuria", "UPCR"], RareDisease, "IgA nephropathy (IgAN), FSGS, and proteinuric CKD", "eGFR slope / ESKD", dec!(0.71), ReasonablyLikely, [], "FDA accepts 9-month proteinuria (uPCR) reduction for Accelerated Approval in IgAN based on strong trial-level meta-analyses linking proteinuria to eGFR slope.");
+        ("dystrophin_dmd", "Micro-Dystrophin / Dystrophin Expression (Western Blot)", &["dystrophin", "micro-dystrophin"], RareDisease, "Duchenne muscular dystrophy (DMD)", "NSAA / time to rise / ambulation", dec!(0.24), ReasonablyLikely, [("Elevidys (EMBARK Phase 3) & exon-skipping PMOs", "Confirmed micro-dystrophin / dystrophin expression on muscle biopsy", "EMBARK missed primary NSAA endpoint at Week 52 despite secondary motor signals", Some(2023))], "FDA granted Accelerated Approval on dystrophin expression as reasonably likely to predict benefit, but confirmatory functional trial concordance has been contentious.");
+        ("gb3_fabry", "Renal Peritubular Capillary Gb3 Inclusions", &["Gb3", "GL-3", "lyso-Gb3"], RareDisease, "Fabry disease", "Renal/cardiac/cerebrovascular events", dec!(0.61), ReasonablyLikely, [], "Histologic clearance of microvascular Gb3 inclusions supported Accelerated Approval in Fabry disease (agalsidase beta, migalastat).");
         // --- Liver / MASH (3) ---
-        entry(
-            "mash_fibrosis_biopsy",
-            "MASH Resolution / >=1-Stage Fibrosis Improvement (Histology)",
-            &["MASH fibrosis", "NASH biopsy", "fibrosis improvement"],
-            LiverMash,
-            "Non-cirrhotic MASH with F2-F3 fibrosis",
-            "Progression to cirrhosis / liver-related mortality",
-            dec!(0.66),
-            ReasonablyLikely,
-            vec![miss(
-                "Obeticholic acid (REGENERATE) & selonsertib / simtuzumab",
-                "Met fibrosis surrogate or preclinical antifibrotic PD",
-                "OCA received FDA CRL on benefit-risk; others failed biopsy/outcomes",
-                Some(2023),
-            )],
-            "FDA Subpart H Accelerated Approval endpoint (used by resmetirom); requires confirmatory outcomes trial showing reduced cirrhosis/decompensation.",
-        ),
-        entry(
-            "mri_pdff_mash",
-            "MRI-PDFF Liver Fat Reduction (>=30% Relative)",
-            &["MRI-PDFF", "PDFF", "liver fat"],
-            LiverMash,
-            "MASH / MASLD Phase 2 proof-of-concept",
-            "Histologic MASH resolution / fibrosis improvement",
-            dec!(0.39),
-            Exploratory,
-            vec![miss(
-                "ACC / DGAT2 / FXR programs with strong liver fat reduction",
-                ">=30-50% relative MRI-PDFF liver fat reduction in Phase 2a",
-                "Failed to translate into >=1-stage histologic fibrosis improvement in Phase 2b/3",
-                Some(2022),
-            )],
-            "Sensitive Phase 2a PD marker for antisteatotic mechanisms, but insufficient alone to predict fibrosis regression.",
-        ),
-        entry(
-            "elf_pro_c3_mash",
-            "ELF Score / PRO-C3 Non-Invasive Fibrosis Biomarkers",
-            &["ELF", "PRO-C3", "NIT fibrosis"],
-            LiverMash,
-            "MASH F2-F4 fibrosis",
-            "Cirrhosis progression / liver-related events",
-            dec!(0.44),
-            Exploratory,
-            vec![],
-            "Prognostic for liver-related events in observational cohorts, but pharmacodynamic changes are not yet FDA-accepted as registrational surrogates.",
-        ),
-    ]
+        ("mash_fibrosis_biopsy", "MASH Resolution / >=1-Stage Fibrosis Improvement (Histology)", &["MASH fibrosis", "NASH biopsy", "fibrosis improvement"], LiverMash, "Non-cirrhotic MASH with F2-F3 fibrosis", "Progression to cirrhosis / liver-related mortality", dec!(0.66), ReasonablyLikely, [("Obeticholic acid (REGENERATE) & selonsertib / simtuzumab", "Met fibrosis surrogate or preclinical antifibrotic PD", "OCA received FDA CRL on benefit-risk; others failed biopsy/outcomes", Some(2023))], "FDA Subpart H Accelerated Approval endpoint (used by resmetirom); requires confirmatory outcomes trial showing reduced cirrhosis/decompensation.");
+        ("mri_pdff_mash", "MRI-PDFF Liver Fat Reduction (>=30% Relative)", &["MRI-PDFF", "PDFF", "liver fat"], LiverMash, "MASH / MASLD Phase 2 proof-of-concept", "Histologic MASH resolution / fibrosis improvement", dec!(0.39), Exploratory, [("ACC / DGAT2 / FXR programs with strong liver fat reduction", ">=30-50% relative MRI-PDFF liver fat reduction in Phase 2a", "Failed to translate into >=1-stage histologic fibrosis improvement in Phase 2b/3", Some(2022))], "Sensitive Phase 2a PD marker for antisteatotic mechanisms, but insufficient alone to predict fibrosis regression.");
+        ("elf_pro_c3_mash", "ELF Score / PRO-C3 Non-Invasive Fibrosis Biomarkers", &["ELF", "PRO-C3", "NIT fibrosis"], LiverMash, "MASH F2-F4 fibrosis", "Cirrhosis progression / liver-related events", dec!(0.44), Exploratory, [], "Prognostic for liver-related events in observational cohorts, but pharmacodynamic changes are not yet FDA-accepted as registrational surrogates.");
+    }
 }
 
 /// Look up a surrogate entry by canonical ID, biomarker name, or alias (case-insensitive).
@@ -551,9 +156,7 @@ pub fn surrogates_by_therapeutic_area(
 // 2. 4-Link Translational Chain Auditor
 // ---------------------------------------------------------------------------
 
-fn clamp_score(v: Decimal) -> Decimal {
-    v.max(Decimal::ZERO).min(dec!(100)).round_dp(2)
-}
+use crate::engine::math::clamp_score;
 
 fn status_from_score(score: Decimal, verified: bool) -> LinkStatus {
     if !verified {

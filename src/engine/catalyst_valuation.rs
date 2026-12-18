@@ -93,18 +93,7 @@ pub fn compute_cumulative_slippage_days(revisions: &[TrialRevision]) -> i64 {
     total
 }
 
-fn select_lead_program(programs: &[DrugProgram]) -> Option<&DrugProgram> {
-    programs
-        .iter()
-        .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
-        .max_by_key(|p| p.stage.rank())
-        .or_else(|| {
-            programs
-                .iter()
-                .filter(|p| p.stage != ProgramStage::Discontinued)
-                .max_by_key(|p| p.stage.rank())
-        })
-}
+use crate::engine::math::select_lead_program;
 
 fn program_value_denom(program: &DrugProgram) -> Option<Decimal> {
     let peak = program.peak_sales_usd?;

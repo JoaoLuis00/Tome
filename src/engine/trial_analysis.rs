@@ -12,29 +12,8 @@ use crate::domain::research::{
     TrialAmendmentKind, TrialAmendmentSeverity, TrialDiff, TrialOutcome, TrialRevision,
     TrialRigorDimension, TrialRigorScore,
 };
+use crate::engine::math::contains_word;
 use crate::ids::TrialRevisionId;
-
-/// Checks whether `needle` appears in `haystack` bounded by non-alphanumeric characters
-/// (or string edges), preventing short acronyms like "orr" or "mace" from matching inside
-/// unrelated words such as "corrected" or "pharmaceutical".
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let bytes = haystack.as_bytes();
-    let mut start = 0;
-    while let Some(rel) = haystack[start..].find(needle) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if before_ok && after_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
 
 /// Deterministic keyword heuristic classifying a trial's primary outcomes into endpoint hardness.
 pub fn classify_endpoint_hardness(

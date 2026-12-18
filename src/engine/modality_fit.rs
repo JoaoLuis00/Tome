@@ -551,6 +551,23 @@ pub fn evaluate_modality_fit(input: &ModalityFitInput) -> ModalityFitAssessment 
     }
 }
 
+fn push_flag(
+    flags: &mut Vec<ModalityKillSwitchFlag>,
+    category: KillSwitchCategory,
+    severity: ForensicsSeverity,
+    is_kill_switch: bool,
+    title: impl Into<String>,
+    detail: impl Into<String>,
+) {
+    flags.push(ModalityKillSwitchFlag {
+        category,
+        severity,
+        is_kill_switch,
+        title: title.into(),
+        detail: detail.into(),
+    });
+}
+
 fn evaluate_adc_fit(
     symbol: &str,
     localization: TargetLocalization,
@@ -558,21 +575,20 @@ fn evaluate_adc_fit(
     adc: Option<&AdcFitParams>,
     flags: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    // 1. Localization check: ADCs require cell-surface binding
     if localization.is_intracellular() || localization == TargetLocalization::Secreted {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::TargetLocalizationMismatch,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: "ADC target is not cell-surface localized".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::TargetLocalizationMismatch,
+            ForensicsSeverity::Critical,
+            true,
+            "ADC target is not cell-surface localized",
+            format!(
                 "{symbol} is {:?}; ADCs require cell-surface/transmembrane antigen engagement for targeted payload delivery.",
                 localization
             ),
-        });
+        );
     }
 
-    // 2. Normal-organ antigen sink & tumor-vs-normal selectivity window
     let mut high_sink_organs: Vec<String> = Vec::new();
     let mut moderate_sink_organs: Vec<String> = Vec::new();
     let mut worst_ratio: Option<(Decimal, String)> = None;
@@ -581,14 +597,14 @@ fn evaluate_adc_fit(
         if !is_vital_organ(&nt.organ) {
             continue;
         }
-        let high_prot = nt.protein_level == Some(ExpressionLevel::High);
-        let med_prot = nt.protein_level == Some(ExpressionLevel::Medium);
-        let high_tpm = nt.rna_tpm.is_some_and(|t| t >= dec!(50));
-        let med_tpm = nt.rna_tpm.is_some_and(|t| t >= dec!(15) && t < dec!(50));
+        let high = nt.protein_level == Some(ExpressionLevel::High)
+            || nt.rna_tpm.is_some_and(|t| t >= dec!(50));
+        let med = nt.protein_level == Some(ExpressionLevel::Medium)
+            || nt.rna_tpm.is_some_and(|t| t >= dec!(15) && t < dec!(50));
 
-        if high_prot || high_tpm {
+        if high {
             high_sink_organs.push(nt.organ.clone());
-        } else if med_prot || med_tpm {
+        } else if med {
             moderate_sink_organs.push(nt.organ.clone());
         }
 
@@ -607,83 +623,82 @@ fn evaluate_adc_fit(
             .as_ref()
             .map(|(r, org)| format!(" Worst tumor/normal ratio is {r}x in {org}."))
             .unwrap_or_default();
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::NormalOrganAntigenSink,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: "Severe normal-organ ADC antigen sink risk".into(),
-            detail: format!(
-                "{symbol} shows high expression in vital normal organ(s) ({}){ratio_note} Narrow ADC therapeutic index.",
-                if high_sink_organs.is_empty() {
-                    "tumor/normal ratio < 2x".to_string()
-                } else {
-                    high_sink_organs.join(", ")
-                }
+        let orgs = if high_sink_organs.is_empty() {
+            "tumor/normal ratio < 2x".to_string()
+        } else {
+            high_sink_organs.join(", ")
+        };
+        push_flag(
+            flags,
+            KillSwitchCategory::NormalOrganAntigenSink,
+            ForensicsSeverity::Critical,
+            true,
+            "Severe normal-organ ADC antigen sink risk",
+            format!(
+                "{symbol} shows high expression in vital normal organ(s) ({orgs}){ratio_note} Narrow ADC therapeutic index."
             ),
-        });
+        );
     } else if !moderate_sink_organs.is_empty()
         || worst_ratio.as_ref().is_some_and(|(r, _)| *r < dec!(5.0))
     {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::NormalOrganAntigenSink,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Moderate normal-organ ADC expression window".into(),
-            detail: format!(
-                "{symbol} has moderate normal-organ expression ({}); monitor for on-target ADC toxicity and TMDD.",
-                if moderate_sink_organs.is_empty() {
-                    "tumor/normal ratio < 5x".to_string()
-                } else {
-                    moderate_sink_organs.join(", ")
-                }
+        let orgs = if moderate_sink_organs.is_empty() {
+            "tumor/normal ratio < 5x".to_string()
+        } else {
+            moderate_sink_organs.join(", ")
+        };
+        push_flag(
+            flags,
+            KillSwitchCategory::NormalOrganAntigenSink,
+            ForensicsSeverity::Warning,
+            false,
+            "Moderate normal-organ ADC expression window",
+            format!(
+                "{symbol} has moderate normal-organ expression ({orgs}); monitor for on-target ADC toxicity and TMDD."
             ),
-        });
+        );
     }
 
     let Some(params) = adc else {
         return;
     };
 
-    // 3. Internalization & soluble shedding
     match params.internalization_rate {
-        Some(ExpressionLevel::None) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::InternalizationOrShedding,
-                severity: ForensicsSeverity::Critical,
-                is_kill_switch: true,
-                title: "Non-internalizing ADC target".into(),
-                detail: format!(
-                    "{symbol} exhibits negligible receptor internalization; intracellular payload release is blocked unless non-internalizing extracellular cleavage is engineered."
-                ),
-            });
-        }
-        Some(ExpressionLevel::Low) if params.bystander_effect_expected != Some(true) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::InternalizationOrShedding,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "Low ADC target internalization rate".into(),
-                detail: format!(
-                    "{symbol} has slow internalization without confirmed bystander effect, risking sub-therapeutic intracellular payload accumulation."
-                ),
-            });
-        }
+        Some(ExpressionLevel::None) => push_flag(
+            flags,
+            KillSwitchCategory::InternalizationOrShedding,
+            ForensicsSeverity::Critical,
+            true,
+            "Non-internalizing ADC target",
+            format!(
+                "{symbol} exhibits negligible receptor internalization; intracellular payload release is blocked unless non-internalizing extracellular cleavage is engineered."
+            ),
+        ),
+        Some(ExpressionLevel::Low) if params.bystander_effect_expected != Some(true) => push_flag(
+            flags,
+            KillSwitchCategory::InternalizationOrShedding,
+            ForensicsSeverity::Warning,
+            false,
+            "Low ADC target internalization rate",
+            format!(
+                "{symbol} has slow internalization without confirmed bystander effect, risking sub-therapeutic intracellular payload accumulation."
+            ),
+        ),
         _ => {}
     }
 
     if params.soluble_shedding_present == Some(true) {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::InternalizationOrShedding,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Soluble antigen shedding decoy risk".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::InternalizationOrShedding,
+            ForensicsSeverity::Warning,
+            false,
+            "Soluble antigen shedding decoy risk",
+            format!(
                 "Circulating shed {symbol} ectodomain can sequester ADC in plasma, reducing tumor exposure and driving non-target clearance."
             ),
-        });
+        );
     }
 
-    // 4. Payload cross-resistance & prior-line overlap (Topo1 vs. MMAE/DM1)
     if let Some(payload) = params.payload_class {
         let same_class_overlap = params.prior_line_payload_classes.contains(&payload);
         let microtubule_cross_overlap = payload.is_microtubule_family()
@@ -693,27 +708,32 @@ fn evaluate_adc_fit(
                 .any(|prior| prior.is_microtubule_family() && *prior != payload);
 
         if same_class_overlap {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::PayloadCrossResistance,
-                severity: ForensicsSeverity::Critical,
-                is_kill_switch: true,
-                title: format!("Same-class ADC payload cross-resistance ({})", payload.label()),
-                detail: format!(
+            push_flag(
+                flags,
+                KillSwitchCategory::PayloadCrossResistance,
+                ForensicsSeverity::Critical,
+                true,
+                format!(
+                    "Same-class ADC payload cross-resistance ({})",
+                    payload.label()
+                ),
+                format!(
                     "Target population has prior-line exposure to {}; sequencing the same payload class risks rapid cross-resistance (efflux/target-site resistance) and attenuated ORR/PFS.",
                     payload.label()
                 ),
-            });
+            );
         } else if microtubule_cross_overlap {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::PayloadCrossResistance,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "Microtubule payload family cross-resistance (MMAE/DM1)".into(),
-                detail: format!(
+            push_flag(
+                flags,
+                KillSwitchCategory::PayloadCrossResistance,
+                ForensicsSeverity::Warning,
+                false,
+                "Microtubule payload family cross-resistance (MMAE/DM1)",
+                format!(
                     "Program uses {} after prior microtubule ADC exposure; MMAE and DM1 share P-gp/MDR1 efflux and tubulin resistance mechanisms.",
                     payload.label()
                 ),
-            });
+            );
         }
     }
 }
@@ -725,92 +745,91 @@ fn evaluate_protac_fit(
     protac: Option<&ProtacFitParams>,
     flags: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    // 1. Intracellular localization constraint (UPS/proteasome is cytosolic/nuclear)
     if localization == TargetLocalization::Secreted {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::TargetLocalizationMismatch,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: "Secreted target incompatible with intracellular PROTAC/degrader".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::TargetLocalizationMismatch,
+            ForensicsSeverity::Critical,
+            true,
+            "Secreted target incompatible with intracellular PROTAC/degrader",
+            format!(
                 "{symbol} is secreted/extracellular; cytosolic E3 ubiquitin ligases (CRBN/VHL) and the 26S proteasome cannot degrade secreted targets."
             ),
-        });
+        );
     } else if localization == TargetLocalization::CellSurface {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::TargetLocalizationMismatch,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Cell-surface target constraint for cytosolic degrader".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::TargetLocalizationMismatch,
+            ForensicsSeverity::Warning,
+            false,
+            "Cell-surface target constraint for cytosolic degrader",
+            format!(
                 "{symbol} is cell-surface localized; standard CRBN/VHL degraders require an accessible cytosolic domain (otherwise require LYTAC/AbTAC lysosomal degradation)."
             ),
-        });
+        );
     }
 
-    // 2. Scaffolding vs. enzymatic target function rationale
     if matches!(
         function_class,
         TargetFunctionClass::ScaffoldingNonEnzymatic | TargetFunctionClass::TranscriptionFactor
     ) {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::TargetFunctionMismatch,
-            severity: ForensicsSeverity::Info,
-            is_kill_switch: false,
-            title: "Strong degrader rationale on non-enzymatic/scaffolding target".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::TargetFunctionMismatch,
+            ForensicsSeverity::Info,
+            false,
+            "Strong degrader rationale on non-enzymatic/scaffolding target",
+            format!(
                 "{symbol} is {:?}; event-driven degradation ablates scaffolding/transcriptional functions inaccessible to occupancy-driven inhibitors.",
                 function_class
             ),
-        });
+        );
     }
 
     let Some(params) = protac else {
         return;
     };
 
-    // 3. E3 ligase expression in target tissue
-    if let Some(level) = params.e3_ligase_tissue_expression {
+    if let Some(level @ (ExpressionLevel::None | ExpressionLevel::Low)) =
+        params.e3_ligase_tissue_expression
+    {
         let ligase_label = params.e3_ligase.map_or("E3 ligase", |e| e.label());
-        match level {
-            ExpressionLevel::None | ExpressionLevel::Low => {
-                flags.push(ModalityKillSwitchFlag {
-                    category: KillSwitchCategory::E3LigaseExpressionGap,
-                    severity: ForensicsSeverity::Critical,
-                    is_kill_switch: true,
-                    title: format!("Insufficient {ligase_label} expression in target tissue"),
-                    detail: format!(
-                        "{ligase_label} expression is {:?} in the target tissue, creating intrinsic resistance and poor ternary-complex ubiquitination of {symbol}.",
-                        level
-                    ),
-                });
-            }
-            ExpressionLevel::Medium | ExpressionLevel::High => {}
-        }
+        push_flag(
+            flags,
+            KillSwitchCategory::E3LigaseExpressionGap,
+            ForensicsSeverity::Critical,
+            true,
+            format!("Insufficient {ligase_label} expression in target tissue"),
+            format!(
+                "{ligase_label} expression is {:?} in the target tissue, creating intrinsic resistance and poor ternary-complex ubiquitination of {symbol}.",
+                level
+            ),
+        );
     }
 
-    // 4. Hook effect & ternary complex validation
     if params.hook_effect_risk == Some(true) {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::HookEffectOrDegradationConstraint,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "PROTAC hook-effect dosing window risk".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::HookEffectOrDegradationConstraint,
+            ForensicsSeverity::Warning,
+            false,
+            "PROTAC hook-effect dosing window risk",
+            format!(
                 "High-concentration binary complex saturation (hook effect) flagged for {symbol} degrader; requires tight PK/PD Cmax-Cmin window control."
             ),
-        });
+        );
     }
     if params.ternary_complex_validated == Some(false) {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::HookEffectOrDegradationConstraint,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Unvalidated ternary complex cooperativity".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::HookEffectOrDegradationConstraint,
+            ForensicsSeverity::Warning,
+            false,
+            "Unvalidated ternary complex cooperativity",
+            format!(
                 "No validated cooperative E3-degrader-{symbol} ternary complex reported; cellular DC50/Dmax translation remains uncertain."
             ),
-        });
+        );
     }
 }
 
@@ -823,107 +842,103 @@ fn evaluate_oligo_fit(
         return;
     };
 
-    // 1. Hepatic (GalNAc) vs. extra-hepatic delivery feasibility
     match params.delivery_route {
-        Some(DeliveryTissueRoute::HepaticGalNac) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                severity: ForensicsSeverity::Info,
-                is_kill_switch: false,
-                title: "Validated hepatic GalNAc delivery route".into(),
-                detail: format!(
-                    "ASGPR-mediated GalNAc delivery for {symbol} is clinically de-risked with durable hepatic knockdown."
-                ),
-            });
-        }
-        Some(DeliveryTissueRoute::CnsIntrathecal) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "CNS intrathecal oligo delivery constraint".into(),
-                detail: format!(
-                    "Intrathecal administration for {symbol} is clinically feasible but carries invasive lumbar-puncture burden and rostral-caudal CSF distribution gradients."
-                ),
-            });
-        }
-        Some(DeliveryTissueRoute::LungInhaled | DeliveryTissueRoute::MuscleConjugate) => {
-            let route_label = params.delivery_route.unwrap().label();
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: format!("Emerging extra-hepatic delivery ({route_label})"),
-                detail: format!(
+        Some(DeliveryTissueRoute::HepaticGalNac) => push_flag(
+            flags,
+            KillSwitchCategory::DeliveryFeasibilityBarrier,
+            ForensicsSeverity::Info,
+            false,
+            "Validated hepatic GalNAc delivery route",
+            format!(
+                "ASGPR-mediated GalNAc delivery for {symbol} is clinically de-risked with durable hepatic knockdown."
+            ),
+        ),
+        Some(DeliveryTissueRoute::CnsIntrathecal) => push_flag(
+            flags,
+            KillSwitchCategory::DeliveryFeasibilityBarrier,
+            ForensicsSeverity::Warning,
+            false,
+            "CNS intrathecal oligo delivery constraint",
+            format!(
+                "Intrathecal administration for {symbol} is clinically feasible but carries invasive lumbar-puncture burden and rostral-caudal CSF distribution gradients."
+            ),
+        ),
+        Some(route @ (DeliveryTissueRoute::LungInhaled | DeliveryTissueRoute::MuscleConjugate)) => {
+            let route_label = route.label();
+            push_flag(
+                flags,
+                KillSwitchCategory::DeliveryFeasibilityBarrier,
+                ForensicsSeverity::Warning,
+                false,
+                format!("Emerging extra-hepatic delivery ({route_label})"),
+                format!(
                     "{route_label} delivery for {symbol} has higher endosomal-escape and tissue-penetration translational risk than hepatic GalNAc."
                 ),
-            });
+            );
         }
-        Some(DeliveryTissueRoute::OcularIntravitreal) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "Local ocular intravitreal delivery burden".into(),
-                detail: format!(
-                    "Intravitreal oligo delivery for {symbol} avoids systemic barriers but requires repeat intraocular injection durability."
-                ),
-            });
-        }
-        Some(DeliveryTissueRoute::TumorSystemic | DeliveryTissueRoute::SystemicOther) => {
-            let route_label = params.delivery_route.unwrap().label();
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                severity: ForensicsSeverity::Critical,
-                is_kill_switch: true,
-                title: format!("Extra-hepatic delivery kill-switch ({route_label})"),
-                detail: format!(
+        Some(DeliveryTissueRoute::OcularIntravitreal) => push_flag(
+            flags,
+            KillSwitchCategory::DeliveryFeasibilityBarrier,
+            ForensicsSeverity::Warning,
+            false,
+            "Local ocular intravitreal delivery burden",
+            format!(
+                "Intravitreal oligo delivery for {symbol} avoids systemic barriers but requires repeat intraocular injection durability."
+            ),
+        ),
+        Some(route @ (DeliveryTissueRoute::TumorSystemic | DeliveryTissueRoute::SystemicOther)) => {
+            let route_label = route.label();
+            push_flag(
+                flags,
+                KillSwitchCategory::DeliveryFeasibilityBarrier,
+                ForensicsSeverity::Critical,
+                true,
+                format!("Extra-hepatic delivery kill-switch ({route_label})"),
+                format!(
                     "Systemic extra-hepatic oligo delivery ({route_label}) for {symbol} faces severe endothelial, renal-clearance, and endosomal-escape barriers without a validated tissue-tropic conjugate."
                 ),
-            });
+            );
         }
         None => {
             if let Some(organ) = params.target_organ.as_deref() {
                 let lower = organ.trim().to_ascii_lowercase();
                 if !lower.is_empty() && !lower.contains("liver") && !lower.contains("hepatic") {
-                    flags.push(ModalityKillSwitchFlag {
-                        category: KillSwitchCategory::DeliveryFeasibilityBarrier,
-                        severity: ForensicsSeverity::Warning,
-                        is_kill_switch: false,
-                        title: format!("Unspecified extra-hepatic delivery route ({organ})"),
-                        detail: format!(
+                    push_flag(
+                        flags,
+                        KillSwitchCategory::DeliveryFeasibilityBarrier,
+                        ForensicsSeverity::Warning,
+                        false,
+                        format!("Unspecified extra-hepatic delivery route ({organ})"),
+                        format!(
                             "Target organ '{organ}' for {symbol} is extra-hepatic; specify a validated delivery conjugate/route."
                         ),
-                    });
+                    );
                 }
             }
         }
     }
 
-    // 2. mRNA / protein turnover kinetics fit
     match params.mrna_turnover {
-        Some(MrnaTurnoverRate::Slow) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::MrnaTurnoverMismatch,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "Slow target protein/mRNA turnover".into(),
-                detail: format!(
-                    "Slow turnover of {symbol} delays pharmacodynamic knockdown onset and can mask efficacy in short-duration clinical readouts."
-                ),
-            });
-        }
-        Some(MrnaTurnoverRate::Fast) => {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::MrnaTurnoverMismatch,
-                severity: ForensicsSeverity::Info,
-                is_kill_switch: false,
-                title: "Fast mRNA turnover supports rapid knockdown readout".into(),
-                detail: format!(
-                    "Rapid {symbol} transcript turnover enables quick biomarker knockdown once RISC/RNase-H loading is achieved."
-                ),
-            });
-        }
+        Some(MrnaTurnoverRate::Slow) => push_flag(
+            flags,
+            KillSwitchCategory::MrnaTurnoverMismatch,
+            ForensicsSeverity::Warning,
+            false,
+            "Slow target protein/mRNA turnover",
+            format!(
+                "Slow turnover of {symbol} delays pharmacodynamic knockdown onset and can mask efficacy in short-duration clinical readouts."
+            ),
+        ),
+        Some(MrnaTurnoverRate::Fast) => push_flag(
+            flags,
+            KillSwitchCategory::MrnaTurnoverMismatch,
+            ForensicsSeverity::Info,
+            false,
+            "Fast mRNA turnover supports rapid knockdown readout",
+            format!(
+                "Rapid {symbol} transcript turnover enables quick biomarker knockdown once RISC/RNase-H loading is achieved."
+            ),
+        ),
         _ => {}
     }
 }
@@ -936,23 +951,21 @@ fn evaluate_biologic_fit(
     biologic: Option<&BiologicFitParams>,
     flags: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    // 1. Cell-surface vs. intracellular localization
     if localization.is_intracellular() {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::TargetLocalizationMismatch,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: format!("{} cannot engage intracellular target", modality.label()),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::TargetLocalizationMismatch,
+            ForensicsSeverity::Critical,
+            true,
+            format!("{} cannot engage intracellular target", modality.label()),
+            format!(
                 "{symbol} is intracellular ({:?}); standard mAbs and bispecifics cannot cross intact plasma membranes.",
                 localization
             ),
-        });
+        );
     }
 
     let is_tce = biologic.is_some_and(|b| b.is_t_cell_engager);
-
-    // 2. CRS / on-target off-tumor sink risk
     let vital_elevated_organs: Vec<String> = expression
         .normal_tissues
         .iter()
@@ -965,58 +978,61 @@ fn evaluate_biologic_fit(
         .collect();
 
     if is_tce && !vital_elevated_organs.is_empty() {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: "T-cell engager on-target off-tumor & CRS kill-switch".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
+            ForensicsSeverity::Critical,
+            true,
+            "T-cell engager on-target off-tumor & CRS kill-switch",
+            format!(
                 "T-cell engager targeting {symbol} overlaps elevated normal expression in vital organ(s) ({}); high risk of severe CRS and fatal on-target off-tumor cytotoxicity.",
                 vital_elevated_organs.join(", ")
             ),
-        });
+        );
     } else if is_tce {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "T-cell engager CRS / step-up dosing liability".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
+            ForensicsSeverity::Warning,
+            false,
+            "T-cell engager CRS / step-up dosing liability",
+            format!(
                 "T-cell engaging bispecific on {symbol} carries inherent CRS/ICANS risk requiring step-up dosing and inpatient monitoring."
             ),
-        });
+        );
     } else if !vital_elevated_organs.is_empty()
         || biologic.is_some_and(|b| b.high_circulating_antigen_sink == Some(true))
     {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Normal-organ or circulating antigen sink (TMDD)".into(),
-            detail: format!(
-                "{} targeting {symbol} faces normal-tissue/circulating antigen sink ({}), potentially driving non-linear TMDD clearance and higher dosing requirements.",
-                modality.label(),
-                if vital_elevated_organs.is_empty() {
-                    "high circulating antigen".to_string()
-                } else {
-                    vital_elevated_organs.join(", ")
-                }
+        let sink = if vital_elevated_organs.is_empty() {
+            "high circulating antigen".to_string()
+        } else {
+            vital_elevated_organs.join(", ")
+        };
+        push_flag(
+            flags,
+            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
+            ForensicsSeverity::Warning,
+            false,
+            "Normal-organ or circulating antigen sink (TMDD)",
+            format!(
+                "{} targeting {symbol} faces normal-tissue/circulating antigen sink ({sink}), potentially driving non-linear TMDD clearance and higher dosing requirements.",
+                modality.label()
             ),
-        });
+        );
     }
 
-    // 3. Shedding / decoy receptor risk
     if biologic.is_some_and(|b| b.soluble_decoy_or_shedding == Some(true)) {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::InternalizationOrShedding,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: "Soluble decoy / receptor shedding risk".into(),
-            detail: format!(
+        push_flag(
+            flags,
+            KillSwitchCategory::InternalizationOrShedding,
+            ForensicsSeverity::Warning,
+            false,
+            "Soluble decoy / receptor shedding risk",
+            format!(
                 "Soluble shed {symbol} acts as a decoy sink in circulation, neutralizing {} binding before target-tissue engagement.",
                 modality.label()
             ),
-        });
+        );
     }
 }
 
