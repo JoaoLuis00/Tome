@@ -147,17 +147,9 @@ pub fn strip_edgar_html_to_text(html: &str, max_chars: usize) -> String {
 }
 
 fn match_skip_tag(tag_name: &str) -> Option<&'static str> {
-    match tag_name {
-        "script" => Some("script"),
-        "style" => Some("style"),
-        "noscript" => Some("noscript"),
-        "head" => Some("head"),
-        "title" => Some("title"),
-        "svg" => Some("svg"),
-        "ix:header" => Some("ix:header"),
-        "ix:hidden" => Some("ix:hidden"),
-        _ => None,
-    }
+    #[rustfmt::skip]
+    const TAGS: &[&str] = &["script", "style", "noscript", "head", "title", "svg", "ix:header", "ix:hidden"];
+    TAGS.iter().copied().find(|&t| t == tag_name)
 }
 
 fn decode_html_entity(slice: &str) -> Option<(String, usize)> {
@@ -179,33 +171,16 @@ fn decode_html_entity(slice: &str) -> Option<(String, usize)> {
             char::from_u32(code)?.to_string()
         }
     } else {
-        match entity {
-            "nbsp" => " ",
-            "amp" => "&",
-            "lt" => "<",
-            "gt" => ">",
-            "quot" => "\"",
-            "apos" => "'",
-            "mdash" => "—",
-            "ndash" => "–",
-            "minus" => "-",
-            "plusmn" => "±",
-            "le" => "≤",
-            "ge" => "≥",
-            "times" => "×",
-            "micro" => "µ",
-            "alpha" => "α",
-            "beta" => "β",
-            "Delta" => "Δ",
-            "ldquo" | "rdquo" => "\"",
-            "lsquo" | "rsquo" => "'",
-            "bull" => "•",
-            "hellip" => "...",
-            "reg" => "®",
-            "trade" => "™",
+        #[rustfmt::skip]
+        let s = match entity {
+            "nbsp" => " ", "amp" => "&", "lt" => "<", "gt" => ">", "quot" => "\"", "apos" => "'",
+            "mdash" => "—", "ndash" => "–", "minus" => "-", "plusmn" => "±", "le" => "≤", "ge" => "≥",
+            "times" => "×", "micro" => "µ", "alpha" => "α", "beta" => "β", "Delta" => "Δ",
+            "ldquo" | "rdquo" => "\"", "lsquo" | "rsquo" => "'", "bull" => "•",
+            "hellip" => "...", "reg" => "®", "trade" => "™",
             _ => return None,
-        }
-        .to_string()
+        };
+        s.to_string()
     };
     Some((decoded, consumed))
 }
@@ -753,58 +728,14 @@ fn parse_first_p_value(text: &str) -> Option<Decimal> {
     None
 }
 
-fn extract_hazard_ratios(text: &str) -> Vec<String> {
+type HrMatch = (String, Decimal, Option<(Decimal, Decimal)>);
+
+fn scan_hr_matches(text: &str, max_count: usize) -> Vec<HrMatch> {
     let lower = text.to_ascii_lowercase();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut search_from = 0usize;
 
-    while search_from < lower.len() {
-        let next_hr =
-            find_hr_keyword(&lower[search_from..]).map(|(idx, len)| (search_from + idx, len));
-        let Some((idx, kw_len)) = next_hr else {
-            break;
-        };
-        let mut pos = idx + kw_len;
-        while pos < lower.len() && matches!(lower.as_bytes()[pos], b' ' | b':' | b'=' | b',') {
-            pos += 1;
-        }
-        if lower[pos..].starts_with("of ") {
-            pos += 3;
-        } else if lower[pos..].starts_with("was ") {
-            pos += 4;
-        }
-        while pos < lower.len() && lower.as_bytes()[pos] == b' ' {
-            pos += 1;
-        }
-        if let Some((hr_str, after_hr)) = scan_decimal_token(text, pos)
-            && let Ok(hr_val) = Decimal::from_str(&hr_str)
-            && hr_val > Decimal::ZERO
-            && hr_val < Decimal::from(20)
-        {
-            let tail = &text[after_hr..text.len().min(after_hr + 64)];
-            let label = if let Some((lo, hi)) = parse_ci_pair(tail) {
-                format!("HR {hr_str} (95% CI {lo}-{hi})")
-            } else {
-                format!("HR {hr_str}")
-            };
-            if seen.insert(label.clone()) {
-                out.push(label);
-                if out.len() >= 6 {
-                    break;
-                }
-            }
-            search_from = after_hr;
-        } else {
-            search_from = idx + kw_len;
-        }
-    }
-    out
-}
-
-fn parse_first_hr_and_ci(text: &str) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
-    let lower = text.to_ascii_lowercase();
-    let mut search_from = 0usize;
     while search_from < lower.len() {
         let Some((rel, kw_len)) = find_hr_keyword(&lower[search_from..]) else {
             break;
@@ -828,14 +759,41 @@ fn parse_first_hr_and_ci(text: &str) -> (Option<Decimal>, Option<Decimal>, Optio
             && hr_val < Decimal::from(20)
         {
             let tail = &text[after_hr..text.len().min(after_hr + 64)];
-            if let Some((lo, hi)) = parse_ci_pair(tail) {
-                return (Some(hr_val), Some(lo), Some(hi));
+            let ci = parse_ci_pair(tail);
+            if seen.insert(if let Some((lo, hi)) = ci {
+                format!("HR {hr_str} (95% CI {lo}-{hi})")
+            } else {
+                format!("HR {hr_str}")
+            }) {
+                out.push((hr_str, hr_val, ci));
+                if out.len() >= max_count {
+                    break;
+                }
             }
-            return (Some(hr_val), None, None);
+            search_from = after_hr;
+        } else {
+            search_from = idx + kw_len;
         }
-        search_from = idx + kw_len;
     }
-    (None, None, None)
+    out
+}
+
+fn extract_hazard_ratios(text: &str) -> Vec<String> {
+    scan_hr_matches(text, 6)
+        .into_iter()
+        .map(|(hr_str, _, ci)| match ci {
+            Some((lo, hi)) => format!("HR {hr_str} (95% CI {lo}-{hi})"),
+            None => format!("HR {hr_str}"),
+        })
+        .collect()
+}
+
+fn parse_first_hr_and_ci(text: &str) -> (Option<Decimal>, Option<Decimal>, Option<Decimal>) {
+    match scan_hr_matches(text, 1).into_iter().next() {
+        Some((_, hr, Some((lo, hi)))) => (Some(hr), Some(lo), Some(hi)),
+        Some((_, hr, None)) => (Some(hr), None, None),
+        None => (None, None, None),
+    }
 }
 
 fn find_word_boundary_match(lower_slice: &str, keywords: &[&str]) -> Option<(usize, usize)> {

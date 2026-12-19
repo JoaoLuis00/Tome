@@ -23,28 +23,16 @@ use crate::domain::research::ClinicalTrialSearchHit;
 use crate::domain::target_biology::{BiologicalTarget, TargetBiologyProfile};
 use crate::engine::target_biology::summarize_target_biology;
 
+#[rustfmt::skip]
 const ACTIVE_TRIAL_STATUSES: &[&str] = &[
-    "RECRUITING",
-    "ACTIVE_NOT_RECRUITING",
-    "NOT_YET_RECRUITING",
-    "ENROLLING_BY_INVITATION",
+    "RECRUITING", "ACTIVE_NOT_RECRUITING", "NOT_YET_RECRUITING", "ENROLLING_BY_INVITATION",
 ];
 
+#[rustfmt::skip]
 const NON_INDUSTRY_SPONSOR_HINTS: &[&str] = &[
-    "university",
-    "hospital",
-    "institute",
-    "college",
-    "center",
-    "centre",
-    "clinic",
-    "national cancer",
-    "national institute",
-    "ministry",
-    "academy",
-    "foundation",
-    "medical school",
-    "veterans affairs",
+    "university", "hospital", "institute", "college", "center", "centre", "clinic",
+    "national cancer", "national institute", "ministry", "academy", "foundation",
+    "medical school", "veterans affairs",
 ];
 
 /// Input bundle for scoring a single target on the MoA White-Space Radar.

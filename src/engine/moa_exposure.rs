@@ -625,6 +625,19 @@ pub fn simulate_biological_shock(
 
     let haircut = (post_miss_cash_haircut_pct / dec!(100)).clamp(Decimal::ZERO, Decimal::ONE);
 
+    let target_keys: Vec<&str> = key_upper
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (severity_mult, reason_suffix) = match spec.kind {
+        BiologicalShockKind::TargetFailure => (dec!(0.75), String::new()),
+        BiologicalShockKind::ModalityWarning => (dec!(0.30), "; 30% class overhang".to_string()),
+        BiologicalShockKind::RivalReadoutMiss => {
+            (dec!(0.40), "; 40% read-through haircut".to_string())
+        }
+    };
+
     for h in holdings {
         if h.market_value_usd <= Decimal::ZERO {
             continue;
@@ -634,75 +647,39 @@ pub fn simulate_biological_shock(
             continue;
         }
 
-        let mut hit_share = Decimal::ZERO;
-        let mut reason = String::new();
-
-        match spec.kind {
-            BiologicalShockKind::TargetFailure => {
-                for (p, w) in &weights {
-                    if p.targets
-                        .iter()
-                        .any(|t| t.hgnc_symbol.eq_ignore_ascii_case(&key_upper))
-                    {
-                        hit_share += *w;
-                    }
-                }
-                if hit_share > Decimal::ZERO {
-                    reason = format!(
-                        "Exposed to target {key_upper} ({:.0}% pipeline weight)",
-                        hit_share * dec!(100)
-                    );
-                }
-            }
-            BiologicalShockKind::ModalityWarning => {
-                for (p, w) in &weights {
-                    if p.modality.as_str().eq_ignore_ascii_case(&key_lower)
+        let mut hit_share: Decimal = weights
+            .iter()
+            .filter(|(p, _)| match spec.kind {
+                BiologicalShockKind::TargetFailure => p
+                    .targets
+                    .iter()
+                    .any(|t| t.hgnc_symbol.eq_ignore_ascii_case(&key_upper)),
+                BiologicalShockKind::ModalityWarning => {
+                    p.modality.as_str().eq_ignore_ascii_case(&key_lower)
                         || p.modality.label().eq_ignore_ascii_case(&key_lower)
-                    {
-                        hit_share += *w;
-                    }
                 }
-                if hit_share > Decimal::ZERO {
-                    reason = format!(
-                        "Exposed to modality {key_lower} ({:.0}% pipeline weight; 30% class overhang)",
-                        hit_share * dec!(100)
-                    );
-                }
-            }
-            BiologicalShockKind::RivalReadoutMiss => {
-                let target_keys: Vec<&str> = key_upper
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                for (p, w) in &weights {
-                    if p.targets.iter().any(|t| {
-                        target_keys
-                            .iter()
-                            .any(|k| t.hgnc_symbol.eq_ignore_ascii_case(k))
-                    }) {
-                        hit_share += *w;
-                    }
-                }
-                if hit_share > Decimal::ZERO {
-                    reason = format!(
-                        "Class read-through on {key_upper} ({:.0}% pipeline weight; 40% read-through haircut)",
-                        hit_share * dec!(100)
-                    );
-                }
-            }
-        }
+                BiologicalShockKind::RivalReadoutMiss => p.targets.iter().any(|t| {
+                    target_keys
+                        .iter()
+                        .any(|k| t.hgnc_symbol.eq_ignore_ascii_case(k))
+                }),
+            })
+            .map(|(_, w)| *w)
+            .sum();
 
         if hit_share <= Decimal::ZERO {
             continue;
         }
         hit_share = hit_share.min(Decimal::ONE);
-
-        let severity_mult = match spec.kind {
-            BiologicalShockKind::TargetFailure => dec!(0.75),
-            BiologicalShockKind::ModalityWarning => dec!(0.30),
-            BiologicalShockKind::RivalReadoutMiss => dec!(0.40),
+        let prefix = match spec.kind {
+            BiologicalShockKind::TargetFailure => format!("Exposed to target {key_upper}"),
+            BiologicalShockKind::ModalityWarning => format!("Exposed to modality {key_lower}"),
+            BiologicalShockKind::RivalReadoutMiss => format!("Class read-through on {key_upper}"),
         };
+        let reason = format!(
+            "{prefix} ({:.0}% pipeline weight{reason_suffix})",
+            hit_share * dec!(100)
+        );
 
         // Respect cash-floor cushion scaled by company net_cash/market_cap ratio.
         let base_drawdown = h.market_value_usd * hit_share * severity_mult;

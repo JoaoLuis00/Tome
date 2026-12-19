@@ -66,48 +66,18 @@ pub fn build_rubric_revision(
             }
         };
 
-    record_opt_dec(
-        "min_delta_pp",
-        existing.min_delta_pp,
-        updated.min_delta_pp,
-        check_min_softened(existing.min_delta_pp, updated.min_delta_pp),
-    );
-    record_opt_dec(
-        "max_hr",
-        existing.max_hr,
-        updated.max_hr,
-        check_max_softened(existing.max_hr, updated.max_hr),
-    );
-    record_opt_dec(
-        "max_p_value",
-        existing.max_p_value,
-        updated.max_p_value,
-        check_max_softened(existing.max_p_value, updated.max_p_value),
-    );
-    record_opt_dec(
-        "max_sae_rate_pct",
-        existing.max_sae_rate_pct,
-        updated.max_sae_rate_pct,
-        check_max_softened(existing.max_sae_rate_pct, updated.max_sae_rate_pct),
-    );
-    record_opt_dec(
-        "max_ae_discontinuation_pct",
-        existing.max_ae_discontinuation_pct,
-        updated.max_ae_discontinuation_pct,
-        check_max_softened(
-            existing.max_ae_discontinuation_pct,
-            updated.max_ae_discontinuation_pct,
-        ),
-    );
-    record_opt_dec(
-        "max_dropout_imbalance_pp",
-        existing.max_dropout_imbalance_pp,
-        updated.max_dropout_imbalance_pp,
-        check_max_softened(
-            existing.max_dropout_imbalance_pp,
-            updated.max_dropout_imbalance_pp,
-        ),
-    );
+    #[rustfmt::skip]
+    let dec_fields: &[(&str, Option<Decimal>, Option<Decimal>, bool)] = &[
+        ("min_delta_pp",               existing.min_delta_pp,               updated.min_delta_pp,               check_min_softened(existing.min_delta_pp, updated.min_delta_pp)),
+        ("max_hr",                     existing.max_hr,                     updated.max_hr,                     check_max_softened(existing.max_hr, updated.max_hr)),
+        ("max_p_value",                existing.max_p_value,                updated.max_p_value,                check_max_softened(existing.max_p_value, updated.max_p_value)),
+        ("max_sae_rate_pct",           existing.max_sae_rate_pct,           updated.max_sae_rate_pct,           check_max_softened(existing.max_sae_rate_pct, updated.max_sae_rate_pct)),
+        ("max_ae_discontinuation_pct", existing.max_ae_discontinuation_pct, updated.max_ae_discontinuation_pct, check_max_softened(existing.max_ae_discontinuation_pct, updated.max_ae_discontinuation_pct)),
+        ("max_dropout_imbalance_pp",   existing.max_dropout_imbalance_pp,   updated.max_dropout_imbalance_pp,   check_max_softened(existing.max_dropout_imbalance_pp, updated.max_dropout_imbalance_pp)),
+    ];
+    for &(field, old, new, is_soft) in dec_fields {
+        record_opt_dec(field, old, new, is_soft);
+    }
 
     if existing.require_itt != updated.require_itt {
         let is_soft = existing.require_itt && !updated.require_itt;

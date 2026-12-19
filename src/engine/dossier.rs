@@ -782,35 +782,26 @@ fn md_cell(raw: &str) -> String {
 }
 
 fn fmt_compact_amount(v: Decimal, currency: &str) -> String {
-    if currency.eq_ignore_ascii_case("USD") {
-        fmt_compact_money(v)
+    let abs = v.abs();
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let (prefix, suffix) = if currency.eq_ignore_ascii_case("USD") {
+        ("$", String::new())
     } else {
-        let abs = v.abs();
-        let sign = if v.is_sign_negative() { "-" } else { "" };
-        if abs >= dec!(1_000_000_000) {
-            format!("{sign}{:.2}B {currency}", abs / dec!(1_000_000_000))
-        } else if abs >= dec!(1_000_000) {
-            format!("{sign}{:.1}M {currency}", abs / dec!(1_000_000))
-        } else if abs >= dec!(1_000) {
-            format!("{sign}{:.1}K {currency}", abs / dec!(1_000))
-        } else {
-            format!("{sign}{:.2} {currency}", abs)
-        }
+        ("", format!(" {currency}"))
+    };
+    if abs >= dec!(1_000_000_000) {
+        format!("{sign}{prefix}{:.2}B{suffix}", abs / dec!(1_000_000_000))
+    } else if abs >= dec!(1_000_000) {
+        format!("{sign}{prefix}{:.1}M{suffix}", abs / dec!(1_000_000))
+    } else if abs >= dec!(1_000) {
+        format!("{sign}{prefix}{:.1}K{suffix}", abs / dec!(1_000))
+    } else {
+        format!("{sign}{prefix}{:.2}{suffix}", abs)
     }
 }
 
 fn fmt_compact_money(v: Decimal) -> String {
-    let abs = v.abs();
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    if abs >= dec!(1_000_000_000) {
-        format!("{sign}${:.2}B", abs / dec!(1_000_000_000))
-    } else if abs >= dec!(1_000_000) {
-        format!("{sign}${:.1}M", abs / dec!(1_000_000))
-    } else if abs >= dec!(1_000) {
-        format!("{sign}${:.1}K", abs / dec!(1_000))
-    } else {
-        format!("{sign}${:.2}", abs)
-    }
+    fmt_compact_amount(v, "USD")
 }
 
 #[cfg(test)]

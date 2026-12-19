@@ -29,6 +29,13 @@ pub struct PeerTargetLinkInput {
     pub action_type: TargetActionType,
 }
 
+fn why_stopped_lower(trial: Option<&ClinicalTrial>) -> Option<String> {
+    trial
+        .and_then(|t| t.protocol.as_ref())
+        .and_then(|p| p.why_stopped.as_deref())
+        .map(str::to_ascii_lowercase)
+}
+
 /// Infer specific corroborating modality/safety/design flaws from a rival trial,
 /// statistical readout audit, and intra-trial safety forensics.
 pub fn infer_corroborating_flaws(
@@ -48,16 +55,16 @@ pub fn infer_corroborating_flaws(
             match flag.kind {
                 SafetyForensicsFlagKind::ToxicityCliff
                 | SafetyForensicsFlagKind::AeDropoutAsymmetry => {
-                    push_unique(EngineeredFixTag::NarrowTherapeuticIndex);
+                    push_unique(EngineeredFixTag::NarrowTherapeuticIndex)
                 }
                 SafetyForensicsFlagKind::TargetOrganOverlap => {
-                    push_unique(EngineeredFixTag::OffTargetToxicity);
+                    push_unique(EngineeredFixTag::OffTargetToxicity)
                 }
                 SafetyForensicsFlagKind::NonMonotonicDoseResponse => {
-                    push_unique(EngineeredFixTag::DosingSchedule);
+                    push_unique(EngineeredFixTag::DosingSchedule)
                 }
                 SafetyForensicsFlagKind::BaselineArmImbalance => {
-                    push_unique(EngineeredFixTag::BiomarkerSelection);
+                    push_unique(EngineeredFixTag::BiomarkerSelection)
                 }
                 SafetyForensicsFlagKind::LoeDropoutSurge
                 | SafetyForensicsFlagKind::ImmatureSafetyWindow => {}
@@ -65,52 +72,22 @@ pub fn infer_corroborating_flaws(
         }
     }
 
-    if let Some(why) = trial
-        .and_then(|t| t.protocol.as_ref())
-        .and_then(|p| p.why_stopped.as_deref())
-    {
-        let lower = why.to_ascii_lowercase();
-        if lower.contains("tox")
-            || lower.contains("safety")
-            || lower.contains("clinical hold")
-            || lower.contains("adverse")
-            || lower.contains("therapeutic index")
-            || lower.contains("hepatotox")
-            || lower.contains("cardiotox")
-        {
-            push_unique(EngineeredFixTag::NarrowTherapeuticIndex);
-        }
-        if lower.contains("off-target") || lower.contains("off target") {
-            push_unique(EngineeredFixTag::OffTargetToxicity);
-        }
-        if lower.contains("pk")
-            || lower.contains("trough")
-            || lower.contains("exposure")
-            || lower.contains("half-life")
-        {
-            push_unique(EngineeredFixTag::PoorPkTrough);
-        }
-        if lower.contains("immunogenic") || lower.contains("ada") || lower.contains("anti-drug") {
-            push_unique(EngineeredFixTag::ImmunogenicityAda);
-        }
-        if lower.contains("cns")
-            || lower.contains("blood-brain")
-            || lower.contains("bbb")
-            || lower.contains("delivery")
-        {
-            push_unique(EngineeredFixTag::SuboptimalDeliveryCns);
-        }
-        if lower.contains("linker") || lower.contains("payload") || lower.contains("bystander") {
-            push_unique(EngineeredFixTag::PayloadLinkerInstability);
-        }
-        if lower.contains("biomarker")
-            || lower.contains("patient selection")
-            || lower.contains("unselected")
-        {
-            push_unique(EngineeredFixTag::BiomarkerSelection);
-        }
-        if lower.contains("dosing") || lower.contains("schedule") || lower.contains("regimen") {
-            push_unique(EngineeredFixTag::DosingSchedule);
+    if let Some(lower) = why_stopped_lower(trial) {
+        #[rustfmt::skip]
+        const WHY_RULES: &[(&[&str], EngineeredFixTag)] = &[
+            (&["tox", "safety", "clinical hold", "adverse", "therapeutic index", "hepatotox", "cardiotox"], EngineeredFixTag::NarrowTherapeuticIndex),
+            (&["off-target", "off target"], EngineeredFixTag::OffTargetToxicity),
+            (&["pk", "trough", "exposure", "half-life"], EngineeredFixTag::PoorPkTrough),
+            (&["immunogenic", "ada", "anti-drug"], EngineeredFixTag::ImmunogenicityAda),
+            (&["cns", "blood-brain", "bbb", "delivery"], EngineeredFixTag::SuboptimalDeliveryCns),
+            (&["linker", "payload", "bystander"], EngineeredFixTag::PayloadLinkerInstability),
+            (&["biomarker", "patient selection", "unselected"], EngineeredFixTag::BiomarkerSelection),
+            (&["dosing", "schedule", "regimen"], EngineeredFixTag::DosingSchedule),
+        ];
+        for &(kws, tag) in WHY_RULES {
+            if crate::engine::math::has_any(&lower, kws) {
+                push_unique(tag);
+            }
         }
     }
 
@@ -146,36 +123,29 @@ pub fn is_clean_efficacy_futility(
             )
         })
     });
-    if has_severe_safety_signal {
+    if has_severe_safety_signal
+        || why_stopped_lower(trial).is_some_and(|l| {
+            crate::engine::math::has_any(
+                &l,
+                &[
+                    "safety",
+                    "tox",
+                    "clinical hold",
+                    "adverse",
+                    "immunogenic",
+                    "linker",
+                    "pk",
+                ],
+            )
+        })
+    {
         return false;
     }
 
-    let why_mentions_safety = trial
-        .and_then(|t| t.protocol.as_ref())
-        .and_then(|p| p.why_stopped.as_deref())
-        .is_some_and(|w| {
-            let l = w.to_ascii_lowercase();
-            l.contains("safety")
-                || l.contains("tox")
-                || l.contains("clinical hold")
-                || l.contains("adverse")
-                || l.contains("immunogenic")
-                || l.contains("linker")
-                || l.contains("pk")
-        });
-    if why_mentions_safety {
-        return false;
-    }
-
-    if let Some(audit) = readout_audit {
-        let grade_ab = matches!(audit.grade.trim().to_ascii_uppercase().as_str(), "A" | "B");
-        let failed = audit.statistical_verdict == "Failed / Negative";
-        if grade_ab && failed {
-            return true;
-        }
-    }
-
-    false
+    readout_audit.is_some_and(|audit| {
+        matches!(audit.grade.trim().to_ascii_uppercase().as_str(), "A" | "B")
+            && audit.statistical_verdict == "Failed / Negative"
+    })
 }
 
 /// Attribute a rival clinical failure or trial halt to its most likely root cause.
@@ -187,6 +157,11 @@ pub fn attribute_rival_failure(
     if is_clean_efficacy_futility(trial, readout_audit, safety_forensics) {
         return RivalFailureAttribution::BiologyRefuted;
     }
+    let why = why_stopped_lower(trial);
+    let why_has = |kws: &[&str]| {
+        why.as_deref()
+            .is_some_and(|l| crate::engine::math::has_any(l, kws))
+    };
 
     let has_safety_or_modality_flaw = safety_forensics.is_some_and(|sf| {
         sf.flags.iter().any(|f| {
@@ -198,37 +173,24 @@ pub fn attribute_rival_failure(
                     | SafetyForensicsFlagKind::NonMonotonicDoseResponse
             )
         })
-    }) || trial
-        .and_then(|t| t.protocol.as_ref())
-        .and_then(|p| p.why_stopped.as_deref())
-        .is_some_and(|w| {
-            let l = w.to_ascii_lowercase();
-            l.contains("safety")
-                || l.contains("tox")
-                || l.contains("clinical hold")
-                || l.contains("adverse")
-                || l.contains("pk")
-                || l.contains("trough")
-                || l.contains("immunogenic")
-                || l.contains("ada")
-                || l.contains("linker")
-                || l.contains("payload")
-                || l.contains("delivery")
-                || l.contains("cmc")
-        });
-
+    }) || why_has(&[
+        "safety",
+        "tox",
+        "clinical hold",
+        "adverse",
+        "pk",
+        "trough",
+        "immunogenic",
+        "ada",
+        "linker",
+        "payload",
+        "delivery",
+        "cmc",
+    ]);
     if has_safety_or_modality_flaw {
         return RivalFailureAttribution::FixableModalityOrSafetyFlaw;
     }
-
-    let why_mentions_futility = trial
-        .and_then(|t| t.protocol.as_ref())
-        .and_then(|p| p.why_stopped.as_deref())
-        .is_some_and(|w| {
-            let l = w.to_ascii_lowercase();
-            l.contains("futility") || l.contains("lack of efficacy") || l.contains("did not meet")
-        });
-    if why_mentions_futility {
+    if why_has(&["futility", "lack of efficacy", "did not meet"]) {
         return RivalFailureAttribution::BiologyRefuted;
     }
 
@@ -236,35 +198,31 @@ pub fn attribute_rival_failure(
         matches!(a.grade.trim().to_ascii_uppercase().as_str(), "D" | "F")
             || a.flags.iter().any(|f| {
                 let l = format!("{} {}", f.code, f.detail).to_ascii_lowercase();
-                l.contains("underpower")
-                    || l.contains("dropout")
-                    || l.contains("imbalance")
-                    || l.contains("post_hoc")
-                    || l.contains("single_arm")
+                crate::engine::math::has_any(
+                    &l,
+                    &[
+                        "underpower",
+                        "dropout",
+                        "imbalance",
+                        "post_hoc",
+                        "single_arm",
+                    ],
+                )
             })
-    }) || trial
-        .and_then(|t| t.protocol.as_ref())
-        .and_then(|p| p.why_stopped.as_deref())
-        .is_some_and(|w| {
-            let l = w.to_ascii_lowercase();
-            l.contains("enrollment")
-                || l.contains("recruitment")
-                || l.contains("business")
-                || l.contains("strategic")
-                || l.contains("funding")
-                || l.contains("operational")
-        });
-
+    }) || why_has(&[
+        "enrollment",
+        "recruitment",
+        "business",
+        "strategic",
+        "funding",
+        "operational",
+    ]);
     if has_design_flaw {
         return RivalFailureAttribution::TrialDesignFlaw;
     }
-
-    if let Some(audit) = readout_audit
-        && audit.statistical_verdict == "Failed / Negative"
-    {
+    if readout_audit.is_some_and(|a| a.statistical_verdict == "Failed / Negative") {
         return RivalFailureAttribution::BiologyRefuted;
     }
-
     RivalFailureAttribution::Indeterminate
 }
 
