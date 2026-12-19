@@ -196,6 +196,255 @@ fn quarter_label(date: NaiveDate) -> String {
     format!("Q{q} {}", date.year())
 }
 
+fn seed_runway(
+    store: &Store,
+    asset_id: crate::ids::AssetId,
+    cash: Decimal,
+    burn: Decimal,
+    note: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), Error> {
+    let mut fin = BiotechFinancials::empty(asset_id, "USD");
+    fin.override_cash = Some(cash);
+    fin.override_debt = Some(Decimal::ZERO);
+    fin.override_quarterly_burn = Some(burn);
+    fin.stated_runway_note = Some(note.into());
+    fin.override_updated_at = Some(now);
+    Ok(store.upsert_biotech_financials(&fin)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_program(
+    asset_id: crate::ids::AssetId,
+    name: &str,
+    modality: DrugModality,
+    moa: &str,
+    indication: &str,
+    ta: TherapeuticArea,
+    stage: ProgramStage,
+    is_lead: bool,
+    peak_sales: Decimal,
+    pos: Decimal,
+    multiple: Decimal,
+    notes: &str,
+    position: i64,
+    now: chrono::DateTime<Utc>,
+) -> DrugProgram {
+    DrugProgram {
+        id: DrugProgramId::new(),
+        asset_id,
+        name: name.into(),
+        modality,
+        mechanism_of_action: moa.into(),
+        indication: indication.into(),
+        therapeutic_area: Some(ta),
+        stage,
+        is_lead,
+        partner_name: None,
+        peak_sales_usd: Some(peak_sales),
+        probability_of_success: Some(pos),
+        ownership_pct: Some(dec!(100)),
+        peak_sales_multiple: Some(multiple),
+        source: "manual".into(),
+        external_id: None,
+        notes: notes.into(),
+        position,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn demo_catalyst(
+    asset_id: crate::ids::AssetId,
+    program_id: DrugProgramId,
+    title: &str,
+    catalyst_type: CatalystType,
+    date_precision: DatePrecision,
+    target_date: NaiveDate,
+    now: chrono::DateTime<Utc>,
+) -> Catalyst {
+    let date_label = match date_precision {
+        DatePrecision::Quarter => quarter_label(target_date),
+        _ => target_date.format("%Y-%m-%d").to_string(),
+    };
+    Catalyst {
+        id: CatalystId::new(),
+        asset_id,
+        program_id: Some(program_id),
+        trial_id: None,
+        title: title.into(),
+        catalyst_type,
+        date_precision,
+        target_date,
+        date_label,
+        impact: CatalystImpact::High,
+        outcome: CatalystOutcome::Upcoming,
+        outcome_notes: String::new(),
+        source: "manual".into(),
+        external_id: None,
+        notes: String::new(),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_safety_arm(
+    arm_name: &str,
+    dose_label: &str,
+    dose_numeric: Decimal,
+    started_n: i64,
+    completed_n: i64,
+    ae_dropout_n: i64,
+    loe_dropout_n: i64,
+    other_dropout_n: i64,
+    ae_dropout_pct: Decimal,
+    loe_dropout_pct: Decimal,
+    sae_rate_pct: Decimal,
+    other_ae_rate_pct: Decimal,
+    efficacy_value: Decimal,
+    baseline_age_mean: Decimal,
+    baseline_female_pct: Decimal,
+) -> ArmSafetySlice {
+    ArmSafetySlice {
+        arm_name: arm_name.into(),
+        dose_label: Some(dose_label.into()),
+        dose_numeric: Some(dose_numeric),
+        dose_unit: Some("mg".into()),
+        started_n: Some(started_n),
+        completed_n: Some(completed_n),
+        ae_dropout_n: Some(ae_dropout_n),
+        lack_of_efficacy_dropout_n: Some(loe_dropout_n),
+        other_dropout_n: Some(other_dropout_n),
+        ae_dropout_pct: Some(ae_dropout_pct),
+        loe_dropout_pct: Some(loe_dropout_pct),
+        sae_rate_pct: Some(sae_rate_pct),
+        other_ae_rate_pct: Some(other_ae_rate_pct),
+        mortality_rate_pct: Some(Decimal::ZERO),
+        efficacy_value: Some(efficacy_value),
+        efficacy_unit: Some("% >=10% WL".into()),
+        baseline_age_mean: Some(baseline_age_mean),
+        baseline_female_pct: Some(baseline_female_pct),
+        ..Default::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_target(
+    symbol: &str,
+    name: &str,
+    ensembl: &str,
+    uniprot: &str,
+    pathway: &str,
+    summary: &str,
+    directionality: Option<GeneticDirectionality>,
+    approved_name: &str,
+    func_desc: &str,
+    disease: (
+        &str,
+        &str,
+        Decimal,
+        Option<Decimal>,
+        Option<Decimal>,
+        Option<Decimal>,
+    ),
+    tractability: &[(&str, &str)],
+    safety_liabilities: Vec<TargetSafetyLiability>,
+    subcellular: &[&str],
+    constraint: (Decimal, Decimal, Decimal),
+    known_drugs: Vec<TargetKnownDrugRef>,
+    now: chrono::DateTime<Utc>,
+) -> BiologicalTarget {
+    BiologicalTarget {
+        id: BiologicalTargetId::new(),
+        hgnc_symbol: symbol.into(),
+        name: name.into(),
+        ensembl_id: Some(ensembl.into()),
+        uniprot_id: Some(uniprot.into()),
+        biotype: Some("protein_coding".into()),
+        pathway: Some(pathway.into()),
+        biology_summary: summary.into(),
+        directionality_verified: directionality,
+        open_targets_profile: Some(TargetBiologyProfile {
+            ensembl_id: ensembl.into(),
+            approved_symbol: symbol.into(),
+            approved_name: approved_name.into(),
+            biotype: Some("protein_coding".into()),
+            uniprot_id: Some(uniprot.into()),
+            function_descriptions: vec![func_desc.into()],
+            pathways: Vec::new(),
+            associated_diseases: vec![TargetDiseaseAssociation {
+                disease_id: disease.0.into(),
+                disease_name: disease.1.into(),
+                overall_score: disease.2,
+                genetic_association: disease.3,
+                somatic_mutation: None,
+                known_drug: disease.4,
+                animal_model: None,
+                literature: disease.5,
+                affected_pathway: None,
+            }],
+            tractability: tractability
+                .iter()
+                .map(|(m, l)| TargetTractabilityBucket {
+                    modality: (*m).into(),
+                    label: (*l).into(),
+                    value: true,
+                })
+                .collect(),
+            baseline_expressions: Vec::new(),
+            safety_liabilities,
+            subcellular_locations: subcellular.iter().map(|s| (*s).into()).collect(),
+            genetic_constraint: Some(TargetGeneticConstraint {
+                pli: Some(constraint.0),
+                loeuf: Some(constraint.1),
+                oe_lof: Some(constraint.2),
+            }),
+            depmap_essentiality: Vec::new(),
+            interactions: Vec::new(),
+            known_drugs,
+            fetched_at: now,
+        }),
+        synced_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn known_drug(
+    id: &str,
+    name: &str,
+    drug_type: &str,
+    disease: &str,
+    moa: &str,
+) -> TargetKnownDrugRef {
+    TargetKnownDrugRef {
+        drug_id: id.into(),
+        drug_name: name.into(),
+        drug_type: Some(drug_type.into()),
+        phase: Some(4),
+        status: Some("Completed".into()),
+        disease_name: Some(disease.into()),
+        mechanism_of_action: Some(moa.into()),
+    }
+}
+
+fn holding_13f(
+    cusip: &str,
+    issuer: &str,
+    shares: Decimal,
+    value_usd: Decimal,
+) -> Fetched13fHolding {
+    Fetched13fHolding {
+        cusip: cusip.into(),
+        put_call: PutCall::Equity,
+        issuer_name: issuer.into(),
+        title_of_class: "COM".into(),
+        shares,
+        value_usd,
+    }
+}
+
 /// Seeds a fresh [`Store`] with Tome's interactive demo dataset.
 ///
 /// Dates are computed relative to `Utc::now()` so the 1Y equity curve, recent
@@ -296,179 +545,151 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     }
 
     // 3. Biotech Cash Runway overrides
-    let mut vktx_fin = BiotechFinancials::empty(vktx.id(), "USD");
-    vktx_fin.override_cash = Some(dec!(890_000_000));
-    vktx_fin.override_debt = Some(dec!(0));
-    vktx_fin.override_quarterly_burn = Some(dec!(46_000_000));
-    vktx_fin.stated_runway_note =
-        Some("Cash funds Phase 3 VANQUISH obesity studies into 2029.".into());
-    vktx_fin.override_updated_at = Some(now);
-    store.upsert_biotech_financials(&vktx_fin)?;
-
-    let mut vrtx_fin = BiotechFinancials::empty(vrtx.id(), "USD");
-    vrtx_fin.override_cash = Some(dec!(11_200_000_000));
-    vrtx_fin.override_debt = Some(dec!(0));
-    vrtx_fin.override_quarterly_burn = Some(dec!(0));
-    vrtx_fin.stated_runway_note =
-        Some("Profitable CF franchise funding pain & kidney pipeline.".into());
-    vrtx_fin.override_updated_at = Some(now);
-    store.upsert_biotech_financials(&vrtx_fin)?;
-
-    let mut argx_fin = BiotechFinancials::empty(argx.id(), "USD");
-    argx_fin.override_cash = Some(dec!(3_400_000_000));
-    argx_fin.override_debt = Some(dec!(0));
-    argx_fin.override_quarterly_burn = Some(dec!(95_000_000));
-    argx_fin.stated_runway_note =
-        Some("Vyvgart commercial ramp approaching cash-flow breakeven.".into());
-    argx_fin.override_updated_at = Some(now);
-    store.upsert_biotech_financials(&argx_fin)?;
-
-    let mut gpcr_fin = BiotechFinancials::empty(gpcr.id(), "USD");
-    gpcr_fin.override_cash = Some(dec!(835_000_000));
-    gpcr_fin.override_debt = Some(dec!(0));
-    gpcr_fin.override_quarterly_burn = Some(dec!(48_000_000));
-    gpcr_fin.stated_runway_note =
-        Some("Watchlisted oral GLP-1R peer funded through Phase 2b readouts.".into());
-    gpcr_fin.override_updated_at = Some(now);
-    store.upsert_biotech_financials(&gpcr_fin)?;
+    seed_runway(
+        store,
+        vktx.id(),
+        dec!(890_000_000),
+        dec!(46_000_000),
+        "Cash funds Phase 3 VANQUISH obesity studies into 2029.",
+        now,
+    )?;
+    seed_runway(
+        store,
+        vrtx.id(),
+        dec!(11_200_000_000),
+        dec!(0),
+        "Profitable CF franchise funding pain & kidney pipeline.",
+        now,
+    )?;
+    seed_runway(
+        store,
+        argx.id(),
+        dec!(3_400_000_000),
+        dec!(95_000_000),
+        "Vyvgart commercial ramp approaching cash-flow breakeven.",
+        now,
+    )?;
+    seed_runway(
+        store,
+        gpcr.id(),
+        dec!(835_000_000),
+        dec!(48_000_000),
+        "Watchlisted oral GLP-1R peer funded through Phase 2b readouts.",
+        now,
+    )?;
 
     // 4. Living Theses (fair values calibrated to SyntheticMarketDataProvider spot levels)
-    store.upsert_thesis(&AssetThesis {
-        asset_id: vktx.id(),
-        stance: ThesisStance::Bullish,
-        conviction: Conviction::High,
-        fair_value: Some(dec!(265.00)),
-        body_md: "### Core Thesis\nBest-in-class oral & subcutaneous **GLP-1/GIP dual agonist** (`VK-2735`) with clean tolerability and unencumbered global rights.".into(),
-        updated_at: now,
-    })?;
-    store.upsert_thesis(&AssetThesis {
-        asset_id: vrtx.id(),
-        stance: ThesisStance::Bullish,
-        conviction: Conviction::High,
-        fair_value: Some(dec!(82.00)),
-        body_md: "Durable CF cash engine + non-opioid NaV1.8 franchise optionality.".into(),
-        updated_at: now,
-    })?;
-    store.upsert_thesis(&AssetThesis {
-        asset_id: argx.id(),
-        stance: ThesisStance::Bullish,
-        conviction: Conviction::Medium,
-        fair_value: Some(dec!(260.00)),
-        body_md: "FcRn pipeline-in-a-product expanding across autoimmune indications.".into(),
-        updated_at: now,
-    })?;
+    for (asset_id, conviction, fair_value, body_md) in [
+        (
+            vktx.id(),
+            Conviction::High,
+            dec!(265.00),
+            "### Core Thesis\nBest-in-class oral & subcutaneous **GLP-1/GIP dual agonist** (`VK-2735`) with clean tolerability and unencumbered global rights.",
+        ),
+        (
+            vrtx.id(),
+            Conviction::High,
+            dec!(82.00),
+            "Durable CF cash engine + non-opioid NaV1.8 franchise optionality.",
+        ),
+        (
+            argx.id(),
+            Conviction::Medium,
+            dec!(260.00),
+            "FcRn pipeline-in-a-product expanding across autoimmune indications.",
+        ),
+    ] {
+        store.upsert_thesis(&AssetThesis {
+            asset_id,
+            stance: ThesisStance::Bullish,
+            conviction,
+            fair_value: Some(fair_value),
+            body_md: body_md.into(),
+            updated_at: now,
+        })?;
+    }
 
     // 5. Drug Programs
-    let vk2735 = DrugProgram {
-        id: DrugProgramId::new(),
-        asset_id: vktx.id(),
-        name: "VK-2735".into(),
-        modality: DrugModality::Peptide,
-        mechanism_of_action: "Dual GLP-1 / GIP Receptor Agonist".into(),
-        indication: "Obesity / Cardiometabolic".into(),
-        therapeutic_area: Some(TherapeuticArea::Cardiometabolic),
-        stage: ProgramStage::Phase2,
-        is_lead: true,
-        partner_name: None,
-        peak_sales_usd: Some(dec!(4_500_000_000)),
-        probability_of_success: Some(dec!(42)),
-        ownership_pct: Some(dec!(100)),
-        peak_sales_multiple: Some(dec!(3.5)),
-        source: "manual".into(),
-        external_id: None,
-        notes: "Oral + weekly SC formulations advancing into Phase 3 VANQUISH.".into(),
-        position: 0,
-        created_at: now,
-        updated_at: now,
-    };
-    let vk2809 = DrugProgram {
-        id: DrugProgramId::new(),
-        asset_id: vktx.id(),
-        name: "VK-2809".into(),
-        modality: DrugModality::SmallMolecule,
-        mechanism_of_action: "Selective THR-beta Agonist".into(),
-        indication: "MASH / NASH Fibrosis".into(),
-        therapeutic_area: Some(TherapeuticArea::Cardiometabolic),
-        stage: ProgramStage::Phase2,
-        is_lead: false,
-        partner_name: None,
-        peak_sales_usd: Some(dec!(1_800_000_000)),
-        probability_of_success: Some(dec!(35)),
-        ownership_pct: Some(dec!(100)),
-        peak_sales_multiple: Some(dec!(3.0)),
-        source: "manual".into(),
-        external_id: None,
-        notes: String::new(),
-        position: 1,
-        created_at: now,
-        updated_at: now,
-    };
-    let vx548 = DrugProgram {
-        id: DrugProgramId::new(),
-        asset_id: vrtx.id(),
-        name: "Suzetrigine (VX-548)".into(),
-        modality: DrugModality::SmallMolecule,
-        mechanism_of_action: "Selective NaV1.8 Inhibitor".into(),
-        indication: "Neuropathic & Acute Pain".into(),
-        therapeutic_area: Some(TherapeuticArea::NeurologyCns),
-        stage: ProgramStage::Phase3,
-        is_lead: true,
-        partner_name: None,
-        peak_sales_usd: Some(dec!(3_200_000_000)),
-        probability_of_success: Some(dec!(68)),
-        ownership_pct: Some(dec!(100)),
-        peak_sales_multiple: Some(dec!(3.5)),
-        source: "manual".into(),
-        external_id: None,
-        notes: String::new(),
-        position: 0,
-        created_at: now,
-        updated_at: now,
-    };
-    let vyvgart = DrugProgram {
-        id: DrugProgramId::new(),
-        asset_id: argx.id(),
-        name: "Vyvgart (Efgartigimod)".into(),
-        modality: DrugModality::Antibody,
-        mechanism_of_action: "FcRn Antagonist".into(),
-        indication: "Myasthenia Gravis / CIDP".into(),
-        therapeutic_area: Some(TherapeuticArea::Immunology),
-        stage: ProgramStage::Approved,
-        is_lead: true,
-        partner_name: None,
-        peak_sales_usd: Some(dec!(4_200_000_000)),
-        probability_of_success: Some(dec!(100)),
-        ownership_pct: Some(dec!(100)),
-        peak_sales_multiple: Some(dec!(3.5)),
-        source: "manual".into(),
-        external_id: None,
-        notes: String::new(),
-        position: 0,
-        created_at: now,
-        updated_at: now,
-    };
-    let gsbr1290 = DrugProgram {
-        id: DrugProgramId::new(),
-        asset_id: gpcr.id(),
-        name: "Aleniglipron (GSBR-1290)".into(),
-        modality: DrugModality::SmallMolecule,
-        mechanism_of_action: "Oral Small-Molecule GLP-1R Agonist".into(),
-        indication: "Obesity / Cardiometabolic".into(),
-        therapeutic_area: Some(TherapeuticArea::Cardiometabolic),
-        stage: ProgramStage::Phase2,
-        is_lead: true,
-        partner_name: None,
-        peak_sales_usd: Some(dec!(3_100_000_000)),
-        probability_of_success: Some(dec!(34)),
-        ownership_pct: Some(dec!(100)),
-        peak_sales_multiple: Some(dec!(3.2)),
-        source: "manual".into(),
-        external_id: None,
-        notes: "Watchlisted oral GLP-1R peer sharing GLP1R target with VK-2735.".into(),
-        position: 0,
-        created_at: now,
-        updated_at: now,
-    };
+    let vk2735 = demo_program(
+        vktx.id(),
+        "VK-2735",
+        DrugModality::Peptide,
+        "Dual GLP-1 / GIP Receptor Agonist",
+        "Obesity / Cardiometabolic",
+        TherapeuticArea::Cardiometabolic,
+        ProgramStage::Phase2,
+        true,
+        dec!(4_500_000_000),
+        dec!(42),
+        dec!(3.5),
+        "Oral + weekly SC formulations advancing into Phase 3 VANQUISH.",
+        0,
+        now,
+    );
+    let vk2809 = demo_program(
+        vktx.id(),
+        "VK-2809",
+        DrugModality::SmallMolecule,
+        "Selective THR-beta Agonist",
+        "MASH / NASH Fibrosis",
+        TherapeuticArea::Cardiometabolic,
+        ProgramStage::Phase2,
+        false,
+        dec!(1_800_000_000),
+        dec!(35),
+        dec!(3.0),
+        "",
+        1,
+        now,
+    );
+    let vx548 = demo_program(
+        vrtx.id(),
+        "Suzetrigine (VX-548)",
+        DrugModality::SmallMolecule,
+        "Selective NaV1.8 Inhibitor",
+        "Neuropathic & Acute Pain",
+        TherapeuticArea::NeurologyCns,
+        ProgramStage::Phase3,
+        true,
+        dec!(3_200_000_000),
+        dec!(68),
+        dec!(3.5),
+        "",
+        0,
+        now,
+    );
+    let vyvgart = demo_program(
+        argx.id(),
+        "Vyvgart (Efgartigimod)",
+        DrugModality::Antibody,
+        "FcRn Antagonist",
+        "Myasthenia Gravis / CIDP",
+        TherapeuticArea::Immunology,
+        ProgramStage::Approved,
+        true,
+        dec!(4_200_000_000),
+        dec!(100),
+        dec!(3.5),
+        "",
+        0,
+        now,
+    );
+    let gsbr1290 = demo_program(
+        gpcr.id(),
+        "Aleniglipron (GSBR-1290)",
+        DrugModality::SmallMolecule,
+        "Oral Small-Molecule GLP-1R Agonist",
+        "Obesity / Cardiometabolic",
+        TherapeuticArea::Cardiometabolic,
+        ProgramStage::Phase2,
+        true,
+        dec!(3_100_000_000),
+        dec!(34),
+        dec!(3.2),
+        "Watchlisted oral GLP-1R peer sharing GLP1R target with VK-2735.",
+        0,
+        now,
+    );
     let programs = [&vk2735, &vk2809, &vx548, &vyvgart, &gsbr1290];
     for p in programs {
         store.create_drug_program(p)?;
@@ -817,88 +1038,43 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     })?;
 
     // 10. Upcoming Catalysts across biotech holdings
-    let cat1_date = today + Duration::days(14);
-    let cat2_date = today + Duration::days(41);
-    let cat3_date = today + Duration::days(64);
-    let cat4_date = today + Duration::days(110);
-
     let catalysts = [
-        Catalyst {
-            id: CatalystId::new(),
-            asset_id: vktx.id(),
-            program_id: Some(vk2735.id),
-            trial_id: None,
-            title: "VK-2735 Phase 3 VANQUISH Trial Initiation".into(),
-            catalyst_type: CatalystType::IndFiling,
-            date_precision: DatePrecision::Exact,
-            target_date: cat1_date,
-            date_label: cat1_date.format("%Y-%m-%d").to_string(),
-            impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        },
-        Catalyst {
-            id: CatalystId::new(),
-            asset_id: vrtx.id(),
-            program_id: Some(vx548.id),
-            trial_id: None,
-            title: "Suzetrigine (VX-548) Neuropathic Pain Phase 3 Readout".into(),
-            catalyst_type: CatalystType::Phase3Readout,
-            date_precision: DatePrecision::Exact,
-            target_date: cat2_date,
-            date_label: cat2_date.format("%Y-%m-%d").to_string(),
-            impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        },
-        Catalyst {
-            id: CatalystId::new(),
-            asset_id: argx.id(),
-            program_id: Some(vyvgart.id),
-            trial_id: None,
-            title: "Vyvgart Pre-Filled Syringe FDA PDUFA Action Date".into(),
-            catalyst_type: CatalystType::Pdufa,
-            date_precision: DatePrecision::Exact,
-            target_date: cat3_date,
-            date_label: cat3_date.format("%Y-%m-%d").to_string(),
-            impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        },
-        Catalyst {
-            id: CatalystId::new(),
-            asset_id: vktx.id(),
-            program_id: Some(vk2735.id),
-            trial_id: None,
-            title: "VK-2735 Oral Phase 2b Top-Line Data".into(),
-            catalyst_type: CatalystType::Phase2Readout,
-            date_precision: DatePrecision::Quarter,
-            target_date: cat4_date,
-            date_label: quarter_label(cat4_date),
-            impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        },
+        demo_catalyst(
+            vktx.id(),
+            vk2735.id,
+            "VK-2735 Phase 3 VANQUISH Trial Initiation",
+            CatalystType::IndFiling,
+            DatePrecision::Exact,
+            today + Duration::days(14),
+            now,
+        ),
+        demo_catalyst(
+            vrtx.id(),
+            vx548.id,
+            "Suzetrigine (VX-548) Neuropathic Pain Phase 3 Readout",
+            CatalystType::Phase3Readout,
+            DatePrecision::Exact,
+            today + Duration::days(41),
+            now,
+        ),
+        demo_catalyst(
+            argx.id(),
+            vyvgart.id,
+            "Vyvgart Pre-Filled Syringe FDA PDUFA Action Date",
+            CatalystType::Pdufa,
+            DatePrecision::Exact,
+            today + Duration::days(64),
+            now,
+        ),
+        demo_catalyst(
+            vktx.id(),
+            vk2735.id,
+            "VK-2735 Oral Phase 2b Top-Line Data",
+            CatalystType::Phase2Readout,
+            DatePrecision::Quarter,
+            today + Duration::days(110),
+            now,
+        ),
     ];
     for c in &catalysts {
         store.create_catalyst(c)?;
@@ -1011,267 +1187,144 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     })?;
 
     // 12. Phase 8B Fixtures: Biological Targets (Open Targets v4 + Directionality), Safety Profile & Curated Control
-    let glp1r = BiologicalTarget {
-        id: BiologicalTargetId::new(),
-        hgnc_symbol: "GLP1R".into(),
-        name: "Glucagon-like peptide 1 receptor".into(),
-        ensembl_id: Some("ENSG00000112164".into()),
-        uniprot_id: Some("P43220".into()),
-        biotype: Some("protein_coding".into()),
-        pathway: Some("Incretin / GPCR Metabolic".into()),
-        biology_summary:
-            "Class B GPCR mediating glucose-dependent insulin secretion and central satiety.".into(),
-        directionality_verified: Some(GeneticDirectionality::GainOfFunctionInhibit),
-        open_targets_profile: Some(TargetBiologyProfile {
-            ensembl_id: "ENSG00000112164".into(),
-            approved_symbol: "GLP1R".into(),
-            approved_name: "glucagon like peptide 1 receptor".into(),
-            biotype: Some("protein_coding".into()),
-            uniprot_id: Some("P43220".into()),
-            function_descriptions: vec!["G-protein coupled receptor for GLP-1.".into()],
-            pathways: Vec::new(),
-            associated_diseases: vec![TargetDiseaseAssociation {
-                disease_id: "EFO_0001073".into(),
-                disease_name: "obesity".into(),
-                overall_score: dec!(0.82),
-                genetic_association: Some(dec!(0.78)),
-                somatic_mutation: None,
-                known_drug: Some(dec!(1.0)),
-                animal_model: None,
-                literature: Some(dec!(0.85)),
-                affected_pathway: None,
+    let glp1r = demo_target(
+        "GLP1R",
+        "Glucagon-like peptide 1 receptor",
+        "ENSG00000112164",
+        "P43220",
+        "Incretin / GPCR Metabolic",
+        "Class B GPCR mediating glucose-dependent insulin secretion and central satiety.",
+        Some(GeneticDirectionality::GainOfFunctionInhibit),
+        "glucagon like peptide 1 receptor",
+        "G-protein coupled receptor for GLP-1.",
+        (
+            "EFO_0001073",
+            "obesity",
+            dec!(0.82),
+            Some(dec!(0.78)),
+            Some(dec!(1.0)),
+            Some(dec!(0.85)),
+        ),
+        &[("SM", "Approved Drug"), ("PR", "Clinical Precedence")],
+        vec![TargetSafetyLiability {
+            event: "Gastrointestinal motility / thyroid C-cell".into(),
+            event_id: None,
+            datasource: Some("OpenTargets".into()),
+            literature: None,
+            url: None,
+            effects: vec![TargetSafetyEffect {
+                direction: Some("Activation".into()),
+                dosing: None,
             }],
-            tractability: vec![
-                TargetTractabilityBucket {
-                    modality: "SM".into(),
-                    label: "Approved Drug".into(),
-                    value: true,
-                },
-                TargetTractabilityBucket {
-                    modality: "PR".into(),
-                    label: "Clinical Precedence".into(),
-                    value: true,
-                },
-            ],
-            baseline_expressions: Vec::new(),
-            safety_liabilities: vec![TargetSafetyLiability {
-                event: "Gastrointestinal motility / thyroid C-cell".into(),
-                event_id: None,
-                datasource: Some("OpenTargets".into()),
-                literature: None,
-                url: None,
-                effects: vec![TargetSafetyEffect {
-                    direction: Some("Activation".into()),
-                    dosing: None,
-                }],
-                tissues: vec!["Gastrointestinal".into(), "Thyroid".into()],
-            }],
-            subcellular_locations: vec!["Plasma membrane".into()],
-            genetic_constraint: Some(TargetGeneticConstraint {
-                pli: Some(dec!(0.02)),
-                loeuf: Some(dec!(0.62)),
-                oe_lof: Some(dec!(0.41)),
-            }),
-            depmap_essentiality: Vec::new(),
-            interactions: Vec::new(),
-            known_drugs: vec![
-                TargetKnownDrugRef {
-                    drug_id: "CHEMBL2108724".into(),
-                    drug_name: "SEMAGLUTIDE".into(),
-                    drug_type: Some("Peptide".into()),
-                    phase: Some(4),
-                    status: Some("Completed".into()),
-                    disease_name: Some("obesity".into()),
-                    mechanism_of_action: Some("GLP-1R agonist".into()),
-                },
-                TargetKnownDrugRef {
-                    drug_id: "CHEMBL4297761".into(),
-                    drug_name: "TIRZEPATIDE".into(),
-                    drug_type: Some("Peptide".into()),
-                    phase: Some(4),
-                    status: Some("Completed".into()),
-                    disease_name: Some("obesity".into()),
-                    mechanism_of_action: Some("Dual GLP-1R/GIPR agonist".into()),
-                },
-            ],
-            fetched_at: now,
-        }),
-        synced_at: Some(now),
-        created_at: now,
-        updated_at: now,
-    };
-
-    let thrb = BiologicalTarget {
-        id: BiologicalTargetId::new(),
-        hgnc_symbol: "THRB".into(),
-        name: "Thyroid hormone receptor beta".into(),
-        ensembl_id: Some("ENSG00000151090".into()),
-        uniprot_id: Some("P10828".into()),
-        biotype: Some("protein_coding".into()),
-        pathway: Some("Hepatic Nuclear Receptor".into()),
-        biology_summary: "Liver-enriched nuclear receptor regulating lipid metabolism and MASH fibrosis resolution.".into(),
-        directionality_verified: Some(GeneticDirectionality::GainOfFunctionInhibit),
-        open_targets_profile: Some(TargetBiologyProfile {
-            ensembl_id: "ENSG00000151090".into(),
-            approved_symbol: "THRB".into(),
-            approved_name: "thyroid hormone receptor beta".into(),
-            biotype: Some("protein_coding".into()),
-            uniprot_id: Some("P10828".into()),
-            function_descriptions: vec!["Nuclear hormone receptor mediating hepatic lipid oxidation.".into()],
-            pathways: Vec::new(),
-            associated_diseases: vec![TargetDiseaseAssociation {
-                disease_id: "MONDO_0013209".into(),
-                disease_name: "non-alcoholic steatohepatitis".into(),
-                overall_score: dec!(0.74),
-                genetic_association: Some(dec!(0.69)),
-                somatic_mutation: None,
-                known_drug: Some(dec!(0.90)),
-                animal_model: None,
-                literature: Some(dec!(0.72)),
-                affected_pathway: None,
-            }],
-            tractability: vec![TargetTractabilityBucket {
-                modality: "SM".into(),
-                label: "Approved Drug".into(),
-                value: true,
-            }],
-            baseline_expressions: Vec::new(),
-            safety_liabilities: Vec::new(),
-            subcellular_locations: vec!["Nucleus".into()],
-            genetic_constraint: Some(TargetGeneticConstraint {
-                pli: Some(dec!(0.89)),
-                loeuf: Some(dec!(0.31)),
-                oe_lof: Some(dec!(0.18)),
-            }),
-            depmap_essentiality: Vec::new(),
-            interactions: Vec::new(),
-            known_drugs: vec![TargetKnownDrugRef {
-                drug_id: "CHEMBL3989921".into(),
-                drug_name: "RESMETIROM".into(),
-                drug_type: Some("Small molecule".into()),
-                phase: Some(4),
-                status: Some("Completed".into()),
-                disease_name: Some("non-alcoholic steatohepatitis".into()),
-                mechanism_of_action: Some("THR-beta agonist".into()),
-            }],
-            fetched_at: now,
-        }),
-        synced_at: Some(now),
-        created_at: now,
-        updated_at: now,
-    };
-
-    let scn10a = BiologicalTarget {
-        id: BiologicalTargetId::new(),
-        hgnc_symbol: "SCN10A".into(),
-        name: "Sodium voltage-gated channel alpha subunit 10 (NaV1.8)".into(),
-        ensembl_id: Some("ENSG00000185313".into()),
-        uniprot_id: Some("Q9Y5Y9".into()),
-        biotype: Some("protein_coding".into()),
-        pathway: Some("Peripheral Nociceptor Ion Channel".into()),
-        biology_summary: "Peripheral sensory neuron sodium channel with validated human pain genetics and zero CNS abuse liability.".into(),
-        directionality_verified: None,
-        open_targets_profile: Some(TargetBiologyProfile {
-            ensembl_id: "ENSG00000185313".into(),
-            approved_symbol: "SCN10A".into(),
-            approved_name: "sodium voltage-gated channel alpha subunit 10".into(),
-            biotype: Some("protein_coding".into()),
-            uniprot_id: Some("Q9Y5Y9".into()),
-            function_descriptions: vec!["Peripheral nociceptor voltage-gated sodium channel.".into()],
-            pathways: Vec::new(),
-            associated_diseases: vec![TargetDiseaseAssociation {
-                disease_id: "EFO_0005762".into(),
-                disease_name: "neuropathic pain".into(),
-                overall_score: dec!(0.79),
-                genetic_association: Some(dec!(0.81)),
-                somatic_mutation: None,
-                known_drug: Some(dec!(0.60)),
-                animal_model: None,
-                literature: Some(dec!(0.75)),
-                affected_pathway: None,
-            }],
-            tractability: vec![TargetTractabilityBucket {
-                modality: "SM".into(),
-                label: "Clinical Precedence".into(),
-                value: true,
-            }],
-            baseline_expressions: Vec::new(),
-            safety_liabilities: Vec::new(),
-            subcellular_locations: vec!["Plasma membrane".into()],
-            genetic_constraint: Some(TargetGeneticConstraint {
-                pli: Some(dec!(0.01)),
-                loeuf: Some(dec!(0.78)),
-                oe_lof: Some(dec!(0.65)),
-            }),
-            depmap_essentiality: Vec::new(),
-            interactions: Vec::new(),
-            known_drugs: Vec::new(),
-            fetched_at: now,
-        }),
-        synced_at: Some(now),
-        created_at: now,
-        updated_at: now,
-    };
-
-    let fcgrt = BiologicalTarget {
-        id: BiologicalTargetId::new(),
-        hgnc_symbol: "FCGRT".into(),
-        name: "Fc gamma receptor and transporter (FcRn)".into(),
-        ensembl_id: Some("ENSG00000104870".into()),
-        uniprot_id: Some("P55899".into()),
-        biotype: Some("protein_coding".into()),
-        pathway: Some("IgG Recycling / Autoimmunity".into()),
-        biology_summary: "Neonatal Fc receptor controlling IgG half-life; blockade clears pathogenic autoantibodies.".into(),
-        directionality_verified: Some(GeneticDirectionality::LossOfFunctionProtect),
-        open_targets_profile: Some(TargetBiologyProfile {
-            ensembl_id: "ENSG00000104870".into(),
-            approved_symbol: "FCGRT".into(),
-            approved_name: "Fc gamma receptor and transporter".into(),
-            biotype: Some("protein_coding".into()),
-            uniprot_id: Some("P55899".into()),
-            function_descriptions: vec!["Mediates IgG salvage and transcytosis.".into()],
-            pathways: Vec::new(),
-            associated_diseases: vec![TargetDiseaseAssociation {
-                disease_id: "EFO_0000612".into(),
-                disease_name: "myasthenia gravis".into(),
-                overall_score: dec!(0.86),
-                genetic_association: Some(dec!(0.72)),
-                somatic_mutation: None,
-                known_drug: Some(dec!(1.0)),
-                animal_model: None,
-                literature: Some(dec!(0.88)),
-                affected_pathway: None,
-            }],
-            tractability: vec![TargetTractabilityBucket {
-                modality: "AB".into(),
-                label: "Approved Drug".into(),
-                value: true,
-            }],
-            baseline_expressions: Vec::new(),
-            safety_liabilities: Vec::new(),
-            subcellular_locations: vec!["Endosome".into(), "Plasma membrane".into()],
-            genetic_constraint: Some(TargetGeneticConstraint {
-                pli: Some(dec!(0.05)),
-                loeuf: Some(dec!(0.54)),
-                oe_lof: Some(dec!(0.39)),
-            }),
-            depmap_essentiality: Vec::new(),
-            interactions: Vec::new(),
-            known_drugs: vec![TargetKnownDrugRef {
-                drug_id: "CHEMBL4297951".into(),
-                drug_name: "EFGARTIGIMOD ALFA".into(),
-                drug_type: Some("Antibody".into()),
-                phase: Some(4),
-                status: Some("Completed".into()),
-                disease_name: Some("myasthenia gravis".into()),
-                mechanism_of_action: Some("FcRn antagonist".into()),
-            }],
-            fetched_at: now,
-        }),
-        synced_at: Some(now),
-        created_at: now,
-        updated_at: now,
-    };
+            tissues: vec!["Gastrointestinal".into(), "Thyroid".into()],
+        }],
+        &["Plasma membrane"],
+        (dec!(0.02), dec!(0.62), dec!(0.41)),
+        vec![
+            known_drug(
+                "CHEMBL2108724",
+                "SEMAGLUTIDE",
+                "Peptide",
+                "obesity",
+                "GLP-1R agonist",
+            ),
+            known_drug(
+                "CHEMBL4297761",
+                "TIRZEPATIDE",
+                "Peptide",
+                "obesity",
+                "Dual GLP-1R/GIPR agonist",
+            ),
+        ],
+        now,
+    );
+    let thrb = demo_target(
+        "THRB",
+        "Thyroid hormone receptor beta",
+        "ENSG00000151090",
+        "P10828",
+        "Hepatic Nuclear Receptor",
+        "Liver-enriched nuclear receptor regulating lipid metabolism and MASH fibrosis resolution.",
+        Some(GeneticDirectionality::GainOfFunctionInhibit),
+        "thyroid hormone receptor beta",
+        "Nuclear hormone receptor mediating hepatic lipid oxidation.",
+        (
+            "MONDO_0013209",
+            "non-alcoholic steatohepatitis",
+            dec!(0.74),
+            Some(dec!(0.69)),
+            Some(dec!(0.90)),
+            Some(dec!(0.72)),
+        ),
+        &[("SM", "Approved Drug")],
+        Vec::new(),
+        &["Nucleus"],
+        (dec!(0.89), dec!(0.31), dec!(0.18)),
+        vec![known_drug(
+            "CHEMBL3989921",
+            "RESMETIROM",
+            "Small molecule",
+            "non-alcoholic steatohepatitis",
+            "THR-beta agonist",
+        )],
+        now,
+    );
+    let scn10a = demo_target(
+        "SCN10A",
+        "Sodium voltage-gated channel alpha subunit 10 (NaV1.8)",
+        "ENSG00000185313",
+        "Q9Y5Y9",
+        "Peripheral Nociceptor Ion Channel",
+        "Peripheral sensory neuron sodium channel with validated human pain genetics and zero CNS abuse liability.",
+        None,
+        "sodium voltage-gated channel alpha subunit 10",
+        "Peripheral nociceptor voltage-gated sodium channel.",
+        (
+            "EFO_0005762",
+            "neuropathic pain",
+            dec!(0.79),
+            Some(dec!(0.81)),
+            Some(dec!(0.60)),
+            Some(dec!(0.75)),
+        ),
+        &[("SM", "Clinical Precedence")],
+        Vec::new(),
+        &["Plasma membrane"],
+        (dec!(0.01), dec!(0.78), dec!(0.65)),
+        Vec::new(),
+        now,
+    );
+    let fcgrt = demo_target(
+        "FCGRT",
+        "Fc gamma receptor and transporter (FcRn)",
+        "ENSG00000104870",
+        "P55899",
+        "IgG Recycling / Autoimmunity",
+        "Neonatal Fc receptor controlling IgG half-life; blockade clears pathogenic autoantibodies.",
+        Some(GeneticDirectionality::LossOfFunctionProtect),
+        "Fc gamma receptor and transporter",
+        "Mediates IgG salvage and transcytosis.",
+        (
+            "EFO_0000612",
+            "myasthenia gravis",
+            dec!(0.86),
+            Some(dec!(0.72)),
+            Some(dec!(1.0)),
+            Some(dec!(0.88)),
+        ),
+        &[("AB", "Approved Drug")],
+        Vec::new(),
+        &["Endosome", "Plasma membrane"],
+        (dec!(0.05), dec!(0.54), dec!(0.39)),
+        vec![known_drug(
+            "CHEMBL4297951",
+            "EFGARTIGIMOD ALFA",
+            "Antibody",
+            "myasthenia gravis",
+            "FcRn antagonist",
+        )],
+        now,
+    );
 
     for target in [&glp1r, &thrb, &scn10a, &fcgrt] {
         store.create_biological_target(target)?;
@@ -1322,69 +1375,57 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         trial_id: venture_trial.id,
         nct_id: venture_trial.nct_id.clone(),
         arms: vec![
-            ArmSafetySlice {
-                arm_name: "Placebo".into(),
-                dose_label: Some("Placebo".into()),
-                dose_numeric: Some(Decimal::ZERO),
-                dose_unit: Some("mg".into()),
-                started_n: Some(35),
-                completed_n: Some(30),
-                ae_dropout_n: Some(2),
-                lack_of_efficacy_dropout_n: Some(2),
-                other_dropout_n: Some(1),
-                ae_dropout_pct: Some(dec!(5.7)),
-                loe_dropout_pct: Some(dec!(5.7)),
-                sae_rate_pct: Some(dec!(1.2)),
-                other_ae_rate_pct: Some(dec!(42.9)),
-                mortality_rate_pct: Some(Decimal::ZERO),
-                efficacy_value: Some(dec!(18.0)),
-                efficacy_unit: Some("% >=10% WL".into()),
-                baseline_age_mean: Some(dec!(49.1)),
-                baseline_female_pct: Some(dec!(74.3)),
-                ..Default::default()
-            },
-            ArmSafetySlice {
-                arm_name: "VK-2735 5mg QW".into(),
-                dose_label: Some("5 mg QW".into()),
-                dose_numeric: Some(dec!(5)),
-                dose_unit: Some("mg".into()),
-                started_n: Some(35),
-                completed_n: Some(31),
-                ae_dropout_n: Some(3),
-                lack_of_efficacy_dropout_n: Some(0),
-                other_dropout_n: Some(1),
-                ae_dropout_pct: Some(dec!(8.6)),
-                loe_dropout_pct: Some(Decimal::ZERO),
-                sae_rate_pct: Some(dec!(0.0)),
-                other_ae_rate_pct: Some(dec!(62.9)),
-                mortality_rate_pct: Some(Decimal::ZERO),
-                efficacy_value: Some(dec!(56.0)),
-                efficacy_unit: Some("% >=10% WL".into()),
-                baseline_age_mean: Some(dec!(48.6)),
-                baseline_female_pct: Some(dec!(71.4)),
-                ..Default::default()
-            },
-            ArmSafetySlice {
-                arm_name: "VK-2735 15mg QW".into(),
-                dose_label: Some("15 mg QW".into()),
-                dose_numeric: Some(dec!(15)),
-                dose_unit: Some("mg".into()),
-                started_n: Some(35),
-                completed_n: Some(28),
-                ae_dropout_n: Some(5),
-                lack_of_efficacy_dropout_n: Some(0),
-                other_dropout_n: Some(2),
-                ae_dropout_pct: Some(dec!(14.3)),
-                loe_dropout_pct: Some(Decimal::ZERO),
-                sae_rate_pct: Some(dec!(2.9)),
-                other_ae_rate_pct: Some(dec!(77.1)),
-                mortality_rate_pct: Some(Decimal::ZERO),
-                efficacy_value: Some(dec!(76.2)),
-                efficacy_unit: Some("% >=10% WL".into()),
-                baseline_age_mean: Some(dec!(49.4)),
-                baseline_female_pct: Some(dec!(74.0)),
-                ..Default::default()
-            },
+            demo_safety_arm(
+                "Placebo",
+                "Placebo",
+                Decimal::ZERO,
+                35,
+                30,
+                2,
+                2,
+                1,
+                dec!(5.7),
+                dec!(5.7),
+                dec!(1.2),
+                dec!(42.9),
+                dec!(18.0),
+                dec!(49.1),
+                dec!(74.3),
+            ),
+            demo_safety_arm(
+                "VK-2735 5mg QW",
+                "5 mg QW",
+                dec!(5),
+                35,
+                31,
+                3,
+                0,
+                1,
+                dec!(8.6),
+                Decimal::ZERO,
+                dec!(0.0),
+                dec!(62.9),
+                dec!(56.0),
+                dec!(48.6),
+                dec!(71.4),
+            ),
+            demo_safety_arm(
+                "VK-2735 15mg QW",
+                "15 mg QW",
+                dec!(15),
+                35,
+                28,
+                5,
+                0,
+                2,
+                dec!(14.3),
+                Decimal::ZERO,
+                dec!(2.9),
+                dec!(77.1),
+                dec!(76.2),
+                dec!(49.4),
+                dec!(74.0),
+            ),
         ],
         sae_terms: vec!["Dehydration".into(), "Nausea".into()],
         source: "demo_seed".into(),
@@ -1579,22 +1620,18 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 is_amendment: false,
                 amendment_type: None,
                 holdings: vec![
-                    Fetched13fHolding {
-                        cusip: "92686J106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Viking Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(900_000),
-                        value_usd: dec!(45_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: "86366E106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Structure Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(850_000),
-                        value_usd: dec!(31_000_000),
-                    },
+                    holding_13f(
+                        "92686J106",
+                        "Viking Therapeutics Inc.",
+                        dec!(900_000),
+                        dec!(45_000_000),
+                    ),
+                    holding_13f(
+                        "86366E106",
+                        "Structure Therapeutics Inc.",
+                        dec!(850_000),
+                        dec!(31_000_000),
+                    ),
                 ],
             },
             Fetched13fFiling {
@@ -1604,30 +1641,24 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 is_amendment: false,
                 amendment_type: None,
                 holdings: vec![
-                    Fetched13fHolding {
-                        cusip: "92686J106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Viking Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(1_100_000),
-                        value_usd: dec!(55_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: "86366E106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Structure Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(950_000),
-                        value_usd: dec!(31_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: "92337R101".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Vera Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(700_000),
-                        value_usd: dec!(28_000_000),
-                    },
+                    holding_13f(
+                        "92686J106",
+                        "Viking Therapeutics Inc.",
+                        dec!(1_100_000),
+                        dec!(55_000_000),
+                    ),
+                    holding_13f(
+                        "86366E106",
+                        "Structure Therapeutics Inc.",
+                        dec!(950_000),
+                        dec!(31_000_000),
+                    ),
+                    holding_13f(
+                        "92337R101",
+                        "Vera Therapeutics Inc.",
+                        dec!(700_000),
+                        dec!(28_000_000),
+                    ),
                 ],
             },
         ],
@@ -1645,22 +1676,18 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 is_amendment: false,
                 amendment_type: None,
                 holdings: vec![
-                    Fetched13fHolding {
-                        cusip: "92686J106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Viking Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(750_000),
-                        value_usd: dec!(38_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: "92337R101".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Vera Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(400_000),
-                        value_usd: dec!(16_000_000),
-                    },
+                    holding_13f(
+                        "92686J106",
+                        "Viking Therapeutics Inc.",
+                        dec!(750_000),
+                        dec!(38_000_000),
+                    ),
+                    holding_13f(
+                        "92337R101",
+                        "Vera Therapeutics Inc.",
+                        dec!(400_000),
+                        dec!(16_000_000),
+                    ),
                 ],
             },
             Fetched13fFiling {
@@ -1670,22 +1697,18 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                 is_amendment: false,
                 amendment_type: None,
                 holdings: vec![
-                    Fetched13fHolding {
-                        cusip: "92686J106".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Viking Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(850_000),
-                        value_usd: dec!(42_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: "92337R101".into(),
-                        put_call: PutCall::Equity,
-                        issuer_name: "Vera Therapeutics Inc.".into(),
-                        title_of_class: "COM".into(),
-                        shares: dec!(600_000),
-                        value_usd: dec!(24_000_000),
-                    },
+                    holding_13f(
+                        "92686J106",
+                        "Viking Therapeutics Inc.",
+                        dec!(850_000),
+                        dec!(42_000_000),
+                    ),
+                    holding_13f(
+                        "92337R101",
+                        "Vera Therapeutics Inc.",
+                        dec!(600_000),
+                        dec!(24_000_000),
+                    ),
                 ],
             },
         ],

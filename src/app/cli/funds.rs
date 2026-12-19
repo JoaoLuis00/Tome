@@ -110,8 +110,7 @@ fn handle_list<W: Write>(store: &Store, as_json: bool, out: &mut W) -> Result<()
                 }
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&items)?)?;
-        return Ok(());
+        return super::write_json(out, &items);
     }
 
     if funds.is_empty() {
@@ -426,7 +425,7 @@ async fn handle_sync<W: Write>(
     }
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&summaries)?)?;
+        super::write_json(out, &summaries)?;
     } else {
         for item in &summaries {
             if let Some(ref err) = item.error {
@@ -573,8 +572,7 @@ fn handle_consensus<W: Write>(
     }
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
-        return Ok(());
+        return super::write_json(out, &rows);
     }
 
     if rows.is_empty() {

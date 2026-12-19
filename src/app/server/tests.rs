@@ -1,12 +1,10 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use chrono::{Duration, Utc};
 use rust_decimal::{Decimal, dec};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use tower::ServiceExt;
 
 use crate::app::storage::Store;
@@ -17,36 +15,8 @@ use crate::market_data::{
     AssetFundamentals, AssetMetadata, Candle, ChartRange, MockProvider, QuoteSummary, SearchResult,
 };
 
+use super::test_support::send_json;
 use super::{AppState, router};
-
-async fn send_json(
-    app: &Router,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
-    let req_body = if let Some(payload) = body {
-        builder = builder.header("content-type", "application/json");
-        Body::from(payload.to_string())
-    } else {
-        Body::empty()
-    };
-
-    let response = app
-        .clone()
-        .oneshot(builder.body(req_body).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let json = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, json)
-}
 
 fn sample_provider() -> MockProvider {
     MockProvider::new()

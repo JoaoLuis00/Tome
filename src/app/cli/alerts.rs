@@ -193,7 +193,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             };
 
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
             } else {
                 writeln!(
                     out,
@@ -308,7 +308,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             };
 
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
             } else {
                 write!(out, "{}", report.markdown)?;
                 if notify {

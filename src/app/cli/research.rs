@@ -430,7 +430,7 @@ pub(super) async fn handle_research<W: Write>(
                     pr_error,
                     alerts_created,
                 };
-                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                super::write_json(out, &payload)?;
                 return Ok(());
             }
 
@@ -519,7 +519,7 @@ pub(super) async fn handle_research<W: Write>(
                     financials,
                     summary,
                 };
-                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                super::write_json(out, &payload)?;
                 return Ok(());
             }
 
@@ -594,7 +594,7 @@ pub(super) async fn handle_research<W: Write>(
             let report = build_asset_catalyst_risk(store, asset.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
                 return Ok(());
             }
             let iv = &report.implied_valuation;
@@ -667,7 +667,7 @@ pub(super) async fn handle_research<W: Write>(
             let report = build_portfolio_moa_exposure(store, portfolio.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
                 return Ok(());
             }
             writeln!(out, "Portfolio MoA Exposure — {}", portfolio.name())?;
@@ -714,7 +714,7 @@ pub(super) async fn handle_research<W: Write>(
             let report = build_asset_forensics(store, asset.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
                 return Ok(());
             }
             writeln!(
@@ -772,7 +772,7 @@ pub(super) async fn handle_research<W: Write>(
             let radar = build_offline_targets_radar(store, ta_filter)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&radar)?)?;
+                super::write_json(out, &radar)?;
                 return Ok(());
             }
             if radar.points.is_empty() {
@@ -815,7 +815,7 @@ pub(super) async fn handle_research<W: Write>(
             let pivotal = find_tracked_trial_by_nct(store, &pivotal_nct)?;
             let result = cross_examine_protocols(&early, &pivotal, Utc::now());
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
+                super::write_json(out, &result)?;
                 return Ok(());
             }
             writeln!(
@@ -868,7 +868,7 @@ pub(super) async fn handle_research<W: Write>(
             let report = build_offline_trial_safety_forensics(store, trial.id)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+                super::write_json(out, &report)?;
                 return Ok(());
             }
             writeln!(
@@ -945,7 +945,7 @@ pub(super) async fn handle_research<W: Write>(
                     .into_iter()
                     .map(|(name, tree)| json!({ "program_name": name, "conviction_tree": tree }))
                     .collect();
-                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                super::write_json(out, &payload)?;
                 return Ok(());
             }
             if trees.is_empty() {
@@ -980,7 +980,7 @@ pub(super) async fn handle_research<W: Write>(
             let scorecard = build_offline_calibration_scorecard(store)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&scorecard)?)?;
+                super::write_json(out, &scorecard)?;
                 return Ok(());
             }
             writeln!(
@@ -1037,7 +1037,7 @@ pub(super) async fn handle_research<W: Write>(
                     .into_iter()
                     .map(|(name, pk_pd)| json!({ "program_name": name, "pk_pd": pk_pd }))
                     .collect();
-                writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+                super::write_json(out, &payload)?;
                 return Ok(());
             }
             if rows.is_empty() {
@@ -1138,7 +1138,7 @@ fn handle_research_scorecard<W: Write>(
         .map_err(|e| CliError::InvalidInput(e.to_string()))?;
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&sc)?)?;
+        super::write_json(out, &sc)?;
         return Ok(());
     }
 
@@ -1267,7 +1267,7 @@ async fn handle_research_discover<W: Write>(
     }
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&resp)?)?;
+        super::write_json(out, &resp)?;
         return Ok(());
     }
 
@@ -1417,7 +1417,7 @@ fn handle_research_filings<W: Write>(
                 .into_iter()
                 .map(|d| to_cli_doc_record(d, &meta_map))
                 .collect();
-            writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+            super::write_json(out, &payload)?;
             return Ok(());
         }
 
@@ -1510,7 +1510,7 @@ fn handle_research_filings<W: Write>(
                 .into_iter()
                 .map(|d| to_cli_doc_record(d, &meta_map))
                 .collect();
-            writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+            super::write_json(out, &payload)?;
             return Ok(());
         }
 
@@ -1600,7 +1600,7 @@ fn handle_research_filings<W: Write>(
             .take(limit.max(1))
             .map(|d| to_cli_doc_record(d, &meta_map))
             .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+        super::write_json(out, &payload)?;
         return Ok(());
     }
 
@@ -1883,7 +1883,7 @@ pub(super) fn handle_catalysts<W: Write>(
     }
 
     if as_json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+        super::write_json(out, &rows)?;
         return Ok(());
     }
 

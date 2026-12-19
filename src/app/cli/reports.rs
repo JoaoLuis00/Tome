@@ -53,8 +53,7 @@ pub(super) fn handle_holdings<W: Write>(
 
     if json {
         let payload: Vec<&Position> = positions.iter().map(|(_, p)| p).collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
-        return Ok(());
+        return super::write_json(out, &payload);
     }
 
     writeln!(
@@ -164,8 +163,7 @@ pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
     let snapshot = generate_snapshot(base_currency, &txs, &assets, &market_data, &fx_rates)?;
 
     if json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&snapshot)?)?;
-        return Ok(());
+        return super::write_json(out, &snapshot);
     }
 
     render_snapshot(&portfolio, &snapshot, &assets, offline, out)?;
@@ -389,8 +387,7 @@ pub(super) async fn handle_performance<P: MarketDataProvider, W: Write>(
     };
 
     if json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&perf)?)?;
-        return Ok(());
+        return super::write_json(out, &perf);
     }
 
     let base = portfolio.base_currency();

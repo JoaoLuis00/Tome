@@ -5,6 +5,74 @@
 //! All monetary values are serialized as decimal strings to preserve exact
 //! `rust_decimal` precision for web and native clients.
 
+macro_rules! eval_saved_handlers {
+    (
+        resp: $resp:ident,
+        key: $key_field:ident,
+        upper_key: $upper:expr,
+        out: $out_field:ident,
+        input: $input:ty,
+        output: $output:ty,
+        get_fn: $get_fn:ident,
+        put_fn: $put_fn:ident,
+        store_get: $store_get:ident,
+        store_put: $store_put:ident,
+        eval: $eval:path $(,)?
+    ) => {
+        #[derive(Debug, Serialize)]
+        struct $resp {
+            $key_field: String,
+            input: Option<$input>,
+            $out_field: Option<$output>,
+            updated_at: Option<DateTime<Utc>>,
+        }
+
+        async fn $get_fn<P: MarketDataProvider>(
+            State(state): State<AppState<P>>,
+            Path(raw_key): Path<String>,
+        ) -> Result<Json<$resp>, ApiError> {
+            let key = if $upper {
+                raw_key.trim().to_ascii_uppercase()
+            } else {
+                raw_key
+            };
+            let saved = state.with_store(|store| Ok(store.$store_get(&key)?))?;
+            Ok(match saved {
+                None => Json($resp {
+                    $key_field: key,
+                    input: None,
+                    $out_field: None,
+                    updated_at: None,
+                }),
+                Some(saved) => {
+                    let evaluated = $eval(&saved.input);
+                    Json($resp {
+                        $key_field: saved.$key_field,
+                        input: Some(saved.input),
+                        $out_field: Some(evaluated),
+                        updated_at: Some(saved.updated_at),
+                    })
+                }
+            })
+        }
+
+        async fn $put_fn<P: MarketDataProvider>(
+            State(state): State<AppState<P>>,
+            Path(key): Path<String>,
+            Json(input): Json<$input>,
+        ) -> Result<Json<$resp>, ApiError> {
+            let evaluated = $eval(&input);
+            let saved = state.with_store(|store| Ok(store.$store_put(&key, &input)?))?;
+            Ok(Json($resp {
+                $key_field: saved.$key_field,
+                input: Some(saved.input),
+                $out_field: Some(evaluated),
+                updated_at: Some(saved.updated_at),
+            }))
+        }
+    };
+}
+
 mod alerts;
 mod assets;
 mod catalyst_sizing;
@@ -29,6 +97,8 @@ mod research;
 mod scorecard;
 mod snapshot;
 mod target_biology;
+#[cfg(test)]
+pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
 mod transactions;
@@ -250,6 +320,14 @@ impl<P: MarketDataProvider> AppState<P> {
         self.store
             .lock()
             .map_err(|_| ApiError::Internal("database lock poisoned".into()))
+    }
+
+    pub(super) fn with_store<T>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let store = self.lock_store()?;
+        f(&store)
     }
 
     pub(crate) fn try_begin_sync(

@@ -246,110 +246,36 @@ async fn evaluate_surrogacy_inline(
     Ok(Json(evaluate_translational_chain(&input)))
 }
 
-#[derive(Debug, Serialize)]
-struct ProgramTranslationalChainResponse {
-    program_id: String,
-    input: Option<TranslationalChainInput>,
-    audit: Option<TranslationalChainAudit>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
-async fn get_program_translational_chain<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-) -> Result<Json<ProgramTranslationalChainResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_program_translational_chain(&program_id)?
-    };
-    let Some(saved) = saved else {
-        return Ok(Json(ProgramTranslationalChainResponse {
-            program_id,
-            input: None,
-            audit: None,
-            updated_at: None,
-        }));
-    };
-    let audit = evaluate_translational_chain(&saved.input);
-    Ok(Json(ProgramTranslationalChainResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        audit: Some(audit),
-        updated_at: Some(saved.updated_at),
-    }))
-}
-
-async fn put_program_translational_chain<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-    Json(input): Json<TranslationalChainInput>,
-) -> Result<Json<ProgramTranslationalChainResponse>, ApiError> {
-    let audit = evaluate_translational_chain(&input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_program_translational_chain(&program_id, &input)?
-    };
-    Ok(Json(ProgramTranslationalChainResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        audit: Some(audit),
-        updated_at: Some(saved.updated_at),
-    }))
+eval_saved_handlers! {
+    resp: ProgramTranslationalChainResponse,
+    key: program_id,
+    upper_key: false,
+    out: audit,
+    input: TranslationalChainInput,
+    output: TranslationalChainAudit,
+    get_fn: get_program_translational_chain,
+    put_fn: put_program_translational_chain,
+    store_get: get_program_translational_chain,
+    store_put: upsert_program_translational_chain,
+    eval: evaluate_translational_chain,
 }
 
 // ---------------------------------------------------------------------------
 // 3. Preclinical Study Trap Rubric
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-struct ProgramPreclinicalAuditResponse {
-    program_id: String,
-    input: Option<PreclinicalStudyInput>,
-    audit: Option<PreclinicalTrapAudit>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
-async fn get_program_preclinical_audit<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-) -> Result<Json<ProgramPreclinicalAuditResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_preclinical_study_audit(&program_id)?
-    };
-    let Some(saved) = saved else {
-        return Ok(Json(ProgramPreclinicalAuditResponse {
-            program_id,
-            input: None,
-            audit: None,
-            updated_at: None,
-        }));
-    };
-    let audit = audit_preclinical_study(&saved.input);
-    Ok(Json(ProgramPreclinicalAuditResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        audit: Some(audit),
-        updated_at: Some(saved.updated_at),
-    }))
-}
-
-async fn put_program_preclinical_audit<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-    Json(input): Json<PreclinicalStudyInput>,
-) -> Result<Json<ProgramPreclinicalAuditResponse>, ApiError> {
-    let audit = audit_preclinical_study(&input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_preclinical_study_audit(&program_id, &input)?
-    };
-    Ok(Json(ProgramPreclinicalAuditResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        audit: Some(audit),
-        updated_at: Some(saved.updated_at),
-    }))
+eval_saved_handlers! {
+    resp: ProgramPreclinicalAuditResponse,
+    key: program_id,
+    upper_key: false,
+    out: audit,
+    input: PreclinicalStudyInput,
+    output: PreclinicalTrapAudit,
+    get_fn: get_program_preclinical_audit,
+    put_fn: put_program_preclinical_audit,
+    store_get: get_preclinical_study_audit,
+    store_put: upsert_preclinical_study_audit,
+    eval: audit_preclinical_study,
 }
 
 // ---------------------------------------------------------------------------
@@ -510,15 +436,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Method, Request, StatusCode};
-    use chrono::Duration;
+    use axum::http::{Method, StatusCode};
     use rust_decimal::dec;
-    use serde_json::{Value, json};
-    use tower::ServiceExt;
+    use serde_json::json;
 
-    use crate::app::server::{AppState, ResearchServices, router};
-    use crate::app::storage::Store;
+    use crate::app::server::{ResearchServices, router};
     use crate::domain::clinical_evidence::TherapeuticArea;
     use crate::domain::modality_fit::{
         EscapeStressTestInput, ModalityFitInput, PathwayEdgeKind, PathwayInteractionEdge,
@@ -532,7 +454,6 @@ mod tests {
     };
     use crate::domain::target_biology::{GeneticDirectionality, TargetActionType};
     use crate::domain::translational_forensics::ModalityPkPdSpec;
-    use crate::market_data::MockProvider;
     use crate::research_data::{BoxFuture, PathwayInteractionProvider, ResearchDataError};
 
     struct CountingMockPathwayProvider {
@@ -559,31 +480,7 @@ mod tests {
         }
     }
 
-    fn test_state() -> AppState<MockProvider> {
-        let store = Store::open_in_memory().unwrap();
-        AppState::new(store, MockProvider::new(), Duration::seconds(60))
-    }
-
-    async fn send_json(
-        app: &axum::Router,
-        method: Method,
-        uri: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let builder = Request::builder().method(method).uri(uri);
-        let req = match body {
-            Some(v) => builder
-                .header("content-type", "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => builder.body(Body::empty()).unwrap(),
-        };
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, json)
-    }
+    use crate::app::server::test_support::{send_json, test_state};
 
     #[tokio::test]
     async fn pkpd_simulate_and_program_spec_roundtrip() {

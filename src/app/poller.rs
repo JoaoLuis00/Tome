@@ -625,7 +625,7 @@ pub async fn run_alert_check<P: MarketDataProvider>(
     })
 }
 
-pub async fn dispatch_instant_alerts(
+pub(crate) async fn dispatch_instant_alerts(
     store: &Mutex<Store>,
     notifier: &Notifier,
     alerts: &[ResearchAlert],
@@ -1588,47 +1588,30 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
             // Emit OperationalConvergence alerts if newly recorded trial revisions form a 120d cluster.
             if let Some(scope) = scope_opt
                 && !persisted_revs.is_empty()
-                && let Ok(filings) = guard.list_sec_filings(asset.id(), None, Some(250))
-                && let Ok(all_revs) = guard.list_trial_revisions_for_asset(asset.id())
-                && let Ok(cats) = guard.list_asset_catalysts(asset.id())
             {
                 let all_trials: Vec<_> = current_trials.values().cloned().collect();
-                let shares = guard
-                    .get_biotech_financials(asset.id())
-                    .ok()
-                    .flatten()
-                    .and_then(|f| f.shares_outstanding);
-                let ownership = compute_cached_fund_ownership(&guard, &asset, shares)
-                    .ok()
-                    .flatten();
-                let op = detect_operational_convergence(
-                    asset.id(),
-                    &filings,
-                    &all_trials,
-                    &all_revs,
-                    &cats,
-                    ownership.as_ref(),
-                    now.date_naive(),
-                );
-                persisted_candidates.extend(evaluate_operational_convergence_alerts(
+                append_operational_convergence_alerts(
+                    &guard,
                     &asset,
                     scope,
-                    &op.clusters,
+                    &all_trials,
                     &policies,
                     now,
-                ));
+                    &mut persisted_candidates,
+                );
             }
 
-            let inserted = guard
-                .insert_alerts_deduped(&persisted_candidates)
-                .unwrap_or_default();
-            let channels: Vec<_> = guard
-                .list_notification_channels()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| c.enabled)
-                .collect();
-            (inserted, channels)
+            (
+                guard
+                    .insert_alerts_deduped(&persisted_candidates)
+                    .unwrap_or_default(),
+                guard
+                    .list_notification_channels()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.enabled)
+                    .collect::<Vec<_>>(),
+            )
         };
 
         if !new_alerts.is_empty() && !channels.is_empty() {
@@ -1643,7 +1626,78 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
     }
 }
 
-/// Filing-window-aware SEC submissions sweep: checks only scoped (Held/Watchlist)
+fn append_operational_convergence_alerts(
+    guard: &Store,
+    asset: &crate::domain::asset::Asset,
+    scope: AlertScope,
+    trials: &[crate::domain::research::ClinicalTrial],
+    policies: &HashMap<crate::domain::alerts::AlertKind, crate::domain::alerts::AlertPolicy>,
+    now: DateTime<Utc>,
+    out: &mut Vec<NewResearchAlert>,
+) {
+    let Ok(filings) = guard.list_sec_filings(asset.id(), None, Some(250)) else {
+        return;
+    };
+    let Ok(all_revs) = guard.list_trial_revisions_for_asset(asset.id()) else {
+        return;
+    };
+    let Ok(cats) = guard.list_asset_catalysts(asset.id()) else {
+        return;
+    };
+    let shares = guard
+        .get_biotech_financials(asset.id())
+        .ok()
+        .flatten()
+        .and_then(|f| f.shares_outstanding);
+    let ownership = compute_cached_fund_ownership(guard, asset, shares)
+        .ok()
+        .flatten();
+    let op = detect_operational_convergence(
+        asset.id(),
+        &filings,
+        trials,
+        &all_revs,
+        &cats,
+        ownership.as_ref(),
+        now.date_naive(),
+    );
+    out.extend(evaluate_operational_convergence_alerts(
+        asset,
+        scope,
+        &op.clusters,
+        policies,
+        now,
+    ));
+}
+
+async fn insert_and_dispatch_candidates<P: MarketDataProvider>(
+    state: &AppState<P>,
+    candidates: &[NewResearchAlert],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let (new_alerts, channels) = {
+        let Ok(guard) = state.store_arc().lock() else {
+            return;
+        };
+        let inserted = guard.insert_alerts_deduped(candidates).unwrap_or_default();
+        let channels: Vec<_> = guard
+            .list_notification_channels()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.enabled)
+            .collect();
+        (inserted, channels)
+    };
+    if !new_alerts.is_empty() && !channels.is_empty() {
+        let _ =
+            dispatch_instant_alerts(state.store_arc(), state.notifier(), &new_alerts, &channels)
+                .await;
+    }
+}
+
+/// SEC filing-window-aware sweep: checks only scoped (Held/Watchlist)
 /// assets that already have a `sec_cik` and an enabled SEC/runway policy, using
 /// conditional HTTP (`ETag`/`If-Modified-Since`) and triggering XBRL runway refresh
 /// ONLY when a brand-new `10-Q`/`10-K`/`20-F` filing lands.
@@ -1704,7 +1758,7 @@ async fn run_background_sec_sync<P: MarketDataProvider>(
         if let Ok(resp) = sync_asset_filings_inner(state, asset_id, None, true).await
             && resp.new_filings > 0
         {
-            let (new_alerts, channels) = {
+            let candidates = {
                 let Ok(guard) = state.store_arc().lock() else {
                     continue;
                 };
@@ -1718,56 +1772,14 @@ async fn run_background_sec_sync<P: MarketDataProvider>(
                     continue;
                 };
                 let policies = policy_map(&pols);
-                let filings = guard
-                    .list_sec_filings(asset_id, None, Some(250))
-                    .unwrap_or_default();
                 let trials = guard.list_clinical_trials(asset_id).unwrap_or_default();
-                let revisions = guard
-                    .list_trial_revisions_for_asset(asset_id)
-                    .unwrap_or_default();
-                let catalysts = guard.list_asset_catalysts(asset_id).unwrap_or_default();
-                let shares = guard
-                    .get_biotech_financials(asset_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|f| f.shares_outstanding);
-                let ownership = compute_cached_fund_ownership(&guard, &asset, shares)
-                    .ok()
-                    .flatten();
-                let op = detect_operational_convergence(
-                    asset_id,
-                    &filings,
-                    &trials,
-                    &revisions,
-                    &catalysts,
-                    ownership.as_ref(),
-                    now.date_naive(),
+                let mut out = Vec::new();
+                append_operational_convergence_alerts(
+                    &guard, &asset, scope, &trials, &policies, now, &mut out,
                 );
-                let candidates = evaluate_operational_convergence_alerts(
-                    &asset,
-                    scope,
-                    &op.clusters,
-                    &policies,
-                    now,
-                );
-                let inserted = guard.insert_alerts_deduped(&candidates).unwrap_or_default();
-                let channels: Vec<_> = guard
-                    .list_notification_channels()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| c.enabled)
-                    .collect();
-                (inserted, channels)
+                out
             };
-            if !new_alerts.is_empty() && !channels.is_empty() {
-                let _ = dispatch_instant_alerts(
-                    state.store_arc(),
-                    state.notifier(),
-                    &new_alerts,
-                    &channels,
-                )
-                .await;
-            }
+            insert_and_dispatch_candidates(state, &candidates).await;
         }
     }
 }

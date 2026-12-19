@@ -438,10 +438,10 @@ async fn delete_control_benchmark<P: MarketDataProvider>(
 mod tests {
     use std::sync::Arc;
 
-    use axum::body::{Body, to_bytes};
+    use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use chrono::Duration;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tower::ServiceExt;
 
     use super::*;
@@ -464,10 +464,7 @@ mod tests {
     use crate::market_data::MockProvider;
     use crate::research_data::MockResearchProvider;
 
-    async fn read_json(resp: axum::response::Response) -> Value {
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
+    use crate::app::server::test_support::body_json as read_json;
 
     #[tokio::test]
     async fn phase_8b_end_to_end_radar_cross_exam_safety_and_control_benchmarks() {

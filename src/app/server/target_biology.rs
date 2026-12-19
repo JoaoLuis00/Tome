@@ -1208,12 +1208,10 @@ pub(super) async fn delete_literature<P: MarketDataProvider>(
 mod tests {
     use std::sync::Arc;
 
-    use axum::body::Body;
-    use axum::http::{Method, Request, StatusCode};
+    use axum::http::{Method, StatusCode};
     use chrono::Utc;
     use rust_decimal::dec;
     use serde_json::{Value, json};
-    use tower::ServiceExt;
 
     use crate::app::server::{AppState, ResearchServices, router};
     use crate::app::storage::Store;
@@ -1226,35 +1224,7 @@ mod tests {
     use crate::market_data::MockProvider;
     use crate::research_data::MockResearchProvider;
 
-    async fn json_req(
-        app: &axum::Router,
-        method: Method,
-        uri: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        let req_body = if let Some(b) = body {
-            builder = builder.header("content-type", "application/json");
-            Body::from(b.to_string())
-        } else {
-            Body::empty()
-        };
-        let resp = app
-            .clone()
-            .oneshot(builder.body(req_body).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let val = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        (status, val)
-    }
+    use crate::app::server::test_support::send_json as json_req;
 
     #[tokio::test]
     async fn target_hub_sync_literature_and_class_read_through_flow() {

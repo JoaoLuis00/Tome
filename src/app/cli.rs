@@ -593,3 +593,11 @@ fn resolve_transaction_id(
         _ => Err(CliError::AmbiguousTransactionId(raw.to_string())),
     }
 }
+
+pub(super) fn write_json<W: Write, T: serde::Serialize + ?Sized>(
+    out: &mut W,
+    value: &T,
+) -> Result<(), CliError> {
+    writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
+    Ok(())
+}

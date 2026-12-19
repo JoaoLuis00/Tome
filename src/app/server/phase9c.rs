@@ -84,61 +84,24 @@ where
 // 1. Silent Conviction Engine
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-struct ProgramSilentConvictionResponse {
-    program_id: String,
-    input: Option<SilentConvictionInput>,
-    report: Option<SilentConvictionReport>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
 async fn evaluate_silent_conviction_inline(
     Json(input): Json<SilentConvictionInput>,
 ) -> Result<Json<SilentConvictionReport>, ApiError> {
     Ok(Json(evaluate_silent_conviction(&input)))
 }
 
-async fn get_program_silent_conviction<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-) -> Result<Json<ProgramSilentConvictionResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_program_silent_conviction(&program_id)?
-    };
-    let Some(saved) = saved else {
-        return Ok(Json(ProgramSilentConvictionResponse {
-            program_id,
-            input: None,
-            report: None,
-            updated_at: None,
-        }));
-    };
-    let report = evaluate_silent_conviction(&saved.input);
-    Ok(Json(ProgramSilentConvictionResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
-}
-
-async fn put_program_silent_conviction<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-    Json(input): Json<SilentConvictionInput>,
-) -> Result<Json<ProgramSilentConvictionResponse>, ApiError> {
-    let report = evaluate_silent_conviction(&input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_program_silent_conviction(&program_id, &input)?
-    };
-    Ok(Json(ProgramSilentConvictionResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
+eval_saved_handlers! {
+    resp: ProgramSilentConvictionResponse,
+    key: program_id,
+    upper_key: false,
+    out: report,
+    input: SilentConvictionInput,
+    output: SilentConvictionReport,
+    get_fn: get_program_silent_conviction,
+    put_fn: put_program_silent_conviction,
+    store_get: get_program_silent_conviction,
+    store_put: upsert_program_silent_conviction,
+    eval: evaluate_silent_conviction,
 }
 
 // ---------------------------------------------------------------------------
@@ -215,56 +178,18 @@ async fn evaluate_captable_inline(
     Ok(Json(evaluate_captable_cornering(&input)))
 }
 
-#[derive(Debug, Serialize)]
-struct CompanyCapTableForensicsResponse {
-    ticker: String,
-    input: Option<CapTableForensicsInput>,
-    report: Option<CapTableCorneringReport>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
-async fn get_company_captable_forensics<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(ticker): Path<String>,
-) -> Result<Json<CompanyCapTableForensicsResponse>, ApiError> {
-    let norm_ticker = ticker.trim().to_ascii_uppercase();
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_company_captable_forensics(&norm_ticker)?
-    };
-    let Some(saved) = saved else {
-        return Ok(Json(CompanyCapTableForensicsResponse {
-            ticker: norm_ticker,
-            input: None,
-            report: None,
-            updated_at: None,
-        }));
-    };
-    let report = evaluate_captable_cornering(&saved.input);
-    Ok(Json(CompanyCapTableForensicsResponse {
-        ticker: saved.ticker,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
-}
-
-async fn put_company_captable_forensics<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(ticker): Path<String>,
-    Json(input): Json<CapTableForensicsInput>,
-) -> Result<Json<CompanyCapTableForensicsResponse>, ApiError> {
-    let report = evaluate_captable_cornering(&input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_company_captable_forensics(&ticker, &input)?
-    };
-    Ok(Json(CompanyCapTableForensicsResponse {
-        ticker: saved.ticker,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
+eval_saved_handlers! {
+    resp: CompanyCapTableForensicsResponse,
+    key: ticker,
+    upper_key: true,
+    out: report,
+    input: CapTableForensicsInput,
+    output: CapTableCorneringReport,
+    get_fn: get_company_captable_forensics,
+    put_fn: put_company_captable_forensics,
+    store_get: get_company_captable_forensics,
+    store_put: upsert_company_captable_forensics,
+    eval: evaluate_captable_cornering,
 }
 
 // ---------------------------------------------------------------------------
@@ -386,74 +311,34 @@ async fn delete_shockwave_scan<P: MarketDataProvider>(
 // 4. Big Pharma Shelf-Arbitrage Provenance Auditor
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-struct ProgramShelfProvenanceResponse {
-    program_id: String,
-    input: Option<ShelfProvenanceInput>,
-    report: Option<ShelfArbitrageReport>,
-    updated_at: Option<DateTime<Utc>>,
-}
-
 async fn evaluate_shelf_arbitrage_inline(
     Json(input): Json<ShelfProvenanceInput>,
 ) -> Result<Json<ShelfArbitrageReport>, ApiError> {
     Ok(Json(evaluate_shelf_arbitrage(&input)))
 }
 
-async fn get_program_shelf_provenance<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-) -> Result<Json<ProgramShelfProvenanceResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_program_shelf_provenance(&program_id)?
-    };
-    let Some(saved) = saved else {
-        return Ok(Json(ProgramShelfProvenanceResponse {
-            program_id,
-            input: None,
-            report: None,
-            updated_at: None,
-        }));
-    };
-    let report = evaluate_shelf_arbitrage(&saved.input);
-    Ok(Json(ProgramShelfProvenanceResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
-}
-
-async fn put_program_shelf_provenance<P: MarketDataProvider>(
-    State(state): State<AppState<P>>,
-    Path(program_id): Path<String>,
-    Json(input): Json<ShelfProvenanceInput>,
-) -> Result<Json<ProgramShelfProvenanceResponse>, ApiError> {
-    let report = evaluate_shelf_arbitrage(&input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_program_shelf_provenance(&program_id, &input)?
-    };
-    Ok(Json(ProgramShelfProvenanceResponse {
-        program_id: saved.program_id,
-        input: Some(saved.input),
-        report: Some(report),
-        updated_at: Some(saved.updated_at),
-    }))
+eval_saved_handlers! {
+    resp: ProgramShelfProvenanceResponse,
+    key: program_id,
+    upper_key: false,
+    out: report,
+    input: ShelfProvenanceInput,
+    output: ShelfArbitrageReport,
+    get_fn: get_program_shelf_provenance,
+    put_fn: put_program_shelf_provenance,
+    store_get: get_program_shelf_provenance,
+    store_put: upsert_program_shelf_provenance,
+    eval: evaluate_shelf_arbitrage,
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Method, Request, StatusCode};
-    use chrono::{Duration, NaiveDate};
+    use axum::http::{Method, StatusCode};
+    use chrono::NaiveDate;
     use rust_decimal::dec;
-    use serde_json::{Value, json};
-    use tower::ServiceExt;
+    use serde_json::json;
 
-    use crate::app::server::{AppState, router};
-    use crate::app::storage::Store;
+    use crate::app::server::router;
     use crate::domain::captable_forensics::{
         BlockerCap, CapTableForensicsInput, ExecutiveRole, InsiderBuyInput, SpecialistHoldingInput,
     };
@@ -463,33 +348,8 @@ mod tests {
         ShockwavePeerInput, TargetPathwayOverlap,
     };
     use crate::domain::silent_conviction::SilentConvictionInput;
-    use crate::market_data::MockProvider;
 
-    fn test_state() -> AppState<MockProvider> {
-        let store = Store::open_in_memory().unwrap();
-        AppState::new(store, MockProvider::new(), Duration::seconds(60))
-    }
-
-    async fn send_json(
-        app: &axum::Router,
-        method: Method,
-        uri: &str,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let builder = Request::builder().method(method).uri(uri);
-        let req = match body {
-            Some(v) => builder
-                .header("content-type", "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => builder.body(Body::empty()).unwrap(),
-        };
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, json)
-    }
+    use crate::app::server::test_support::{send_json, test_state};
 
     #[tokio::test]
     async fn silent_conviction_evaluate_and_program_roundtrip() {

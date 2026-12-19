@@ -594,10 +594,10 @@ async fn post_program_rnpv_regulatory<P: MarketDataProvider>(
 mod tests {
     use std::sync::Arc;
 
-    use axum::body::{Body, to_bytes};
+    use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use chrono::Duration;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use tower::ServiceExt;
 
     use crate::app::server::{AppState, ResearchServices, router};
@@ -648,10 +648,7 @@ mod tests {
         }
     }
 
-    async fn body_json(resp: axum::response::Response) -> Value {
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
+    use crate::app::server::test_support::body_json;
 
     #[tokio::test]
     async fn phase9a_stat_forensics_endpoints_and_audit_flow() {
