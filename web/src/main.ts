@@ -2,6 +2,7 @@ import { mount } from 'svelte';
 import './styles/tokens.css';
 import './styles.css';
 import './styles/research.css';
+import './styles/primitives.css';
 import './styles/trial-intelligence.css';
 import './styles/target-biology.css';
 import './styles/clinical-evidence.css';

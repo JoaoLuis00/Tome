@@ -564,31 +564,6 @@ input[type='checkbox']:disabled {
     display: none;
   }
 
-  .topbar .search-wrap.mobile-open {
-    display: block;
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 48px;
-    max-width: none;
-    padding: 8px var(--gutter-md);
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border);
-    box-shadow: var(--shadow-md);
-    z-index: 60;
-  }
-
-  .topbar .search-wrap.mobile-open .search-box kbd {
-    display: none;
-  }
-
-  .topbar .search-wrap.mobile-open .search-dropdown {
-    left: var(--gutter-md);
-    right: var(--gutter-md);
-    top: calc(100% + 4px);
-    min-width: 0;
-  }
-
   .topbar-trade {
     width: 28px;
     height: 28px;

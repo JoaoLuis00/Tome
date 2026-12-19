@@ -4,72 +4,7 @@
    tabular Source Code Pro figures, calm progressive disclosure.
    ========================================================================== */
 
-.p9c-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.p9c-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.p9c-title-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.p9c-title {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--fg);
-  letter-spacing: -0.15px;
-}
-
-.p9c-subtitle {
-  font-size: 11.5px;
-  color: var(--fg-muted);
-}
-
-.p9c-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 /* Tonal Cards */
-.p9c-card {
-  padding: 12px 14px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-low);
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.p9c-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.p9c-card-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fg);
-  letter-spacing: 0.1px;
-}
 
 /* Score Hero Strip */
 .p9c-hero-strip {
@@ -105,33 +40,11 @@
   color: var(--fg-muted);
 }
 
-.p9c-score-num.up {
-  color: var(--up);
-}
-
-.p9c-score-num.warn {
-  color: var(--warn);
-}
-
-.p9c-score-num.down {
-  color: var(--down);
-}
-
-.p9c-score-num.accent {
-  color: var(--accent);
-}
-
 .p9c-kpi-row {
   display: flex;
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
-}
-
-.p9c-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 
 .p9c-kpi-label {
@@ -141,65 +54,7 @@
   color: var(--fg-muted);
 }
 
-.p9c-kpi-val {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--fg);
-}
-
-.p9c-kpi-val.up {
-  color: var(--up);
-}
-
-.p9c-kpi-val.warn {
-  color: var(--warn);
-}
-
-.p9c-kpi-val.down {
-  color: var(--down);
-}
-
 /* Status Pills */
-.p9c-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 10.5px;
-  font-weight: 500;
-  letter-spacing: 0.2px;
-  background: var(--bg-subtle);
-  color: var(--fg-secondary);
-  white-space: nowrap;
-}
-
-.p9c-pill.mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.p9c-pill.up {
-  background: var(--up-soft);
-  color: var(--on-up-container, var(--up));
-}
-
-.p9c-pill.warn {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.p9c-pill.down {
-  background: var(--down-soft);
-  color: var(--on-down-container, var(--down));
-}
-
-.p9c-pill.accent {
-  background: var(--accent-soft);
-  color: var(--on-accent-container, var(--accent));
-}
 
 /* 5-Pillar Grid */
 .p9c-pillar-grid {
@@ -231,25 +86,12 @@
   gap: 6px;
 }
 
-.p9c-pillar-num {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--fg);
-}
-
 .p9c-pillar-meta {
   font-size: 10.5px;
   color: var(--fg-secondary);
 }
 
 /* Signal Cards & Evidence Trail */
-.p9c-signal-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
 
 .p9c-signal-card {
   padding: 10px 12px;
@@ -260,36 +102,6 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-
-.p9c-signal-card.bullish {
-  border-left-color: var(--up);
-}
-
-.p9c-signal-card.bearish {
-  border-left-color: var(--down);
-}
-
-.p9c-signal-card.warn {
-  border-left-color: var(--warn);
-}
-
-.p9c-signal-card.accent {
-  border-left-color: var(--accent);
-}
-
-.p9c-signal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.p9c-signal-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fg);
 }
 
 .p9c-signal-summary {
@@ -332,12 +144,6 @@
   border-radius: var(--radius-sm);
 }
 
-.p9c-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11.5px;
-}
-
 .p9c-table th {
   text-align: left;
   padding: 7px 10px;
@@ -356,18 +162,6 @@
   border-bottom: 1px solid var(--border-subtle);
   color: var(--fg);
   vertical-align: top;
-}
-
-.p9c-table tr:last-child td {
-  border-bottom: none;
-}
-
-.p9c-table td.num,
-.p9c-table th.num {
-  text-align: right;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .p9c-row-highlight {
@@ -391,22 +185,10 @@
   gap: 8px 10px;
 }
 
-.p9c-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
 .p9c-field label,
 .p9c-field > span {
   font-size: 10.5px;
   color: var(--fg-muted);
-}
-
-.p9c-sublist {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 .p9c-sublist-row {
@@ -448,11 +230,6 @@
   background: var(--down-soft);
   color: var(--on-down-container, var(--down));
   font-size: 11.5px;
-}
-
-.p9c-mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
 }
 
 .p9c-rationale-list {
@@ -499,11 +276,6 @@
   border: 1px solid var(--border-subtle);
   font-size: 11.5px;
   color: var(--fg);
-}
-
-.p9c-saved-chip.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
 }
 
 .p9c-check-row {

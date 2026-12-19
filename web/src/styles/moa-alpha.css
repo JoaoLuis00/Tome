@@ -12,18 +12,6 @@
   flex-shrink: 0;
   vertical-align: middle;
 }
-.moa-dot.good {
-  background: var(--up);
-}
-.moa-dot.warn {
-  background: var(--warn);
-}
-.moa-dot.bad {
-  background: var(--down);
-}
-.moa-dot.accent {
-  background: var(--accent);
-}
 .moa-dot.muted {
   background: var(--fg-dim);
 }
@@ -72,33 +60,6 @@
   gap: 4px;
   margin-left: 4px;
   vertical-align: middle;
-}
-
-/* ---- Overview Right Pane: Allocation | MoA risk toggle ---- */
-.overview-right-pane {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: var(--bg-elev);
-  overflow: hidden;
-}
-
-.overview-right-pane > .pane.alloc-pane {
-  flex: 1;
-  min-height: 0;
-  border: none;
-  background: transparent;
-}
-
-.overview-pane-switcher {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--gutter-sm);
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border-subtle);
-  flex-shrink: 0;
 }
 
 .moa-exp-panel {
@@ -167,28 +128,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.moa-bar-track {
-  height: 4px;
-  background: var(--bg-high);
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-}
-
-.moa-bar-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: var(--radius-pill);
-  transition: width var(--dur-state) var(--ease-out);
-}
-
-.moa-bar-fill.high {
-  background: var(--warn);
-}
-
-.moa-bar-fill.critical {
-  background: var(--down);
 }
 
 .moa-bar-pct {
@@ -327,10 +266,6 @@
   gap: 4px;
 }
 
-.ops-conv-strip.high {
-  border-left-color: var(--down);
-}
-
 .ops-conv-head {
   display: flex;
   align-items: center;
@@ -345,12 +280,6 @@
   gap: 6px;
   font-weight: 600;
   color: var(--fg);
-}
-
-.ops-conv-list {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
 }
 
 .ops-conv-item {
@@ -379,11 +308,6 @@
   background: var(--bg-high);
   color: var(--fg-muted);
   line-height: 1.5;
-}
-
-.sec-item-tag.material-alert {
-  background: var(--warn-soft);
-  color: var(--warn);
 }
 
 /* ---- Catalyst Skew / Max Weight & Kill-Switch TPP Inline/Popover ---- */
@@ -430,10 +354,6 @@
   color: var(--fg);
 }
 
-.tpp-trigger.locked {
-  color: var(--fg-secondary);
-}
-
 .tpp-panel {
   margin-top: 8px;
   padding: 10px 12px;
@@ -459,12 +379,6 @@
   gap: 8px;
 }
 
-.tpp-field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 .tpp-field label,
 .tpp-field > span {
   font-size: 10.5px;
@@ -484,18 +398,6 @@
   background: var(--bg-elev);
   border-left: 2px solid var(--accent);
   font-size: 11.5px;
-}
-
-.tpp-eval-strip.confirmed {
-  border-left-color: var(--up);
-}
-
-.tpp-eval-strip.mixed {
-  border-left-color: var(--warn);
-}
-
-.tpp-eval-strip.tripped {
-  border-left-color: var(--down);
 }
 
 .tpp-drift-line {
