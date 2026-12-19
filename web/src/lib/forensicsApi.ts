@@ -1,4 +1,4 @@
-import { request } from './api';
+import { del, patch, post, put, request, withQuery } from './api';
 import type {
   AssetCatalystRiskResponse,
   AssetForensicsResponse,
@@ -43,10 +43,7 @@ export const forensicsApi = {
   getBinaryRiskSettings: () => request<BinaryRiskSettings>('/api/settings/binary-risk'),
 
   updateBinaryRiskSettings: (payload: BinaryRiskSettings) =>
-    request<BinaryRiskSettings>('/api/settings/binary-risk', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    put<BinaryRiskSettings>('/api/settings/binary-risk', payload),
 
   getPortfolioMoaExposure: (portfolioId: string) =>
     request<PortfolioMoaExposure>(
@@ -54,21 +51,15 @@ export const forensicsApi = {
     ),
 
   runMoaStressTest: (portfolioId: string, payload: BiologicalShockRequest) =>
-    request<BiologicalShockResult>(
+    post<BiologicalShockResult>(
       `/api/portfolios/${encodeURIComponent(portfolioId)}/moa-stress-test`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   checkTradeMoaOverlap: (portfolioId: string, payload: TradeMoaOverlapRequest) =>
-    request<TradeMoaOverlapCheck>(
+    post<TradeMoaOverlapCheck>(
       `/api/portfolios/${encodeURIComponent(portfolioId)}/trade-moa-check`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   getAssetForensics: (assetId: string) =>
@@ -78,43 +69,37 @@ export const forensicsApi = {
     request<CatalystRubricResponse>(`/api/catalysts/${encodeURIComponent(catalystId)}/rubric`),
 
   createCatalystRubric: (catalystId: string, payload: SaveCatalystRubricPayload) =>
-    request<CatalystRubricResponse>(`/api/catalysts/${encodeURIComponent(catalystId)}/rubric`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<CatalystRubricResponse>(
+      `/api/catalysts/${encodeURIComponent(catalystId)}/rubric`,
+      payload,
+    ),
 
   updateCatalystRubric: (catalystId: string, payload: SaveCatalystRubricPayload) =>
-    request<CatalystRubricResponse>(`/api/catalysts/${encodeURIComponent(catalystId)}/rubric`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+    patch<CatalystRubricResponse>(
+      `/api/catalysts/${encodeURIComponent(catalystId)}/rubric`,
+      payload,
+    ),
 
   // Phase 8B — MoA Radar, Protocol Cross-Exam, Safety Forensics & Control Benchmarks
-  getTargetRadar: (opts?: { ta?: string; refresh_crowding?: boolean }) => {
-    const params = new URLSearchParams();
-    if (opts?.ta?.trim()) params.set('ta', opts.ta.trim());
-    if (opts?.refresh_crowding) params.set('refresh_crowding', 'true');
-    const qs = params.toString();
-    return request<TargetRadarResponse>(`/api/targets/radar${qs ? `?${qs}` : ''}`);
-  },
+  getTargetRadar: (opts?: { ta?: string; refresh_crowding?: boolean }) =>
+    request<TargetRadarResponse>(
+      withQuery('/api/targets/radar', {
+        ta: opts?.ta?.trim(),
+        refresh_crowding: opts?.refresh_crowding || undefined,
+      }),
+    ),
 
   updateTargetDirectionality: (
     targetId: string,
     directionality_verified: GeneticDirectionality | null,
   ) =>
-    request<UpdateDirectionalityResponse>(
+    patch<UpdateDirectionalityResponse>(
       `/api/targets/${encodeURIComponent(targetId)}/directionality`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ directionality_verified }),
-      },
+      { directionality_verified },
     ),
 
   crossExamineTrials: (payload: CrossExamineTrialsPayload) =>
-    request<ProtocolCrossExamResult>('/api/trials/cross-examine', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<ProtocolCrossExamResult>('/api/trials/cross-examine', payload),
 
   getTrialCrossExams: (trialId: string) =>
     request<TrialCrossExamsResponse>(
@@ -135,21 +120,13 @@ export const forensicsApi = {
     programId: string,
     payload: CreateControlBenchmarkPayload,
   ) =>
-    request<CuratedControlBenchmark>(
+    post<CuratedControlBenchmark>(
       `/api/programs/${encodeURIComponent(programId)}/control-benchmarks`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   deleteProgramControlBenchmark: (programId: string, benchmarkId: string) =>
-    request<void>(
-      `/api/programs/${encodeURIComponent(programId)}/control-benchmarks/${encodeURIComponent(benchmarkId)}`,
-      {
-        method: 'DELETE',
-      },
-    ),
+    del(`/api/programs/${encodeURIComponent(programId)}/control-benchmarks/${encodeURIComponent(benchmarkId)}`),
 
   // Phase 8C — Signed Class Read-Through, 4-Factor Conviction, PK/PD, CMC & OA Methods
   getProgramMoaAttributes: (programId: string) =>
@@ -158,20 +135,17 @@ export const forensicsApi = {
     ),
 
   saveProgramMoaAttributes: (programId: string, payload: SaveProgramMoaAttributesPayload) =>
-    request<ProgramMoaAttributes>(
+    post<ProgramMoaAttributes>(
       `/api/programs/${encodeURIComponent(programId)}/moa-attributes`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
-  getProgramReadThroughSim: (programId: string, eventKind?: ReadThroughEventKind) => {
-    const qs = eventKind ? `?event_kind=${encodeURIComponent(eventKind)}` : '';
-    return request<ReadThroughSimResponse>(
-      `/api/programs/${encodeURIComponent(programId)}/read-through-sim${qs}`,
-    );
-  },
+  getProgramReadThroughSim: (programId: string, eventKind?: ReadThroughEventKind) =>
+    request<ReadThroughSimResponse>(
+      withQuery(`/api/programs/${encodeURIComponent(programId)}/read-through-sim`, {
+        event_kind: eventKind,
+      }),
+    ),
 
   getProgramConvictionTree: (programId: string) =>
     request<ConvictionTreeResponse>(
@@ -179,12 +153,9 @@ export const forensicsApi = {
     ),
 
   runHypothesisWhatIf: (hypothesisId: string, payload: HypothesisWhatIfPayload) =>
-    request<HypothesisWhatIfResponse>(
+    post<HypothesisWhatIfResponse>(
       `/api/hypotheses/${encodeURIComponent(hypothesisId)}/what-if`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   getCalibrationScorecard: () =>
@@ -194,10 +165,7 @@ export const forensicsApi = {
     request<ProgramPkPdProfile>(`/api/programs/${encodeURIComponent(programId)}/pk-pd`),
 
   saveProgramPkPd: (programId: string, payload: SaveProgramPkPdPayload) =>
-    request<ProgramPkPdProfile>(`/api/programs/${encodeURIComponent(programId)}/pk-pd`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    put<ProgramPkPdProfile>(`/api/programs/${encodeURIComponent(programId)}/pk-pd`, payload),
 
   getProgramCmcChecklist: (programId: string) =>
     request<ProgramCmcChecklist>(
@@ -205,12 +173,9 @@ export const forensicsApi = {
     ),
 
   saveProgramCmcChecklist: (programId: string, payload: SaveProgramCmcChecklistPayload) =>
-    request<ProgramCmcChecklist>(
+    put<ProgramCmcChecklist>(
       `/api/programs/${encodeURIComponent(programId)}/cmc-checklist`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   getLiteratureMethodsHints: (paperId: string) =>

@@ -1,4 +1,4 @@
-import { request } from './api';
+import { del, patch, post, put, request, withQuery } from './api';
 import type { WatchlistItem } from './types';
 import type {
   AlertCheckReport,
@@ -97,45 +97,31 @@ export const researchApi = {
   // ---- Multiple Watchlists ----
   listWatchlists: () => request<WatchlistSummary[]>('/api/watchlists'),
 
-  createWatchlist: (name: string) =>
-    request<WatchlistSummary>('/api/watchlists', {
-      method: 'POST',
-      body: JSON.stringify({ name }),
-    }),
+  createWatchlist: (name: string) => post<WatchlistSummary>('/api/watchlists', { name }),
 
   renameWatchlist: (id: string, name: string) =>
-    request<WatchlistSummary>(`/api/watchlists/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ name }),
-    }),
+    patch<WatchlistSummary>(`/api/watchlists/${id}`, { name }),
 
-  deleteWatchlist: (id: string) =>
-    request<void>(`/api/watchlists/${id}`, { method: 'DELETE' }),
+  deleteWatchlist: (id: string) => del(`/api/watchlists/${id}`),
 
   listWatchlistItems: (
     watchlistId: string,
     opts: { offline?: boolean; ttlSecs?: number } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.offline) qs.set('offline', 'true');
-    if (opts.ttlSecs !== undefined) qs.set('ttl_secs', String(opts.ttlSecs));
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return request<WatchlistItem[]>(`/api/watchlists/${watchlistId}/items${suffix}`);
-  },
+  ) =>
+    request<WatchlistItem[]>(
+      withQuery(`/api/watchlists/${watchlistId}/items`, {
+        offline: opts.offline || undefined,
+        ttl_secs: opts.ttlSecs,
+      }),
+    ),
 
   addWatchlistItem: (
     watchlistId: string,
     payload: { asset_id?: string; symbol?: string; exchange?: string },
-  ) =>
-    request<WatchlistItem>(`/api/watchlists/${watchlistId}/items`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<WatchlistItem>(`/api/watchlists/${watchlistId}/items`, payload),
 
   removeWatchlistItem: (watchlistId: string, assetId: string) =>
-    request<void>(`/api/watchlists/${watchlistId}/items/${assetId}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/watchlists/${watchlistId}/items/${assetId}`),
 
   // ---- Living Thesis ----
   getThesis: (assetId: string) =>
@@ -149,17 +135,15 @@ export const researchApi = {
       fair_value?: string | null;
       body_md: string;
     },
-  ) =>
-    request<AssetThesis>(`/api/assets/${assetId}/thesis`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+  ) => put<AssetThesis>(`/api/assets/${assetId}/thesis`, payload),
 
   // ---- Dated Research Journal ----
-  listNotes: (assetId: string, category?: NoteCategory | 'all') => {
-    const qs = category && category !== 'all' ? `?category=${encodeURIComponent(category)}` : '';
-    return request<ResearchNote[]>(`/api/assets/${assetId}/notes${qs}`);
-  },
+  listNotes: (assetId: string, category?: NoteCategory | 'all') =>
+    request<ResearchNote[]>(
+      withQuery(`/api/assets/${assetId}/notes`, {
+        category: category && category !== 'all' ? category : undefined,
+      }),
+    ),
 
   createNote: (
     assetId: string,
@@ -172,11 +156,7 @@ export const researchApi = {
       program_id?: string;
       catalyst_id?: string;
     },
-  ) =>
-    request<ResearchNote>(`/api/assets/${assetId}/notes`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<ResearchNote>(`/api/assets/${assetId}/notes`, payload),
 
   updateNote: (
     noteId: string,
@@ -189,14 +169,9 @@ export const researchApi = {
       program_id?: string;
       catalyst_id?: string;
     },
-  ) =>
-    request<ResearchNote>(`/api/notes/${noteId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<ResearchNote>(`/api/notes/${noteId}`, payload),
 
-  deleteNote: (noteId: string) =>
-    request<void>(`/api/notes/${noteId}`, { method: 'DELETE' }),
+  deleteNote: (noteId: string) => del(`/api/notes/${noteId}`),
 
   // ---- Per-Bank Analyst Ratings ----
   listAnalystRatings: (assetId: string) =>
@@ -213,14 +188,9 @@ export const researchApi = {
       rating_date?: string;
       notes?: string;
     },
-  ) =>
-    request<AnalystRating>(`/api/assets/${assetId}/analyst-ratings`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<AnalystRating>(`/api/assets/${assetId}/analyst-ratings`, payload),
 
-  deleteAnalystRating: (ratingId: string) =>
-    request<void>(`/api/analyst-ratings/${ratingId}`, { method: 'DELETE' }),
+  deleteAnalystRating: (ratingId: string) => del(`/api/analyst-ratings/${ratingId}`),
 
   // ---- Research Hub Overview & Biotech Matrix ----
   getResearchOverview: () =>
@@ -233,19 +203,16 @@ export const researchApi = {
   getFilings: (
     assetId: string,
     opts: { category?: FilingCategory | 'all'; limit?: number } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.category && opts.category !== 'all') qs.set('category', opts.category);
-    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return request<AssetFilingsResponse>(`/api/assets/${assetId}/filings${suffix}`);
-  },
+  ) =>
+    request<AssetFilingsResponse>(
+      withQuery(`/api/assets/${assetId}/filings`, {
+        category: opts.category && opts.category !== 'all' ? opts.category : undefined,
+        limit: opts.limit,
+      }),
+    ),
 
   syncFilings: (assetId: string, cik?: string) =>
-    request<FilingsSyncResponse>(`/api/assets/${assetId}/filings/sync`, {
-      method: 'POST',
-      body: JSON.stringify(cik ? { cik } : {}),
-    }),
+    post<FilingsSyncResponse>(`/api/assets/${assetId}/filings/sync`, cik ? { cik } : {}),
 
   getFilingDocuments: (assetId: string, accession: string) =>
     request<FilingDocumentsResponse>(
@@ -253,9 +220,8 @@ export const researchApi = {
     ),
 
   fetchFilingDocuments: (assetId: string, accession: string) =>
-    request<FilingDocumentsResponse>(
+    post<FilingDocumentsResponse>(
       `/api/assets/${assetId}/filings/${encodeURIComponent(accession)}/fetch-documents`,
-      { method: 'POST' },
     ),
 
   extractFilingReadout: (
@@ -263,21 +229,15 @@ export const researchApi = {
     accession: string,
     payload: ExtractFilingReadoutRequest,
   ) =>
-    request<ExtractFilingReadoutResponse>(
+    post<ExtractFilingReadoutResponse>(
       `/api/assets/${assetId}/filings/${encodeURIComponent(accession)}/extract-readout`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   setSecCik: (assetId: string, cik: string | null) =>
-    request<{ asset_id: string; cik: string | null }>(
+    put<{ asset_id: string; cik: string | null }>(
       `/api/assets/${assetId}/external-ids/sec-cik`,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ cik }),
-      },
+      { cik },
     ),
 
   getRunway: (assetId: string) =>
@@ -293,17 +253,10 @@ export const researchApi = {
       stated_runway_note?: string | null;
       shelf_atm_notes?: string | null;
     },
-  ) =>
-    request<AssetRunwayResponse>(`/api/assets/${assetId}/runway`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+  ) => put<AssetRunwayResponse>(`/api/assets/${assetId}/runway`, payload),
 
   syncRunway: (assetId: string, cik?: string) =>
-    request<AssetRunwayResponse>(`/api/assets/${assetId}/runway/sync`, {
-      method: 'POST',
-      body: JSON.stringify(cik ? { cik } : {}),
-    }),
+    post<AssetRunwayResponse>(`/api/assets/${assetId}/runway/sync`, cik ? { cik } : {}),
 
   // ---- Phase 6C: Drug Pipeline, ClinicalTrials.gov & Catalysts ----
   listPrograms: (assetId: string) =>
@@ -326,11 +279,7 @@ export const researchApi = {
       peak_sales_multiple?: string | null;
       notes?: string;
     },
-  ) =>
-    request<DrugProgram>(`/api/assets/${assetId}/programs`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<DrugProgram>(`/api/assets/${assetId}/programs`, payload),
 
   updateProgram: (
     programId: string,
@@ -349,22 +298,18 @@ export const researchApi = {
       peak_sales_multiple?: string | null;
       notes?: string;
     },
-  ) =>
-    request<DrugProgram>(`/api/programs/${programId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<DrugProgram>(`/api/programs/${programId}`, payload),
 
-  deleteProgram: (programId: string) =>
-    request<void>(`/api/programs/${programId}`, { method: 'DELETE' }),
+  deleteProgram: (programId: string) => del(`/api/programs/${programId}`),
 
-  searchClinicalTrials: (opts: { q?: string; sponsor?: string; limit?: number }) => {
-    const qs = new URLSearchParams();
-    if (opts.q?.trim()) qs.set('q', opts.q.trim());
-    if (opts.sponsor?.trim()) qs.set('sponsor', opts.sponsor.trim());
-    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
-    return request<ClinicalTrialSearchHit[]>(`/api/clinicaltrials/search?${qs}`);
-  },
+  searchClinicalTrials: (opts: { q?: string; sponsor?: string; limit?: number }) =>
+    request<ClinicalTrialSearchHit[]>(
+      withQuery('/api/clinicaltrials/search', {
+        q: opts.q?.trim(),
+        sponsor: opts.sponsor?.trim(),
+        limit: opts.limit,
+      }),
+    ),
 
   listTrials: (assetId: string) =>
     request<ClinicalTrial[]>(`/api/assets/${assetId}/trials`),
@@ -386,11 +331,7 @@ export const researchApi = {
       protocol?: TrialProtocolDetails | null;
       notes?: string;
     },
-  ) =>
-    request<ClinicalTrial>(`/api/assets/${assetId}/trials`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<ClinicalTrial>(`/api/assets/${assetId}/trials`, payload),
 
   updateTrial: (
     trialId: string,
@@ -399,11 +340,7 @@ export const researchApi = {
       endpoint_hardness_override?: EndpointHardness | null;
       notes?: string;
     },
-  ) =>
-    request<ClinicalTrial>(`/api/trials/${trialId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<ClinicalTrial>(`/api/trials/${trialId}`, payload),
 
   listTrialRevisions: (trialId: string, limit = 50) =>
     request<TrialRevision[]>(`/api/trials/${trialId}/revisions?limit=${limit}`),
@@ -417,16 +354,16 @@ export const researchApi = {
       phases?: string[];
       limit?: number;
     } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.condition !== undefined) qs.set('condition', opts.condition.trim());
-    if (opts.terms !== undefined) qs.set('terms', opts.terms.trim());
-    if (opts.statuses && opts.statuses.length > 0) qs.set('statuses', opts.statuses.join(','));
-    if (opts.phases && opts.phases.length > 0) qs.set('phases', opts.phases.join(','));
-    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return request<ProgramLandscapeResponse>(`/api/programs/${programId}/landscape${suffix}`);
-  },
+  ) =>
+    request<ProgramLandscapeResponse>(
+      withQuery(`/api/programs/${programId}/landscape`, {
+        condition: opts.condition?.trim(),
+        terms: opts.terms?.trim(),
+        statuses: opts.statuses?.length ? opts.statuses.join(',') : undefined,
+        phases: opts.phases?.length ? opts.phases.join(',') : undefined,
+        limit: opts.limit,
+      }),
+    ),
 
   searchClinicalLandscape: (opts: {
     condition?: string;
@@ -434,23 +371,21 @@ export const researchApi = {
     statuses?: string[];
     phases?: string[];
     limit?: number;
-  }) => {
-    const qs = new URLSearchParams();
-    if (opts.condition?.trim()) qs.set('condition', opts.condition.trim());
-    if (opts.terms?.trim()) qs.set('terms', opts.terms.trim());
-    if (opts.statuses && opts.statuses.length > 0) qs.set('statuses', opts.statuses.join(','));
-    if (opts.phases && opts.phases.length > 0) qs.set('phases', opts.phases.join(','));
-    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
-    return request<ProgramLandscapeResponse>(`/api/clinicaltrials/landscape?${qs}`);
-  },
+  }) =>
+    request<ProgramLandscapeResponse>(
+      withQuery('/api/clinicaltrials/landscape', {
+        condition: opts.condition?.trim(),
+        terms: opts.terms?.trim(),
+        statuses: opts.statuses?.length ? opts.statuses.join(',') : undefined,
+        phases: opts.phases?.length ? opts.phases.join(',') : undefined,
+        limit: opts.limit,
+      }),
+    ),
 
   syncTrials: (assetId: string) =>
-    request<TrialsSyncResponse>(`/api/assets/${assetId}/trials/sync`, {
-      method: 'POST',
-    }),
+    post<TrialsSyncResponse>(`/api/assets/${assetId}/trials/sync`),
 
-  deleteTrial: (trialId: string) =>
-    request<void>(`/api/trials/${trialId}`, { method: 'DELETE' }),
+  deleteTrial: (trialId: string) => del(`/api/trials/${trialId}`),
 
   listCrossPortfolioCatalysts: (
     opts: {
@@ -462,19 +397,19 @@ export const researchApi = {
       to?: string;
       days?: number;
     } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.scope && opts.scope !== 'all') qs.set('scope', opts.scope);
-    if (opts.catalyst_type && opts.catalyst_type !== 'all')
-      qs.set('catalyst_type', opts.catalyst_type);
-    if (opts.impact && opts.impact !== 'all') qs.set('impact', opts.impact);
-    if (opts.outcome && opts.outcome !== 'all') qs.set('outcome', opts.outcome);
-    if (opts.from) qs.set('from', opts.from);
-    if (opts.to) qs.set('to', opts.to);
-    if (opts.days !== undefined) qs.set('days', String(opts.days));
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return request<CrossPortfolioCatalystRow[]>(`/api/catalysts${suffix}`);
-  },
+  ) =>
+    request<CrossPortfolioCatalystRow[]>(
+      withQuery('/api/catalysts', {
+        scope: opts.scope && opts.scope !== 'all' ? opts.scope : undefined,
+        catalyst_type:
+          opts.catalyst_type && opts.catalyst_type !== 'all' ? opts.catalyst_type : undefined,
+        impact: opts.impact && opts.impact !== 'all' ? opts.impact : undefined,
+        outcome: opts.outcome && opts.outcome !== 'all' ? opts.outcome : undefined,
+        from: opts.from,
+        to: opts.to,
+        days: opts.days,
+      }),
+    ),
 
   listAssetCatalysts: (assetId: string) =>
     request<AssetCatalystRow[]>(`/api/assets/${assetId}/catalysts`),
@@ -494,11 +429,7 @@ export const researchApi = {
       trial_id?: string | null;
       notes?: string;
     },
-  ) =>
-    request<Catalyst>(`/api/assets/${assetId}/catalysts`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<Catalyst>(`/api/assets/${assetId}/catalysts`, payload),
 
   updateCatalyst: (
     catalystId: string,
@@ -515,14 +446,9 @@ export const researchApi = {
       trial_id?: string | null;
       notes?: string;
     },
-  ) =>
-    request<Catalyst>(`/api/catalysts/${catalystId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<Catalyst>(`/api/catalysts/${catalystId}`, payload),
 
-  deleteCatalyst: (catalystId: string) =>
-    request<void>(`/api/catalysts/${catalystId}`, { method: 'DELETE' }),
+  deleteCatalyst: (catalystId: string) => del(`/api/catalysts/${catalystId}`),
 
   // ---- Specialist Hedge Funds (13F) ----
   listFunds: () => request<TrackedFundSummary[]>('/api/funds'),
@@ -533,11 +459,7 @@ export const researchApi = {
     short_name?: string;
     category?: FundCategory;
     enabled?: boolean;
-  }) =>
-    request<TrackedFund>('/api/funds', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<TrackedFund>('/api/funds', payload),
 
   updateFund: (
     fundId: string,
@@ -547,27 +469,18 @@ export const researchApi = {
       category?: FundCategory;
       enabled?: boolean;
     },
-  ) =>
-    request<TrackedFund>(`/api/funds/${fundId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<TrackedFund>(`/api/funds/${fundId}`, payload),
 
-  deleteFund: (fundId: string) =>
-    request<void>(`/api/funds/${fundId}`, { method: 'DELETE' }),
+  deleteFund: (fundId: string) => del(`/api/funds/${fundId}`),
 
   searchFunds: (q: string) =>
-    request<FundSearchHit[]>(`/api/funds/search?q=${encodeURIComponent(q)}`),
+    request<FundSearchHit[]>(withQuery('/api/funds/search', { q })),
 
   syncFund: (fundId: string, quarters = 4) =>
-    request<FundSyncResponse>(`/api/funds/${fundId}/sync?quarters=${quarters}`, {
-      method: 'POST',
-    }),
+    post<FundSyncResponse>(`/api/funds/${fundId}/sync?quarters=${quarters}`),
 
-  getFundHoldings: (fundId: string, period?: string | null) => {
-    const qs = period ? `?period=${encodeURIComponent(period)}` : '';
-    return request<FundHoldingsResponse>(`/api/funds/${fundId}/holdings${qs}`);
-  },
+  getFundHoldings: (fundId: string, period?: string | null) =>
+    request<FundHoldingsResponse>(withQuery(`/api/funds/${fundId}/holdings`, { period })),
 
   getFundsConsensus: (equityOnly = true) =>
     request<SmartMoneyConsensusResponse>(`/api/funds/consensus?equity_only=${equityOnly}`),
@@ -575,11 +488,7 @@ export const researchApi = {
   putCusipMapping: (
     cusip: string,
     payload: { ticker?: string | null; exchange?: string | null; name?: string | null },
-  ) =>
-    request<CusipTickerMapping>(`/api/funds/cusip-map/${encodeURIComponent(cusip)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+  ) => put<CusipTickerMapping>(`/api/funds/cusip-map/${encodeURIComponent(cusip)}`, payload),
 
   getAssetFundOwnership: (assetId: string) =>
     request<TickerFundOwnershipSummary>(`/api/assets/${assetId}/fund-ownership`),
@@ -589,66 +498,47 @@ export const researchApi = {
     request<AssetPressReleasesResponse>(`/api/assets/${assetId}/press-releases?limit=${limit}`),
 
   syncPressReleases: (assetId: string) =>
-    request<PressReleaseSyncReport>(`/api/assets/${assetId}/press-releases/sync`, {
-      method: 'POST',
-    }),
+    post<PressReleaseSyncReport>(`/api/assets/${assetId}/press-releases/sync`),
 
   getAssetFeed: (assetId: string) => request<AssetFeed>(`/api/assets/${assetId}/feed`),
 
   putAssetFeed: (assetId: string, irRssUrl: string | null) =>
-    request<AssetFeed>(`/api/assets/${assetId}/feed`, {
-      method: 'PUT',
-      body: JSON.stringify({ ir_rss_url: irRssUrl }),
-    }),
+    put<AssetFeed>(`/api/assets/${assetId}/feed`, { ir_rss_url: irRssUrl }),
 
   listAlerts: (opts?: {
     unread_only?: boolean;
     kind?: AlertKind | '';
     scope?: AlertScope | '';
     limit?: number;
-  }) => {
-    const params = new URLSearchParams();
-    if (opts?.unread_only) params.set('unread_only', 'true');
-    if (opts?.kind) params.set('kind', opts.kind);
-    if (opts?.scope) params.set('scope', opts.scope);
-    if (opts?.limit) params.set('limit', String(opts.limit));
-    const qs = params.toString();
-    return request<AlertsListResponse>(`/api/alerts${qs ? `?${qs}` : ''}`);
-  },
+  }) =>
+    request<AlertsListResponse>(
+      withQuery('/api/alerts', {
+        unread_only: opts?.unread_only || undefined,
+        kind: opts?.kind,
+        scope: opts?.scope,
+        limit: opts?.limit,
+      }),
+    ),
 
   markAlertRead: (alertId: string) =>
-    request<{ marked: number; unread_count: number }>(`/api/alerts/${alertId}/read`, {
-      method: 'POST',
-    }),
+    post<{ marked: number; unread_count: number }>(`/api/alerts/${alertId}/read`),
 
   markAllAlertsRead: () =>
-    request<{ marked: number; unread_count: number }>('/api/alerts/read-all', {
-      method: 'POST',
-    }),
+    post<{ marked: number; unread_count: number }>('/api/alerts/read-all'),
 
   checkAlerts: (payload?: { notify?: boolean; sync_feeds?: boolean }) =>
-    request<AlertCheckReport>('/api/alerts/check', {
-      method: 'POST',
-      body: JSON.stringify(payload ?? { notify: true, sync_feeds: true }),
-    }),
+    post<AlertCheckReport>('/api/alerts/check', payload ?? { notify: true, sync_feeds: true }),
 
-  previewWeeklyDigest: (days?: number) => {
-    const qs = days ? `?days=${days}` : '';
-    return request<WeeklyDigestReport>(`/api/alerts/digest${qs}`);
-  },
+  previewWeeklyDigest: (days?: number) =>
+    request<WeeklyDigestReport>(withQuery('/api/alerts/digest', { days })),
 
-  sendWeeklyDigest: (days?: number) => {
-    const qs = days ? `?days=${days}` : '';
-    return request<WeeklyDigestReport>(`/api/alerts/digest/send${qs}`, { method: 'POST' });
-  },
+  sendWeeklyDigest: (days?: number) =>
+    post<WeeklyDigestReport>(withQuery('/api/alerts/digest/send', { days })),
 
   getAlertPolicies: () => request<{ policies: AlertPolicy[] }>('/api/alert-policies'),
 
   putAlertPolicies: (policies: AlertPolicy[]) =>
-    request<{ policies: AlertPolicy[] }>('/api/alert-policies', {
-      method: 'PUT',
-      body: JSON.stringify({ policies }),
-    }),
+    put<{ policies: AlertPolicy[] }>('/api/alert-policies', { policies }),
 
   listNotificationChannels: () => request<NotificationChannel[]>('/api/notification-channels'),
 
@@ -657,28 +547,17 @@ export const researchApi = {
     kind: NotificationChannelKind;
     config_json: string;
     enabled: boolean;
-  }) =>
-    request<NotificationChannel>('/api/notification-channels', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<NotificationChannel>('/api/notification-channels', payload),
 
   updateNotificationChannel: (
     id: string,
     payload: { name?: string; config_json?: string; enabled?: boolean },
-  ) =>
-    request<NotificationChannel>(`/api/notification-channels/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<NotificationChannel>(`/api/notification-channels/${id}`, payload),
 
-  deleteNotificationChannel: (id: string) =>
-    request<void>(`/api/notification-channels/${id}`, { method: 'DELETE' }),
+  deleteNotificationChannel: (id: string) => del(`/api/notification-channels/${id}`),
 
   testNotificationChannel: (id: string) =>
-    request<{ ok: boolean; message: string }>(`/api/notification-channels/${id}/test`, {
-      method: 'POST',
-    }),
+    post<{ ok: boolean; message: string }>(`/api/notification-channels/${id}/test`),
 
   dossierExportUrl: (assetId: string, format: 'md' | 'json') =>
     `/api/assets/${assetId}/dossier?format=${format}`,
@@ -690,10 +569,7 @@ export const researchApi = {
   getSettings: () => request<AppSettings>('/api/settings'),
 
   saveSettings: (payload: Partial<Record<keyof AppSettings, string>>) =>
-    request<AppSettings>('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    put<AppSettings>('/api/settings', payload),
 
   // ---- Phase 7B: Target Biology (Open Targets) ----
   listTargets: () => request<TargetHubResponse>('/api/targets'),
@@ -708,11 +584,7 @@ export const researchApi = {
     pathway?: string | null;
     biology_summary?: string;
     auto_sync?: boolean;
-  }) =>
-    request<TargetDetailResponse>('/api/targets', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<TargetDetailResponse>('/api/targets', payload),
 
   updateTarget: (
     targetId: string,
@@ -723,24 +595,15 @@ export const researchApi = {
       pathway?: string | null;
       biology_summary?: string;
     },
-  ) =>
-    request<TargetDetailResponse>(`/api/targets/${targetId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<TargetDetailResponse>(`/api/targets/${targetId}`, payload),
 
-  deleteTarget: (targetId: string) =>
-    request<void>(`/api/targets/${targetId}`, { method: 'DELETE' }),
+  deleteTarget: (targetId: string) => del(`/api/targets/${targetId}`),
 
-  searchOpenTargets: (q: string, limit = 10) => {
-    const qs = new URLSearchParams({ q: q.trim(), limit: String(limit) });
-    return request<OpenTargetsSearchHit[]>(`/api/opentargets/search?${qs}`);
-  },
+  searchOpenTargets: (q: string, limit = 10) =>
+    request<OpenTargetsSearchHit[]>(withQuery('/api/opentargets/search', { q: q.trim(), limit })),
 
   syncTarget: (targetId: string) =>
-    request<TargetDetailResponse>(`/api/targets/${targetId}/sync`, {
-      method: 'POST',
-    }),
+    post<TargetDetailResponse>(`/api/targets/${targetId}/sync`),
 
   listProgramTargets: (programId: string) =>
     request<ProgramTargetBadge[]>(`/api/programs/${programId}/targets`),
@@ -756,22 +619,14 @@ export const researchApi = {
       action_type?: TargetActionType;
       notes?: string;
     },
-  ) =>
-    request<ProgramTargetBadge[]>(`/api/programs/${programId}/targets`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<ProgramTargetBadge[]>(`/api/programs/${programId}/targets`, payload),
 
   unlinkProgramTarget: (programId: string, targetId: string) =>
-    request<void>(`/api/programs/${programId}/targets/${targetId}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/programs/${programId}/targets/${targetId}`),
 
   // ---- Phase 7B: Literature (Europe PMC) & Preclinical Rigor ----
-  searchLiterature: (q: string, limit = 15) => {
-    const qs = new URLSearchParams({ q: q.trim(), limit: String(limit) });
-    return request<LiteratureSearchHit[]>(`/api/literature/search?${qs}`);
-  },
+  searchLiterature: (q: string, limit = 15) =>
+    request<LiteratureSearchHit[]>(withQuery('/api/literature/search', { q: q.trim(), limit })),
 
   listLiterature: (
     opts: {
@@ -781,16 +636,7 @@ export const researchApi = {
       nct_id?: string;
       limit?: number;
     } = {},
-  ) => {
-    const qs = new URLSearchParams();
-    if (opts.asset_id) qs.set('asset_id', opts.asset_id);
-    if (opts.program_id) qs.set('program_id', opts.program_id);
-    if (opts.target_id) qs.set('target_id', opts.target_id);
-    if (opts.nct_id) qs.set('nct_id', opts.nct_id);
-    if (opts.limit !== undefined) qs.set('limit', String(opts.limit));
-    const suffix = qs.toString() ? `?${qs}` : '';
-    return request<LiteraturePaper[]>(`/api/literature${suffix}`);
-  },
+  ) => request<LiteraturePaper[]>(withQuery('/api/literature', opts)),
 
   saveLiterature: (payload: {
     external_key?: string;
@@ -814,11 +660,7 @@ export const researchApi = {
     url?: string | null;
     query_tag?: string | null;
     preclinical_rigor?: PreclinicalRigorChecklist | null;
-  }) =>
-    request<LiteraturePaper>('/api/literature', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<LiteraturePaper>('/api/literature', payload),
 
   syncLiterature: (payload: {
     asset_id?: string;
@@ -827,20 +669,12 @@ export const researchApi = {
     nct_id?: string;
     query?: string;
     limit?: number;
-  }) =>
-    request<SyncLiteratureResponse>('/api/literature/sync', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<SyncLiteratureResponse>('/api/literature/sync', payload),
 
   updateLiteratureRigor: (paperId: string, preclinical_rigor: PreclinicalRigorChecklist | null) =>
-    request<LiteraturePaper>(`/api/literature/${paperId}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ preclinical_rigor }),
-    }),
+    patch<LiteraturePaper>(`/api/literature/${paperId}`, { preclinical_rigor }),
 
-  deleteLiterature: (paperId: string) =>
-    request<void>(`/api/literature/${paperId}`, { method: 'DELETE' }),
+  deleteLiterature: (paperId: string) => del(`/api/literature/${paperId}`),
 
   // ---- Phase 7C: Readout Auditor, Translational Matrix & openFDA ----
   listTrialReadouts: (trialId: string) =>
@@ -869,11 +703,7 @@ export const researchApi = {
       arms?: ReadoutArmResult[];
       raw_notes?: string;
     },
-  ) =>
-    request<TrialReadout>(`/api/trials/${trialId}/readouts`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<TrialReadout>(`/api/trials/${trialId}/readouts`, payload),
 
   updateTrialReadout: (
     readoutId: string,
@@ -898,19 +728,12 @@ export const researchApi = {
       arms?: ReadoutArmResult[];
       raw_notes?: string;
     },
-  ) =>
-    request<TrialReadout>(`/api/readouts/${readoutId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  ) => patch<TrialReadout>(`/api/readouts/${readoutId}`, payload),
 
-  deleteTrialReadout: (readoutId: string) =>
-    request<void>(`/api/readouts/${readoutId}`, { method: 'DELETE' }),
+  deleteTrialReadout: (readoutId: string) => del(`/api/readouts/${readoutId}`),
 
   importCtGovReadouts: (trialId: string) =>
-    request<ImportCtGovReadoutsResponse>(`/api/trials/${trialId}/readouts/import-ctgov`, {
-      method: 'POST',
-    }),
+    post<ImportCtGovReadoutsResponse>(`/api/trials/${trialId}/readouts/import-ctgov`),
 
   getProgramTranslational: (programId: string) =>
     request<ProgramTranslationalResponse>(`/api/programs/${programId}/translational`),
@@ -929,16 +752,10 @@ export const researchApi = {
       safety_margin_score?: number | null;
       safety_margin_notes?: string;
     },
-  ) =>
-    request<ProgramTranslationalResponse>(`/api/programs/${programId}/translational`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+  ) => put<ProgramTranslationalResponse>(`/api/programs/${programId}/translational`, payload),
 
-  searchOpenFda: (q: string, limit = 10) => {
-    const params = new URLSearchParams({ q, limit: String(limit) });
-    return request<OpenFdaSearchResponse>(`/api/openfda/search?${params.toString()}`);
-  },
+  searchOpenFda: (q: string, limit = 10) =>
+    request<OpenFdaSearchResponse>(withQuery('/api/openfda/search', { q, limit })),
 
   listProgramFdaLabels: (programId: string) =>
     request<ProgramFdaLabelsResponse>(`/api/programs/${programId}/fda-labels`),
@@ -946,20 +763,12 @@ export const researchApi = {
   pinProgramFdaLabel: (
     programId: string,
     payload: OpenFdaSearchHit & { is_soc_benchmark?: boolean; notes?: string },
-  ) =>
-    request<FdaDrugLabel>(`/api/programs/${programId}/fda-labels`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  ) => post<FdaDrugLabel>(`/api/programs/${programId}/fda-labels`, payload),
 
   updateFdaLabel: (labelId: string, payload: { is_soc_benchmark?: boolean; notes?: string }) =>
-    request<FdaDrugLabel>(`/api/fda-labels/${labelId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+    patch<FdaDrugLabel>(`/api/fda-labels/${labelId}`, payload),
 
-  deleteFdaLabel: (labelId: string) =>
-    request<void>(`/api/fda-labels/${labelId}`, { method: 'DELETE' }),
+  deleteFdaLabel: (labelId: string) => del(`/api/fda-labels/${labelId}`),
 
   // ---- 7-Rule Biotech Investment Scorecard ----
   getScorecard: (assetId: string, syncLandscape = false) =>
@@ -972,46 +781,32 @@ export const researchApi = {
     ruleKey: string,
     payload: UpsertScorecardOverrideRequest,
   ) =>
-    request<InvestmentScorecard>(`/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    put<InvestmentScorecard>(`/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`, payload),
 
   deleteScorecardOverride: (assetId: string, ruleKey: string) =>
-    request<InvestmentScorecard>(
-      `/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`,
-      { method: 'DELETE' },
-    ),
+    del<InvestmentScorecard>(`/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`),
 
   // ---- Opportunity Discovery Radar ----
-  getDiscoveryRadar: (opts?: { feed?: DiscoveryFeedKind | 'all'; includeHidden?: boolean }) => {
-    const qs = new URLSearchParams();
-    if (opts?.feed && opts.feed !== 'all') qs.set('feed', opts.feed);
-    if (opts?.includeHidden) qs.set('include_hidden', 'true');
-    const q = qs.toString();
-    return request<DiscoveryRadarResponse>(`/api/research/discover${q ? `?${q}` : ''}`);
-  },
+  getDiscoveryRadar: (opts?: { feed?: DiscoveryFeedKind | 'all'; includeHidden?: boolean }) =>
+    request<DiscoveryRadarResponse>(
+      withQuery('/api/research/discover', {
+        feed: opts?.feed && opts.feed !== 'all' ? opts.feed : undefined,
+        include_hidden: opts?.includeHidden || undefined,
+      }),
+    ),
 
   syncDiscoveryFeeds: () =>
-    request<DiscoverySyncResponse>('/api/research/discover/sync', { method: 'POST' }),
+    post<DiscoverySyncResponse>('/api/research/discover/sync'),
 
   quickScreenCandidate: (payload: QuickScreenRequest) =>
-    request<QuickScreenResponse>('/api/research/discover/quick-screen', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<QuickScreenResponse>('/api/research/discover/quick-screen', payload),
 
   setDiscoveryState: (candidateKey: string, payload: UpsertDiscoveryStateRequest) =>
-    request<DiscoveryCandidateState>(
+    put<DiscoveryCandidateState>(
       `/api/research/discover/state/${encodeURIComponent(candidateKey)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   clearDiscoveryState: (candidateKey: string) =>
-    request<void>(`/api/research/discover/state/${encodeURIComponent(candidateKey)}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/research/discover/state/${encodeURIComponent(candidateKey)}`),
 };

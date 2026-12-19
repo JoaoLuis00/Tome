@@ -106,3 +106,85 @@ export function signClass(value: string | number | null | undefined): 'up' | 'do
 export function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
+
+export function safeHttpUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseOptionalNum(val: string | number | null | undefined): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const n = typeof val === 'number' ? val : Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function fmtCompactMoney(val: string | number | null | undefined, ccy = 'USD'): string {
+  const n = parseOptionalNum(val);
+  if (n === null) return '—';
+  const sign = n < 0 ? '-' : '';
+  return `${sign}${currencySymbol(ccy)}${fmtCompact(Math.abs(n))}`;
+}
+
+export function fmtUsdCompact(raw: string | number | null | undefined): string {
+  if (raw === null || raw === undefined || raw === '') return '—';
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return typeof raw === 'string' ? raw : '—';
+  const sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n);
+  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+export function fmtDec(val: string | null | undefined, digits = 2): string {
+  if (val == null || val === '') return '—';
+  const n = Number(val);
+  return Number.isFinite(n) ? n.toFixed(digits) : val;
+}
+
+export function countdownLabel(outcome: string, daysUntil: number): string {
+  if (outcome !== 'upcoming') return outcome.toUpperCase();
+  if (daysUntil === 0) return 'Today';
+  if (daysUntil > 0) return `in ${daysUntil}d`;
+  return `${Math.abs(daysUntil)}d overdue`;
+}
+
+export function optStr(raw: string): string | null {
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function legLabel(pc: string): string {
+  if (pc === 'call') return 'CALL';
+  if (pc === 'put') return 'PUT';
+  return 'SH';
+}
+
+export function actionBadge(action: string, deltaPct?: string | null): string {
+  if (action === 'new') return 'NEW';
+  if (action === 'exited') return 'EXITED';
+  if (action === 'unchanged') return 'FLAT';
+  if (deltaPct !== null && deltaPct !== undefined) return fmtPct(deltaPct, true, 1);
+  return action === 'added' ? 'ADDED' : 'TRIMMED';
+}
+
+export function stanceClass(stance?: string | null): string {
+  if (stance === 'bullish' || stance === 'bearish' || stance === 'neutral') return stance;
+  return '';
+}
+
+export function calcUpside(target?: string | null, price?: string | null): number | null {
+  if (!target || !price) return null;
+  const t = num(target);
+  const p = num(price);
+  if (t <= 0 || p <= 0) return null;
+  return ((t - p) / p) * 100;
+}

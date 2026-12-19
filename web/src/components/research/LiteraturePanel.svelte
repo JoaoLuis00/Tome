@@ -1,5 +1,6 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import { safeHttpUrl } from '../../lib/format';
   import { forensicsApi } from '../../lib/forensicsApi';
   import type {
     LiteratureMethodsHintsResponse,
@@ -86,21 +87,6 @@
 
   function currentScopeKey(): string {
     return `${assetId ?? ''}|${programId ?? ''}|${targetId ?? ''}`;
-  }
-
-  function safeHttpUrl(raw?: string | null): string | null {
-    if (!raw) return null;
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return parsed.toString();
-      }
-      return null;
-    } catch {
-      return null;
-    }
   }
 
   let lastScopeKey: string | null = null;

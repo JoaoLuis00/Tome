@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { assetSymbol, fmtCompact, fmtPct, num } from '../../lib/format';
+  import { actionBadge, assetSymbol, fmtCompact, fmtCompactMoney, fmtPct, legLabel, num } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
   import type {
     FundPositionAction,
@@ -44,33 +44,10 @@
     };
   });
 
-  function fmtUsdCompact(val: string | number): string {
-    const n = typeof val === 'number' ? val : num(val);
-    if (!Number.isFinite(n)) return '—';
-    const sign = n < 0 ? '-' : '';
-    return `${sign}$${fmtCompact(Math.abs(n))}`;
-  }
-
   function fmtShares(val: string): string {
     const n = num(val);
     if (!Number.isFinite(n)) return '—';
     return fmtCompact(n);
-  }
-
-  function actionBadge(action: FundPositionAction, deltaPct?: string | null): string {
-    if (action === 'new') return 'NEW';
-    if (action === 'exited') return 'EXITED';
-    if (action === 'unchanged') return 'FLAT';
-    if (deltaPct !== null && deltaPct !== undefined) {
-      return fmtPct(deltaPct, true, 1);
-    }
-    return action === 'added' ? 'ADDED' : 'TRIMMED';
-  }
-
-  function legLabel(pc: PutCall): string {
-    if (pc === 'call') return 'CALL';
-    if (pc === 'put') return 'PUT';
-    return 'SH';
   }
 </script>
 
@@ -83,7 +60,7 @@
           <strong>{summary.holders_count}</strong>
           {summary.holders_count === 1 ? 'fund holds' : 'funds hold'} {sym}
           <span>·</span>
-          <span>{fmtUsdCompact(summary.total_tracked_value_usd)}</span>
+          <span>{fmtCompactMoney(summary.total_tracked_value_usd, 'USD')}</span>
           {#if summary.total_pct_of_shares_outstanding}
             <span>·</span>
             <span>{num(summary.total_pct_of_shares_outstanding).toFixed(2)}% of shares</span>
@@ -141,7 +118,7 @@
                 <span class="leg-pill {row.put_call} mono">{legLabel(row.put_call)}</span>
               </td>
               <td class="num mono">{row.action === 'exited' ? '0' : fmtShares(row.shares)}</td>
-              <td class="num mono">{row.action === 'exited' ? '—' : fmtUsdCompact(row.value_usd)}</td>
+              <td class="num mono">{row.action === 'exited' ? '—' : fmtCompactMoney(row.value_usd, 'USD')}</td>
               <td class="num mono muted">
                 {row.action === 'exited' ? '—' : `${num(row.portfolio_weight_pct).toFixed(2)}%`}
               </td>

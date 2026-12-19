@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { fmtDec } from '../../lib/format';
   import {
     phase9aApi,
     type CensoringTippingPoint,
@@ -196,13 +197,6 @@
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : String(e);
     }
-  }
-
-  function fmtDec(val: string | null | undefined, digits = 3): string {
-    if (val == null || val === '') return '—';
-    const n = Number(val);
-    if (!Number.isFinite(n)) return val;
-    return n.toFixed(digits);
   }
 
   function fmtPct01(val: string | null | undefined): string {

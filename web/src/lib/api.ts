@@ -53,23 +53,37 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+export function withQuery(
+  path: string,
+  params?: Record<string, string | number | boolean | null | undefined>,
+): string {
+  if (!params) return path;
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+  }
+  const s = qs.toString();
+  return s ? `${path}?${s}` : path;
+}
+
+const send = <T>(method: string, path: string, body?: unknown): Promise<T> =>
+  request<T>(path, body === undefined ? { method } : { method, body: JSON.stringify(body) });
+
+export const post = <T>(path: string, body?: unknown) => send<T>('POST', path, body);
+export const put = <T>(path: string, body?: unknown) => send<T>('PUT', path, body);
+export const patch = <T>(path: string, body?: unknown) => send<T>('PATCH', path, body);
+export const del = <T = void>(path: string) => send<T>('DELETE', path);
+
 export const api = {
   listPortfolios: () => request<Portfolio[]>('/api/portfolios'),
 
   createPortfolio: (name: string, base_currency: Currency) =>
-    request<Portfolio>('/api/portfolios', {
-      method: 'POST',
-      body: JSON.stringify({ name, base_currency }),
-    }),
+    post<Portfolio>('/api/portfolios', { name, base_currency }),
 
   renamePortfolio: (id: string, name: string) =>
-    request<Portfolio>(`/api/portfolios/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ name }),
-    }),
+    patch<Portfolio>(`/api/portfolios/${id}`, { name }),
 
-  deletePortfolio: (id: string) =>
-    request<void>(`/api/portfolios/${id}`, { method: 'DELETE' }),
+  deletePortfolio: (id: string) => del(`/api/portfolios/${id}`),
 
   getHoldings: (portfolioId: string, includeClosed = false) =>
     request<HoldingsResponse>(
@@ -79,105 +93,81 @@ export const api = {
   getSnapshot: (
     portfolioId: string,
     opts: { offline?: boolean; ttlSecs?: number } = {},
-  ) => {
-    const params = new URLSearchParams();
-    if (opts.offline) params.set('offline', 'true');
-    if (opts.ttlSecs !== undefined) params.set('ttl_secs', String(opts.ttlSecs));
-    const qs = params.toString();
-    return request<SnapshotResponse>(
-      `/api/portfolios/${portfolioId}/snapshot${qs ? `?${qs}` : ''}`,
-    );
-  },
+  ) =>
+    request<SnapshotResponse>(
+      withQuery(`/api/portfolios/${portfolioId}/snapshot`, {
+        offline: opts.offline || undefined,
+        ttl_secs: opts.ttlSecs,
+      }),
+    ),
 
   getPerformance: (
     portfolioId: string,
     opts: { range?: PerformanceRange; offline?: boolean; ttlMins?: number } = {},
-  ) => {
-    const params = new URLSearchParams();
-    if (opts.range) params.set('range', opts.range);
-    if (opts.offline) params.set('offline', 'true');
-    if (opts.ttlMins !== undefined) params.set('ttl_mins', String(opts.ttlMins));
-    const qs = params.toString();
-    return request<PerformanceResponse>(
-      `/api/portfolios/${portfolioId}/performance${qs ? `?${qs}` : ''}`,
-    );
-  },
+  ) =>
+    request<PerformanceResponse>(
+      withQuery(`/api/portfolios/${portfolioId}/performance`, {
+        range: opts.range,
+        offline: opts.offline || undefined,
+        ttl_mins: opts.ttlMins,
+      }),
+    ),
 
-  listTransactions: (portfolioId: string, assetId?: string) => {
-    const qs = assetId ? `?asset_id=${encodeURIComponent(assetId)}` : '';
-    return request<TransactionEntry[]>(`/api/portfolios/${portfolioId}/transactions${qs}`);
-  },
+  listTransactions: (portfolioId: string, assetId?: string) =>
+    request<TransactionEntry[]>(
+      withQuery(`/api/portfolios/${portfolioId}/transactions`, { asset_id: assetId }),
+    ),
 
   createTransaction: (portfolioId: string, payload: CreateTransactionPayload) =>
-    request<unknown>(`/api/portfolios/${portfolioId}/transactions`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<unknown>(`/api/portfolios/${portfolioId}/transactions`, payload),
 
   deleteTransaction: (portfolioId: string, txId: string) =>
-    request<void>(`/api/portfolios/${portfolioId}/transactions/${txId}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/portfolios/${portfolioId}/transactions/${txId}`),
 
   listAssets: () => request<Asset[]>('/api/assets'),
 
   searchAssets: (q: string, limit = 8) =>
-    request<SearchResult[]>(
-      `/api/assets/search?q=${encodeURIComponent(q)}&limit=${limit}`,
-    ),
+    request<SearchResult[]>(withQuery('/api/assets/search', { q, limit })),
 
   lookupAsset: (symbol: string) =>
-    request<AssetMetadata>(`/api/assets/lookup?symbol=${encodeURIComponent(symbol)}`),
+    request<AssetMetadata>(withQuery('/api/assets/lookup', { symbol })),
 
-  createAsset: (symbol: string) =>
-    request<Asset>('/api/assets', {
-      method: 'POST',
-      body: JSON.stringify({ symbol }),
-    }),
+  createAsset: (symbol: string) => post<Asset>('/api/assets', { symbol }),
 
-  getAssetQuote: (assetId: string, opts: { offline?: boolean; ttlSecs?: number } = {}) => {
-    const params = new URLSearchParams();
-    if (opts.offline) params.set('offline', 'true');
-    if (opts.ttlSecs !== undefined) params.set('ttl_secs', String(opts.ttlSecs));
-    const qs = params.toString();
-    return request<AssetQuoteResponse>(
-      `/api/assets/${assetId}/quote${qs ? `?${qs}` : ''}`,
-    );
-  },
+  getAssetQuote: (assetId: string, opts: { offline?: boolean; ttlSecs?: number } = {}) =>
+    request<AssetQuoteResponse>(
+      withQuery(`/api/assets/${assetId}/quote`, {
+        offline: opts.offline || undefined,
+        ttl_secs: opts.ttlSecs,
+      }),
+    ),
 
-  getAssetHistory: (assetId: string, range: ChartRange, offline = false) => {
-    const params = new URLSearchParams({ range });
-    if (offline) params.set('offline', 'true');
-    return request<AssetHistoryResponse>(`/api/assets/${assetId}/history?${params}`);
-  },
+  getAssetHistory: (assetId: string, range: ChartRange, offline = false) =>
+    request<AssetHistoryResponse>(
+      withQuery(`/api/assets/${assetId}/history`, { range, offline: offline || undefined }),
+    ),
 
   getAssetFundamentals: (
     assetId: string,
     opts: { offline?: boolean; ttlSecs?: number } = {},
-  ) => {
-    const params = new URLSearchParams();
-    if (opts.offline) params.set('offline', 'true');
-    if (opts.ttlSecs !== undefined) params.set('ttl_secs', String(opts.ttlSecs));
-    const qs = params.toString();
-    return request<AssetFundamentalsResponse>(
-      `/api/assets/${assetId}/fundamentals${qs ? `?${qs}` : ''}`,
-    );
-  },
+  ) =>
+    request<AssetFundamentalsResponse>(
+      withQuery(`/api/assets/${assetId}/fundamentals`, {
+        offline: opts.offline || undefined,
+        ttl_secs: opts.ttlSecs,
+      }),
+    ),
 
-  listWatchlist: (opts: { offline?: boolean; ttlSecs?: number } = {}) => {
-    const params = new URLSearchParams();
-    if (opts.offline) params.set('offline', 'true');
-    if (opts.ttlSecs !== undefined) params.set('ttl_secs', String(opts.ttlSecs));
-    const qs = params.toString();
-    return request<WatchlistItem[]>(`/api/watchlist${qs ? `?${qs}` : ''}`);
-  },
+  listWatchlist: (opts: { offline?: boolean; ttlSecs?: number } = {}) =>
+    request<WatchlistItem[]>(
+      withQuery('/api/watchlist', {
+        offline: opts.offline || undefined,
+        ttl_secs: opts.ttlSecs,
+      }),
+    ),
 
   addWatchlist: (payload: { asset_id?: string; symbol?: string }) =>
-    request<WatchlistItem>('/api/watchlist', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<WatchlistItem>('/api/watchlist', payload),
 
-  removeWatchlist: (assetId: string) =>
-    request<void>(`/api/watchlist/${assetId}`, { method: 'DELETE' }),
+  removeWatchlist: (assetId: string) => del(`/api/watchlist/${assetId}`),
 };

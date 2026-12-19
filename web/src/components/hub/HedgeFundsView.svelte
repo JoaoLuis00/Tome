@@ -1,6 +1,6 @@
 <script lang="ts">
   import { api, ApiClientError } from '../../lib/api';
-  import { assetSymbol, fmtCompact, fmtPct, num } from '../../lib/format';
+  import { actionBadge as actionLabel, assetSymbol, fmtCompact, fmtPct, legLabel, num } from '../../lib/format';
   import { researchApi } from '../../lib/researchApi';
   import Icon from '../Icon.svelte';
   import type {
@@ -627,22 +627,6 @@
     if (!Number.isFinite(n) || n === 0) return '—';
     const sign = n > 0 ? '+' : '-';
     return `${sign}$${fmtCompact(Math.abs(n))}`;
-  }
-
-  function actionLabel(action: FundPositionAction, deltaPct?: string | null): string {
-    if (action === 'new') return 'NEW';
-    if (action === 'exited') return 'EXITED';
-    if (action === 'unchanged') return 'FLAT';
-    if (deltaPct !== null && deltaPct !== undefined) {
-      return fmtPct(deltaPct, true, 1);
-    }
-    return action === 'added' ? 'ADDED' : 'TRIMMED';
-  }
-
-  function legLabel(pc: PutCall): string {
-    if (pc === 'call') return 'CALL';
-    if (pc === 'put') return 'PUT';
-    return 'SH';
   }
 
   function categoryLabel(cat: FundCategory): string {

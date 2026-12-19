@@ -1,4 +1,4 @@
-import { request } from './api';
+import { del, post, put, request, withQuery } from './api';
 import type { ForensicsRiskTier, SafetyForensicsFlag } from './forensicsTypes';
 import type { ReadoutAuditFlag } from './researchTypes';
 
@@ -47,32 +47,14 @@ export interface StoredReadoutEndpoint extends ReadoutEndpoint {
   updated_at: string;
 }
 
-export interface UpsertReadoutEndpointPayload {
-  id?: string;
-  readout_id?: string;
+export type UpsertReadoutEndpointPayload = Partial<
+  Omit<ReadoutEndpoint, 'endpoint_name' | 'hierarchy' | 'endpoint_type'>
+> & {
   program_id?: string | null;
   endpoint_name: string;
   hierarchy: EndpointHierarchy;
   endpoint_type: EndpointType;
-  subgroup_label?: string | null;
-  higher_is_better?: boolean;
-  drug_n?: number | null;
-  drug_events?: number | null;
-  ctrl_n?: number | null;
-  ctrl_events?: number | null;
-  drug_censored?: number | null;
-  ctrl_censored?: number | null;
-  hazard_ratio?: string | null;
-  ci_low?: string | null;
-  ci_high?: string | null;
-  p_value?: string | null;
-  effect_size?: string | null;
-  standard_error?: string | null;
-  alpha_threshold?: string | null;
-  planned_phase3_n?: number | null;
-  planned_phase3_alpha?: string | null;
-  notes?: string;
-}
+};
 
 export interface FragilityResult {
   fragility_index: number;
@@ -516,19 +498,13 @@ export const phase9aApi = {
     ),
 
   upsertTrialEndpoint: (nctId: string, payload: UpsertReadoutEndpointPayload) =>
-    request<StoredReadoutEndpoint>(
+    post<StoredReadoutEndpoint>(
       `/api/research/trials/${encodeURIComponent(nctId)}/endpoints`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   deleteTrialEndpoint: (nctId: string, endpointId: string) =>
-    request<void>(
-      `/api/research/trials/${encodeURIComponent(nctId)}/endpoints/${encodeURIComponent(endpointId)}`,
-      { method: 'DELETE' },
-    ),
+    del(`/api/research/trials/${encodeURIComponent(nctId)}/endpoints/${encodeURIComponent(endpointId)}`),
 
   getTrialStatForensics: (nctId: string) =>
     request<TrialStatForensicsResponse>(
@@ -536,43 +512,30 @@ export const phase9aApi = {
     ),
 
   // 2. Safety Maturity & Organ-Origin Deconvolution
-  getTrialSafetyMaturity: (nctId: string, params?: SafetyMaturityParams) => {
-    const qs = new URLSearchParams();
-    if (params?.drug_class?.trim()) qs.set('drug_class', params.drug_class.trim());
-    if (params?.target_gene?.trim()) qs.set('target_gene', params.target_gene.trim());
-    if (params?.median_follow_up_months?.trim()) {
-      qs.set('median_follow_up_months', params.median_follow_up_months.trim());
-    }
-    if (params?.ae_terms?.trim()) qs.set('ae_terms', params.ae_terms.trim());
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<TrialSafetyMaturityResponse>(
-      `/api/research/trials/${encodeURIComponent(nctId)}/safety-maturity${suffix}`,
-    );
-  },
+  getTrialSafetyMaturity: (nctId: string, params?: SafetyMaturityParams) =>
+    request<TrialSafetyMaturityResponse>(
+      withQuery(`/api/research/trials/${encodeURIComponent(nctId)}/safety-maturity`, {
+        drug_class: params?.drug_class?.trim(),
+        target_gene: params?.target_gene?.trim(),
+        median_follow_up_months: params?.median_follow_up_months?.trim(),
+        ae_terms: params?.ae_terms?.trim(),
+      }),
+    ),
 
   // 3. Competitive Matrix & Cross-Trial De-Biaser
   listCompetitiveMatrices: () =>
     request<CompetitiveMatrixSet[]>('/api/research/competitive-matrices'),
 
   upsertCompetitiveMatrix: (payload: UpsertCompetitiveMatrixPayload) =>
-    request<CompetitiveMatrixSet>('/api/research/competitive-matrices', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    post<CompetitiveMatrixSet>('/api/research/competitive-matrices', payload),
 
   deleteCompetitiveMatrix: (id: string) =>
-    request<void>(`/api/research/competitive-matrices/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/research/competitive-matrices/${encodeURIComponent(id)}`),
 
   compareCompetitiveMatrixInline: (payload: {
     therapeutic_area?: TherapeuticAreaWeighting;
     entries: CompetitiveProgramEntry[];
-  }) =>
-    request<CompetitiveMatrixReport>('/api/research/competitive-matrices/compare', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  }) => post<CompetitiveMatrixReport>('/api/research/competitive-matrices/compare', payload),
 
   compareSavedCompetitiveMatrix: (id: string) =>
     request<CompetitiveMatrixReport>(
@@ -586,12 +549,9 @@ export const phase9aApi = {
     ),
 
   putProgramCommercialIp: (programId: string, payload: PutProgramCommercialIpPayload) =>
-    request<ProgramCommercialIpResponse>(
+    put<ProgramCommercialIpResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/commercial-ip`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 
   getProgramRnpvRegulatory: (programId: string) =>
@@ -600,11 +560,8 @@ export const phase9aApi = {
     ),
 
   postProgramRnpvRegulatory: (programId: string, payload: PostRnpvRegulatoryPayload) =>
-    request<ProgramRnpvRegulatoryResponse>(
+    post<ProgramRnpvRegulatoryResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/rnpv-regulatory`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
+      payload,
     ),
 };

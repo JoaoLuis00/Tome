@@ -1,4 +1,4 @@
-import { request } from './api';
+import { post, put, request, withQuery } from './api';
 import type {
   ForensicsRiskTier,
   ForensicsSeverity,
@@ -777,111 +777,61 @@ export interface ProgramModalityAuditResponse {
 // ============================================================================
 
 export const phase9bApi = {
-  simulatePkPd(spec: ModalityPkPdSpec): Promise<PkPdSimulationResult> {
-    return request<PkPdSimulationResult>('/api/research/pkpd/simulate', {
-      method: 'POST',
-      body: JSON.stringify(spec),
-    });
-  },
+  simulatePkPd: (spec: ModalityPkPdSpec) =>
+    post<PkPdSimulationResult>('/api/research/pkpd/simulate', spec),
 
-  getProgramPkPdSpec(programId: string): Promise<ProgramPkPdSpecResponse> {
-    return request<ProgramPkPdSpecResponse>(
+  getProgramPkPdSpec: (programId: string) =>
+    request<ProgramPkPdSpecResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/pkpd-spec`,
-    );
-  },
+    ),
 
-  putProgramPkPdSpec(
-    programId: string,
-    payload: PutProgramPkPdSpecRequest,
-  ): Promise<ProgramPkPdSpecResponse> {
-    return request<ProgramPkPdSpecResponse>(
+  putProgramPkPdSpec: (programId: string, payload: PutProgramPkPdSpecRequest) =>
+    put<ProgramPkPdSpecResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/pkpd-spec`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
-    );
-  },
+      payload,
+    ),
 
-  listSurrogates(params?: {
-    ta?: SurrogateTherapeuticArea | '';
-    q?: string;
-  }): Promise<SurrogatesListResponse> {
-    const qs = new URLSearchParams();
-    if (params?.ta) qs.set('ta', params.ta);
-    if (params?.q?.trim()) qs.set('q', params.q.trim());
-    const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<SurrogatesListResponse>(`/api/research/surrogates${suffix}`);
-  },
+  listSurrogates: (params?: { ta?: SurrogateTherapeuticArea | ''; q?: string }) =>
+    request<SurrogatesListResponse>(
+      withQuery('/api/research/surrogates', { ta: params?.ta, q: params?.q?.trim() }),
+    ),
 
-  evaluateSurrogacy(input: TranslationalChainInput): Promise<TranslationalChainAudit> {
-    return request<TranslationalChainAudit>('/api/research/surrogacy/evaluate', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    });
-  },
+  evaluateSurrogacy: (input: TranslationalChainInput) =>
+    post<TranslationalChainAudit>('/api/research/surrogacy/evaluate', input),
 
-  getProgramTranslationalChain(programId: string): Promise<ProgramTranslationalChainResponse> {
-    return request<ProgramTranslationalChainResponse>(
+  getProgramTranslationalChain: (programId: string) =>
+    request<ProgramTranslationalChainResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/translational-chain`,
-    );
-  },
+    ),
 
-  putProgramTranslationalChain(
-    programId: string,
-    input: TranslationalChainInput,
-  ): Promise<ProgramTranslationalChainResponse> {
-    return request<ProgramTranslationalChainResponse>(
+  putProgramTranslationalChain: (programId: string, input: TranslationalChainInput) =>
+    put<ProgramTranslationalChainResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/translational-chain`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      },
-    );
-  },
+      input,
+    ),
 
-  getProgramPreclinicalAudit(programId: string): Promise<ProgramPreclinicalAuditResponse> {
-    return request<ProgramPreclinicalAuditResponse>(
+  getProgramPreclinicalAudit: (programId: string) =>
+    request<ProgramPreclinicalAuditResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/preclinical-audit`,
-    );
-  },
+    ),
 
-  putProgramPreclinicalAudit(
-    programId: string,
-    input: PreclinicalStudyInput,
-  ): Promise<ProgramPreclinicalAuditResponse> {
-    return request<ProgramPreclinicalAuditResponse>(
+  putProgramPreclinicalAudit: (programId: string, input: PreclinicalStudyInput) =>
+    put<ProgramPreclinicalAuditResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/preclinical-audit`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      },
-    );
-  },
+      input,
+    ),
 
-  evaluateModalityFit(payload: EvaluateModalityFitRequest): Promise<EvaluateModalityFitResponse> {
-    return request<EvaluateModalityFitResponse>('/api/research/modality-fit/evaluate', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  },
+  evaluateModalityFit: (payload: EvaluateModalityFitRequest) =>
+    post<EvaluateModalityFitResponse>('/api/research/modality-fit/evaluate', payload),
 
-  getProgramModalityAudit(programId: string): Promise<ProgramModalityAuditResponse> {
-    return request<ProgramModalityAuditResponse>(
+  getProgramModalityAudit: (programId: string) =>
+    request<ProgramModalityAuditResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/modality-audit`,
-    );
-  },
+    ),
 
-  putProgramModalityAudit(
-    programId: string,
-    payload: EvaluateModalityFitRequest,
-  ): Promise<ProgramModalityAuditResponse> {
-    return request<ProgramModalityAuditResponse>(
+  putProgramModalityAudit: (programId: string, payload: EvaluateModalityFitRequest) =>
+    put<ProgramModalityAuditResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/modality-audit`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      },
-    );
-  },
+      payload,
+    ),
 };

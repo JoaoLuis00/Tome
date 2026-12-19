@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { optStr } from '../../lib/format';
   import {
     phase9aApi,
     type AssessmentMethod,
@@ -229,11 +230,6 @@
       entries[0].is_candidate = true;
     }
     if (expandedBaselineIdx === idx) expandedBaselineIdx = null;
-  }
-
-  function optStr(v: string): string | null {
-    const t = v.trim();
-    return t ? t : null;
   }
 
   function optInt(v: string): number | null {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { assetSymbol, fmtMoney, fmtPct, num, signClass } from '../../lib/format';
+  import { assetSymbol, calcUpside, fmtMoney, fmtPct, num, signClass, stanceClass } from '../../lib/format';
   import { forensicsApi } from '../../lib/forensicsApi';
   import type { CalibrationScorecardResponse } from '../../lib/forensicsTypes';
   import { researchApi } from '../../lib/researchApi';
@@ -139,21 +139,6 @@
     const n = Number(val);
     if (!Number.isFinite(n) || n === 0) return '';
     return n > 0 ? 'up' : 'down';
-  }
-
-  function stanceClass(stance?: ThesisStance | null): string {
-    if (stance === 'bullish') return 'bullish';
-    if (stance === 'bearish') return 'bearish';
-    if (stance === 'neutral') return 'neutral';
-    return '';
-  }
-
-  function calcUpside(target?: string | null, price?: string | null): number | null {
-    if (!target || !price) return null;
-    const t = num(target);
-    const p = num(price);
-    if (t <= 0 || p <= 0) return null;
-    return ((t - p) / p) * 100;
   }
 </script>
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { forensicsApi } from '../../lib/forensicsApi';
+  import { safeHttpUrl } from '../../lib/format';
   import {
     GENETIC_DIRECTIONALITY_LABELS,
     type GeneticDirectionality,
@@ -84,21 +85,6 @@
 
   function formatStage(stage: string): string {
     return STAGE_LABELS[stage] ?? stage;
-  }
-
-  function safeHttpUrl(raw?: string | null): string | null {
-    if (!raw) return null;
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        return parsed.toString();
-      }
-      return null;
-    } catch {
-      return null;
-    }
   }
 
   function isNumericPmid(raw?: string | null): boolean {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { countdownLabel } from '../../lib/format';
   import type { Asset } from '../../lib/types';
   import type {
     AssetCatalystRow,
@@ -387,13 +388,6 @@
   function typeLabel(t: CatalystType): string {
     return CATALYST_TYPES.find((x) => x.value === t)?.label ?? t;
   }
-
-  function countdownLabel(c: AssetCatalystRow): string {
-    if (c.outcome !== 'upcoming') return c.outcome.toUpperCase();
-    if (c.days_until === 0) return 'Today';
-    if (c.days_until > 0) return `in ${c.days_until}d`;
-    return `${Math.abs(c.days_until)}d overdue`;
-  }
 </script>
 
 <section class="res-card">
@@ -636,7 +630,7 @@
                 class:overdue={c.outcome === 'upcoming' && c.days_until < 0}
                 class:resolved={c.outcome !== 'upcoming'}
               >
-                {countdownLabel(c)}
+                {countdownLabel(c.outcome, c.days_until)}
               </span>
             </div>
 

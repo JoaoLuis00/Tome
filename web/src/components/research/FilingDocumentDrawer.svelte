@@ -1,5 +1,6 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import { safeHttpUrl } from '../../lib/format';
   import type {
     FilingDocumentDetail,
     FilingDocumentsResponse,
@@ -53,16 +54,6 @@
   let savingReadout = $state(false);
   let extractError = $state<string | null>(null);
   let loadSeq = 0;
-
-  function safeHttpUrl(raw?: string | null): string | null {
-    if (!raw) return null;
-    try {
-      const parsed = new URL(raw);
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
-    } catch {
-      return null;
-    }
-  }
 
   const activeDoc = $derived<FilingDocumentDetail | null>(
     data?.documents.find((d) => d.doc_role === activeRole) ?? data?.documents[0] ?? null,

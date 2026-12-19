@@ -1,12 +1,16 @@
 <script lang="ts">
   import {
     assetSymbol,
+    calcUpside,
     currencySymbol,
     fmtCompact,
+    fmtCompactMoney,
     fmtMoney,
     fmtPct,
     num,
+    parseOptionalNum,
     signClass,
+    stanceClass,
   } from '../../lib/format';
   import {
     FINANCING_TRAP_LABELS,
@@ -171,12 +175,6 @@
   function sortIndicator(key: SortKey): string {
     if (sortKey !== key) return '';
     return sortDir === 'asc' ? ' ▲' : ' ▼';
-  }
-
-  function parseOptionalNum(val: string | null | undefined): number | null {
-    if (val === null || val === undefined || val === '') return null;
-    const n = Number(val);
-    return Number.isFinite(n) ? n : null;
   }
 
   function compareNullableNum(a: number | null, b: number | null, dir: number): number {
@@ -354,13 +352,6 @@
   const criticalCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'critical').length);
   const watchCount = $derived(scopedRows.filter((r) => r.runway?.tier === 'watch').length);
 
-  function fmtCompactMoney(val: string | null | undefined, ccy: string): string {
-    if (val === null || val === undefined || val === '') return '—';
-    const n = num(val);
-    const sign = n < 0 ? '-' : '';
-    return `${sign}${currencySymbol(ccy)}${fmtCompact(Math.abs(n))}`;
-  }
-
   function stageRank(s?: ProgramStage | null): number | null {
     switch (s) {
       case 'preclinical':
@@ -438,13 +429,6 @@
     );
   }
 
-  function stanceClass(stance?: ThesisStance | null): string {
-    if (stance === 'bullish') return 'bullish';
-    if (stance === 'bearish') return 'bearish';
-    if (stance === 'neutral') return 'neutral';
-    return '';
-  }
-
   function tierShort(tier?: RunwayTier | null): string {
     switch (tier) {
       case 'critical':
@@ -458,14 +442,6 @@
       default:
         return '—';
     }
-  }
-
-  function calcUpside(target?: string | null, price?: string | null): number | null {
-    if (!target || !price) return null;
-    const t = num(target);
-    const p = num(price);
-    if (t <= 0 || p <= 0) return null;
-    return ((t - p) / p) * 100;
   }
 </script>
 

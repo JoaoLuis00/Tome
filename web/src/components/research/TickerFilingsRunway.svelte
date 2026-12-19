@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { assetSymbol, currencySymbol, fmtCompact, fmtPct, num } from '../../lib/format';
+  import { assetSymbol, currencySymbol, fmtCompact, fmtCompactMoney, fmtPct, num } from '../../lib/format';
   import { forensicsApi } from '../../lib/forensicsApi';
   import {
     MATERIAL_8K_ITEM_LABELS,
@@ -435,13 +435,6 @@
         savingOverrides = false;
       }
     }
-  }
-
-  function fmtCompactMoney(val: string | null | undefined, ccy: string): string {
-    if (val === null || val === undefined || val === '') return '—';
-    const n = num(val);
-    const sign = n < 0 ? '-' : '';
-    return `${sign}${currencySymbol(ccy)}${fmtCompact(Math.abs(n))}`;
   }
 
   function tierLabel(tier: RunwayTier): string {

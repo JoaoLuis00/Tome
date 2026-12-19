@@ -14,15 +14,9 @@
     WatchlistItem,
   } from './lib/types';
   import CommandPalette, { type HubTab, type PaletteMode } from './components/CommandPalette.svelte';
-  import ResearchHubView from './components/hub/ResearchHubView.svelte';
   import OverviewView from './components/OverviewView.svelte';
-  import PortfolioModal from './components/PortfolioModal.svelte';
-  import SettingsModal from './components/SettingsModal.svelte';
   import TabBar from './components/TabBar.svelte';
-  import TickerView from './components/TickerView.svelte';
   import TopBar from './components/TopBar.svelte';
-  import TradeModal from './components/TradeModal.svelte';
-  import TransactionsView from './components/TransactionsView.svelte';
   import WatchlistRail from './components/WatchlistRail.svelte';
 
   let portfolios = $state<Portfolio[]>([]);
@@ -791,88 +785,94 @@
           onRetry={() => activePortfolioId && loadPortfolioData(activePortfolioId)}
         />
       {:else if activeTab === 'RESEARCH'}
-        <ResearchHubView
-          {refreshTick}
-          initialTab={researchHubInitialTab}
-          initialCatalystId={researchHubCatalystId}
-          initialFundId={researchHubFundId}
-          navTick={researchHubNavTick}
-          {unreadAlerts}
-          activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
-          activePortfolioAssetIds={snapshot && snapshot.portfolio.id === activePortfolioId
-            ? snapshot.positions.map((p) => p.asset.id)
-            : []}
-          activePortfolioLoading={snapshotLoading ||
-            (activePortfolioId !== null && snapshot?.portfolio.id !== activePortfolioId)}
-          {watchlists}
-          {activeWatchlistId}
-          onTabChange={(t) => (researchHubInitialTab = t)}
-          onCatalystNavConsumed={() => (researchHubCatalystId = null)}
-          onFundNavConsumed={() => (researchHubFundId = null)}
-          onOpenSettings={() => (settingsModalOpen = true)}
-          onOpenAsset={openAssetTab}
-          onOpenAssetById={(assetId, target) => {
-            void openAssetById(assetId, target);
-          }}
-          onOpenFund={(fundId) => openHubTab('funds', { fundId })}
-          onUnreadChange={(cnt) => (unreadAlerts = cnt)}
-          onToast={showToast}
-        />
-      {:else if activeTab === 'TRANSACTIONS'}
-        <TransactionsView
-          {transactions}
-          loading={txLoading}
-          error={txError}
-          initialFilter={txFilterPrefill}
-          filterTick={txFilterTick}
-          onRetry={() => activePortfolioId && loadTransactions(activePortfolioId)}
-          onDelete={handleDeleteTx}
-          onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
-          onOpenTickerById={(assetId) => {
-            void openAssetById(assetId);
-          }}
-        />
-      {:else if activeTickerAsset}
-        {#key activeTickerAsset.id}
-          <TickerView
-            asset={activeTickerAsset}
-            portfolioId={activePortfolioId}
-            baseCurrency={activePortfolio?.base_currency ?? 'USD'}
-            position={activeTickerPosition}
-            quote={quotesByAssetId[activeTickerAsset.id] ?? activeTickerPosition?.quote ?? null}
-            watched={watchedSet.has(activeTickerAsset.id)}
-            {offline}
-            {theme}
+        {#await import('./components/hub/ResearchHubView.svelte') then { default: ResearchHubView }}
+          <ResearchHubView
             {refreshTick}
-            initialViewMode={
-              tickerNavTarget?.assetId === activeTickerAsset.id
-                ? tickerNavTarget.viewMode
-                : undefined
-            }
-            initialResearchSubTab={
-              tickerNavTarget?.assetId === activeTickerAsset.id
-                ? tickerNavTarget.researchSubTab
-                : undefined
-            }
-            navTick={
-              tickerNavTarget?.assetId === activeTickerAsset.id ? tickerNavTarget.tick : 0
-            }
-            onNavConsumed={() => {
-              if (tickerNavTarget?.assetId === activeTickerAsset.id) {
-                tickerNavTarget = null;
-              }
+            initialTab={researchHubInitialTab}
+            initialCatalystId={researchHubCatalystId}
+            initialFundId={researchHubFundId}
+            navTick={researchHubNavTick}
+            {unreadAlerts}
+            activePortfolioName={activePortfolio?.name ?? 'Portfolio'}
+            activePortfolioAssetIds={snapshot && snapshot.portfolio.id === activePortfolioId
+              ? snapshot.positions.map((p) => p.asset.id)
+              : []}
+            activePortfolioLoading={snapshotLoading ||
+              (activePortfolioId !== null && snapshot?.portfolio.id !== activePortfolioId)}
+            {watchlists}
+            {activeWatchlistId}
+            onTabChange={(t) => (researchHubInitialTab = t)}
+            onCatalystNavConsumed={() => (researchHubCatalystId = null)}
+            onFundNavConsumed={() => (researchHubFundId = null)}
+            onOpenSettings={() => (settingsModalOpen = true)}
+            onOpenAsset={openAssetTab}
+            onOpenAssetById={(assetId, target) => {
+              void openAssetById(assetId, target);
             }}
-            onQuoteLoaded={mergeQuote}
-            onToggleWatch={toggleWatchAsset}
-            onOpenTrade={(symbol, kind, price) =>
-              (tradeModal = { open: true, symbol, kind, price })}
-            onViewTransactions={(ticker) => {
-              txFilterPrefill = ticker;
-              txFilterTick += 1;
-              activeTab = 'TRANSACTIONS';
-            }}
+            onOpenFund={(fundId) => openHubTab('funds', { fundId })}
+            onUnreadChange={(cnt) => (unreadAlerts = cnt)}
             onToast={showToast}
           />
+        {/await}
+      {:else if activeTab === 'TRANSACTIONS'}
+        {#await import('./components/TransactionsView.svelte') then { default: TransactionsView }}
+          <TransactionsView
+            {transactions}
+            loading={txLoading}
+            error={txError}
+            initialFilter={txFilterPrefill}
+            filterTick={txFilterTick}
+            onRetry={() => activePortfolioId && loadTransactions(activePortfolioId)}
+            onDelete={handleDeleteTx}
+            onOpenTrade={() => (tradeModal = { open: true, kind: 'buy' })}
+            onOpenTickerById={(assetId) => {
+              void openAssetById(assetId);
+            }}
+          />
+        {/await}
+      {:else if activeTickerAsset}
+        {#key activeTickerAsset.id}
+          {#await import('./components/TickerView.svelte') then { default: TickerView }}
+            <TickerView
+              asset={activeTickerAsset}
+              portfolioId={activePortfolioId}
+              baseCurrency={activePortfolio?.base_currency ?? 'USD'}
+              position={activeTickerPosition}
+              quote={quotesByAssetId[activeTickerAsset.id] ?? activeTickerPosition?.quote ?? null}
+              watched={watchedSet.has(activeTickerAsset.id)}
+              {offline}
+              {theme}
+              {refreshTick}
+              initialViewMode={
+                tickerNavTarget?.assetId === activeTickerAsset.id
+                  ? tickerNavTarget.viewMode
+                  : undefined
+              }
+              initialResearchSubTab={
+                tickerNavTarget?.assetId === activeTickerAsset.id
+                  ? tickerNavTarget.researchSubTab
+                  : undefined
+              }
+              navTick={
+                tickerNavTarget?.assetId === activeTickerAsset.id ? tickerNavTarget.tick : 0
+              }
+              onNavConsumed={() => {
+                if (tickerNavTarget?.assetId === activeTickerAsset.id) {
+                  tickerNavTarget = null;
+                }
+              }}
+              onQuoteLoaded={mergeQuote}
+              onToggleWatch={toggleWatchAsset}
+              onOpenTrade={(symbol, kind, price) =>
+                (tradeModal = { open: true, symbol, kind, price })}
+              onViewTransactions={(ticker) => {
+                txFilterPrefill = ticker;
+                txFilterTick += 1;
+                activeTab = 'TRANSACTIONS';
+              }}
+              onToast={showToast}
+            />
+          {/await}
         {/key}
       {/if}
     </div>
@@ -880,48 +880,54 @@
 </div>
 
 {#if tradeModal.open && activePortfolio}
-  <TradeModal
-    portfolioId={activePortfolio.id}
-    portfolioName={activePortfolio.name}
-    positions={snapshot?.positions ?? []}
-    initialSymbol={tradeModal.symbol ?? ''}
-    initialKind={tradeModal.kind ?? 'buy'}
-    initialPrice={tradeModal.price ?? ''}
-    onClose={() => (tradeModal = { open: false })}
-    onSaved={async () => {
-      await refreshAll(true);
-      showToast('Transaction recorded');
-    }}
-  />
+  {#await import('./components/TradeModal.svelte') then { default: TradeModal }}
+    <TradeModal
+      portfolioId={activePortfolio.id}
+      portfolioName={activePortfolio.name}
+      positions={snapshot?.positions ?? []}
+      initialSymbol={tradeModal.symbol ?? ''}
+      initialKind={tradeModal.kind ?? 'buy'}
+      initialPrice={tradeModal.price ?? ''}
+      onClose={() => (tradeModal = { open: false })}
+      onSaved={async () => {
+        await refreshAll(true);
+        showToast('Transaction recorded');
+      }}
+    />
+  {/await}
 {/if}
 
 {#if portfolioModalOpen}
-  <PortfolioModal
-    {portfolios}
-    {activePortfolioId}
-    onClose={() => (portfolioModalOpen = false)}
-    onCreated={async (created) => {
-      portfolios = [...portfolios, created].sort((a, b) => a.name.localeCompare(b.name));
-      await handleSelectPortfolio(created.id);
-      showToast(`Created portfolio "${created.name}"`);
-    }}
-    onRenamed={handlePortfolioRenamed}
-    onDeleted={async (id) => {
-      portfolios = portfolios.filter((p) => p.id !== id);
-      if (activePortfolioId === id && portfolios[0]) {
-        await handleSelectPortfolio(portfolios[0].id);
-      }
-      showToast('Portfolio deleted');
-    }}
-  />
+  {#await import('./components/PortfolioModal.svelte') then { default: PortfolioModal }}
+    <PortfolioModal
+      {portfolios}
+      {activePortfolioId}
+      onClose={() => (portfolioModalOpen = false)}
+      onCreated={async (created) => {
+        portfolios = [...portfolios, created].sort((a, b) => a.name.localeCompare(b.name));
+        await handleSelectPortfolio(created.id);
+        showToast(`Created portfolio "${created.name}"`);
+      }}
+      onRenamed={handlePortfolioRenamed}
+      onDeleted={async (id) => {
+        portfolios = portfolios.filter((p) => p.id !== id);
+        if (activePortfolioId === id && portfolios[0]) {
+          await handleSelectPortfolio(portfolios[0].id);
+        }
+        showToast('Portfolio deleted');
+      }}
+    />
+  {/await}
 {/if}
 
 {#if settingsModalOpen}
-  <SettingsModal
-    onClose={() => (settingsModalOpen = false)}
-    onSaved={() => showToast('Settings saved')}
-    onToast={showToast}
-  />
+  {#await import('./components/SettingsModal.svelte') then { default: SettingsModal }}
+    <SettingsModal
+      onClose={() => (settingsModalOpen = false)}
+      onSaved={() => showToast('Settings saved')}
+      onToast={showToast}
+    />
+  {/await}
 {/if}
 
 <CommandPalette

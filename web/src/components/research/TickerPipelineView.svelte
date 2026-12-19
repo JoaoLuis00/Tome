@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { fmtUsdCompact, parseOptionalNum } from '../../lib/format';
   import type { Asset } from '../../lib/types';
   import type {
     CatalystDraft,
@@ -223,13 +224,6 @@
   let discoverError = $state<string | null>(null);
   let discoverHits = $state<ClinicalTrialSearchHit[]>([]);
   let trackingHitNct = $state<string | null>(null);
-
-  function parseOptionalNum(raw?: string | null): number | null {
-    if (raw === null || raw === undefined || raw === '') return null;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  }
-
   let deletingProgramId = $state<string | null>(null);
   let deletingTrialId = $state<string | null>(null);
   let discoverSearchSeq = 0;
@@ -659,17 +653,6 @@
       trial_id: trial.id,
       notes: `ClinicalTrials.gov ${trial.nct_id} (${trial.overall_status || 'status unknown'})`,
     });
-  }
-
-  function fmtUsdCompact(raw?: string | null): string {
-    const v = parseOptionalNum(raw);
-    if (v === null) return '—';
-    const abs = Math.abs(v);
-    const sign = v < 0 ? '-' : '';
-    if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(2)}B`;
-    if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(1)}M`;
-    if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(0)}K`;
-    return `${sign}$${abs.toFixed(0)}`;
   }
 
   function stageLabel(s?: ProgramStage | null): string {

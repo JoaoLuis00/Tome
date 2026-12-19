@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { fmtUsdCompact } from '../../lib/format';
   import {
     phase9aApi,
     type CommercialModel,
@@ -315,18 +316,6 @@
     } else {
       expeditedDesignations = [...expeditedDesignations, d];
     }
-  }
-
-  function fmtUsdCompact(raw: string | null | undefined): string {
-    if (raw == null || raw === '') return '—';
-    const n = Number(raw);
-    if (!Number.isFinite(n)) return raw;
-    const sign = n < 0 ? '-' : '';
-    const abs = Math.abs(n);
-    if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
-    if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
-    if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(0)}K`;
-    return `${sign}$${abs.toFixed(0)}`;
   }
 
   function fmtRatioPct(raw: string | null | undefined): string {

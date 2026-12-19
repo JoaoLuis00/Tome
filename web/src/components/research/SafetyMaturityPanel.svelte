@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { fmtDec } from '../../lib/format';
   import {
     phase9aApi,
     type AeOriginTag,
@@ -79,13 +80,6 @@
     } finally {
       if (seq === loadSeq && id === nctId) loading = false;
     }
-  }
-
-  function fmtDec(val: string | null | undefined, digits = 2): string {
-    if (val == null || val === '') return '—';
-    const n = Number(val);
-    if (!Number.isFinite(n)) return val;
-    return n.toFixed(digits);
   }
 
   function riskClass(tier: string): string {

@@ -1,4 +1,4 @@
-import { request } from './api';
+import { del, post, put, request, withQuery } from './api';
 import type { DrugModality, ProgramStage } from './researchTypes';
 
 // ============================================================================
@@ -745,10 +745,7 @@ export interface ProgramShelfProvenanceResponse {
 export const phase9cApi = {
   // Feature #8: Silent Conviction
   evaluateSilentConviction: (input: SilentConvictionInput) =>
-    request<SilentConvictionReport>('/api/research/silent-conviction/evaluate', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    post<SilentConvictionReport>('/api/research/silent-conviction/evaluate', input),
 
   getProgramSilentConviction: (programId: string) =>
     request<ProgramSilentConvictionResponse>(
@@ -756,30 +753,22 @@ export const phase9cApi = {
     ),
 
   putProgramSilentConviction: (programId: string, input: SilentConvictionInput) =>
-    request<ProgramSilentConvictionResponse>(
+    put<ProgramSilentConvictionResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/silent-conviction`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      },
+      input,
     ),
 
   // Feature #9: Apex Specialist Cap-Table Forensics
-  listApexSpecialists: (params?: { tier?: ApexTier; q?: string }) => {
-    const sp = new URLSearchParams();
-    if (params?.tier) sp.set('tier', params.tier);
-    if (params?.q?.trim()) sp.set('q', params.q.trim());
-    const qs = sp.toString();
-    return request<ApexSpecialistsListResponse>(
-      `/api/research/captable/apex-specialists${qs ? `?${qs}` : ''}`,
-    );
-  },
+  listApexSpecialists: (params?: { tier?: ApexTier; q?: string }) =>
+    request<ApexSpecialistsListResponse>(
+      withQuery('/api/research/captable/apex-specialists', {
+        tier: params?.tier,
+        q: params?.q?.trim(),
+      }),
+    ),
 
   evaluateCapTable: (input: CapTableForensicsInput) =>
-    request<CapTableCorneringReport>('/api/research/captable/evaluate', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    post<CapTableCorneringReport>('/api/research/captable/evaluate', input),
 
   getCompanyCapTableForensics: (ticker: string) =>
     request<CompanyCapTableForensicsResponse>(
@@ -787,41 +776,27 @@ export const phase9cApi = {
     ),
 
   putCompanyCapTableForensics: (ticker: string, input: CapTableForensicsInput) =>
-    request<CompanyCapTableForensicsResponse>(
+    put<CompanyCapTableForensicsResponse>(
       `/api/research/companies/${encodeURIComponent(ticker)}/captable-forensics`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      },
+      input,
     ),
 
   // Feature #10A: Event-Driven Shockwave Hunter
   scanShockwave: (input: ShockwaveEventInput) =>
-    request<ShockwaveScanReport>('/api/research/shockwave/scan', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    post<ShockwaveScanReport>('/api/research/shockwave/scan', input),
 
   listShockwaveScans: () =>
     request<ShockwaveScansListResponse>('/api/research/shockwave/scans'),
 
   saveShockwaveScan: (body: { id?: string; label?: string; input: ShockwaveEventInput }) =>
-    request<SavedShockwaveScanResponse>('/api/research/shockwave/scans', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    post<SavedShockwaveScanResponse>('/api/research/shockwave/scans', body),
 
   deleteShockwaveScan: (id: string) =>
-    request<void>(`/api/research/shockwave/scans/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+    del(`/api/research/shockwave/scans/${encodeURIComponent(id)}`),
 
   // Feature #10B: Big Pharma Shelf-Arbitrage Provenance
   evaluateShelfArbitrage: (input: ShelfProvenanceInput) =>
-    request<ShelfArbitrageReport>('/api/research/shelf-arbitrage/evaluate', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    post<ShelfArbitrageReport>('/api/research/shelf-arbitrage/evaluate', input),
 
   getProgramShelfProvenance: (programId: string) =>
     request<ProgramShelfProvenanceResponse>(
@@ -829,11 +804,8 @@ export const phase9cApi = {
     ),
 
   putProgramShelfProvenance: (programId: string, input: ShelfProvenanceInput) =>
-    request<ProgramShelfProvenanceResponse>(
+    put<ProgramShelfProvenanceResponse>(
       `/api/research/programs/${encodeURIComponent(programId)}/shelf-provenance`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(input),
-      },
+      input,
     ),
 };

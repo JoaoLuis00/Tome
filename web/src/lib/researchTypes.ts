@@ -799,8 +799,6 @@ export type FundCategory =
 
 export type PutCall = 'equity' | 'call' | 'put';
 
-export type AmendmentType = 'restatement' | 'new_holdings';
-
 export type FundPositionAction = 'new' | 'added' | 'unchanged' | 'trimmed' | 'exited';
 
 export interface TrackedFund {

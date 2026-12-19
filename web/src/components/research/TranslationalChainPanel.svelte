@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiClientError } from '../../lib/api';
+  import { optStr } from '../../lib/format';
   import {
     CONFIDENCE_TIER_LABELS,
     FDA_PRECEDENT_LABELS,
@@ -102,10 +103,6 @@
   let lastProgramId: string | null = null;
   let loadSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function optStr(v: string): string | null {
-    return v.trim() ? v.trim() : null;
-  }
 
   function triToBool(v: 'unknown' | 'yes' | 'no'): boolean | null {
     if (v === 'yes') return true;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { optStr } from '../../lib/format';
   import { forensicsApi } from '../../lib/forensicsApi';
   import type {
     CatalystRubricResponse,
@@ -97,11 +98,6 @@
       cancelled = true;
     };
   });
-
-  function optStr(raw: string): string | null {
-    const trimmed = raw.trim();
-    return trimmed ? trimmed : null;
-  }
 
   async function handleSave(e: SubmitEvent) {
     e.preventDefault();

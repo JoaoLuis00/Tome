@@ -1,5 +1,6 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
+  import { safeHttpUrl } from '../../lib/format';
   import type {
     AssetPressReleasesResponse,
     SecFilingDocumentMeta,
@@ -25,16 +26,6 @@
   let feedDraft = $state('');
   let savingFeed = $state(false);
   let loadSeq = 0;
-
-  function safeHttpUrl(raw?: string | null): string | null {
-    if (!raw) return null;
-    try {
-      const parsed = new URL(raw);
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
-    } catch {
-      return null;
-    }
-  }
 
   async function load(id: string) {
     const seq = ++loadSeq;

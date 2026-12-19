@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { assetSymbol } from '../../lib/format';
+  import { assetSymbol, countdownLabel } from '../../lib/format';
   import { forensicsApi } from '../../lib/forensicsApi';
   import type {
     CatalystPayoffProfile,
@@ -331,13 +331,6 @@
     return CATALYST_TYPES.find((x) => x.value === t)?.label ?? t;
   }
 
-  function countdownLabel(row: CrossPortfolioCatalystRow): string {
-    if (row.catalyst.outcome !== 'upcoming') return row.catalyst.outcome.toUpperCase();
-    if (row.days_until === 0) return 'Today';
-    if (row.days_until > 0) return `in ${row.days_until}d`;
-    return `${Math.abs(row.days_until)}d overdue`;
-  }
-
   function precisionLabel(p: DatePrecision): string {
     switch (p) {
       case 'exact':
@@ -658,7 +651,7 @@
                       class:overdue={c.outcome === 'upcoming' && row.days_until < 0}
                       class:resolved={c.outcome !== 'upcoming'}
                     >
-                      {countdownLabel(row)}
+                      {countdownLabel(row.catalyst.outcome, row.days_until)}
                     </span>
                   </div>
 
@@ -821,7 +814,7 @@
               class:overdue={c.outcome === 'upcoming' && row.days_until < 0}
               class:resolved={c.outcome !== 'upcoming'}
             >
-              {countdownLabel(row)}
+              {countdownLabel(row.catalyst.outcome, row.days_until)}
             </span>
           </div>
           <div style="font-size:15.5px;font-weight:600;margin-top:6px;line-height:1.35">
