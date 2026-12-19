@@ -89,144 +89,47 @@ fn item(key: &str, label: &str, weight_pct: u8) -> CmcChecklistItem {
 
 /// Return a modality-tailored pre-BLA CMC readiness checklist whose item weights sum to 100.
 pub fn default_cmc_checklist_for_modality(modality: DrugModality) -> Vec<CmcChecklistItem> {
-    match modality {
-        DrugModality::GeneTherapy | DrugModality::GeneEditing => vec![
-            item(
-                "potency_assay",
-                "Validated potency assay & FDA alignment",
-                30,
-            ),
-            item(
-                "empty_full_capsid",
-                "Empty/full capsid ratio & vector purity control",
-                25,
-            ),
-            item(
-                "process_comparability",
-                "Clinical-to-commercial vector comparability",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & viral clearance",
-                20,
-            ),
+    #[rustfmt::skip]
+    let rows: &[(&str, &str, u8)] = match modality {
+        DrugModality::GeneTherapy | DrugModality::GeneEditing => &[
+            ("potency_assay", "Validated potency assay & FDA alignment", 30),
+            ("empty_full_capsid", "Empty/full capsid ratio & vector purity control", 25),
+            ("process_comparability", "Clinical-to-commercial vector comparability", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & viral clearance", 20),
         ],
-        DrugModality::CellTherapy => vec![
-            item(
-                "potency_release",
-                "Release potency & viability assay validation",
-                30,
-            ),
-            item(
-                "vein_to_vein_chain",
-                "Chain-of-identity & vein-to-vein turnaround",
-                25,
-            ),
-            item(
-                "manufacturing_success",
-                "Commercial-scale batch success rate (>95%)",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & cryopreservation",
-                20,
-            ),
+        DrugModality::CellTherapy => &[
+            ("potency_release", "Release potency & viability assay validation", 30),
+            ("vein_to_vein_chain", "Chain-of-identity & vein-to-vein turnaround", 25),
+            ("manufacturing_success", "Commercial-scale batch success rate (>95%)", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & cryopreservation", 20),
         ],
-        DrugModality::Adc => vec![
-            item(
-                "dar_distribution",
-                "Drug-to-Antibody Ratio (DAR) & conjugation control",
-                30,
-            ),
-            item(
-                "free_payload_spec",
-                "Free payload / linker stability & impurity specs",
-                25,
-            ),
-            item(
-                "dual_supply_chain",
-                "mAb + linker-payload dual CDMO comparability",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & high-potency containment",
-                20,
-            ),
+        DrugModality::Adc => &[
+            ("dar_distribution", "Drug-to-Antibody Ratio (DAR) & conjugation control", 30),
+            ("free_payload_spec", "Free payload / linker stability & impurity specs", 25),
+            ("dual_supply_chain", "mAb + linker-payload dual CDMO comparability", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & high-potency containment", 20),
         ],
-        DrugModality::Aso | DrugModality::Mrna | DrugModality::Rnai => vec![
-            item(
-                "oligo_purity",
-                "Oligo/mRNA sequence integrity & impurity profile",
-                30,
-            ),
-            item(
-                "lnp_encapsulation",
-                "Delivery/LNP encapsulation & stability control",
-                25,
-            ),
-            item(
-                "process_comparability",
-                "Commercial synthesis scale-up comparability",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & cold-chain validation",
-                20,
-            ),
+        DrugModality::Aso | DrugModality::Mrna | DrugModality::Rnai => &[
+            ("oligo_purity", "Oligo/mRNA sequence integrity & impurity profile", 30),
+            ("lnp_encapsulation", "Delivery/LNP encapsulation & stability control", 25),
+            ("process_comparability", "Commercial synthesis scale-up comparability", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & cold-chain validation", 20),
         ],
-        DrugModality::Antibody | DrugModality::Bispecific => vec![
-            item(
-                "cell_line_comparability",
-                "Commercial cell-line & glycosylation comparability",
-                30,
-            ),
-            item(
-                "potency_assay",
-                "Validated bioassay / binding potency release spec",
-                25,
-            ),
-            item(
-                "formulation_stability",
-                "Drug product formulation & shelf-life stability",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & PPQ batches",
-                20,
-            ),
+        DrugModality::Antibody | DrugModality::Bispecific => &[
+            ("cell_line_comparability", "Commercial cell-line & glycosylation comparability", 30),
+            ("potency_assay", "Validated bioassay / binding potency release spec", 25),
+            ("formulation_stability", "Drug product formulation & shelf-life stability", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & PPQ batches", 20),
         ],
-        DrugModality::SmallMolecule
-        | DrugModality::Degrader
-        | DrugModality::Peptide
-        | DrugModality::Radioligand
-        | DrugModality::Other => vec![
-            item(
-                "api_polymorph_control",
-                "API route, polymorph & nitrosamine/impurity control",
-                30,
-            ),
-            item(
-                "dissolution_bioequiv",
-                "Commercial formulation dissolution & bioequivalence",
-                25,
-            ),
-            item(
-                "ppq_stability",
-                "PPQ validation batches & ICH stability data",
-                25,
-            ),
-            item(
-                "pai_readiness",
-                "Pre-Approval Inspection (PAI) & secondary API site",
-                20,
-            ),
+        DrugModality::SmallMolecule | DrugModality::Degrader | DrugModality::Peptide
+        | DrugModality::Radioligand | DrugModality::Other => &[
+            ("api_polymorph_control", "API route, polymorph & nitrosamine/impurity control", 30),
+            ("dissolution_bioequiv", "Commercial formulation dissolution & bioequivalence", 25),
+            ("ppq_stability", "PPQ validation batches & ICH stability data", 25),
+            ("pai_readiness", "Pre-Approval Inspection (PAI) & secondary API site", 20),
         ],
-    }
+    };
+    rows.iter().map(|(k, l, w)| item(k, l, *w)).collect()
 }
 
 /// Score a CMC readiness checklist, returning `(readiness_score_pct, readiness_tier)`.
@@ -319,6 +222,37 @@ struct NormalizedPkPdParams {
 }
 
 fn normalize_spec(spec: &ModalityPkPdSpec) -> Result<NormalizedPkPdParams, String> {
+    let base = |modality,
+                fu,
+                comp,
+                hl,
+                tau,
+                cmax,
+                cmin,
+                bio,
+                active,
+                hill,
+                noael,
+                herg,
+                tmdd,
+                raw_cmin| {
+        NormalizedPkPdParams {
+            modality,
+            fu_plasma: fu,
+            compartment_multiplier: comp,
+            half_life_hours: hl,
+            dosing_interval_hours: tau,
+            eff_cmax_total_nm: cmax,
+            eff_cmin_total_nm: cmin,
+            biochemical_ic50_nm: bio,
+            active_ic50_nm: active,
+            hill_n: hill,
+            free_noael_nm: noael,
+            herg_ic50_nm: herg,
+            tmdd_threshold_nm: tmdd,
+            raw_cmin_total_nm: raw_cmin,
+        }
+    };
     let params = match spec {
         ModalityPkPdSpec::SmallMolecule {
             fu_plasma,
@@ -332,22 +266,22 @@ fn normalize_spec(spec: &ModalityPkPdSpec) -> Result<NormalizedPkPdParams, Strin
             hill_n,
             free_noael_nm,
             herg_ic50_nm,
-        } => NormalizedPkPdParams {
-            modality: "small_molecule",
-            fu_plasma: *fu_plasma,
-            compartment_multiplier: *kpuu,
-            half_life_hours: *half_life_hours,
-            dosing_interval_hours: *dosing_interval_hours,
-            eff_cmax_total_nm: *cmax_total_nm,
-            eff_cmin_total_nm: *cmin_total_nm,
-            biochemical_ic50_nm: *biochemical_ic50_nm,
-            active_ic50_nm: *cellular_ic50_nm,
-            hill_n: *hill_n,
-            free_noael_nm: *free_noael_nm,
-            herg_ic50_nm: *herg_ic50_nm,
-            tmdd_threshold_nm: None,
-            raw_cmin_total_nm: *cmin_total_nm,
-        },
+        } => base(
+            "small_molecule",
+            *fu_plasma,
+            *kpuu,
+            *half_life_hours,
+            *dosing_interval_hours,
+            *cmax_total_nm,
+            *cmin_total_nm,
+            *biochemical_ic50_nm,
+            *cellular_ic50_nm,
+            *hill_n,
+            *free_noael_nm,
+            *herg_ic50_nm,
+            None,
+            *cmin_total_nm,
+        ),
         ModalityPkPdSpec::MonoclonalAntibody {
             fu_plasma,
             kpuu,
@@ -360,22 +294,22 @@ fn normalize_spec(spec: &ModalityPkPdSpec) -> Result<NormalizedPkPdParams, Strin
             cellular_ic50_nm,
             hill_n,
             free_noael_nm,
-        } => NormalizedPkPdParams {
-            modality: "monoclonal_antibody",
-            fu_plasma: *fu_plasma,
-            compartment_multiplier: *kpuu,
-            half_life_hours: *fcrn_half_life_days * dec!(24),
-            dosing_interval_hours: *dosing_interval_hours,
-            eff_cmax_total_nm: *cmax_total_nm,
-            eff_cmin_total_nm: *cmin_total_nm,
-            biochemical_ic50_nm: *biochemical_ic50_nm,
-            active_ic50_nm: *cellular_ic50_nm,
-            hill_n: *hill_n,
-            free_noael_nm: *free_noael_nm,
-            herg_ic50_nm: None,
-            tmdd_threshold_nm: *tmdd_threshold_nm,
-            raw_cmin_total_nm: *cmin_total_nm,
-        },
+        } => base(
+            "monoclonal_antibody",
+            *fu_plasma,
+            *kpuu,
+            *fcrn_half_life_days * dec!(24),
+            *dosing_interval_hours,
+            *cmax_total_nm,
+            *cmin_total_nm,
+            *biochemical_ic50_nm,
+            *cellular_ic50_nm,
+            *hill_n,
+            *free_noael_nm,
+            None,
+            *tmdd_threshold_nm,
+            *cmin_total_nm,
+        ),
         ModalityPkPdSpec::Adc {
             fu_plasma,
             kpuu,
@@ -393,22 +327,22 @@ fn normalize_spec(spec: &ModalityPkPdSpec) -> Result<NormalizedPkPdParams, Strin
             if *dar <= Decimal::ZERO {
                 return Err("ADC DAR must be > 0".to_string());
             }
-            NormalizedPkPdParams {
-                modality: "adc",
-                fu_plasma: *fu_plasma,
-                compartment_multiplier: *kpuu,
-                half_life_hours: *half_life_hours,
-                dosing_interval_hours: *dosing_interval_hours,
-                eff_cmax_total_nm: *cmax_total_nm * *dar,
-                eff_cmin_total_nm: *cmin_total_nm * *dar,
-                biochemical_ic50_nm: *biochemical_ic50_nm,
-                active_ic50_nm: *payload_free_ic50_nm,
-                hill_n: *hill_n,
-                free_noael_nm: *free_noael_nm,
-                herg_ic50_nm: *herg_ic50_nm,
-                tmdd_threshold_nm: None,
-                raw_cmin_total_nm: *cmin_total_nm,
-            }
+            base(
+                "adc",
+                *fu_plasma,
+                *kpuu,
+                *half_life_hours,
+                *dosing_interval_hours,
+                *cmax_total_nm * *dar,
+                *cmin_total_nm * *dar,
+                *biochemical_ic50_nm,
+                *payload_free_ic50_nm,
+                *hill_n,
+                *free_noael_nm,
+                *herg_ic50_nm,
+                None,
+                *cmin_total_nm,
+            )
         }
         ModalityPkPdSpec::Oligonucleotide {
             fu_plasma,
@@ -426,50 +360,61 @@ fn normalize_spec(spec: &ModalityPkPdSpec) -> Result<NormalizedPkPdParams, Strin
             if *hepatic_uptake_ratio <= Decimal::ZERO {
                 return Err("hepatic_uptake_ratio must be > 0".to_string());
             }
-            NormalizedPkPdParams {
-                modality: "oligonucleotide",
-                fu_plasma: *fu_plasma,
-                compartment_multiplier: *kpuu * *hepatic_uptake_ratio,
-                half_life_hours: *tissue_half_life_days * dec!(24),
-                dosing_interval_hours: *dosing_interval_hours,
-                eff_cmax_total_nm: *cmax_total_nm,
-                eff_cmin_total_nm: *cmin_total_nm,
-                biochemical_ic50_nm: *biochemical_ic50_nm,
-                active_ic50_nm: *cellular_ic50_nm,
-                hill_n: *hill_n,
-                free_noael_nm: *free_noael_nm,
-                herg_ic50_nm: None,
-                tmdd_threshold_nm: None,
-                raw_cmin_total_nm: *cmin_total_nm,
-            }
+            base(
+                "oligonucleotide",
+                *fu_plasma,
+                *kpuu * *hepatic_uptake_ratio,
+                *tissue_half_life_days * dec!(24),
+                *dosing_interval_hours,
+                *cmax_total_nm,
+                *cmin_total_nm,
+                *biochemical_ic50_nm,
+                *cellular_ic50_nm,
+                *hill_n,
+                *free_noael_nm,
+                None,
+                None,
+                *cmin_total_nm,
+            )
         }
     };
 
-    if params.fu_plasma <= Decimal::ZERO || params.fu_plasma > Decimal::ONE {
-        return Err("fu_plasma must be in (0, 1]".to_string());
+    let checks = [
+        (
+            params.fu_plasma <= Decimal::ZERO || params.fu_plasma > Decimal::ONE,
+            "fu_plasma must be in (0, 1]",
+        ),
+        (
+            params.compartment_multiplier <= Decimal::ZERO,
+            "kpuu must be > 0",
+        ),
+        (
+            params.half_life_hours <= Decimal::ZERO,
+            "half-life must be > 0",
+        ),
+        (
+            params.dosing_interval_hours <= Decimal::ZERO,
+            "dosing_interval_hours must be > 0",
+        ),
+        (
+            params.eff_cmax_total_nm <= Decimal::ZERO || params.eff_cmin_total_nm <= Decimal::ZERO,
+            "cmax_total_nm and cmin_total_nm must be > 0",
+        ),
+        (
+            params.eff_cmax_total_nm < params.eff_cmin_total_nm,
+            "cmax_total_nm must be >= cmin_total_nm",
+        ),
+        (
+            params.biochemical_ic50_nm <= Decimal::ZERO || params.active_ic50_nm <= Decimal::ZERO,
+            "IC50 values must be > 0",
+        ),
+        (params.hill_n <= Decimal::ZERO, "hill_n must be > 0"),
+    ];
+    for (bad, msg) in checks {
+        if bad {
+            return Err(msg.to_string());
+        }
     }
-    if params.compartment_multiplier <= Decimal::ZERO {
-        return Err("kpuu must be > 0".to_string());
-    }
-    if params.half_life_hours <= Decimal::ZERO {
-        return Err("half-life must be > 0".to_string());
-    }
-    if params.dosing_interval_hours <= Decimal::ZERO {
-        return Err("dosing_interval_hours must be > 0".to_string());
-    }
-    if params.eff_cmax_total_nm <= Decimal::ZERO || params.eff_cmin_total_nm <= Decimal::ZERO {
-        return Err("cmax_total_nm and cmin_total_nm must be > 0".to_string());
-    }
-    if params.eff_cmax_total_nm < params.eff_cmin_total_nm {
-        return Err("cmax_total_nm must be >= cmin_total_nm".to_string());
-    }
-    if params.biochemical_ic50_nm <= Decimal::ZERO || params.active_ic50_nm <= Decimal::ZERO {
-        return Err("IC50 values must be > 0".to_string());
-    }
-    if params.hill_n <= Decimal::ZERO {
-        return Err("hill_n must be > 0".to_string());
-    }
-
     Ok(params)
 }
 
@@ -559,15 +504,23 @@ pub fn simulate_modality_pk_pd(spec: &ModalityPkPdSpec) -> Result<PkPdSimulation
     }
 
     let mut alerts = Vec::new();
+    let mut push_alert = |code: &str, title: &str, severity, message: String| {
+        alerts.push(PkPdWindowAlert {
+            code: code.to_string(),
+            title: title.to_string(),
+            severity,
+            message,
+        });
+    };
     let ppb_compartment_mirage = p.eff_cmin_total_nm >= p.biochemical_ic50_nm
         && (cmin_unbound_compartment_nm < p.active_ic50_nm || ro_trough_pct < dec!(50.00));
 
     if ppb_compartment_mirage {
-        alerts.push(PkPdWindowAlert {
-            code: "ppb_compartment_mirage".to_string(),
-            title: "PPB/Compartment Mirage".to_string(),
-            severity: PkPdAlertSeverity::Critical,
-            message: format!(
+        push_alert(
+            "ppb_compartment_mirage",
+            "PPB/Compartment Mirage",
+            PkPdAlertSeverity::Critical,
+            format!(
                 "Total trough ({} nM) exceeds biochemical IC50 ({} nM), but free compartment trough ({} nM) falls short of cellular potency ({} nM; RO_trough {}%).",
                 p.eff_cmin_total_nm.round_dp(2),
                 p.biochemical_ic50_nm.round_dp(2),
@@ -575,57 +528,55 @@ pub fn simulate_modality_pk_pd(spec: &ModalityPkPdSpec) -> Result<PkPdSimulation
                 p.active_ic50_nm.round_dp(2),
                 ro_trough_pct
             ),
-        });
+        );
     }
 
     if let Some(thresh) = p.tmdd_threshold_nm
         && thresh > Decimal::ZERO
         && p.raw_cmin_total_nm < thresh
     {
-        alerts.push(PkPdWindowAlert {
-            code: "tmdd_nonlinear_sink".to_string(),
-            title: "TMDD Nonlinear Sink Risk".to_string(),
-            severity: PkPdAlertSeverity::Warning,
-            message: format!(
+        push_alert(
+            "tmdd_nonlinear_sink",
+            "TMDD Nonlinear Sink Risk",
+            PkPdAlertSeverity::Warning,
+            format!(
                 "mAb trough ({} nM) drops below TMDD saturation threshold ({} nM), risking rapid target-mediated clearance.",
                 p.raw_cmin_total_nm.round_dp(2),
                 thresh.round_dp(2)
             ),
-        });
+        );
     }
 
     if let Some(ti_noael) = ti_free_noael
         && ti_noael < dec!(3.00)
     {
-        alerts.push(PkPdWindowAlert {
-            code: "narrow_free_noael_ti".to_string(),
-            title: "Narrow Free NOAEL Margin".to_string(),
-            severity: if ti_noael < dec!(1.00) {
+        push_alert(
+            "narrow_free_noael_ti",
+            "Narrow Free NOAEL Margin",
+            if ti_noael < dec!(1.00) {
                 PkPdAlertSeverity::Critical
             } else {
                 PkPdAlertSeverity::Warning
             },
-            message: format!(
+            format!(
                 "Free NOAEL therapeutic index is {ti_noael}x (free Cmax {cmax_unbound_plasma_nm} nM)."
             ),
-        });
+        );
     }
 
     if let Some(ti_herg) = ti_free_herg
         && ti_herg < dec!(30.00)
     {
-        alerts.push(PkPdWindowAlert {
-            code: "herg_liability".to_string(),
-            title: "hERG Safety Margin Alert".to_string(),
-            severity: if ti_herg < dec!(10.00) {
+        push_alert(
+            "herg_liability",
+            "hERG Safety Margin Alert",
+            if ti_herg < dec!(10.00) {
                 PkPdAlertSeverity::Critical
             } else {
                 PkPdAlertSeverity::Warning
             },
-            message: format!(
-                "Free hERG therapeutic index is {ti_herg}x (< 30x Redfern safety threshold)."
-            ),
-        });
+            format!("Free hERG therapeutic index is {ti_herg}x (< 30x Redfern safety threshold)."),
+        );
     }
 
     let coverage_tier = if ro_trough_pct >= dec!(75.00) {

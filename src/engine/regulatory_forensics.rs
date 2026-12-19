@@ -30,237 +30,50 @@ pub const RPDD_APPROVAL_SUNSET_DAY: u32 = 30;
 
 /// Returns the seeded, curated table of canonical FDA Division Accelerated Approval precedents.
 pub fn fda_division_precedents() -> Vec<FdaDivisionPrecedent> {
-    vec![
-        // ---- Oncology (CDER OOD / CBER OTP) ----
-        FdaDivisionPrecedent {
-            drug_name: "Retevmo (selpercatinib)".into(),
-            indication: "RET-altered NSCLC / thyroid cancer".into(),
-            division: FdaReviewDivision::Oncology,
-            approval_year: 2020,
-            single_arm: true,
-            enrollment_n: 105,
-            surrogate_endpoint: "ORR and DoR (BICR)".into(),
-            expedited_designations: vec![ExpeditedDesignation::Btd, ExpeditedDesignation::Orphan],
-            notes: "LIBRETTO-001 Phase 1/2 single-arm registrational cohort".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Lumakras (sotorasib)".into(),
-            indication: "KRAS G12C-mutated NSCLC".into(),
-            division: FdaReviewDivision::Oncology,
-            approval_year: 2021,
-            single_arm: true,
-            enrollment_n: 124,
-            surrogate_endpoint: "ORR and DoR (BICR)".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "CodeBreaK 100 Phase 1/2 single-arm expansion".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Krazati (adagrasib)".into(),
-            indication: "KRAS G12C-mutated NSCLC".into(),
-            division: FdaReviewDivision::Oncology,
-            approval_year: 2022,
-            single_arm: true,
-            enrollment_n: 112,
-            surrogate_endpoint: "ORR and DoR".into(),
-            expedited_designations: vec![ExpeditedDesignation::Btd, ExpeditedDesignation::Orphan],
-            notes: "KRYSTAL-1 Phase 1/2 single-arm cohort".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Keytruda (pembrolizumab MSI-H)".into(),
-            indication: "Tissue-agnostic MSI-H/dMMR solid tumors".into(),
-            division: FdaReviewDivision::Oncology,
-            approval_year: 2017,
-            single_arm: true,
-            enrollment_n: 149,
-            surrogate_endpoint: "ORR and DoR".into(),
-            expedited_designations: vec![ExpeditedDesignation::Btd],
-            notes: "Pooled single-arm Phase 1/2 cohorts".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Blincyto (blinatumomab)".into(),
-            indication: "Relapsed/refractory B-cell ALL".into(),
-            division: FdaReviewDivision::Oncology,
-            approval_year: 2014,
-            single_arm: true,
-            enrollment_n: 185,
-            surrogate_endpoint: "CR/CRh and MRD negativity".into(),
-            expedited_designations: vec![ExpeditedDesignation::Btd, ExpeditedDesignation::Orphan],
-            notes: "Single-arm Phase 2 registrational study".into(),
-        },
-        // ---- Neurology (CDER DN1/DN2 / CBER) ----
-        FdaDivisionPrecedent {
-            drug_name: "Elevidys (delandistrogene moxeparvovec)".into(),
-            indication: "Duchenne muscular dystrophy (DMD)".into(),
-            division: FdaReviewDivision::Neurology,
-            approval_year: 2023,
-            single_arm: true,
-            enrollment_n: 40,
-            surrogate_endpoint: "Micro-dystrophin expression".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::Rpdd,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Small-N biomarker AA with RPDD PRV award".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Qalsody (tofersen)".into(),
-            indication: "SOD1-ALS".into(),
-            division: FdaReviewDivision::Neurology,
-            approval_year: 2023,
-            single_arm: false,
-            enrollment_n: 108,
-            surrogate_endpoint: "Plasma NfL (neurofilament light) reduction".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "FDA accepted plasma NfL as reasonably likely surrogate".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Amondys 45 (casimersen)".into(),
-            indication: "DMD exon 45 skipping".into(),
-            division: FdaReviewDivision::Neurology,
-            approval_year: 2021,
-            single_arm: false,
-            enrollment_n: 43,
-            surrogate_endpoint: "Skeletal muscle dystrophin increase".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Interim biomarker cohort from ESSENCE".into(),
-        },
-        // ---- Rare Disease (CDER DRD / CBER OTP) ----
-        FdaDivisionPrecedent {
-            drug_name: "Zolgensma (onasemnogene abeparvovec)".into(),
-            indication: "Spinal muscular atrophy (SMA)".into(),
-            division: FdaReviewDivision::RareDisease,
-            approval_year: 2019,
-            single_arm: true,
-            enrollment_n: 21,
-            surrogate_endpoint: "Event-free survival / motor milestone achievement".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::Rpdd,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Single-arm STR1VE/START cohorts with RPDD PRV".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Skysona (elivaldogene autotemcel)".into(),
-            indication: "Cerebral adrenoleukodystrophy (CALD)".into(),
-            division: FdaReviewDivision::RareDisease,
-            approval_year: 2022,
-            single_arm: true,
-            enrollment_n: 32,
-            surrogate_endpoint: "Major functional disability (MFD)-free survival".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::Rpdd,
-            ],
-            notes: "Single-arm Phase 2/3 gene therapy with RPDD PRV".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Oxbryta (voxelotor)".into(),
-            indication: "Sickle cell disease".into(),
-            division: FdaReviewDivision::RareDisease,
-            approval_year: 2019,
-            single_arm: false,
-            enrollment_n: 90,
-            surrogate_endpoint: "Hemoglobin response (>1 g/dL increase)".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Surrogate hemoglobin endpoint AA".into(),
-        },
-        // ---- Cardio-Renal (CDER DCN / DCard) ----
-        FdaDivisionPrecedent {
-            drug_name: "Filspari (sparsentan)".into(),
-            indication: "IgA nephropathy (IgAN)".into(),
-            division: FdaReviewDivision::CardioRenal,
-            approval_year: 2023,
-            single_arm: false,
-            enrollment_n: 281,
-            surrogate_endpoint: "UPCR proteinuria reduction at 36 weeks".into(),
-            expedited_designations: vec![ExpeditedDesignation::Orphan],
-            notes: "Interim UPCR surrogate cohort from PROTECT".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Tarpeyo (budesonide delayed-release)".into(),
-            indication: "IgA nephropathy (IgAN)".into(),
-            division: FdaReviewDivision::CardioRenal,
-            approval_year: 2021,
-            single_arm: false,
-            enrollment_n: 199,
-            surrogate_endpoint: "UPCR proteinuria reduction at 9 months".into(),
-            expedited_designations: vec![ExpeditedDesignation::Orphan],
-            notes: "NefIgArd Part A surrogate UPCR AA".into(),
-        },
-        // ---- Immunology & Inflammation (CDER DDI / DII / Hepatology) ----
-        FdaDivisionPrecedent {
-            drug_name: "Spevigo (spesolimab)".into(),
-            indication: "Generalized pustular psoriasis (GPP) flares".into(),
-            division: FdaReviewDivision::Immunology,
-            approval_year: 2022,
-            single_arm: false,
-            enrollment_n: 53,
-            surrogate_endpoint: "GPPGA pustulation subscore of 0".into(),
-            expedited_designations: vec![ExpeditedDesignation::Btd, ExpeditedDesignation::Orphan],
-            notes: "Small-N Effisayil 1 pivotal Phase 2".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Rezdiffra (resmetirom)".into(),
-            indication: "Noncirrhotic MASH with liver fibrosis".into(),
-            division: FdaReviewDivision::Immunology,
-            approval_year: 2024,
-            single_arm: false,
-            enrollment_n: 888,
-            surrogate_endpoint: "MASH resolution / >=1 stage fibrosis improvement".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Histologic surrogate AA in MAESTRO-NASH".into(),
-        },
-        // ---- Infectious Disease (CDER DAI / DAV) ----
-        FdaDivisionPrecedent {
-            drug_name: "Pretomanid".into(),
-            indication: "XDR / treatment-intolerant MDR tuberculosis".into(),
-            division: FdaReviewDivision::Infectious,
-            approval_year: 2019,
-            single_arm: true,
-            enrollment_n: 109,
-            surrogate_endpoint: "Sputum culture conversion (6-month negative)".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Orphan,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Single-arm Nix-TB registrational study".into(),
-        },
-        FdaDivisionPrecedent {
-            drug_name: "Rukobia (fostemsavir)".into(),
-            indication: "Heavily treatment-experienced multidrug-resistant HIV-1".into(),
-            division: FdaReviewDivision::Infectious,
-            approval_year: 2020,
-            single_arm: true,
-            enrollment_n: 99,
-            surrogate_endpoint: "HIV-1 RNA viral load reduction".into(),
-            expedited_designations: vec![
-                ExpeditedDesignation::Btd,
-                ExpeditedDesignation::FastTrack,
-            ],
-            notes: "Non-randomized cohort in BRIGHTE".into(),
-        },
-    ]
+    use ExpeditedDesignation::{Btd, FastTrack, Orphan, Rpdd};
+    use FdaReviewDivision::{
+        CardioRenal, Immunology, Infectious, Neurology, Oncology, RareDisease,
+    };
+
+    #[rustfmt::skip]
+    #[allow(clippy::type_complexity)]
+    const ROWS: &[(&str, &str, FdaReviewDivision, i32, bool, u32, &str, &[ExpeditedDesignation], &str)] = &[
+        ("Retevmo (selpercatinib)", "RET-altered NSCLC / thyroid cancer", Oncology, 2020, true, 105, "ORR and DoR (BICR)", &[Btd, Orphan], "LIBRETTO-001 Phase 1/2 single-arm registrational cohort"),
+        ("Lumakras (sotorasib)", "KRAS G12C-mutated NSCLC", Oncology, 2021, true, 124, "ORR and DoR (BICR)", &[Btd, Orphan, FastTrack], "CodeBreaK 100 Phase 1/2 single-arm expansion"),
+        ("Krazati (adagrasib)", "KRAS G12C-mutated NSCLC", Oncology, 2022, true, 112, "ORR and DoR", &[Btd, Orphan], "KRYSTAL-1 Phase 1/2 single-arm cohort"),
+        ("Keytruda (pembrolizumab MSI-H)", "Tissue-agnostic MSI-H/dMMR solid tumors", Oncology, 2017, true, 149, "ORR and DoR", &[Btd], "Pooled single-arm Phase 1/2 cohorts"),
+        ("Blincyto (blinatumomab)", "Relapsed/refractory B-cell ALL", Oncology, 2014, true, 185, "CR/CRh and MRD negativity", &[Btd, Orphan], "Single-arm Phase 2 registrational study"),
+        ("Elevidys (delandistrogene moxeparvovec)", "Duchenne muscular dystrophy (DMD)", Neurology, 2023, true, 40, "Micro-dystrophin expression", &[Orphan, Rpdd, FastTrack], "Small-N biomarker AA with RPDD PRV award"),
+        ("Qalsody (tofersen)", "SOD1-ALS", Neurology, 2023, false, 108, "Plasma NfL (neurofilament light) reduction", &[Orphan, FastTrack], "FDA accepted plasma NfL as reasonably likely surrogate"),
+        ("Amondys 45 (casimersen)", "DMD exon 45 skipping", Neurology, 2021, false, 43, "Skeletal muscle dystrophin increase", &[Orphan, FastTrack], "Interim biomarker cohort from ESSENCE"),
+        ("Zolgensma (onasemnogene abeparvovec)", "Spinal muscular atrophy (SMA)", RareDisease, 2019, true, 21, "Event-free survival / motor milestone achievement", &[Btd, Orphan, Rpdd, FastTrack], "Single-arm STR1VE/START cohorts with RPDD PRV"),
+        ("Skysona (elivaldogene autotemcel)", "Cerebral adrenoleukodystrophy (CALD)", RareDisease, 2022, true, 32, "Major functional disability (MFD)-free survival", &[Btd, Orphan, Rpdd], "Single-arm Phase 2/3 gene therapy with RPDD PRV"),
+        ("Oxbryta (voxelotor)", "Sickle cell disease", RareDisease, 2019, false, 90, "Hemoglobin response (>1 g/dL increase)", &[Btd, Orphan, FastTrack], "Surrogate hemoglobin endpoint AA"),
+        ("Filspari (sparsentan)", "IgA nephropathy (IgAN)", CardioRenal, 2023, false, 281, "UPCR proteinuria reduction at 36 weeks", &[Orphan], "Interim UPCR surrogate cohort from PROTECT"),
+        ("Tarpeyo (budesonide delayed-release)", "IgA nephropathy (IgAN)", CardioRenal, 2021, false, 199, "UPCR proteinuria reduction at 9 months", &[Orphan], "NefIgArd Part A surrogate UPCR AA"),
+        ("Spevigo (spesolimab)", "Generalized pustular psoriasis (GPP) flares", Immunology, 2022, false, 53, "GPPGA pustulation subscore of 0", &[Btd, Orphan], "Small-N Effisayil 1 pivotal Phase 2"),
+        ("Rezdiffra (resmetirom)", "Noncirrhotic MASH with liver fibrosis", Immunology, 2024, false, 888, "MASH resolution / >=1 stage fibrosis improvement", &[Btd, FastTrack], "Histologic surrogate AA in MAESTRO-NASH"),
+        ("Pretomanid", "XDR / treatment-intolerant MDR tuberculosis", Infectious, 2019, true, 109, "Sputum culture conversion (6-month negative)", &[Orphan, FastTrack], "Single-arm Nix-TB registrational study"),
+        ("Rukobia (fostemsavir)", "Heavily treatment-experienced multidrug-resistant HIV-1", Infectious, 2020, true, 99, "HIV-1 RNA viral load reduction", &[Btd, FastTrack], "Non-randomized cohort in BRIGHTE"),
+    ];
+
+    ROWS.iter()
+        .map(
+            |(drug, ind, division, year, single_arm, n, surrogate, desigs, notes)| {
+                FdaDivisionPrecedent {
+                    drug_name: (*drug).into(),
+                    indication: (*ind).into(),
+                    division: *division,
+                    approval_year: *year,
+                    single_arm: *single_arm,
+                    enrollment_n: *n,
+                    surrogate_endpoint: (*surrogate).into(),
+                    expedited_designations: desigs.to_vec(),
+                    notes: (*notes).into(),
+                }
+            },
+        )
+        .collect()
 }
 
 /// Evaluates whether an early/mid-stage trial is a stealth-registrational Accelerated Approval

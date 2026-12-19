@@ -32,43 +32,64 @@ struct TaWeights {
 }
 
 fn weights_for_ta(ta: TherapeuticAreaWeighting) -> TaWeights {
+    let w = |prior_lines,
+             ecog_0,
+             liver_mets,
+             brain_mets,
+             biologic_naive,
+             baseline_severity,
+             assessment_method,
+             study_design,
+             geography_mix,
+             biomarker_cutoff| TaWeights {
+        prior_lines,
+        ecog_0,
+        liver_mets,
+        brain_mets,
+        biologic_naive,
+        baseline_severity,
+        assessment_method,
+        study_design,
+        geography_mix,
+        biomarker_cutoff,
+    };
     match ta {
-        TherapeuticAreaWeighting::Oncology => TaWeights {
-            prior_lines: dec!(20),
-            ecog_0: dec!(15),
-            liver_mets: dec!(18),
-            brain_mets: dec!(12),
-            biologic_naive: dec!(0),
-            baseline_severity: dec!(5),
-            assessment_method: dec!(12),
-            study_design: dec!(10),
-            geography_mix: dec!(3),
-            biomarker_cutoff: dec!(5),
-        },
-        TherapeuticAreaWeighting::Immunology => TaWeights {
-            prior_lines: dec!(10),
-            ecog_0: dec!(0),
-            liver_mets: dec!(0),
-            brain_mets: dec!(0),
-            biologic_naive: dec!(40),
-            baseline_severity: dec!(20),
-            assessment_method: dec!(5),
-            study_design: dec!(15),
-            geography_mix: dec!(5),
-            biomarker_cutoff: dec!(5),
-        },
-        TherapeuticAreaWeighting::CnsGeneral => TaWeights {
-            prior_lines: dec!(10),
-            ecog_0: dec!(15),
-            liver_mets: dec!(0),
-            brain_mets: dec!(0),
-            biologic_naive: dec!(0),
-            baseline_severity: dec!(30),
-            assessment_method: dec!(10),
-            study_design: dec!(20),
-            geography_mix: dec!(10),
-            biomarker_cutoff: dec!(5),
-        },
+        TherapeuticAreaWeighting::Oncology => w(
+            dec!(20),
+            dec!(15),
+            dec!(18),
+            dec!(12),
+            dec!(0),
+            dec!(5),
+            dec!(12),
+            dec!(10),
+            dec!(3),
+            dec!(5),
+        ),
+        TherapeuticAreaWeighting::Immunology => w(
+            dec!(10),
+            dec!(0),
+            dec!(0),
+            dec!(0),
+            dec!(40),
+            dec!(20),
+            dec!(5),
+            dec!(15),
+            dec!(5),
+            dec!(5),
+        ),
+        TherapeuticAreaWeighting::CnsGeneral => w(
+            dec!(10),
+            dec!(15),
+            dec!(0),
+            dec!(0),
+            dec!(0),
+            dec!(30),
+            dec!(10),
+            dec!(20),
+            dec!(10),
+            dec!(5),
+        ),
     }
 }
 
@@ -287,41 +308,46 @@ pub fn compare_pair_debiased(
         }
     }
 
-    // 3. Biologic-Naive Share (Immunology / I&I primary confounder)
-    if weights.biologic_naive > Decimal::ZERO
-        && let (Some(c_bn), Some(r_bn)) = (
-            candidate.baseline.biologic_naive_pct,
-            comparator.baseline.biologic_naive_pct,
-        )
-    {
-        let diff = c_bn - r_bn; // positive => candidate has more biologic-naive patients (easier)
-        let (tilt, low, mid, high, rationale) = if diff >= dec!(10) {
-            let l = (diff * dec!(0.25) * scale).round_dp(2);
-            let m = (diff * dec!(0.35) * scale).round_dp(2);
-            let h = (diff * dec!(0.45) * scale).round_dp(2);
+    // 3–7. Numeric baseline confounders (positive `diff` => favors candidate)
+    let mut eval_numeric = |weight: Decimal,
+                            c_opt: Option<Decimal>,
+                            r_opt: Option<Decimal>,
+                            cand_minus_comp: bool,
+                            threshold: Decimal,
+                            rates: (Decimal, Decimal, Decimal),
+                            dimension: &str,
+                            haircut_label: &str,
+                            unit: &str,
+                            fav_cand_msg: String,
+                            fav_comp_msg: String,
+                            neutral_msg: String| {
+        if weight <= Decimal::ZERO {
+            return;
+        }
+        let (Some(c_val), Some(r_val)) = (c_opt, r_opt) else {
+            return;
+        };
+        let diff = if cand_minus_comp {
+            c_val - r_val
+        } else {
+            r_val - c_val
+        };
+        let (tilt, low, mid, high, rationale) = if diff >= threshold {
             (
                 ConfounderTilt::FavorsCandidate,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate enrolled +{} pp more biologic-naive patients ({c_bn}% vs {r_bn}%), inflating I&I response rates by ~{l}–{h} pts.",
-                    diff.round_dp(1)
-                ),
+                (diff * rates.0 * scale).round_dp(2),
+                (diff * rates.1 * scale).round_dp(2),
+                (diff * rates.2 * scale).round_dp(2),
+                fav_cand_msg,
             )
-        } else if diff <= dec!(-10) {
+        } else if diff <= -threshold {
             let abs_d = diff.abs();
-            let l = -(abs_d * dec!(0.45) * scale).round_dp(2);
-            let m = -(abs_d * dec!(0.35) * scale).round_dp(2);
-            let h = -(abs_d * dec!(0.25) * scale).round_dp(2);
             (
                 ConfounderTilt::FavorsComparator,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate enrolled a more biologic-experienced cohort ({c_bn}% vs {r_bn}% biologic-naive), disadvantaging candidate headline efficacy."
-                ),
+                -(abs_d * rates.2 * scale).round_dp(2),
+                -(abs_d * rates.1 * scale).round_dp(2),
+                -(abs_d * rates.0 * scale).round_dp(2),
+                fav_comp_msg,
             )
         } else {
             (
@@ -329,276 +355,139 @@ pub fn compare_pair_debiased(
                 Decimal::ZERO,
                 Decimal::ZERO,
                 Decimal::ZERO,
-                format!("Biologic-naive shares are balanced ({c_bn}% vs {r_bn}%)."),
+                neutral_msg,
             )
         };
         ledger.push(ConfounderLedgerItem {
-            dimension: "Biologic-Naive Share".into(),
-            candidate_value: format!("{c_bn}%"),
-            comparator_value: format!("{r_bn}%"),
-            weight: weights.biologic_naive,
+            dimension: dimension.into(),
+            candidate_value: format!("{c_val}{unit}"),
+            comparator_value: format!("{r_val}{unit}"),
+            weight,
             tilt,
             estimated_bias_pts: mid,
             rationale: rationale.clone(),
         });
         if mid != Decimal::ZERO {
             haircuts.push(TranslationHaircut {
-                label: "Biologic-Naive Enrichment Adjustment".into(),
+                label: haircut_label.into(),
                 low_pts: low,
                 mid_pts: mid,
                 high_pts: high,
                 rationale,
             });
         }
-    }
+    };
 
-    // 4. Median Prior Lines of Therapy (lower = favors that arm)
-    if weights.prior_lines > Decimal::ZERO
-        && let (Some(c_pl), Some(r_pl)) = (
-            candidate.baseline.median_prior_lines,
-            comparator.baseline.median_prior_lines,
-        )
-    {
-        let diff = r_pl - c_pl; // positive => candidate has fewer prior lines (easier)
-        let (tilt, low, mid, high, rationale) = if diff >= dec!(0.8) {
-            let l = (diff * dec!(3.0) * scale).round_dp(2);
-            let m = (diff * dec!(5.0) * scale).round_dp(2);
-            let h = (diff * dec!(7.0) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsCandidate,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate treated an earlier-line population ({c_pl} vs {r_pl} median prior lines)."
-                ),
-            )
-        } else if diff <= dec!(-0.8) {
-            let abs_d = diff.abs();
-            let l = -(abs_d * dec!(7.0) * scale).round_dp(2);
-            let m = -(abs_d * dec!(5.0) * scale).round_dp(2);
-            let h = -(abs_d * dec!(3.0) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsComparator,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate treated a more heavily pre-treated cohort ({c_pl} vs {r_pl} median prior lines)."
-                ),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                format!("Median prior lines are comparable ({c_pl} vs {r_pl})."),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Median Prior Lines".into(),
-            candidate_value: format!("{c_pl}"),
-            comparator_value: format!("{r_pl}"),
-            weight: weights.prior_lines,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "Prior-Line Imbalance Adjustment".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
+    if let (Some(c_bn), Some(r_bn)) = (
+        candidate.baseline.biologic_naive_pct,
+        comparator.baseline.biologic_naive_pct,
+    ) {
+        let diff = c_bn - r_bn;
+        let l = (diff * dec!(0.25) * scale).round_dp(2);
+        let h = (diff * dec!(0.45) * scale).round_dp(2);
+        eval_numeric(
+            weights.biologic_naive,
+            Some(c_bn),
+            Some(r_bn),
+            true,
+            dec!(10),
+            (dec!(0.25), dec!(0.35), dec!(0.45)),
+            "Biologic-Naive Share",
+            "Biologic-Naive Enrichment Adjustment",
+            "%",
+            format!(
+                "Candidate enrolled +{} pp more biologic-naive patients ({c_bn}% vs {r_bn}%), inflating I&I response rates by ~{l}–{h} pts.",
+                diff.round_dp(1)
+            ),
+            format!(
+                "Candidate enrolled a more biologic-experienced cohort ({c_bn}% vs {r_bn}% biologic-naive), disadvantaging candidate headline efficacy."
+            ),
+            format!("Biologic-naive shares are balanced ({c_bn}% vs {r_bn}%)."),
+        );
     }
-
-    // 5. Liver Metastases % (lower = favors that arm in oncology)
-    if weights.liver_mets > Decimal::ZERO
-        && let (Some(c_lm), Some(r_lm)) = (
-            candidate.baseline.liver_mets_pct,
-            comparator.baseline.liver_mets_pct,
-        )
-    {
-        let diff = r_lm - c_lm; // positive => candidate has fewer liver mets (easier)
-        let (tilt, low, mid, high, rationale) = if diff >= dec!(10) {
-            let l = (diff * dec!(0.15) * scale).round_dp(2);
-            let m = (diff * dec!(0.22) * scale).round_dp(2);
-            let h = (diff * dec!(0.30) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsCandidate,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate had {} pp fewer liver-metastasis patients ({c_lm}% vs {r_lm}%), a strong positive prognostic skew.",
-                    diff.round_dp(1)
-                ),
-            )
-        } else if diff <= dec!(-10) {
-            let abs_d = diff.abs();
-            let l = -(abs_d * dec!(0.30) * scale).round_dp(2);
-            let m = -(abs_d * dec!(0.22) * scale).round_dp(2);
-            let h = -(abs_d * dec!(0.15) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsComparator,
-                l,
-                m,
-                h,
-                format!("Candidate enrolled higher liver-metastasis burden ({c_lm}% vs {r_lm}%)."),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                format!("Liver metastasis burden is balanced ({c_lm}% vs {r_lm}%)."),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Liver Metastases %".into(),
-            candidate_value: format!("{c_lm}%"),
-            comparator_value: format!("{r_lm}%"),
-            weight: weights.liver_mets,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "Liver Metastases Prognostic Adjustment".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
+    if let (Some(c_pl), Some(r_pl)) = (
+        candidate.baseline.median_prior_lines,
+        comparator.baseline.median_prior_lines,
+    ) {
+        eval_numeric(
+            weights.prior_lines,
+            Some(c_pl),
+            Some(r_pl),
+            false,
+            dec!(0.8),
+            (dec!(3.0), dec!(5.0), dec!(7.0)),
+            "Median Prior Lines",
+            "Prior-Line Imbalance Adjustment",
+            "",
+            format!(
+                "Candidate treated an earlier-line population ({c_pl} vs {r_pl} median prior lines)."
+            ),
+            format!(
+                "Candidate treated a more heavily pre-treated cohort ({c_pl} vs {r_pl} median prior lines)."
+            ),
+            format!("Median prior lines are comparable ({c_pl} vs {r_pl})."),
+        );
     }
-
-    // 6. Brain Metastases % (lower = favors that arm)
-    if weights.brain_mets > Decimal::ZERO
-        && let (Some(c_bm), Some(r_bm)) = (
-            candidate.baseline.brain_mets_pct,
-            comparator.baseline.brain_mets_pct,
-        )
-    {
-        let diff = r_bm - c_bm;
-        let (tilt, low, mid, high, rationale) = if diff >= dec!(8) {
-            let l = (diff * dec!(0.12) * scale).round_dp(2);
-            let m = (diff * dec!(0.18) * scale).round_dp(2);
-            let h = (diff * dec!(0.25) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsCandidate,
-                l,
-                m,
-                h,
-                format!("Candidate excluded/under-enrolled brain metastases ({c_bm}% vs {r_bm}%)."),
-            )
-        } else if diff <= dec!(-8) {
-            let abs_d = diff.abs();
-            let l = -(abs_d * dec!(0.25) * scale).round_dp(2);
-            let m = -(abs_d * dec!(0.18) * scale).round_dp(2);
-            let h = -(abs_d * dec!(0.12) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsComparator,
-                l,
-                m,
-                h,
-                format!(
-                    "Candidate carried higher CNS/brain metastasis burden ({c_bm}% vs {r_bm}%)."
-                ),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                format!("Brain metastasis share is balanced ({c_bm}% vs {r_bm}%)."),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Brain Metastases %".into(),
-            candidate_value: format!("{c_bm}%"),
-            comparator_value: format!("{r_bm}%"),
-            weight: weights.brain_mets,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "Brain Metastases Prognostic Adjustment".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
+    if let (Some(c_lm), Some(r_lm)) = (
+        candidate.baseline.liver_mets_pct,
+        comparator.baseline.liver_mets_pct,
+    ) {
+        let diff = r_lm - c_lm;
+        eval_numeric(
+            weights.liver_mets,
+            Some(c_lm),
+            Some(r_lm),
+            false,
+            dec!(10),
+            (dec!(0.15), dec!(0.22), dec!(0.30)),
+            "Liver Metastases %",
+            "Liver Metastases Prognostic Adjustment",
+            "%",
+            format!(
+                "Candidate had {} pp fewer liver-metastasis patients ({c_lm}% vs {r_lm}%), a strong positive prognostic skew.",
+                diff.round_dp(1)
+            ),
+            format!("Candidate enrolled higher liver-metastasis burden ({c_lm}% vs {r_lm}%)."),
+            format!("Liver metastasis burden is balanced ({c_lm}% vs {r_lm}%)."),
+        );
     }
-
-    // 7. ECOG 0 % (higher = healthier patients = favors that arm)
-    if weights.ecog_0 > Decimal::ZERO
-        && let (Some(c_ec), Some(r_ec)) = (
-            candidate.baseline.ecog_0_pct,
-            comparator.baseline.ecog_0_pct,
-        )
-    {
-        let diff = c_ec - r_ec;
-        let (tilt, low, mid, high, rationale) = if diff >= dec!(10) {
-            let l = (diff * dec!(0.10) * scale).round_dp(2);
-            let m = (diff * dec!(0.15) * scale).round_dp(2);
-            let h = (diff * dec!(0.22) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsCandidate,
-                l,
-                m,
-                h,
-                format!("Candidate enrolled a healthier ECOG 0 cohort ({c_ec}% vs {r_ec}%)."),
-            )
-        } else if diff <= dec!(-10) {
-            let abs_d = diff.abs();
-            let l = -(abs_d * dec!(0.22) * scale).round_dp(2);
-            let m = -(abs_d * dec!(0.15) * scale).round_dp(2);
-            let h = -(abs_d * dec!(0.10) * scale).round_dp(2);
-            (
-                ConfounderTilt::FavorsComparator,
-                l,
-                m,
-                h,
-                format!("Candidate enrolled fewer ECOG 0 patients ({c_ec}% vs {r_ec}%)."),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                format!("ECOG 0 share is balanced ({c_ec}% vs {r_ec}%)."),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "ECOG 0 Performance Status %".into(),
-            candidate_value: format!("{c_ec}%"),
-            comparator_value: format!("{r_ec}%"),
-            weight: weights.ecog_0,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "ECOG 0 Performance Status Adjustment".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
+    if let (Some(c_bm), Some(r_bm)) = (
+        candidate.baseline.brain_mets_pct,
+        comparator.baseline.brain_mets_pct,
+    ) {
+        eval_numeric(
+            weights.brain_mets,
+            Some(c_bm),
+            Some(r_bm),
+            false,
+            dec!(8),
+            (dec!(0.12), dec!(0.18), dec!(0.25)),
+            "Brain Metastases %",
+            "Brain Metastases Prognostic Adjustment",
+            "%",
+            format!("Candidate excluded/under-enrolled brain metastases ({c_bm}% vs {r_bm}%)."),
+            format!("Candidate carried higher CNS/brain metastasis burden ({c_bm}% vs {r_bm}%)."),
+            format!("Brain metastasis share is balanced ({c_bm}% vs {r_bm}%)."),
+        );
+    }
+    if let (Some(c_ec), Some(r_ec)) = (
+        candidate.baseline.ecog_0_pct,
+        comparator.baseline.ecog_0_pct,
+    ) {
+        eval_numeric(
+            weights.ecog_0,
+            Some(c_ec),
+            Some(r_ec),
+            true,
+            dec!(10),
+            (dec!(0.10), dec!(0.15), dec!(0.22)),
+            "ECOG 0 Performance Status %",
+            "ECOG 0 Performance Status Adjustment",
+            "%",
+            format!("Candidate enrolled a healthier ECOG 0 cohort ({c_ec}% vs {r_ec}%)."),
+            format!("Candidate enrolled fewer ECOG 0 patients ({c_ec}% vs {r_ec}%)."),
+            format!("ECOG 0 share is balanced ({c_ec}% vs {r_ec}%)."),
+        );
     }
 
     // 8. Baseline Severity Score (lower = milder baseline disease)

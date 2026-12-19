@@ -27,125 +27,31 @@ struct BigPharmaEntry {
     code_prefixes: &'static [&'static str],
 }
 
-const BIG_PHARMA_REGISTRY: &[BigPharmaEntry] = &[
-    BigPharmaEntry {
-        canonical: "Pfizer",
-        sponsor_aliases: &[
-            "pfizer",
-            "wyeth",
-            "seagen",
-            "hospira",
-            "arena pharmaceuticals",
-        ],
-        code_prefixes: &["PF-", "PF ", "CP-"],
-    },
-    BigPharmaEntry {
-        canonical: "Roche",
-        sponsor_aliases: &["roche", "hoffmann-la roche", "genentech", "chugai"],
-        code_prefixes: &["RO", "RG"],
-    },
-    BigPharmaEntry {
-        canonical: "Novartis",
-        sponsor_aliases: &["novartis", "sandoz", "ciba-geigy"],
-        code_prefixes: &["NVP-", "NVP ", "LJM", "LOU", "CFZ"],
-    },
-    BigPharmaEntry {
-        canonical: "BMS",
-        sponsor_aliases: &[
-            "bristol-myers squibb",
-            "bristol myers squibb",
-            "bms",
-            "celgene",
-            "mirati",
-        ],
-        code_prefixes: &["BMS-", "BMS ", "CC-"],
-    },
-    BigPharmaEntry {
-        canonical: "Merck",
-        sponsor_aliases: &[
-            "merck & co",
-            "merck sharp & dohme",
-            "merck sharp and dohme",
-            "msd",
-            "schering-plough",
-            "merck",
-        ],
-        code_prefixes: &["MK-", "MK ", "SCH-"],
-    },
-    BigPharmaEntry {
-        canonical: "AstraZeneca",
-        sponsor_aliases: &["astrazeneca", "astra zeneca", "medimmune", "alexion"],
-        code_prefixes: &["AZD", "MEDI"],
-    },
-    BigPharmaEntry {
-        canonical: "Sanofi",
-        sponsor_aliases: &["sanofi", "sanofi-aventis", "genzyme"],
-        code_prefixes: &["SAR", "GZ"],
-    },
-    BigPharmaEntry {
-        canonical: "GSK",
-        sponsor_aliases: &[
-            "glaxosmithkline",
-            "glaxo smith kline",
-            "gsk",
-            "glaxo wellcome",
-            "smithkline beecham",
-        ],
-        code_prefixes: &["GSK", "GW", "SB-"],
-    },
-    BigPharmaEntry {
-        canonical: "Eli Lilly",
-        sponsor_aliases: &["eli lilly", "lilly", "loxo oncology"],
-        code_prefixes: &["LY"],
-    },
-    BigPharmaEntry {
-        canonical: "AbbVie",
-        sponsor_aliases: &["abbvie", "abbott laboratories", "allergan", "pharmacyclics"],
-        code_prefixes: &["ABBV-", "ABBV ", "ABT-"],
-    },
-    BigPharmaEntry {
-        canonical: "J&J / Janssen",
-        sponsor_aliases: &[
-            "johnson & johnson",
-            "johnson and johnson",
-            "janssen",
-            "j&j",
-            "actelion",
-            "centocor",
-        ],
-        code_prefixes: &["JNJ-", "JNJ "],
-    },
-    BigPharmaEntry {
-        canonical: "Amgen",
-        sponsor_aliases: &["amgen", "horizon therapeutics", "immunex"],
-        code_prefixes: &["AMG", "AMG-", "AMG "],
-    },
-    BigPharmaEntry {
-        canonical: "Takeda",
-        sponsor_aliases: &["takeda", "shire", "millennium pharmaceuticals"],
-        code_prefixes: &["TAK-", "TAK ", "MLN"],
-    },
-    BigPharmaEntry {
-        canonical: "Biogen",
-        sponsor_aliases: &["biogen", "biogen idec"],
-        code_prefixes: &["BIIB"],
-    },
-    BigPharmaEntry {
-        canonical: "Gilead",
-        sponsor_aliases: &["gilead", "kite pharma", "immunomedics"],
-        code_prefixes: &["GS-", "GS "],
-    },
-    BigPharmaEntry {
-        canonical: "Boehringer Ingelheim",
-        sponsor_aliases: &["boehringer ingelheim", "boehringer"],
-        code_prefixes: &["BI-", "BI "],
-    },
-    BigPharmaEntry {
-        canonical: "Bayer",
-        sponsor_aliases: &["bayer", "bayer healthcare", "bayer ag"],
-        code_prefixes: &["BAY-", "BAY "],
-    },
-];
+macro_rules! pharma_registry {
+    ($(($canonical:expr, $aliases:expr, $prefixes:expr));* $(;)?) => {
+        &[$(BigPharmaEntry { canonical: $canonical, sponsor_aliases: $aliases, code_prefixes: $prefixes }),*]
+    };
+}
+
+const BIG_PHARMA_REGISTRY: &[BigPharmaEntry] = pharma_registry! {
+    ("Pfizer", &["pfizer", "wyeth", "seagen", "hospira", "arena pharmaceuticals"], &["PF-", "PF ", "CP-"]);
+    ("Roche", &["roche", "hoffmann-la roche", "genentech", "chugai"], &["RO", "RG"]);
+    ("Novartis", &["novartis", "sandoz", "ciba-geigy"], &["NVP-", "NVP ", "LJM", "LOU", "CFZ"]);
+    ("BMS", &["bristol-myers squibb", "bristol myers squibb", "bms", "celgene", "mirati"], &["BMS-", "BMS ", "CC-"]);
+    ("Merck", &["merck & co", "merck sharp & dohme", "merck sharp and dohme", "msd", "schering-plough", "merck"], &["MK-", "MK ", "SCH-"]);
+    ("AstraZeneca", &["astrazeneca", "astra zeneca", "medimmune", "alexion"], &["AZD", "MEDI"]);
+    ("Sanofi", &["sanofi", "sanofi-aventis", "genzyme"], &["SAR", "GZ"]);
+    ("GSK", &["glaxosmithkline", "glaxo smith kline", "gsk", "glaxo wellcome", "smithkline beecham"], &["GSK", "GW", "SB-"]);
+    ("Eli Lilly", &["eli lilly", "lilly", "loxo oncology"], &["LY"]);
+    ("AbbVie", &["abbvie", "abbott laboratories", "allergan", "pharmacyclics"], &["ABBV-", "ABBV ", "ABT-"]);
+    ("J&J / Janssen", &["johnson & johnson", "johnson and johnson", "janssen", "j&j", "actelion", "centocor"], &["JNJ-", "JNJ "]);
+    ("Amgen", &["amgen", "horizon therapeutics", "immunex"], &["AMG", "AMG-", "AMG "]);
+    ("Takeda", &["takeda", "shire", "millennium pharmaceuticals"], &["TAK-", "TAK ", "MLN"]);
+    ("Biogen", &["biogen", "biogen idec"], &["BIIB"]);
+    ("Gilead", &["gilead", "kite pharma", "immunomedics"], &["GS-", "GS "]);
+    ("Boehringer Ingelheim", &["boehringer ingelheim", "boehringer"], &["BI-", "BI "]);
+    ("Bayer", &["bayer", "bayer healthcare", "bayer ag"], &["BAY-", "BAY "]);
+};
 
 /// Match a sponsor/company/assignor name against the seeded Big Pharma registry.
 /// Uses token-boundary checks to avoid false substring matches (e.g. "bms" in "limbs").
@@ -615,91 +521,105 @@ pub fn evaluate_shelf_arbitrage(input: &ShelfProvenanceInput) -> ShelfArbitrageR
     let mut ancestral_set = BTreeSet::new();
     let mut signal_sources = BTreeSet::new();
 
-    // 1. PubChem synonyms matching Big Pharma internal compound code prefixes
-    for syn in &input.synonyms {
-        if let Some(canonical) = match_big_pharma_code_prefix(syn) {
-            ancestral_set.insert(canonical.to_string());
-            signal_sources.insert(ProvenanceSignalSource::PubChemSynonym);
-            matched_evidence.push(ProvenanceEvidence {
-                source: ProvenanceSignalSource::PubChemSynonym,
-                matched_sponsor: syn.clone(),
-                canonical_big_pharma: canonical.to_string(),
-                identifier: syn.clone(),
-                detail: format!(
-                    "PubChem synonym '{syn}' matches {canonical} internal compound code."
-                ),
-            });
-        }
-    }
-
-    // 2. Historical ClinicalTrials.gov records (lead sponsor, collaborators, otherNames)
-    for trial in &input.prior_trials {
-        if let Some(canonical) = match_big_pharma_sponsor(&trial.lead_sponsor) {
-            ancestral_set.insert(canonical.to_string());
-            signal_sources.insert(ProvenanceSignalSource::ClinicalTrialsPriorSponsor);
-            matched_evidence.push(ProvenanceEvidence {
-                source: ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
-                matched_sponsor: trial.lead_sponsor.clone(),
-                canonical_big_pharma: canonical.to_string(),
-                identifier: trial.nct_id.clone(),
-                detail: format!(
-                    "Historical trial {} ({}) led by {} ({}).",
-                    trial.nct_id,
-                    trial.max_phase.as_str(),
-                    trial.lead_sponsor,
-                    canonical
-                ),
-            });
-        }
-        for collab in &trial.collaborators {
-            if let Some(canonical) = match_big_pharma_sponsor(collab) {
+    {
+        let mut record = |source: ProvenanceSignalSource,
+                          matched_sponsor: &str,
+                          canonical: &str,
+                          identifier: &str,
+                          detail: String,
+                          insert_ancestral: bool| {
+            if insert_ancestral {
                 ancestral_set.insert(canonical.to_string());
-                signal_sources.insert(ProvenanceSignalSource::ClinicalTrialsPriorSponsor);
-                matched_evidence.push(ProvenanceEvidence {
-                    source: ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
-                    matched_sponsor: collab.clone(),
-                    canonical_big_pharma: canonical.to_string(),
-                    identifier: trial.nct_id.clone(),
-                    detail: format!(
-                        "Historical trial {} listed {} ({}) as collaborator.",
-                        trial.nct_id, collab, canonical
-                    ),
-                });
+            }
+            signal_sources.insert(source);
+            matched_evidence.push(ProvenanceEvidence {
+                source,
+                matched_sponsor: matched_sponsor.to_string(),
+                canonical_big_pharma: canonical.to_string(),
+                identifier: identifier.to_string(),
+                detail,
+            });
+        };
+
+        // 1. PubChem synonyms matching Big Pharma internal compound code prefixes
+        for syn in &input.synonyms {
+            if let Some(canonical) = match_big_pharma_code_prefix(syn) {
+                record(
+                    ProvenanceSignalSource::PubChemSynonym,
+                    syn,
+                    canonical,
+                    syn,
+                    format!("PubChem synonym '{syn}' matches {canonical} internal compound code."),
+                    true,
+                );
             }
         }
-        for other_name in &trial.other_names {
-            if let Some(canonical) = match_big_pharma_code_prefix(other_name) {
-                ancestral_set.insert(canonical.to_string());
-                signal_sources.insert(ProvenanceSignalSource::ClinicalTrialsOtherName);
-                matched_evidence.push(ProvenanceEvidence {
-                    source: ProvenanceSignalSource::ClinicalTrialsOtherName,
-                    matched_sponsor: other_name.clone(),
-                    canonical_big_pharma: canonical.to_string(),
-                    identifier: trial.nct_id.clone(),
-                    detail: format!(
-                        "CT.gov otherName '{other_name}' in {} traces to {canonical}.",
-                        trial.nct_id
+
+        // 2. Historical ClinicalTrials.gov records (lead sponsor, collaborators, otherNames)
+        for trial in &input.prior_trials {
+            if let Some(canonical) = match_big_pharma_sponsor(&trial.lead_sponsor) {
+                record(
+                    ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
+                    &trial.lead_sponsor,
+                    canonical,
+                    &trial.nct_id,
+                    format!(
+                        "Historical trial {} ({}) led by {} ({}).",
+                        trial.nct_id,
+                        trial.max_phase.as_str(),
+                        trial.lead_sponsor,
+                        canonical
                     ),
-                });
+                    true,
+                );
+            }
+            for collab in &trial.collaborators {
+                if let Some(canonical) = match_big_pharma_sponsor(collab) {
+                    record(
+                        ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
+                        collab,
+                        canonical,
+                        &trial.nct_id,
+                        format!(
+                            "Historical trial {} listed {} ({}) as collaborator.",
+                            trial.nct_id, collab, canonical
+                        ),
+                        true,
+                    );
+                }
+            }
+            for other_name in &trial.other_names {
+                if let Some(canonical) = match_big_pharma_code_prefix(other_name) {
+                    record(
+                        ProvenanceSignalSource::ClinicalTrialsOtherName,
+                        other_name,
+                        canonical,
+                        &trial.nct_id,
+                        format!(
+                            "CT.gov otherName '{other_name}' in {} traces to {canonical}.",
+                            trial.nct_id
+                        ),
+                        true,
+                    );
+                }
             }
         }
-    }
 
-    // 3. USPTO Patent Assignment transfer chain
-    for hop in &input.patent_transfers {
-        if let Some(canonical) = match_big_pharma_sponsor(&hop.assignor) {
-            ancestral_set.insert(canonical.to_string());
-            signal_sources.insert(ProvenanceSignalSource::UsptoPatentAssignment);
-            matched_evidence.push(ProvenanceEvidence {
-                source: ProvenanceSignalSource::UsptoPatentAssignment,
-                matched_sponsor: hop.assignor.clone(),
-                canonical_big_pharma: canonical.to_string(),
-                identifier: hop.patent_or_application_id.clone(),
-                detail: format!(
-                    "USPTO assignment on {} transferred from {} ({}) to {}.",
-                    hop.patent_or_application_id, hop.assignor, canonical, hop.assignee
-                ),
-            });
+        // 3. USPTO Patent Assignment transfer chain
+        for hop in &input.patent_transfers {
+            if let Some(canonical) = match_big_pharma_sponsor(&hop.assignor) {
+                record(
+                    ProvenanceSignalSource::UsptoPatentAssignment,
+                    &hop.assignor,
+                    canonical,
+                    &hop.patent_or_application_id,
+                    format!(
+                        "USPTO assignment on {} transferred from {} ({}) to {}.",
+                        hop.patent_or_application_id, hop.assignor, canonical, hop.assignee
+                    ),
+                    true,
+                );
+            }
         }
     }
 
@@ -886,80 +806,73 @@ fn classify_shelving_reason(corpus: &[String]) -> (ShelvingReason, Vec<NonScient
             drivers.insert(NonScientificDriver::StrategicReprioritization);
         }
 
-        if !safety_efficacy_negated && SCIENTIFIC_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        if !safety_efficacy_negated && crate::engine::math::has_any(&lower, SCIENTIFIC_KEYWORDS) {
             scientific_failure_hit = true;
         }
 
-        if [
-            "merger",
-            "acquisition",
-            "m&a",
-            "portfolio overlap",
-            "pipeline overlap",
-            "post-merger",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        {
-            drivers.insert(NonScientificDriver::MergerPortfolioOverlap);
-        }
-
-        if [
-            "therapeutic area exit",
-            "ta exit",
-            "exited neuroscience",
-            "exited oncology",
-            "exited immunology",
-            "exited cardiovascular",
-            "divested franchise",
-            "discontinued franchise",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        {
-            drivers.insert(NonScientificDriver::TherapeuticAreaExit);
-        }
-
-        if [
-            "ftc",
-            "antitrust",
-            "divestiture",
-            "consent decree",
-            "competition authority",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        {
-            drivers.insert(NonScientificDriver::FtcDivestiture);
-        }
-
-        if [
-            "commercial",
-            "market size",
-            "peak sales",
-            "patent life",
-            "patent expiry",
-            "loss of exclusivity",
-            "blockbuster threshold",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        {
-            drivers.insert(NonScientificDriver::CommercialSizingOrPatentLife);
-        }
-
-        if [
-            "strategic reprioritization",
-            "portfolio prioritization",
-            "pipeline reprioritization",
-            "business decision",
-            "strategic reasons",
-            "resource allocation",
-        ]
-        .iter()
-        .any(|kw| lower.contains(kw))
-        {
-            drivers.insert(NonScientificDriver::StrategicReprioritization);
+        const DRIVER_RULES: &[(&[&str], NonScientificDriver)] = &[
+            (
+                &[
+                    "merger",
+                    "acquisition",
+                    "m&a",
+                    "portfolio overlap",
+                    "pipeline overlap",
+                    "post-merger",
+                ],
+                NonScientificDriver::MergerPortfolioOverlap,
+            ),
+            (
+                &[
+                    "therapeutic area exit",
+                    "ta exit",
+                    "exited neuroscience",
+                    "exited oncology",
+                    "exited immunology",
+                    "exited cardiovascular",
+                    "divested franchise",
+                    "discontinued franchise",
+                ],
+                NonScientificDriver::TherapeuticAreaExit,
+            ),
+            (
+                &[
+                    "ftc",
+                    "antitrust",
+                    "divestiture",
+                    "consent decree",
+                    "competition authority",
+                ],
+                NonScientificDriver::FtcDivestiture,
+            ),
+            (
+                &[
+                    "commercial",
+                    "market size",
+                    "peak sales",
+                    "patent life",
+                    "patent expiry",
+                    "loss of exclusivity",
+                    "blockbuster threshold",
+                ],
+                NonScientificDriver::CommercialSizingOrPatentLife,
+            ),
+            (
+                &[
+                    "strategic reprioritization",
+                    "portfolio prioritization",
+                    "pipeline reprioritization",
+                    "business decision",
+                    "strategic reasons",
+                    "resource allocation",
+                ],
+                NonScientificDriver::StrategicReprioritization,
+            ),
+        ];
+        for (kws, driver) in DRIVER_RULES {
+            if crate::engine::math::has_any(&lower, kws) {
+                drivers.insert(*driver);
+            }
         }
     }
 

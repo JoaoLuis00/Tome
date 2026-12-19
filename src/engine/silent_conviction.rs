@@ -107,228 +107,128 @@ pub fn match_tier1_center(institution: &str) -> Option<&'static str> {
 }
 
 /// Deterministically classify a biotech job requisition into a functional bucket.
-#[must_use]
-pub fn classify_job_function(title: &str, department: Option<&str>) -> JobFunctionCategory {
-    let combined = match department {
-        Some(dept) if !dept.trim().is_empty() => {
+fn join_lower(primary: &str, extra: Option<&str>) -> String {
+    match extra {
+        Some(e) if !e.trim().is_empty() => {
             format!(
                 "{} {}",
-                title.trim().to_ascii_lowercase(),
-                dept.trim().to_ascii_lowercase()
+                primary.trim().to_ascii_lowercase(),
+                e.trim().to_ascii_lowercase()
             )
         }
-        _ => title.trim().to_ascii_lowercase(),
-    };
-
-    const COMMERCIAL_KEYWORDS: &[&str] = &[
-        "commercial",
-        "launch",
-        "market access",
-        "pricing",
-        "reimbursement",
-        "payer",
-        "sales",
-        "territory manager",
-        "account executive",
-        "account director",
-        "brand director",
-        "brand manager",
-        "product marketing",
-        "commercial operations",
-        "patient services",
-        "hub services",
-        "field reimbursement",
-        "trade and distribution",
-        "managed markets",
-        "national account",
-    ];
-    if COMMERCIAL_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return JobFunctionCategory::CommercialLaunch;
+        _ => primary.trim().to_ascii_lowercase(),
     }
+}
 
-    const CMC_KEYWORDS: &[&str] = &[
-        "cmc",
-        "chemistry, manufacturing",
-        "chemistry manufacturing",
-        "manufacturing",
-        "process development",
-        "process chemistry",
-        "analytical development",
-        "drug product",
-        "drug substance",
-        "formulation",
-        "supply chain",
-        "technical operations",
-        "tech ops",
-        "gmp",
-        "cgmp",
-        "quality assurance",
-        "quality control",
-        "qa/qc",
-        "fill finish",
-        "fill-finish",
-        "bioprocess",
-        "scale-up",
-        "cdmo",
-        "validation engineer",
-    ];
-    if CMC_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return JobFunctionCategory::CmcManufacturing;
-    }
-
-    const REG_MED_KEYWORDS: &[&str] = &[
-        "medical science liaison",
-        " msl",
-        "msl ",
-        "msl,",
-        "msl-",
-        "medical affairs",
-        "regulatory affairs",
-        "regulatory strategy",
-        "regulatory operations",
-        "pharmacovigilance",
-        "drug safety",
-        "medical director",
-        "heor",
-        "health economics",
-        "medical information",
-        "nda",
-        "bla ",
-        "submission lead",
-    ];
-    if combined == "msl" || REG_MED_KEYWORDS.iter().any(|k| combined.contains(k)) {
+#[must_use]
+pub fn classify_job_function(title: &str, department: Option<&str>) -> JobFunctionCategory {
+    let combined = join_lower(title, department);
+    if combined == "msl" {
         return JobFunctionCategory::RegulatoryMedicalAffairs;
     }
-
-    const RD_KEYWORDS: &[&str] = &[
-        "scientist",
-        "research",
-        "discovery",
-        "biology",
-        "pharmacology",
-        "toxicology",
-        "translational",
-        "bioinformatics",
-        "computational",
-        "medicinal chemistry",
-        "preclinical",
-        "clinical trial",
-        "clinical operations",
-        "clinical development",
-        "biostatistic",
-        "immunology",
-        "oncology",
-        "assay",
+    #[rustfmt::skip]
+    const RULES: &[(&[&str], JobFunctionCategory)] = &[
+        (
+            &[
+                "commercial", "launch", "market access", "pricing", "reimbursement", "payer",
+                "sales", "territory manager", "account executive", "account director",
+                "brand director", "brand manager", "product marketing", "commercial operations",
+                "patient services", "hub services", "field reimbursement", "trade and distribution",
+                "managed markets", "national account",
+            ],
+            JobFunctionCategory::CommercialLaunch,
+        ),
+        (
+            &[
+                "cmc", "chemistry, manufacturing", "chemistry manufacturing", "manufacturing",
+                "process development", "process chemistry", "analytical development",
+                "drug product", "drug substance", "formulation", "supply chain",
+                "technical operations", "tech ops", "gmp", "cgmp", "quality assurance",
+                "quality control", "qa/qc", "fill finish", "fill-finish", "bioprocess", "scale-up",
+                "cdmo", "validation engineer",
+            ],
+            JobFunctionCategory::CmcManufacturing,
+        ),
+        (
+            &[
+                "medical science liaison", " msl", "msl ", "msl,", "msl-", "medical affairs",
+                "regulatory affairs", "regulatory strategy", "regulatory operations",
+                "pharmacovigilance", "drug safety", "medical director", "heor", "health economics",
+                "medical information", "nda", "bla ", "submission lead",
+            ],
+            JobFunctionCategory::RegulatoryMedicalAffairs,
+        ),
+        (
+            &[
+                "scientist", "research", "discovery", "biology", "pharmacology", "toxicology",
+                "translational", "bioinformatics", "computational", "medicinal chemistry",
+                "preclinical", "clinical trial", "clinical operations", "clinical development",
+                "biostatistic", "immunology", "oncology", "assay",
+            ],
+            JobFunctionCategory::ResearchDevelopment,
+        ),
     ];
-    if RD_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return JobFunctionCategory::ResearchDevelopment;
+    for &(keywords, cat) in RULES {
+        if crate::engine::math::has_any(&combined, keywords) {
+            return cat;
+        }
     }
-
     JobFunctionCategory::GeneralAdmin
 }
 
 /// Deterministically classify a patent filing/grant for late-stage CMC lock-in signals.
 #[must_use]
 pub fn classify_patent_signal(title: &str, abstract_text: Option<&str>) -> PatentSignalKind {
-    let combined = match abstract_text {
-        Some(abs) if !abs.trim().is_empty() => {
-            format!(
-                "{} {}",
-                title.trim().to_ascii_lowercase(),
-                abs.trim().to_ascii_lowercase()
-            )
+    let combined = join_lower(title, abstract_text);
+    #[rustfmt::skip]
+    const RULES: &[(&[&str], PatentSignalKind)] = &[
+        (
+            &[
+                "polymorph", "crystalline form", "crystal form", "solid form", "solid state form",
+                "solid-state form", "x-ray powder diffraction", "xrpd", "hydrate form",
+                "anhydrous form", "amorphous dispersion", "amorphous solid",
+            ],
+            PatentSignalKind::PolymorphCrystalline,
+        ),
+        (
+            &[
+                "co-crystal", "cocrystal", "pharmaceutically acceptable salt", "mesylate salt",
+                "tosylate salt", "maleate salt", "fumarate salt", "succinate salt", "besylate salt",
+                "tartrate salt", "hydrochloride salt", "salts thereof", "salt forms",
+            ],
+            PatentSignalKind::SaltCocrystal,
+        ),
+        (
+            &[
+                "pharmaceutical formulation", "pharmaceutical composition", "dosage form",
+                "dosing regimen", "oral formulation", "tablet formulation", "capsule formulation",
+                "lyophilized formulation", "subcutaneous formulation", "liquid formulation",
+                "extended-release", "extended release", "sustained release", "controlled release",
+                "autoinjector", "pre-filled syringe", "drug delivery device",
+            ],
+            PatentSignalKind::FormulationDosing,
+        ),
+        (
+            &[
+                "process for preparing", "process for the preparation", "method of manufacturing",
+                "synthetic process", "large-scale synthesis", "purification process",
+                "intermediates for", "scalable synthesis",
+            ],
+            PatentSignalKind::ProcessChemistryCmc,
+        ),
+        (
+            &[
+                "compounds", "inhibitors of", "agonists of", "antagonists of",
+                "antibodies binding", "monoclonal antibody", "conjugates", "methods of treating",
+            ],
+            PatentSignalKind::CompositionOfMatter,
+        ),
+    ];
+    for &(keywords, kind) in RULES {
+        if crate::engine::math::has_any(&combined, keywords) {
+            return kind;
         }
-        _ => title.trim().to_ascii_lowercase(),
-    };
-
-    const POLYMORPH_KEYWORDS: &[&str] = &[
-        "polymorph",
-        "crystalline form",
-        "crystal form",
-        "solid form",
-        "solid state form",
-        "solid-state form",
-        "x-ray powder diffraction",
-        "xrpd",
-        "hydrate form",
-        "anhydrous form",
-        "amorphous dispersion",
-        "amorphous solid",
-    ];
-    if POLYMORPH_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return PatentSignalKind::PolymorphCrystalline;
     }
-
-    const SALT_KEYWORDS: &[&str] = &[
-        "co-crystal",
-        "cocrystal",
-        "pharmaceutically acceptable salt",
-        "mesylate salt",
-        "tosylate salt",
-        "maleate salt",
-        "fumarate salt",
-        "succinate salt",
-        "besylate salt",
-        "tartrate salt",
-        "hydrochloride salt",
-        "salts thereof",
-        "salt forms",
-    ];
-    if SALT_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return PatentSignalKind::SaltCocrystal;
-    }
-
-    const FORMULATION_KEYWORDS: &[&str] = &[
-        "pharmaceutical formulation",
-        "pharmaceutical composition",
-        "dosage form",
-        "dosing regimen",
-        "oral formulation",
-        "tablet formulation",
-        "capsule formulation",
-        "lyophilized formulation",
-        "subcutaneous formulation",
-        "liquid formulation",
-        "extended-release",
-        "extended release",
-        "sustained release",
-        "controlled release",
-        "autoinjector",
-        "pre-filled syringe",
-        "drug delivery device",
-    ];
-    if FORMULATION_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return PatentSignalKind::FormulationDosing;
-    }
-
-    const PROCESS_KEYWORDS: &[&str] = &[
-        "process for preparing",
-        "process for the preparation",
-        "method of manufacturing",
-        "synthetic process",
-        "large-scale synthesis",
-        "purification process",
-        "intermediates for",
-        "scalable synthesis",
-    ];
-    if PROCESS_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return PatentSignalKind::ProcessChemistryCmc;
-    }
-
-    const COM_KEYWORDS: &[&str] = &[
-        "compounds",
-        "inhibitors of",
-        "agonists of",
-        "antagonists of",
-        "antibodies binding",
-        "monoclonal antibody",
-        "conjugates",
-        "methods of treating",
-    ];
-    if COM_KEYWORDS.iter().any(|k| combined.contains(k)) {
-        return PatentSignalKind::CompositionOfMatter;
-    }
-
     PatentSignalKind::Other
 }
 
@@ -817,18 +717,16 @@ pub fn evaluate_academic_velocity(
         .unwrap_or(2026);
 
     for work in works {
-        let is_recent = if let Some(d) = work.publication_date {
-            let age_days = (as_of_date - d).num_days();
-            (0..=365).contains(&age_days)
-        } else {
-            work.publication_year == Some(current_year)
-        };
-        let is_prior = if let Some(d) = work.publication_date {
-            let age_days = (as_of_date - d).num_days();
-            (366..=730).contains(&age_days)
-        } else {
-            work.publication_year == Some(current_year - 1)
-        };
+        let is_recent = work
+            .publication_date
+            .map_or(work.publication_year == Some(current_year), |d| {
+                crate::engine::math::within_days(as_of_date, d, 0, 365)
+            });
+        let is_prior = work
+            .publication_date
+            .map_or(work.publication_year == Some(current_year - 1), |d| {
+                crate::engine::math::within_days(as_of_date, d, 366, 730)
+            });
 
         if is_recent {
             recent_works_12m += 1;
@@ -962,11 +860,11 @@ pub fn evaluate_hiring_buildout(
             JobFunctionCategory::GeneralAdmin => false,
         };
 
-        if is_launch_readiness && let Some(posted) = job.posted_date {
-            let age_days = (as_of_date - posted).num_days();
-            if (0..=90).contains(&age_days) {
-                recent_90d_commercial_cmc_roles += 1;
-            }
+        if is_launch_readiness
+            && let Some(posted) = job.posted_date
+            && crate::engine::math::within_days(as_of_date, posted, 0, 90)
+        {
+            recent_90d_commercial_cmc_roles += 1;
         }
     }
 
@@ -1060,11 +958,9 @@ pub fn evaluate_patent_lockin(
 
         if patent.kind.is_late_stage_cmc_lockin()
             && let Some(date) = patent.filing_date.or(patent.grant_date)
+            && crate::engine::math::within_days(as_of_date, date, 0, 730)
         {
-            let age_days = (as_of_date - date).num_days();
-            if (0..=730).contains(&age_days) {
-                recent_24m_cmc_lockin_count += 1;
-            }
+            recent_24m_cmc_lockin_count += 1;
         }
     }
 
@@ -1157,53 +1053,53 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
     let tier = tier_from_score(conviction_score);
 
     // Build structured signal cards with provenance
-    let ole_card = ConvictionSignalCard {
-        category: SignalCategory::OleEapSpawn,
-        direction: direction_from_sub_score(ole_eap.sub_score),
-        title: if ole_eap.pre_readout_spawn_count > 0 {
-            format!(
-                "{} pre-readout OLE/EAP spawn(s) detected",
-                ole_eap.pre_readout_spawn_count
-            )
+    let build_card =
+        |category,
+         title: String,
+         summary: String,
+         sub_score: Decimal,
+         weight: Decimal,
+         evidence_count: u32,
+         provenance: Vec<SignalProvenance>| ConvictionSignalCard {
+            category,
+            direction: direction_from_sub_score(sub_score),
+            title,
+            summary,
+            sub_score,
+            weight,
+            score_delta: ((sub_score - NEUTRAL_SCORE) * weight).round_dp(2),
+            evidence_count,
+            provenance,
+        };
+    let ctgov_prov = |nct_id: &str, observed_date, detail: &str| SignalProvenance {
+        source: "clinicaltrials.gov".to_string(),
+        reference_id: Some(nct_id.to_string()),
+        url: Some(format!("https://clinicaltrials.gov/study/{nct_id}")),
+        observed_date,
+        detail: detail.to_string(),
+    };
+
+    let ole_card = build_card(
+        SignalCategory::OleEapSpawn,
+        if ole_eap.pre_readout_spawn_count > 0 {
+            format!("{} pre-readout OLE/EAP spawn(s) detected", ole_eap.pre_readout_spawn_count)
         } else if ole_eap.total_extension_count > 0 {
-            format!(
-                "{} extension study record(s) (post-readout or undated)",
-                ole_eap.total_extension_count
-            )
+            format!("{} extension study record(s) (post-readout or undated)", ole_eap.total_extension_count)
         } else {
             "No OLE or EAP spawn detected".to_string()
         },
-        summary: ole_eap
-            .events
-            .first()
-            .map(|e| e.rationale.clone())
-            .unwrap_or_else(|| {
-                "No active open-label extension or expanded access program found in registry inputs."
-                    .to_string()
-            }),
-        sub_score: ole_eap.sub_score,
-        weight: WEIGHT_OLE_EAP,
-        score_delta: ((ole_eap.sub_score - NEUTRAL_SCORE) * WEIGHT_OLE_EAP).round_dp(2),
-        evidence_count: ole_eap.total_extension_count,
-        provenance: ole_eap
-            .events
-            .iter()
-            .take(5)
-            .map(|ev| SignalProvenance {
-                source: "clinicaltrials.gov".to_string(),
-                reference_id: Some(ev.nct_id.clone()),
-                url: Some(format!("https://clinicaltrials.gov/study/{}", ev.nct_id)),
-                observed_date: ev.spawn_date,
-                detail: ev.rationale.clone(),
-            })
-            .collect(),
-    };
-
-    let divergence_card = ConvictionSignalCard {
-        category: SignalCategory::PullInUpsizeDivergence,
-        direction: direction_from_sub_score(divergence.sub_score),
-        title: divergence.overall_classification.label().to_string(),
-        summary: divergence
+        ole_eap.events.first().map(|e| e.rationale.clone()).unwrap_or_else(|| {
+            "No active open-label extension or expanded access program found in registry inputs.".to_string()
+        }),
+        ole_eap.sub_score,
+        WEIGHT_OLE_EAP,
+        ole_eap.total_extension_count,
+        ole_eap.events.iter().take(5).map(|ev| ctgov_prov(&ev.nct_id, ev.spawn_date, &ev.rationale)).collect(),
+    );
+    let divergence_card = build_card(
+        SignalCategory::PullInUpsizeDivergence,
+        divergence.overall_classification.label().to_string(),
+        divergence
             .findings
             .first()
             .map(|f| f.rationale.clone())
@@ -1211,32 +1107,26 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
                 "No trial amendment deltas provided for timeline/enrollment divergence analysis."
                     .to_string()
             }),
-        sub_score: divergence.sub_score,
-        weight: WEIGHT_DIVERGENCE,
-        score_delta: ((divergence.sub_score - NEUTRAL_SCORE) * WEIGHT_DIVERGENCE).round_dp(2),
-        evidence_count: divergence.findings.len() as u32,
-        provenance: divergence
+        divergence.sub_score,
+        WEIGHT_DIVERGENCE,
+        divergence.findings.len() as u32,
+        divergence
             .findings
             .iter()
             .take(5)
-            .map(|f| SignalProvenance {
-                source: "clinicaltrials.gov".to_string(),
-                reference_id: Some(f.nct_id.clone()),
-                url: Some(format!("https://clinicaltrials.gov/study/{}", f.nct_id)),
-                observed_date: input
+            .map(|f| {
+                let date = input
                     .trial_deltas
                     .iter()
                     .find(|d| d.nct_id == f.nct_id)
-                    .and_then(|d| d.amended_date),
-                detail: f.rationale.clone(),
+                    .and_then(|d| d.amended_date);
+                ctgov_prov(&f.nct_id, date, &f.rationale)
             })
             .collect(),
-    };
-
-    let academic_card = ConvictionSignalCard {
-        category: SignalCategory::AcademicIitVelocity,
-        direction: direction_from_sub_score(academic.sub_score),
-        title: if academic.distinct_tier1_centers > 0 || academic.iit_trial_count > 0 {
+    );
+    let academic_card = build_card(
+        SignalCategory::AcademicIitVelocity,
+        if academic.distinct_tier1_centers > 0 || academic.iit_trial_count > 0 {
             format!(
                 "{} IIT(s) & {} Tier-1 center(s) active",
                 academic.iit_trial_count, academic.distinct_tier1_centers
@@ -1244,18 +1134,17 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
         } else {
             "Baseline academic & IIT activity".to_string()
         },
-        summary: format!(
+        format!(
             "{} investigator-initiated trial(s), {} Tier-1 center(s), {} works in last 12m (vs {} prior 12m).",
             academic.iit_trial_count,
             academic.distinct_tier1_centers,
             academic.recent_works_12m,
             academic.prior_works_12m
         ),
-        sub_score: academic.sub_score,
-        weight: WEIGHT_ACADEMIC,
-        score_delta: ((academic.sub_score - NEUTRAL_SCORE) * WEIGHT_ACADEMIC).round_dp(2),
-        evidence_count: academic.iit_trial_count + academic.recent_works_12m,
-        provenance: input
+        academic.sub_score,
+        WEIGHT_ACADEMIC,
+        academic.iit_trial_count + academic.recent_works_12m,
+        input
             .academic_works
             .iter()
             .take(5)
@@ -1267,12 +1156,10 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
                 detail: w.title.clone(),
             })
             .collect(),
-    };
-
-    let hiring_card = ConvictionSignalCard {
-        category: SignalCategory::CommercialCmcHiring,
-        direction: direction_from_sub_score(hiring.sub_score),
-        title: if hiring.total_open_roles > 0 {
+    );
+    let hiring_card = build_card(
+        SignalCategory::CommercialCmcHiring,
+        if hiring.total_open_roles > 0 {
             format!(
                 "{}% launch/CMC hiring share ({} open roles)",
                 hiring.commercial_cmc_share_pct, hiring.total_open_roles
@@ -1280,7 +1167,7 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
         } else {
             "No ATS job board postings supplied".to_string()
         },
-        summary: format!(
+        format!(
             "{} commercial/launch, {} CMC/manufacturing, {} regulatory/medical affairs out of {} total roles ({} posted in last 90d).",
             hiring.commercial_launch_roles,
             hiring.cmc_manufacturing_roles,
@@ -1288,13 +1175,12 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
             hiring.total_open_roles,
             hiring.recent_90d_commercial_cmc_roles
         ),
-        sub_score: hiring.sub_score,
-        weight: WEIGHT_HIRING,
-        score_delta: ((hiring.sub_score - NEUTRAL_SCORE) * WEIGHT_HIRING).round_dp(2),
-        evidence_count: hiring.commercial_launch_roles
+        hiring.sub_score,
+        WEIGHT_HIRING,
+        hiring.commercial_launch_roles
             + hiring.cmc_manufacturing_roles
             + hiring.regulatory_med_affairs_roles,
-        provenance: input
+        input
             .job_postings
             .iter()
             .filter(|j| {
@@ -1314,21 +1200,19 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
                 detail: format!("{} [{}]", j.title, j.category.as_str()),
             })
             .collect(),
-    };
-
+    );
     let lockin_total = patent.polymorph_crystalline_count
         + patent.formulation_dosing_count
         + patent.salt_cocrystal_count
         + patent.process_cmc_count;
-    let patent_card = ConvictionSignalCard {
-        category: SignalCategory::PolymorphFormulationPatent,
-        direction: direction_from_sub_score(patent.sub_score),
-        title: if lockin_total > 0 {
+    let patent_card = build_card(
+        SignalCategory::PolymorphFormulationPatent,
+        if lockin_total > 0 {
             format!("{lockin_total} late-stage CMC/polymorph patent signal(s)")
         } else {
             "No polymorph or formulation lock-in patents detected".to_string()
         },
-        summary: format!(
+        format!(
             "{} polymorph/crystalline, {} formulation/dosing, {} salt/cocrystal, {} process CMC patents ({} in last 24m).",
             patent.polymorph_crystalline_count,
             patent.formulation_dosing_count,
@@ -1336,11 +1220,10 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
             patent.process_cmc_count,
             patent.recent_24m_cmc_lockin_count
         ),
-        sub_score: patent.sub_score,
-        weight: WEIGHT_PATENT,
-        score_delta: ((patent.sub_score - NEUTRAL_SCORE) * WEIGHT_PATENT).round_dp(2),
-        evidence_count: lockin_total,
-        provenance: input
+        patent.sub_score,
+        WEIGHT_PATENT,
+        lockin_total,
+        input
             .patents
             .iter()
             .filter(|p| p.kind.is_late_stage_cmc_lockin())
@@ -1353,7 +1236,7 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
                 detail: format!("{} [{}]", p.title, p.kind.as_str()),
             })
             .collect(),
-    };
+    );
 
     let signal_cards = vec![
         ole_card,

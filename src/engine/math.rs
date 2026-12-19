@@ -200,3 +200,38 @@ pub(crate) fn select_lead_program(programs: &[DrugProgram]) -> Option<&DrugProgr
                 .max_by_key(|p| p.stage.rank())
         })
 }
+
+pub(crate) fn student_t_two_sided_p(t_abs: f64, df: f64) -> f64 {
+    if !t_abs.is_finite() || !df.is_finite() || df <= 0.0 {
+        return 1.0;
+    }
+    regularized_incomplete_beta(df / 2.0, 0.5, df / (df + t_abs * t_abs)).clamp(0.0, 1.0)
+}
+
+pub(crate) fn has_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+pub(crate) fn within_days(
+    as_of: chrono::NaiveDate,
+    date: chrono::NaiveDate,
+    lo: i64,
+    hi: i64,
+) -> bool {
+    (lo..=hi).contains(&(as_of - date).num_days())
+}
+
+pub(crate) fn clip_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let cutoff = s
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    let mut out = s[..cutoff].trim_end().to_string();
+    out.push('…');
+    out
+}

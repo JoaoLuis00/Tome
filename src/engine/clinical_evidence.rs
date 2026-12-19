@@ -22,7 +22,7 @@ use crate::domain::target_biology::{
 };
 use crate::engine::trial_analysis::score_trial_design;
 
-use crate::engine::math::{contains_word, norm_cdf, norm_inv, regularized_incomplete_beta};
+use crate::engine::math::{contains_word, norm_cdf, norm_inv, student_t_two_sided_p};
 
 // ── Numerical Helpers (Normal CDF / Inverse Normal, converted to Decimal) ──
 
@@ -60,18 +60,6 @@ fn contains_unnegated(haystack: &str, phrase: &str) -> bool {
         start = abs + 1;
     }
     false
-}
-
-/// Two-sided Student-t p-value P(|T_df| >= t_abs).
-fn student_t_two_sided_p(t_abs: f64, df: f64) -> f64 {
-    if !t_abs.is_finite() || !df.is_finite() || df <= 0.0 {
-        return 1.0;
-    }
-    if t_abs <= 0.0 {
-        return 1.0;
-    }
-    let x = df / (df + t_abs * t_abs);
-    regularized_incomplete_beta(df * 0.5, 0.5, x)
 }
 
 /// Upper quantile t_{1 - alpha/2, df} for two-sided significance level `alpha` via bisection.
@@ -973,61 +961,64 @@ pub fn score_translational_assessment(
         },
     };
 
-    let pillars = vec![
-        TranslationalPillarDetail {
-            key: TranslationalPillarKey::SpeciesHomology,
-            label: "Species Homology & Model Fidelity".to_string(),
-            score: species_score,
+    let note_of = |f: fn(&TranslationalAssessment) -> &String| {
+        assessment.map(|a| f(a).clone()).unwrap_or_default()
+    };
+    let pillars = [
+        (
+            TranslationalPillarKey::SpeciesHomology,
+            "Species Homology & Model Fidelity",
+            20,
+            species_score,
+            false,
+            note_of(|a| &a.species_homology_notes),
+        ),
+        (
+            TranslationalPillarKey::PkPdEngagement,
+            "PK/PD & Target Engagement",
+            25,
+            pk_pd_score,
+            false,
+            note_of(|a| &a.pk_pd_engagement_notes),
+        ),
+        (
+            TranslationalPillarKey::BiomarkerBridge,
+            "Translational Biomarker Bridge",
+            20,
+            biomarker_score,
+            false,
+            note_of(|a| &a.biomarker_bridge_notes),
+        ),
+        (
+            TranslationalPillarKey::HumanGenetics,
+            "Human Genetic Concordance",
+            20,
+            genetics_score,
+            genetics_auto,
+            genetics_notes,
+        ),
+        (
+            TranslationalPillarKey::SafetyMargin,
+            "Safety Margin & Therapeutic Index",
+            15,
+            safety_score,
+            false,
+            note_of(|a| &a.safety_margin_notes),
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(key, label, weight_pct, score, is_auto_suggested, notes)| TranslationalPillarDetail {
+            key,
+            label: label.to_string(),
+            score,
             max_score: 5,
-            weight_pct: 20,
-            is_auto_suggested: false,
-            notes: assessment
-                .map(|a| a.species_homology_notes.clone())
-                .unwrap_or_default(),
+            weight_pct,
+            is_auto_suggested,
+            notes,
         },
-        TranslationalPillarDetail {
-            key: TranslationalPillarKey::PkPdEngagement,
-            label: "PK/PD & Target Engagement".to_string(),
-            score: pk_pd_score,
-            max_score: 5,
-            weight_pct: 25,
-            is_auto_suggested: false,
-            notes: assessment
-                .map(|a| a.pk_pd_engagement_notes.clone())
-                .unwrap_or_default(),
-        },
-        TranslationalPillarDetail {
-            key: TranslationalPillarKey::BiomarkerBridge,
-            label: "Translational Biomarker Bridge".to_string(),
-            score: biomarker_score,
-            max_score: 5,
-            weight_pct: 20,
-            is_auto_suggested: false,
-            notes: assessment
-                .map(|a| a.biomarker_bridge_notes.clone())
-                .unwrap_or_default(),
-        },
-        TranslationalPillarDetail {
-            key: TranslationalPillarKey::HumanGenetics,
-            label: "Human Genetic Concordance".to_string(),
-            score: genetics_score,
-            max_score: 5,
-            weight_pct: 20,
-            is_auto_suggested: genetics_auto,
-            notes: genetics_notes,
-        },
-        TranslationalPillarDetail {
-            key: TranslationalPillarKey::SafetyMargin,
-            label: "Safety Margin & Therapeutic Index".to_string(),
-            score: safety_score,
-            max_score: 5,
-            weight_pct: 15,
-            is_auto_suggested: false,
-            notes: assessment
-                .map(|a| a.safety_margin_notes.clone())
-                .unwrap_or_default(),
-        },
-    ];
+    )
+    .collect::<Vec<_>>();
 
     let mut weighted_earned = Decimal::ZERO;
     let mut weighted_possible = Decimal::ZERO;
@@ -1090,216 +1081,54 @@ pub fn score_translational_assessment(
 
 /// Infer a `TherapeuticArea` from an indication string when not explicitly set.
 pub fn infer_therapeutic_area(indication: &str) -> TherapeuticArea {
+    use TherapeuticArea::*;
+    #[rustfmt::skip]
+    const RULES: &[(&[&str], &[&str], TherapeuticArea)] = &[
+        (&["cancer", "tumor", "tumour", "oncolog", "carcinoma", "melanoma", "sarcoma", "glioblastoma", "blastoma", "glioma", "mesothelioma", "myeloma", "leukemia", "leukaemia", "lymphoma", "solid tumor", "solid tumour"], &["nsclc", "sclc"], Oncology),
+        (&["alzheimer", "parkinson", "neuro", "epilep", "depress", "schizophren", "bipolar", "migraine", "multiple sclerosis", "ataxia"], &["cns", "als"], NeurologyCns),
+        (&["autoimmune", "lupus", "psoriasis", "arthritis", "crohn", "colitis", "asthma", "atopic", "dermatitis", "immun", "inflam", "myasthenia", "hidradenitis"], &["sle", "ibd"], Immunology),
+        (&["rare", "orphan", "duchenne", "huntington", "cystic fibrosis", "fabry", "gaucher", "pompe", "hemophilia", "sickle", "angelman", "rett", "amyloidosis"], &["dmd", "sma"], RareDisease),
+        (&["cardio", "heart", "hypertension", "obesity", "diabetes", "steatohepatitis", "metabolic", "lipid", "cholesterol", "dyslipidemia", "atheroscler"], &["mash", "nash"], Cardiometabolic),
+        (&["viral", "virus", "hepatitis", "influenza", "covid", "antibiotic", "bacterial", "vaccine", "infectious", "malaria"], &["hiv", "hbv", "hcv", "rsv"], InfectiousDisease),
+        (&["macular", "retinal", "glaucoma", "uveitis", "ophthalm", "dry eye", "diabetic retinopathy"], &["amd"], Ophthalmology),
+        (&["anemia", "anaemia", "thrombocyt", "myelodysplastic", "hematol", "polycythemia", "thalassemia"], &["mds"], Hematology),
+    ];
     let s = indication.to_ascii_lowercase();
-    if s.contains("cancer")
-        || s.contains("tumor")
-        || s.contains("tumour")
-        || s.contains("oncolog")
-        || s.contains("carcinoma")
-        || s.contains("melanoma")
-        || s.contains("sarcoma")
-        || s.contains("glioblastoma")
-        || s.contains("blastoma")
-        || s.contains("glioma")
-        || s.contains("mesothelioma")
-        || s.contains("myeloma")
-        || s.contains("leukemia")
-        || s.contains("leukaemia")
-        || s.contains("lymphoma")
-        || contains_word(&s, "nsclc")
-        || contains_word(&s, "sclc")
-        || s.contains("solid tumor")
-        || s.contains("solid tumour")
-    {
-        TherapeuticArea::Oncology
-    } else if s.contains("alzheimer")
-        || s.contains("parkinson")
-        || contains_word(&s, "cns")
-        || s.contains("neuro")
-        || s.contains("epilep")
-        || s.contains("depress")
-        || s.contains("schizophren")
-        || s.contains("bipolar")
-        || contains_word(&s, "als")
-        || s.contains("migraine")
-        || s.contains("multiple sclerosis")
-        || s.contains("ataxia")
-    {
-        TherapeuticArea::NeurologyCns
-    } else if s.contains("autoimmune")
-        || s.contains("lupus")
-        || contains_word(&s, "sle")
-        || s.contains("psoriasis")
-        || s.contains("arthritis")
-        || contains_word(&s, "ibd")
-        || s.contains("crohn")
-        || s.contains("colitis")
-        || s.contains("asthma")
-        || s.contains("atopic")
-        || s.contains("dermatitis")
-        || s.contains("immun")
-        || s.contains("inflam")
-        || s.contains("myasthenia")
-        || s.contains("hidradenitis")
-    {
-        TherapeuticArea::Immunology
-    } else if s.contains("rare")
-        || s.contains("orphan")
-        || s.contains("duchenne")
-        || contains_word(&s, "dmd")
-        || contains_word(&s, "sma")
-        || s.contains("huntington")
-        || s.contains("cystic fibrosis")
-        || s.contains("fabry")
-        || s.contains("gaucher")
-        || s.contains("pompe")
-        || s.contains("hemophilia")
-        || s.contains("sickle")
-        || s.contains("angelman")
-        || s.contains("rett")
-        || s.contains("amyloidosis")
-    {
-        TherapeuticArea::RareDisease
-    } else if s.contains("cardio")
-        || s.contains("heart")
-        || s.contains("hypertension")
-        || s.contains("obesity")
-        || s.contains("diabetes")
-        || s.contains("steatohepatitis")
-        || contains_word(&s, "mash")
-        || contains_word(&s, "nash")
-        || s.contains("metabolic")
-        || s.contains("lipid")
-        || s.contains("cholesterol")
-        || s.contains("dyslipidemia")
-        || s.contains("atheroscler")
-    {
-        TherapeuticArea::Cardiometabolic
-    } else if s.contains("viral")
-        || s.contains("virus")
-        || contains_word(&s, "hiv")
-        || contains_word(&s, "hbv")
-        || contains_word(&s, "hcv")
-        || s.contains("hepatitis")
-        || s.contains("influenza")
-        || contains_word(&s, "rsv")
-        || s.contains("covid")
-        || s.contains("antibiotic")
-        || s.contains("bacterial")
-        || s.contains("vaccine")
-        || s.contains("infectious")
-        || s.contains("malaria")
-    {
-        TherapeuticArea::InfectiousDisease
-    } else if s.contains("macular")
-        || contains_word(&s, "amd")
-        || s.contains("retinal")
-        || s.contains("glaucoma")
-        || s.contains("uveitis")
-        || s.contains("ophthalm")
-        || s.contains("dry eye")
-        || s.contains("diabetic retinopathy")
-    {
-        TherapeuticArea::Ophthalmology
-    } else if s.contains("anemia")
-        || s.contains("anaemia")
-        || s.contains("thrombocyt")
-        || contains_word(&s, "mds")
-        || s.contains("myelodysplastic")
-        || s.contains("hematol")
-        || s.contains("polycythemia")
-        || s.contains("thalassemia")
-    {
-        TherapeuticArea::Hematology
-    } else {
-        TherapeuticArea::Other
-    }
+    RULES
+        .iter()
+        .find(|(subs, words, _)| {
+            subs.iter().any(|k| s.contains(k)) || words.iter().any(|k| contains_word(&s, k))
+        })
+        .map_or(Other, |(_, _, ta)| *ta)
 }
 
 /// Historical cumulative Likelihood of Approval (LoA %) by Therapeutic Area × Stage,
 /// calibrated to published BIO / Citeline / Wong-Siah-Lo industry transition benchmarks.
 pub fn historical_pos_base_rate(ta: TherapeuticArea, stage: ProgramStage) -> Decimal {
-    match stage {
+    let idx = match stage {
+        ProgramStage::Preclinical => 0,
+        ProgramStage::Phase1 => 1,
+        ProgramStage::Phase1_2 => 2,
+        ProgramStage::Phase2 => 3,
+        ProgramStage::Phase2_3 => 4,
+        ProgramStage::Phase3 => 5,
+        ProgramStage::Filed => 6,
         ProgramStage::Approved => return dec!(100),
         ProgramStage::Discontinued => return dec!(0),
-        _ => {}
-    }
-    match (ta, stage) {
-        (TherapeuticArea::Oncology, ProgramStage::Preclinical) => dec!(3.5),
-        (TherapeuticArea::Oncology, ProgramStage::Phase1) => dec!(5.5),
-        (TherapeuticArea::Oncology, ProgramStage::Phase1_2) => dec!(8.5),
-        (TherapeuticArea::Oncology, ProgramStage::Phase2) => dec!(12.0),
-        (TherapeuticArea::Oncology, ProgramStage::Phase2_3) => dec!(22.0),
-        (TherapeuticArea::Oncology, ProgramStage::Phase3) => dec!(36.0),
-        (TherapeuticArea::Oncology, ProgramStage::Filed) => dec!(82.0),
-
-        (TherapeuticArea::NeurologyCns, ProgramStage::Preclinical) => dec!(4.0),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Phase1) => dec!(6.5),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Phase1_2) => dec!(10.0),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Phase2) => dec!(15.0),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Phase2_3) => dec!(28.0),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Phase3) => dec!(45.0),
-        (TherapeuticArea::NeurologyCns, ProgramStage::Filed) => dec!(83.0),
-
-        (TherapeuticArea::Immunology, ProgramStage::Preclinical) => dec!(6.0),
-        (TherapeuticArea::Immunology, ProgramStage::Phase1) => dec!(11.0),
-        (TherapeuticArea::Immunology, ProgramStage::Phase1_2) => dec!(16.5),
-        (TherapeuticArea::Immunology, ProgramStage::Phase2) => dec!(24.0),
-        (TherapeuticArea::Immunology, ProgramStage::Phase2_3) => dec!(40.0),
-        (TherapeuticArea::Immunology, ProgramStage::Phase3) => dec!(58.0),
-        (TherapeuticArea::Immunology, ProgramStage::Filed) => dec!(87.0),
-
-        (TherapeuticArea::RareDisease, ProgramStage::Preclinical) => dec!(9.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Phase1) => dec!(17.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Phase1_2) => dec!(24.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Phase2) => dec!(32.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Phase2_3) => dec!(48.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Phase3) => dec!(65.0),
-        (TherapeuticArea::RareDisease, ProgramStage::Filed) => dec!(89.0),
-
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Preclinical) => dec!(5.5),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Phase1) => dec!(10.0),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Phase1_2) => dec!(15.0),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Phase2) => dec!(22.0),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Phase2_3) => dec!(37.0),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Phase3) => dec!(55.0),
-        (TherapeuticArea::Cardiometabolic, ProgramStage::Filed) => dec!(86.0),
-
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Preclinical) => dec!(8.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Phase1) => dec!(15.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Phase1_2) => dec!(21.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Phase2) => dec!(29.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Phase2_3) => dec!(46.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Phase3) => dec!(64.0),
-        (TherapeuticArea::InfectiousDisease, ProgramStage::Filed) => dec!(89.0),
-
-        (TherapeuticArea::Ophthalmology, ProgramStage::Preclinical) => dec!(7.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Phase1) => dec!(12.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Phase1_2) => dec!(18.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Phase2) => dec!(26.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Phase2_3) => dec!(42.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Phase3) => dec!(58.0),
-        (TherapeuticArea::Ophthalmology, ProgramStage::Filed) => dec!(87.0),
-
-        (TherapeuticArea::Hematology, ProgramStage::Preclinical) => dec!(7.0),
-        (TherapeuticArea::Hematology, ProgramStage::Phase1) => dec!(14.0),
-        (TherapeuticArea::Hematology, ProgramStage::Phase1_2) => dec!(20.0),
-        (TherapeuticArea::Hematology, ProgramStage::Phase2) => dec!(28.0),
-        (TherapeuticArea::Hematology, ProgramStage::Phase2_3) => dec!(44.0),
-        (TherapeuticArea::Hematology, ProgramStage::Phase3) => dec!(62.0),
-        (TherapeuticArea::Hematology, ProgramStage::Filed) => dec!(88.0),
-
-        (TherapeuticArea::Other, ProgramStage::Preclinical) => dec!(6.0),
-        (TherapeuticArea::Other, ProgramStage::Phase1) => dec!(10.0),
-        (TherapeuticArea::Other, ProgramStage::Phase1_2) => dec!(15.0),
-        (TherapeuticArea::Other, ProgramStage::Phase2) => dec!(21.0),
-        (TherapeuticArea::Other, ProgramStage::Phase2_3) => dec!(36.0),
-        (TherapeuticArea::Other, ProgramStage::Phase3) => dec!(54.0),
-        (TherapeuticArea::Other, ProgramStage::Filed) => dec!(86.0),
-
-        (_, ProgramStage::Approved) => dec!(100),
-        (_, ProgramStage::Discontinued) => dec!(0),
-    }
+    };
+    #[rustfmt::skip]
+    let row = match ta {
+        TherapeuticArea::Oncology          => [dec!(3.5), dec!(5.5),  dec!(8.5),  dec!(12.0), dec!(22.0), dec!(36.0), dec!(82.0)],
+        TherapeuticArea::NeurologyCns      => [dec!(4.0), dec!(6.5),  dec!(10.0), dec!(15.0), dec!(28.0), dec!(45.0), dec!(83.0)],
+        TherapeuticArea::Immunology        => [dec!(6.0), dec!(11.0), dec!(16.5), dec!(24.0), dec!(40.0), dec!(58.0), dec!(87.0)],
+        TherapeuticArea::RareDisease       => [dec!(9.0), dec!(17.0), dec!(24.0), dec!(32.0), dec!(48.0), dec!(65.0), dec!(89.0)],
+        TherapeuticArea::Cardiometabolic   => [dec!(5.5), dec!(10.0), dec!(15.0), dec!(22.0), dec!(37.0), dec!(55.0), dec!(86.0)],
+        TherapeuticArea::InfectiousDisease => [dec!(8.0), dec!(15.0), dec!(21.0), dec!(29.0), dec!(46.0), dec!(64.0), dec!(89.0)],
+        TherapeuticArea::Ophthalmology     => [dec!(7.0), dec!(12.0), dec!(18.0), dec!(26.0), dec!(42.0), dec!(58.0), dec!(87.0)],
+        TherapeuticArea::Hematology        => [dec!(7.0), dec!(14.0), dec!(20.0), dec!(28.0), dec!(44.0), dec!(62.0), dec!(88.0)],
+        TherapeuticArea::Other             => [dec!(6.0), dec!(10.0), dec!(15.0), dec!(21.0), dec!(36.0), dec!(54.0), dec!(86.0)],
+    };
+    row[idx]
 }
 
 fn prob_to_logit(p: f64) -> f64 {

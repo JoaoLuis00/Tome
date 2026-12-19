@@ -633,50 +633,24 @@ pub fn normalize_tissue_to_organ(tissue_name: &str) -> String {
 /// Curated drug-class sentinel toxicity median time-to-onset benchmarks (months).
 #[must_use]
 pub fn curated_class_onset_benchmarks() -> Vec<DrugClassOnsetBenchmark> {
-    vec![
-        DrugClassOnsetBenchmark {
-            drug_class: "ADC".into(),
-            sentinel_toxicity: "Interstitial Lung Disease (ILD) / Pneumonitis".into(),
-            median_time_to_onset_months: dec!(4.5),
-            recommended_maturity_months: dec!(9.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "TKI".into(),
-            sentinel_toxicity: "Hepatotoxicity / DILI".into(),
-            median_time_to_onset_months: dec!(3.0),
-            recommended_maturity_months: dec!(6.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "Bispecific".into(),
-            sentinel_toxicity: "Late-Onset Infection / Hypogammaglobulinemia".into(),
-            median_time_to_onset_months: dec!(5.0),
-            recommended_maturity_months: dec!(9.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "Checkpoint Inhibitor".into(),
-            sentinel_toxicity: "Immune-Mediated Colitis / Pneumonitis".into(),
-            median_time_to_onset_months: dec!(3.5),
-            recommended_maturity_months: dec!(6.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "CAR-T".into(),
-            sentinel_toxicity: "Prolonged Cytopenia / Delayed Neurotoxicity".into(),
-            median_time_to_onset_months: dec!(6.0),
-            recommended_maturity_months: dec!(12.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "BTK Inhibitor".into(),
-            sentinel_toxicity: "Atrial Fibrillation / Hemorrhage".into(),
-            median_time_to_onset_months: dec!(6.0),
-            recommended_maturity_months: dec!(12.0),
-        },
-        DrugClassOnsetBenchmark {
-            drug_class: "Degrader / PROTAC".into(),
-            sentinel_toxicity: "Cumulative Cytopenia / Peripheral Neuropathy".into(),
-            median_time_to_onset_months: dec!(4.0),
-            recommended_maturity_months: dec!(8.0),
-        },
-    ]
+    #[rustfmt::skip]
+    const ROWS: &[(&str, &str, Decimal, Decimal)] = &[
+        ("ADC", "Interstitial Lung Disease (ILD) / Pneumonitis", dec!(4.5), dec!(9.0)),
+        ("TKI", "Hepatotoxicity / DILI", dec!(3.0), dec!(6.0)),
+        ("Bispecific", "Late-Onset Infection / Hypogammaglobulinemia", dec!(5.0), dec!(9.0)),
+        ("Checkpoint Inhibitor", "Immune-Mediated Colitis / Pneumonitis", dec!(3.5), dec!(6.0)),
+        ("CAR-T", "Prolonged Cytopenia / Delayed Neurotoxicity", dec!(6.0), dec!(12.0)),
+        ("BTK Inhibitor", "Atrial Fibrillation / Hemorrhage", dec!(6.0), dec!(12.0)),
+        ("Degrader / PROTAC", "Cumulative Cytopenia / Peripheral Neuropathy", dec!(4.0), dec!(8.0)),
+    ];
+    ROWS.iter()
+        .map(|(class, tox, mto, rec)| DrugClassOnsetBenchmark {
+            drug_class: (*class).into(),
+            sentinel_toxicity: (*tox).into(),
+            median_time_to_onset_months: *mto,
+            recommended_maturity_months: *rec,
+        })
+        .collect()
 }
 
 /// Aggregates dose reductions, dose interruptions, AE discontinuations, and
@@ -1351,34 +1325,16 @@ fn decimal_p_value(p: f64) -> Decimal {
     }
 }
 
-/// Two-sided standard normal p-value using Abramowitz & Stegun 7.1.26 (`|err| < 1.5e-7`).
 fn two_sided_normal_p(abs_z: f64) -> f64 {
-    erfc_approx(abs_z / std::f64::consts::SQRT_2).clamp(0.0, 1.0)
+    (2.0 * (1.0 - crate::engine::math::norm_cdf(abs_z))).clamp(0.0, 1.0)
 }
 
-fn erfc_approx(x: f64) -> f64 {
-    let z = x.abs();
-    let t = 1.0 / (1.0 + 0.5 * z);
-    let poly = t
-        * (-z * z - 1.26551223
-            + t * (1.00002368
-                + t * (0.37409196
-                    + t * (0.09678418
-                        + t * (-0.18628806
-                            + t * (0.27886807
-                                + t * (-1.13520398
-                                    + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
-            .exp();
-    if x >= 0.0 { poly } else { 2.0 - poly }
-}
-
-/// Two-sided Student's t p-value via regularized incomplete beta function `I_{df/(df+t^2)}(df/2, 1/2)`.
 fn two_sided_student_t_p(abs_t: f64, df: f64) -> f64 {
     if df > 200.0 {
-        return two_sided_normal_p(abs_t);
+        two_sided_normal_p(abs_t)
+    } else {
+        crate::engine::math::student_t_two_sided_p(abs_t, df)
     }
-    let x = df / (df + abs_t * abs_t);
-    crate::engine::math::regularized_incomplete_beta(0.5 * df, 0.5, x).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

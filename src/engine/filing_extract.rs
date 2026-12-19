@@ -8,6 +8,7 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::domain::research::{ExtractedFilingSignals, FilingReadoutDraft, SecFilingDocument};
+use crate::engine::math::clip_chars;
 
 /// Strips SEC EDGAR HTML / inline XBRL into clean, readable plain text while
 /// preserving table row/column structure (`|` separators) and decoding entities.
@@ -309,20 +310,7 @@ pub fn build_document_excerpt(plain_text: &str, max_chars: usize) -> String {
         picked.join(" — ")
     };
 
-    let char_count = joined.chars().count();
-    if char_count <= max_chars {
-        joined
-    } else {
-        let keep = max_chars.saturating_sub(1);
-        let cutoff = joined
-            .char_indices()
-            .nth(keep)
-            .map(|(idx, _)| idx)
-            .unwrap_or(joined.len());
-        let mut s = joined[..cutoff].trim_end().to_string();
-        s.push('…');
-        s
-    }
+    crate::engine::math::clip_chars(&joined, max_chars)
 }
 
 fn is_sec_boilerplate_line(line: &str) -> bool {
@@ -659,25 +647,10 @@ fn contains_nct(line: &str) -> bool {
 }
 
 fn push_unique_clipped(out: &mut Vec<String>, line: &str, max_chars: usize) {
-    let clipped = clip_chars(line, max_chars);
+    let clipped = crate::engine::math::clip_chars(line, max_chars);
     if !out.iter().any(|existing| existing == &clipped) {
         out.push(clipped);
     }
-}
-
-fn clip_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let cutoff = s
-        .char_indices()
-        .nth(keep)
-        .map(|(idx, _)| idx)
-        .unwrap_or(s.len());
-    let mut out = s[..cutoff].trim_end().to_string();
-    out.push('…');
-    out
 }
 
 fn extract_nct_ids(text: &str) -> Vec<String> {
