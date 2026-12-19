@@ -578,21 +578,104 @@ fn classify_cornering_tier(score: Decimal) -> CorneringTier {
 mod tests {
     use std::collections::HashSet;
 
-    use chrono::NaiveDate;
     use rust_decimal::dec;
 
     use super::*;
     use crate::domain::captable_forensics::{BlockerCap, InsiderBuyInput};
+    use crate::engine::test_fixtures::ymd as d;
 
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    fn holding(
+        fund_name: &str,
+        cik: Option<&str>,
+        form: &str,
+        common: Decimal,
+        pre_funded: Decimal,
+        cap: Option<BlockerCap>,
+        reported_pct: Option<Decimal>,
+    ) -> SpecialistHoldingInput {
+        SpecialistHoldingInput {
+            fund_name: fund_name.into(),
+            cik: cik.map(Into::into),
+            reported_form: form.into(),
+            filing_date: Some(d(2026, 2, 14)),
+            common_shares: common,
+            pre_funded_warrant_shares: pre_funded,
+            convertible_preferred_shares: Decimal::ZERO,
+            standard_warrant_shares: Decimal::ZERO,
+            blocker_cap: cap,
+            reported_beneficial_pct: reported_pct,
+        }
+    }
+
+    fn fin(
+        day: u32,
+        form: &str,
+        price: Decimal,
+        prior: Decimal,
+        proceeds: Option<Decimal>,
+        warrant_pct: Decimal,
+        pre_funded_only: bool,
+    ) -> FinancingEventInput {
+        FinancingEventInput {
+            filing_date: d(2026, 3, day),
+            form_type: form.into(),
+            offering_price: price,
+            prior_close_price: prior,
+            gross_proceeds_usd: proceeds,
+            warrant_coverage_pct: warrant_pct,
+            pre_funded_warrant_only: pre_funded_only,
+            participating_funds: Vec::new(),
+            accession_number: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buy(
+        day: u32,
+        name: &str,
+        role: ExecutiveRole,
+        shares: Decimal,
+        price: Decimal,
+        total: Decimal,
+        is_10b5_1: bool,
+        open_mkt: bool,
+    ) -> InsiderBuyInput {
+        InsiderBuyInput {
+            filing_date: d(2026, 3, day),
+            insider_name: name.into(),
+            role,
+            shares_purchased: shares,
+            price_per_share: price,
+            total_value_usd: total,
+            is_10b5_1_plan: is_10b5_1,
+            is_open_market_purchase: open_mkt,
+            accession_number: None,
+        }
+    }
+
+    fn cic(
+        day: u32,
+        acc: &str,
+        has_item_502: bool,
+        accel: bool,
+        covered: Vec<ExecutiveRole>,
+        summary: &str,
+    ) -> CicRetention8kInput {
+        CicRetention8kInput {
+            filing_date: d(2026, 3, day),
+            accession_number: acc.into(),
+            has_item_502,
+            is_cic_or_retention_agreement: true,
+            accelerated_vesting_on_cic: accel,
+            covered_roles: covered,
+            summary: summary.into(),
+        }
     }
 
     #[test]
     fn seeded_apex_registry_has_20_unique_valid_funds() {
         let funds = seeded_apex_specialists();
         assert_eq!(funds.len(), 20);
-
         let mut ciks = HashSet::new();
         for f in &funds {
             assert_eq!(
@@ -605,65 +688,60 @@ mod tests {
             assert!(ciks.insert(f.cik.clone()), "duplicate CIK {}", f.cik);
             assert!(f.weight > Decimal::ZERO);
         }
-
-        // Verify CIK lookup (both padded and unpadded) and alias lookup.
         let baker = match_apex_specialist(Some("1263508"), "Unknown Entity").unwrap();
-        assert_eq!(baker.short_name, "Baker Bros");
-        assert_eq!(baker.tier, ApexTier::Tier1Apex);
-
-        let avoro = match_apex_specialist(None, "venBio Select Advisor LLC").unwrap();
-        assert_eq!(avoro.short_name, "Avoro");
-
+        assert_eq!(
+            (baker.short_name.as_str(), baker.tier),
+            ("Baker Bros", ApexTier::Tier1Apex)
+        );
+        assert_eq!(
+            match_apex_specialist(None, "venBio Select Advisor LLC")
+                .unwrap()
+                .short_name,
+            "Avoro"
+        );
         let bvf = match_apex_specialist(None, "Biotechnology Value Fund, L.P.").unwrap();
-        assert_eq!(bvf.short_name, "BVF");
-        assert_eq!(bvf.tier, ApexTier::Tier2Specialist);
-
+        assert_eq!(
+            (bvf.short_name.as_str(), bvf.tier),
+            ("BVF", ApexTier::Tier2Specialist)
+        );
         assert!(match_apex_specialist(None, "Generic Index Fund LLC").is_none());
     }
 
     #[test]
     fn blocker_warrant_math_unpacks_999_and_499_caps() {
-        // 50M basic shares. Baker Bros owns 5M common + 10M pre-funded warrants + 5M convertible preferred
-        // behind a 9.99% blocker.
         let baker_holding = SpecialistHoldingInput {
-            fund_name: "Baker Bros. Advisors LP".into(),
-            cik: Some("0001263508".into()),
-            reported_form: "SC 13G/A".into(),
-            filing_date: Some(d(2026, 2, 14)),
-            common_shares: dec!(5_000_000),
-            pre_funded_warrant_shares: dec!(10_000_000),
             convertible_preferred_shares: dec!(5_000_000),
             standard_warrant_shares: dec!(1_000_000),
-            blocker_cap: Some(BlockerCap::Cap999),
-            reported_beneficial_pct: Some(dec!(9.99)),
+            ..holding(
+                "Baker Bros. Advisors LP",
+                Some("0001263508"),
+                "SC 13G/A",
+                dec!(5_000_000),
+                dec!(10_000_000),
+                Some(BlockerCap::Cap999),
+                Some(dec!(9.99)),
+            )
         };
-
         let res = compute_true_economic_ownership(&baker_holding, dec!(50_000_000));
         assert_eq!(res.matched_apex_fund.as_deref(), Some("Baker Bros"));
         assert_eq!(res.total_economic_shares, dec!(20_000_000));
         assert_eq!(res.fully_diluted_economic_shares, dec!(21_000_000));
-        // 20M / (50M + 15M) = 30.7692...% -> 30.77%
         assert_eq!(res.true_economic_ownership_pct, dec!(30.77));
         assert_eq!(res.reported_beneficial_pct, dec!(9.99));
         assert_eq!(res.hidden_economic_overhang_pct, dec!(20.78));
         assert!(res.blocker_cap_detected);
 
-        // 4.99% blocker without explicit reported_beneficial_pct infers cap at 4.99%.
-        let ra_holding = SpecialistHoldingInput {
-            fund_name: "RA Capital Management, L.P.".into(),
-            cik: None,
-            reported_form: "SC 13G".into(),
-            filing_date: Some(d(2026, 2, 14)),
-            common_shares: dec!(2_000_000),
-            pre_funded_warrant_shares: dec!(8_000_000),
-            convertible_preferred_shares: Decimal::ZERO,
-            standard_warrant_shares: Decimal::ZERO,
-            blocker_cap: Some(BlockerCap::Cap499),
-            reported_beneficial_pct: None,
-        };
+        let ra_holding = holding(
+            "RA Capital Management, L.P.",
+            None,
+            "SC 13G",
+            dec!(2_000_000),
+            dec!(8_000_000),
+            Some(BlockerCap::Cap499),
+            None,
+        );
         let ra_res = compute_true_economic_ownership(&ra_holding, dec!(50_000_000));
         assert_eq!(ra_res.reported_beneficial_pct, dec!(4.99));
-        // 10M / 58M = 17.24%
         assert_eq!(ra_res.true_economic_ownership_pct, dec!(17.24));
         assert_eq!(ra_res.hidden_economic_overhang_pct, dec!(12.25));
         assert!(ra_res.blocker_cap_detected);
@@ -671,17 +749,17 @@ mod tests {
 
     #[test]
     fn financing_quality_classifies_all_four_regimes() {
-        // 1. Apex Zero-Warrant Premium PIPE
         let pipe = FinancingEventInput {
-            filing_date: d(2026, 3, 10),
-            form_type: "8-K".into(),
-            offering_price: dec!(14.50),
-            prior_close_price: dec!(13.00),
-            gross_proceeds_usd: Some(dec!(150_000_000)),
-            warrant_coverage_pct: Decimal::ZERO,
-            pre_funded_warrant_only: true,
             participating_funds: vec!["RA Capital".into(), "Baker Bros".into()],
-            accession_number: None,
+            ..fin(
+                10,
+                "8-K",
+                dec!(14.50),
+                dec!(13.00),
+                Some(dec!(150_000_000)),
+                Decimal::ZERO,
+                true,
+            )
         };
         let a_pipe = evaluate_financing_quality(&pipe);
         assert_eq!(a_pipe.quality, FinancingQuality::ApexZeroWarrantPremiumPipe);
@@ -689,152 +767,71 @@ mod tests {
         assert_eq!(a_pipe.apex_participant_count, 2);
         assert_eq!(a_pipe.score_delta, dec!(15));
 
-        // 2. Clean Follow-On (zero warrants, modest -7.5% discount)
-        let clean = FinancingEventInput {
-            filing_date: d(2026, 3, 12),
-            form_type: "424B5".into(),
-            offering_price: dec!(18.50),
-            prior_close_price: dec!(20.00),
-            gross_proceeds_usd: Some(dec!(200_000_000)),
-            warrant_coverage_pct: Decimal::ZERO,
-            pre_funded_warrant_only: false,
-            participating_funds: vec![],
-            accession_number: None,
-        };
-        let a_clean = evaluate_financing_quality(&clean);
+        let a_clean = evaluate_financing_quality(&fin(
+            12,
+            "424B5",
+            dec!(18.50),
+            dec!(20.00),
+            Some(dec!(200_000_000)),
+            Decimal::ZERO,
+            false,
+        ));
         assert_eq!(a_clean.quality, FinancingQuality::CleanFollowOn);
         assert_eq!(a_clean.discount_or_premium_pct, dec!(-7.50));
         assert_eq!(a_clean.score_delta, dec!(6));
 
-        // 3. Neutral Offering (25% warrant coverage, -5% discount)
-        let neutral = FinancingEventInput {
-            filing_date: d(2026, 3, 15),
-            form_type: "424B5".into(),
-            offering_price: dec!(9.50),
-            prior_close_price: dec!(10.00),
-            gross_proceeds_usd: None,
-            warrant_coverage_pct: dec!(25),
-            pre_funded_warrant_only: false,
-            participating_funds: vec![],
-            accession_number: None,
-        };
-        let a_neutral = evaluate_financing_quality(&neutral);
+        let a_neutral = evaluate_financing_quality(&fin(
+            15,
+            "424B5",
+            dec!(9.50),
+            dec!(10.00),
+            None,
+            dec!(25),
+            false,
+        ));
         assert_eq!(a_neutral.quality, FinancingQuality::NeutralOffering);
         assert_eq!(a_neutral.score_delta, Decimal::ZERO);
 
-        // 4. Toxic Warrant Overhang (100% warrant coverage)
-        let toxic = FinancingEventInput {
-            filing_date: d(2026, 3, 20),
-            form_type: "424B5".into(),
-            offering_price: dec!(4.00),
-            prior_close_price: dec!(5.00),
-            gross_proceeds_usd: Some(dec!(25_000_000)),
-            warrant_coverage_pct: dec!(100),
-            pre_funded_warrant_only: false,
-            participating_funds: vec![],
-            accession_number: None,
-        };
-        let a_toxic = evaluate_financing_quality(&toxic);
+        let a_toxic = evaluate_financing_quality(&fin(
+            20,
+            "424B5",
+            dec!(4.00),
+            dec!(5.00),
+            Some(dec!(25_000_000)),
+            dec!(100),
+            false,
+        ));
         assert_eq!(a_toxic.quality, FinancingQuality::ToxicWarrantOverhang);
         assert_eq!(a_toxic.score_delta, dec!(-20));
     }
 
     #[test]
     fn multi_apex_cornering_with_cmo_buy_and_cic_8k_hits_apex_cornered() {
+        #[rustfmt::skip]
         let input = CapTableForensicsInput {
             ticker: "BIOX".into(),
             basic_shares_outstanding: dec!(40_000_000),
             holdings: vec![
-                SpecialistHoldingInput {
-                    fund_name: "Baker Bros. Advisors LP".into(),
-                    cik: Some("0001263508".into()),
-                    reported_form: "SC 13G/A".into(),
-                    filing_date: Some(d(2026, 2, 14)),
-                    common_shares: dec!(3_900_000),
-                    pre_funded_warrant_shares: dec!(4_100_000),
-                    convertible_preferred_shares: Decimal::ZERO,
-                    standard_warrant_shares: Decimal::ZERO,
-                    blocker_cap: Some(BlockerCap::Cap999),
-                    reported_beneficial_pct: Some(dec!(9.99)),
-                },
-                SpecialistHoldingInput {
-                    fund_name: "RA Capital Management, L.P.".into(),
-                    cik: Some("0001346824".into()),
-                    reported_form: "SC 13G".into(),
-                    filing_date: Some(d(2026, 2, 14)),
-                    common_shares: dec!(3_500_000),
-                    pre_funded_warrant_shares: dec!(3_500_000),
-                    convertible_preferred_shares: Decimal::ZERO,
-                    standard_warrant_shares: Decimal::ZERO,
-                    blocker_cap: Some(BlockerCap::Cap999),
-                    reported_beneficial_pct: Some(dec!(9.99)),
-                },
-                SpecialistHoldingInput {
-                    fund_name: "EcoR1 Capital, LLC".into(),
-                    cik: Some("0001587114".into()),
-                    reported_form: "SC 13G".into(),
-                    filing_date: Some(d(2026, 2, 14)),
-                    common_shares: dec!(2_000_000),
-                    pre_funded_warrant_shares: dec!(2_400_000),
-                    convertible_preferred_shares: Decimal::ZERO,
-                    standard_warrant_shares: Decimal::ZERO,
-                    blocker_cap: Some(BlockerCap::Cap499),
-                    reported_beneficial_pct: Some(dec!(4.99)),
-                },
+                holding("Baker Bros. Advisors LP", Some("0001263508"), "SC 13G/A", dec!(3_900_000), dec!(4_100_000), Some(BlockerCap::Cap999), Some(dec!(9.99))),
+                holding("RA Capital Management, L.P.", Some("0001346824"), "SC 13G", dec!(3_500_000), dec!(3_500_000), Some(BlockerCap::Cap999), Some(dec!(9.99))),
+                holding("EcoR1 Capital, LLC", Some("0001587114"), "SC 13G", dec!(2_000_000), dec!(2_400_000), Some(BlockerCap::Cap499), Some(dec!(4.99))),
             ],
             financings: vec![FinancingEventInput {
                 filing_date: d(2026, 1, 20),
-                form_type: "8-K".into(),
-                offering_price: dec!(22.00),
-                prior_close_price: dec!(20.00),
-                gross_proceeds_usd: Some(dec!(180_000_000)),
-                warrant_coverage_pct: Decimal::ZERO,
-                pre_funded_warrant_only: true,
                 participating_funds: vec!["Baker Bros".into(), "EcoR1".into()],
                 accession_number: Some("0001193125-26-012345".into()),
+                ..fin(20, "8-K", dec!(22.00), dec!(20.00), Some(dec!(180_000_000)), Decimal::ZERO, true)
             }],
             insider_buys: vec![
-                // Qualifying non-10b5-1 CMO open-market buy
-                InsiderBuyInput {
-                    filing_date: d(2026, 3, 2),
-                    insider_name: "Dr. Elena Vance".into(),
-                    role: ExecutiveRole::Cmo,
-                    shares_purchased: dec!(15_000),
-                    price_per_share: dec!(21.00),
-                    total_value_usd: Decimal::ZERO, // computed automatically
-                    is_10b5_1_plan: false,
-                    is_open_market_purchase: true,
-                    accession_number: Some("0001209191-26-000111".into()),
-                },
-                // Scheduled 10b5-1 buy — must be ignored!
-                InsiderBuyInput {
-                    filing_date: d(2026, 3, 3),
-                    insider_name: "John Smith".into(),
-                    role: ExecutiveRole::Ceo,
-                    shares_purchased: dec!(5_000),
-                    price_per_share: dec!(21.50),
-                    total_value_usd: dec!(107_500),
-                    is_10b5_1_plan: true,
-                    is_open_market_purchase: true,
-                    accession_number: None,
-                },
+                InsiderBuyInput { accession_number: Some("0001209191-26-000111".into()), ..buy(2, "Dr. Elena Vance", ExecutiveRole::Cmo, dec!(15_000), dec!(21.00), Decimal::ZERO, false, true) },
+                buy(3, "John Smith", ExecutiveRole::Ceo, dec!(5_000), dec!(21.50), dec!(107_500), true, true),
             ],
-            cic_8k_events: vec![CicRetention8kInput {
-                filing_date: d(2026, 3, 18),
-                accession_number: "0001193125-26-099999".into(),
-                has_item_502: true,
-                is_cic_or_retention_agreement: true,
-                accelerated_vesting_on_cic: true,
-                covered_roles: vec![ExecutiveRole::Ceo, ExecutiveRole::Cmo],
-                summary: "Amended executive CIC retention agreements with 100% single/double-trigger acceleration.".into(),
-            }],
+            cic_8k_events: vec![cic(18, "0001193125-26-099999", true, true, vec![ExecutiveRole::Ceo, ExecutiveRole::Cmo], "Amended executive CIC retention agreements with 100% single/double-trigger acceleration.")],
         };
 
         let report = evaluate_captable_cornering(&input);
         assert_eq!(report.apex_fund_count, 3);
         assert_eq!(report.tier1_apex_count, 3);
-        // Pro-forma shares = 40M + 4.1M + 3.5M + 2.4M = 50M.
-        // Total Apex economic shares = 8M + 7M + 4.4M = 19.4M -> 38.80% true economic ownership!
         assert_eq!(report.total_true_economic_apex_pct, dec!(38.80));
         assert_eq!(report.total_reported_apex_pct, dec!(24.97));
         assert_eq!(report.total_hidden_overhang_pct, dec!(13.83));
@@ -850,39 +847,17 @@ mod tests {
         assert_eq!(report.score_components.financing_score_delta, dec!(15));
         assert_eq!(report.score_components.executive_buy_bonus, dec!(8));
         assert_eq!(report.score_components.cic_8k_bonus, dec!(10));
-        // Raw sum 104.92 clamped to 100.00
         assert_eq!(report.cornering_score, dec!(100));
         assert_eq!(report.tier, CorneringTier::ApexCornered);
-        assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::MultiApexCluster)
-        );
-        assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::HiddenBlockerOverhang)
-        );
-        assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::ApexZeroWarrantPremiumPipe)
-        );
-        assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::Non10b51ExecutiveOpenMarketBuy)
-        );
-        assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::CicRetention8kSignal)
-        );
+        for kind in [
+            CorneringAlertKind::MultiApexCluster,
+            CorneringAlertKind::HiddenBlockerOverhang,
+            CorneringAlertKind::ApexZeroWarrantPremiumPipe,
+            CorneringAlertKind::Non10b51ExecutiveOpenMarketBuy,
+            CorneringAlertKind::CicRetention8kSignal,
+        ] {
+            assert!(report.alerts.iter().any(|a| a.kind == kind));
+        }
     }
 
     #[test]
@@ -892,20 +867,20 @@ mod tests {
             basic_shares_outstanding: dec!(20_000_000),
             holdings: vec![],
             financings: vec![FinancingEventInput {
-                filing_date: d(2026, 3, 1),
-                form_type: "424B5".into(),
-                offering_price: dec!(1.50),
-                prior_close_price: dec!(2.20),
-                gross_proceeds_usd: Some(dec!(12_000_000)),
-                warrant_coverage_pct: dec!(100),
-                pre_funded_warrant_only: false,
                 participating_funds: vec!["Retail Syndicate".into()],
-                accession_number: None,
+                ..fin(
+                    1,
+                    "424B5",
+                    dec!(1.50),
+                    dec!(2.20),
+                    Some(dec!(12_000_000)),
+                    dec!(100),
+                    false,
+                )
             }],
             insider_buys: vec![],
             cic_8k_events: vec![],
         };
-
         let report = evaluate_captable_cornering(&input);
         assert_eq!(report.cornering_score, Decimal::ZERO);
         assert_eq!(report.tier, CorneringTier::DilutiveOverhang);
@@ -920,97 +895,25 @@ mod tests {
 
     #[test]
     fn duplicate_apex_fund_entities_do_not_double_count_cluster_and_edge_cases() {
+        #[rustfmt::skip]
         let input = CapTableForensicsInput {
             ticker: "EDGE".into(),
             basic_shares_outstanding: dec!(100_000_000),
             holdings: vec![
-                SpecialistHoldingInput {
-                    fund_name: "Baker Bros. Advisors LP".into(),
-                    cik: Some("0001263508".into()),
-                    reported_form: "SC 13G".into(),
-                    filing_date: Some(d(2026, 2, 14)),
-                    common_shares: dec!(5_000_000),
-                    pre_funded_warrant_shares: Decimal::ZERO,
-                    convertible_preferred_shares: Decimal::ZERO,
-                    standard_warrant_shares: Decimal::ZERO,
-                    blocker_cap: None,
-                    reported_beneficial_pct: Some(dec!(5.00)),
-                },
-                SpecialistHoldingInput {
-                    fund_name: "667, L.P.".into(),
-                    cik: None,
-                    reported_form: "SC 13G".into(),
-                    filing_date: Some(d(2026, 2, 14)),
-                    common_shares: dec!(3_000_000),
-                    pre_funded_warrant_shares: Decimal::ZERO,
-                    convertible_preferred_shares: Decimal::ZERO,
-                    standard_warrant_shares: Decimal::ZERO,
-                    blocker_cap: None,
-                    reported_beneficial_pct: Some(dec!(3.00)),
-                },
+                holding("Baker Bros. Advisors LP", Some("0001263508"), "SC 13G", dec!(5_000_000), Decimal::ZERO, None, Some(dec!(5.00))),
+                holding("667, L.P.", None, "SC 13G", dec!(3_000_000), Decimal::ZERO, None, Some(dec!(3.00))),
             ],
             financings: vec![],
             insider_buys: vec![
-                // Non-open-market grant must be ignored
-                InsiderBuyInput {
-                    filing_date: d(2026, 3, 1),
-                    insider_name: "Dr. CSO".into(),
-                    role: ExecutiveRole::Cso,
-                    shares_purchased: dec!(50_000),
-                    price_per_share: dec!(10.00),
-                    total_value_usd: dec!(500_000),
-                    is_10b5_1_plan: false,
-                    is_open_market_purchase: false,
-                    accession_number: None,
-                },
-                // Two scientific exec buys (8 + 8 = 16, capped at 15)
-                InsiderBuyInput {
-                    filing_date: d(2026, 3, 2),
-                    insider_name: "Dr. CSO".into(),
-                    role: ExecutiveRole::Cso,
-                    shares_purchased: dec!(5_000),
-                    price_per_share: dec!(10.00),
-                    total_value_usd: dec!(50_000),
-                    is_10b5_1_plan: false,
-                    is_open_market_purchase: true,
-                    accession_number: None,
-                },
-                InsiderBuyInput {
-                    filing_date: d(2026, 3, 3),
-                    insider_name: "Dr. CMO".into(),
-                    role: ExecutiveRole::Cmo,
-                    shares_purchased: dec!(5_000),
-                    price_per_share: dec!(10.00),
-                    total_value_usd: dec!(50_000),
-                    is_10b5_1_plan: false,
-                    is_open_market_purchase: true,
-                    accession_number: None,
-                },
+                buy(1, "Dr. CSO", ExecutiveRole::Cso, dec!(50_000), dec!(10.00), dec!(500_000), false, false),
+                buy(2, "Dr. CSO", ExecutiveRole::Cso, dec!(5_000), dec!(10.00), dec!(50_000), false, true),
+                buy(3, "Dr. CMO", ExecutiveRole::Cmo, dec!(5_000), dec!(10.00), dec!(50_000), false, true),
             ],
             cic_8k_events: vec![
-                // Missing Item 5.02 — ignored
-                CicRetention8kInput {
-                    filing_date: d(2026, 3, 4),
-                    accession_number: "0001193125-26-000010".into(),
-                    has_item_502: false,
-                    is_cic_or_retention_agreement: true,
-                    accelerated_vesting_on_cic: true,
-                    covered_roles: vec![ExecutiveRole::Ceo],
-                    summary: "Non-5.02".into(),
-                },
-                // Item 5.02 CIC without accelerated vesting -> +6 pts
-                CicRetention8kInput {
-                    filing_date: d(2026, 3, 5),
-                    accession_number: "0001193125-26-000011".into(),
-                    has_item_502: true,
-                    is_cic_or_retention_agreement: true,
-                    accelerated_vesting_on_cic: false,
-                    covered_roles: vec![ExecutiveRole::Ceo],
-                    summary: "Retention bonus".into(),
-                },
+                cic(4, "0001193125-26-000010", false, true, vec![ExecutiveRole::Ceo], "Non-5.02"),
+                cic(5, "0001193125-26-000011", true, false, vec![ExecutiveRole::Ceo], "Retention bonus"),
             ],
         };
-
         let report = evaluate_captable_cornering(&input);
         assert_eq!(report.apex_fund_count, 1);
         assert_eq!(report.tier1_apex_count, 1);
@@ -1018,9 +921,10 @@ mod tests {
         assert_eq!(report.qualifying_executive_buys.len(), 2);
         assert_eq!(report.score_components.executive_buy_bonus, dec!(15));
         assert_eq!(report.score_components.cic_8k_bonus, dec!(6));
-
-        // Zero basic shares edge case never panics or divides by zero.
-        let zero_res = compute_true_economic_ownership(&input.holdings[0], Decimal::ZERO);
-        assert_eq!(zero_res.true_economic_ownership_pct, Decimal::ZERO);
+        assert_eq!(
+            compute_true_economic_ownership(&input.holdings[0], Decimal::ZERO)
+                .true_economic_ownership_pct,
+            Decimal::ZERO
+        );
     }
 }

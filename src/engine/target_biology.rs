@@ -540,39 +540,63 @@ mod tests {
         TargetBaselineExpression, TargetDiseaseAssociation, TargetSafetyEffect,
         TargetSafetyLiability, TargetTractabilityBucket,
     };
+    use crate::engine::test_fixtures::{program, target_profile};
+
+    #[rustfmt::skip]
+    fn disease(id: &str, name: &str, overall: Decimal, genetic: Option<Decimal>, som: Option<Decimal>, drug: Option<Decimal>, lit: Option<Decimal>) -> TargetDiseaseAssociation {
+        TargetDiseaseAssociation {
+            disease_id: id.into(), disease_name: name.into(), overall_score: overall,
+            genetic_association: genetic, somatic_mutation: som, known_drug: drug,
+            animal_model: None, literature: lit, affected_pathway: None,
+        }
+    }
+
+    fn expr(
+        id: &str,
+        name: &str,
+        datatype: &str,
+        unit: &str,
+        median: Decimal,
+        max: Option<Decimal>,
+    ) -> TargetBaselineExpression {
+        TargetBaselineExpression {
+            tissue_id: Some(id.into()),
+            tissue_name: name.into(),
+            datatype: datatype.into(),
+            datasource: "gtex".into(),
+            unit: unit.into(),
+            median: Some(median),
+            max,
+            specificity_score: None,
+        }
+    }
 
     fn sample_profile() -> TargetBiologyProfile {
         TargetBiologyProfile {
             ensembl_id: "ENSG00000133703".into(),
-            approved_symbol: "KRAS".into(),
             approved_name: "KRAS proto-oncogene, GTPase".into(),
             biotype: Some("protein_coding".into()),
             uniprot_id: Some("P01116".into()),
             function_descriptions: vec!["Ras GTPase".into()],
-            pathways: vec![],
             associated_diseases: vec![
-                TargetDiseaseAssociation {
-                    disease_id: "EFO_0003060".into(),
-                    disease_name: "non-small cell lung carcinoma".into(),
-                    overall_score: dec!(0.85),
-                    genetic_association: Some(dec!(0.35)),
-                    somatic_mutation: Some(dec!(0.88)),
-                    known_drug: Some(dec!(0.90)),
-                    animal_model: None,
-                    literature: Some(dec!(0.75)),
-                    affected_pathway: None,
-                },
-                TargetDiseaseAssociation {
-                    disease_id: "EFO_0002618".into(),
-                    disease_name: "pancreatic carcinoma".into(),
-                    overall_score: dec!(0.91),
-                    genetic_association: Some(dec!(0.40)),
-                    somatic_mutation: Some(dec!(0.95)),
-                    known_drug: None,
-                    animal_model: None,
-                    literature: None,
-                    affected_pathway: None,
-                },
+                disease(
+                    "EFO_0003060",
+                    "non-small cell lung carcinoma",
+                    dec!(0.85),
+                    Some(dec!(0.35)),
+                    Some(dec!(0.88)),
+                    Some(dec!(0.90)),
+                    Some(dec!(0.75)),
+                ),
+                disease(
+                    "EFO_0002618",
+                    "pancreatic carcinoma",
+                    dec!(0.91),
+                    Some(dec!(0.40)),
+                    Some(dec!(0.95)),
+                    None,
+                    None,
+                ),
             ],
             tractability: vec![
                 TargetTractabilityBucket {
@@ -591,16 +615,14 @@ mod tests {
                     value: false,
                 },
             ],
-            baseline_expressions: vec![TargetBaselineExpression {
-                tissue_id: Some("UBERON_0002107".into()),
-                tissue_name: "liver".into(),
-                datatype: "bulk rna-seq".into(),
-                datasource: "gtex".into(),
-                unit: "TPM".into(),
-                median: Some(dec!(32.5)),
-                max: Some(dec!(55.0)),
-                specificity_score: None,
-            }],
+            baseline_expressions: vec![expr(
+                "UBERON_0002107",
+                "liver",
+                "bulk rna-seq",
+                "TPM",
+                dec!(32.5),
+                Some(dec!(55.0)),
+            )],
             safety_liabilities: vec![TargetSafetyLiability {
                 event: "cardiac arrhythmia".into(),
                 event_id: Some("EFO_0004269".into()),
@@ -613,12 +635,7 @@ mod tests {
                 }],
                 tissues: vec!["heart".into()],
             }],
-            subcellular_locations: vec![],
-            genetic_constraint: None,
-            depmap_essentiality: vec![],
-            interactions: vec![],
-            known_drugs: vec![],
-            fetched_at: Utc::now(),
+            ..target_profile("KRAS")
         }
     }
 
@@ -684,62 +701,50 @@ mod tests {
         let mut profile = sample_profile();
         profile.safety_liabilities.clear();
         profile.baseline_expressions = vec![
-            TargetBaselineExpression {
-                tissue_id: Some("UBERON_0002369".into()),
-                tissue_name: "adrenal gland".into(),
-                datatype: "bulk rna-seq".into(),
-                datasource: "gtex".into(),
-                unit: "TPM".into(),
-                median: Some(dec!(80.0)),
-                max: None,
-                specificity_score: None,
-            },
-            TargetBaselineExpression {
-                tissue_id: Some("UBERON_0001225".into()),
-                tissue_name: "kidney - cortex".into(),
-                datatype: "bulk rna-seq".into(),
-                datasource: "gtex".into(),
-                unit: "TPM".into(),
-                median: Some(dec!(40.0)),
-                max: None,
-                specificity_score: None,
-            },
-            TargetBaselineExpression {
-                tissue_id: Some("UBERON_0002107".into()),
-                tissue_name: "liver".into(),
-                datatype: "proteomics".into(),
-                datasource: "gtex".into(),
-                unit: "PPB".into(),
-                median: Some(dec!(500.0)),
-                max: None,
-                specificity_score: None,
-            },
+            expr(
+                "UBERON_0002369",
+                "adrenal gland",
+                "bulk rna-seq",
+                "TPM",
+                dec!(80.0),
+                None,
+            ),
+            expr(
+                "UBERON_0001225",
+                "kidney - cortex",
+                "bulk rna-seq",
+                "TPM",
+                dec!(40.0),
+                None,
+            ),
+            expr(
+                "UBERON_0002107",
+                "liver",
+                "proteomics",
+                "PPB",
+                dec!(500.0),
+                None,
+            ),
         ];
-
-        // "Breast cancer" must NOT match "pancreatic carcinoma" via generic "cancer"
         profile.associated_diseases = vec![
-            TargetDiseaseAssociation {
-                disease_id: "EFO_0000305".into(),
-                disease_name: "breast carcinoma".into(),
-                overall_score: dec!(0.60),
-                genetic_association: Some(dec!(0.4960)),
-                somatic_mutation: None,
-                known_drug: None,
-                animal_model: None,
-                literature: None,
-                affected_pathway: None,
-            },
-            TargetDiseaseAssociation {
-                disease_id: "EFO_0003060".into(),
-                disease_name: "non-small cell lung cancer".into(),
-                overall_score: dec!(0.95),
-                genetic_association: Some(dec!(0.95)),
-                somatic_mutation: None,
-                known_drug: None,
-                animal_model: None,
-                literature: None,
-                affected_pathway: None,
-            },
+            disease(
+                "EFO_0000305",
+                "breast carcinoma",
+                dec!(0.60),
+                Some(dec!(0.4960)),
+                None,
+                None,
+                None,
+            ),
+            disease(
+                "EFO_0003060",
+                "non-small cell lung cancer",
+                dec!(0.95),
+                Some(dec!(0.95)),
+                None,
+                None,
+                None,
+            ),
         ];
 
         let summary = summarize_target_biology(&profile, Some("Breast cancer"));
@@ -757,31 +762,14 @@ mod tests {
 
     #[test]
     fn literature_queries_sanitize_lucene_and_validate_nct() {
-        use crate::domain::research::{DrugModality, ProgramStage};
-        use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId};
+        use crate::domain::research::ProgramStage;
+        use crate::ids::{AssetId, BiologicalTargetId};
 
         let now = Utc::now();
         let prog = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: AssetId::new(),
-            name: "  \"\"\" ".into(),
-            modality: DrugModality::SmallMolecule,
-            mechanism_of_action: String::new(),
             indication: "2L+ locally advanced or metastatic NSCLC\\lung".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
-            peak_sales_usd: None,
-            probability_of_success: None,
             ownership_pct: None,
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(AssetId::new(), "  \"\"\" ", ProgramStage::Phase2)
         };
         let target = BiologicalTarget {
             id: BiologicalTargetId::new(),

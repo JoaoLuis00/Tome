@@ -1597,8 +1597,40 @@ mod tests {
     use super::*;
     use crate::domain::clinical_evidence::ReadoutSource;
     use crate::domain::research::DrugModality;
-    use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
+    use crate::engine::test_fixtures::{arm, fda_label, outcome, program, proto_randomized, trial};
+    use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, TrialReadoutId};
     use chrono::Utc;
+
+    fn target_summary(score: Decimal, disease: &str, count: usize) -> TargetBiologySummary {
+        TargetBiologySummary {
+            genetic_validation_score: Some(score),
+            genetic_validation_tier: GeneticValidationTier::Strong,
+            matched_disease: Some(disease.into()),
+            associated_disease_count: count,
+            tractability_summary: Vec::new(),
+            safety_liability_count: 0,
+            critical_organ_risks: Vec::new(),
+            flags: Vec::new(),
+        }
+    }
+
+    fn base_assessment(program_id: DrugProgramId, asset_id: AssetId) -> TranslationalAssessment {
+        TranslationalAssessment {
+            program_id,
+            asset_id,
+            species_homology_score: None,
+            species_homology_notes: String::new(),
+            pk_pd_engagement_score: None,
+            pk_pd_engagement_notes: String::new(),
+            biomarker_bridge_score: None,
+            biomarker_bridge_notes: String::new(),
+            human_genetics_score: None,
+            human_genetics_notes: String::new(),
+            safety_margin_score: None,
+            safety_margin_notes: String::new(),
+            updated_at: Utc::now(),
+        }
+    }
 
     fn sample_readout() -> TrialReadout {
         let now = Utc::now();
@@ -1717,32 +1749,19 @@ mod tests {
 
     #[test]
     fn translational_matrix_auto_suggests_genetics_and_flags_weak_pillars() {
-        let target_summary = TargetBiologySummary {
-            genetic_validation_score: Some(dec!(0.78)),
-            genetic_validation_tier: GeneticValidationTier::Strong,
-            matched_disease: Some("NSCLC".to_string()),
-            associated_disease_count: 12,
-            tractability_summary: Vec::new(),
-            safety_liability_count: 0,
-            critical_organ_risks: Vec::new(),
-            flags: Vec::new(),
-        };
+        let ts = target_summary(dec!(0.78), "NSCLC", 12);
         let assessment = TranslationalAssessment {
-            program_id: DrugProgramId::new(),
-            asset_id: AssetId::new(),
             species_homology_score: Some(4),
-            species_homology_notes: "NHP cross-reactive".to_string(),
+            species_homology_notes: "NHP cross-reactive".into(),
             pk_pd_engagement_score: Some(2),
-            pk_pd_engagement_notes: "Target engagement unclear".to_string(),
+            pk_pd_engagement_notes: "Target engagement unclear".into(),
             biomarker_bridge_score: Some(4),
-            biomarker_bridge_notes: "Validated PD marker".to_string(),
-            human_genetics_score: None, // should auto-suggest 5 from Strong target genetics
-            human_genetics_notes: String::new(),
+            biomarker_bridge_notes: "Validated PD marker".into(),
             safety_margin_score: Some(2),
-            safety_margin_notes: "3x NOAEL".to_string(),
-            updated_at: Utc::now(),
+            safety_margin_notes: "3x NOAEL".into(),
+            ..base_assessment(DrugProgramId::new(), AssetId::new())
         };
-        let summary = score_translational_assessment(Some(&assessment), &[target_summary], &[]);
+        let summary = score_translational_assessment(Some(&assessment), &[ts], &[]);
         assert_eq!(summary.assessed_pillars, 5);
         let gen_pillar = summary
             .pillars
@@ -1758,77 +1777,37 @@ mod tests {
 
     #[test]
     fn pos_calibration_combines_base_rate_with_7a_7b_7c_signals_additively() {
-        let now = Utc::now();
-        let program = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: AssetId::new(),
-            name: "TOM-101".to_string(),
+        let prog = DrugProgram {
             modality: DrugModality::SmallMolecule,
-            mechanism_of_action: "TYK2 inhibitor".to_string(),
-            indication: "Plaque Psoriasis (Autoimmune)".to_string(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
+            mechanism_of_action: "TYK2 inhibitor".into(),
+            indication: "Plaque Psoriasis (Autoimmune)".into(),
             peak_sales_usd: Some(dec!(2_000_000_000)),
             probability_of_success: Some(dec!(30)),
-            ownership_pct: Some(dec!(100)),
             peak_sales_multiple: Some(dec!(3.5)),
-            source: "manual".to_string(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(AssetId::new(), "TOM-101", ProgramStage::Phase2)
         };
-
-        let target_summary = TargetBiologySummary {
-            genetic_validation_score: Some(dec!(0.85)),
-            genetic_validation_tier: GeneticValidationTier::Strong,
-            matched_disease: Some("Psoriasis".to_string()),
-            associated_disease_count: 5,
-            tractability_summary: Vec::new(),
-            safety_liability_count: 0,
-            critical_organ_risks: Vec::new(),
-            flags: Vec::new(),
-        };
+        let ts = target_summary(dec!(0.85), "Psoriasis", 5);
         let readout = sample_readout();
         let audit = audit_trial_readout(&readout);
-        let fda_label = FdaDrugLabel {
-            id: FdaLabelId::new(),
-            program_id: program.id,
-            asset_id: program.asset_id,
-            set_id: "set-1".to_string(),
-            brand_name: "ClassDrug".to_string(),
-            generic_name: "classdrug".to_string(),
-            manufacturer: None,
-            application_number: Some("NDA123456".to_string()),
-            pharm_class: vec!["JAK Inhibitor [EPC]".to_string()],
-            route: vec!["ORAL".to_string()],
-            indications_and_usage: None,
-            boxed_warning: Some("SERIOUS INFECTIONS AND MACE".to_string()),
+        let label = FdaDrugLabel {
+            application_number: Some("NDA123456".into()),
+            pharm_class: vec!["JAK Inhibitor [EPC]".into()],
+            route: vec!["ORAL".into()],
+            boxed_warning: Some("SERIOUS INFECTIONS AND MACE".into()),
             has_boxed_warning: true,
-            warnings_and_cautions: None,
-            adverse_reactions_summary: None,
-            clinical_pharmacology: None,
-            clinical_studies: None,
-            dosage_and_administration: None,
-            effective_time: Some("20250101".to_string()),
+            effective_time: Some("20250101".into()),
             is_soc_benchmark: true,
-            notes: String::new(),
-            fetched_at: now,
-            created_at: now,
-            updated_at: now,
+            ..fda_label(prog.asset_id, prog.id, "ClassDrug")
         };
 
         let cal = calibrate_program_pos(
-            &program,
+            &prog,
             &[],
             &[(&readout, &audit)],
-            &[target_summary],
+            &[ts],
             &[],
             None,
-            &[fda_label],
+            &[label],
         );
 
         assert_eq!(cal.therapeutic_area, TherapeuticArea::Immunology);
@@ -1972,65 +1951,28 @@ mod tests {
 
     #[test]
     fn pos_calibration_unclamped_sum_is_order_independent_and_avoids_genetics_double_count() {
-        let now = Utc::now();
-        let program = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: AssetId::new(),
-            name: "ORD-1".into(),
-            modality: DrugModality::SmallMolecule,
+        let prog = DrugProgram {
             mechanism_of_action: "MoA".into(),
             indication: "Plaque Psoriasis".into(),
             therapeutic_area: Some(TherapeuticArea::Immunology),
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
-            peak_sales_usd: None,
-            probability_of_success: None,
             ownership_pct: None,
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(AssetId::new(), "ORD-1", ProgramStage::Phase2)
         };
-        let target_summary = TargetBiologySummary {
-            genetic_validation_score: Some(dec!(0.90)),
-            genetic_validation_tier: GeneticValidationTier::Strong,
-            matched_disease: Some("Psoriasis".into()),
-            associated_disease_count: 5,
-            tractability_summary: Vec::new(),
-            safety_liability_count: 0,
-            critical_organ_risks: Vec::new(),
-            flags: Vec::new(),
-        };
-        // Only 1 manual pillar + auto-suggested Strong genetics -> must NOT trigger Stream 5.
+        let ts = target_summary(dec!(0.90), "Psoriasis", 5);
         let one_pillar_assessment = TranslationalAssessment {
-            program_id: program.id,
-            asset_id: program.asset_id,
             species_homology_score: Some(5),
-            species_homology_notes: String::new(),
-            pk_pd_engagement_score: None,
-            pk_pd_engagement_notes: String::new(),
-            biomarker_bridge_score: None,
-            biomarker_bridge_notes: String::new(),
-            human_genetics_score: None,
-            human_genetics_notes: String::new(),
-            safety_margin_score: None,
-            safety_margin_notes: String::new(),
-            updated_at: now,
+            ..base_assessment(prog.id, prog.asset_id)
         };
         let tr = score_translational_assessment(
             Some(&one_pillar_assessment),
-            std::slice::from_ref(&target_summary),
+            std::slice::from_ref(&ts),
             &[],
         );
         let cal = calibrate_program_pos(
-            &program,
+            &prog,
             &[],
             &[],
-            std::slice::from_ref(&target_summary),
+            std::slice::from_ref(&ts),
             &[],
             Some(&tr),
             &[],
@@ -2042,9 +1984,6 @@ mod tests {
             "1 manual pillar + auto genetics must not double-count into Stream 5"
         );
 
-        // Unclamped total shift check: Strong genetics (+0.45) + Robust readout (+0.55) +
-        // Preclinical (+0.15) + Strong 4-pillar manual translational (+0.35) + Trial rigor (+0.25)
-        // = +1.75, followed by FDA boxed warning (-0.18) -> true sum is +1.57 (NOT clamped 1.60 - 0.18 = 1.42).
         let base_logit = prob_to_logit(0.24);
         let expected_pct = dec_from_f64_dp(logit_to_prob_pct(base_logit + 1.57), 1).unwrap();
         let full_tr = TranslationalAssessment {
@@ -2053,11 +1992,8 @@ mod tests {
             safety_margin_score: Some(5),
             ..one_pillar_assessment
         };
-        let tr_full = score_translational_assessment(
-            Some(&full_tr),
-            std::slice::from_ref(&target_summary),
-            &[],
-        );
+        let tr_full =
+            score_translational_assessment(Some(&full_tr), std::slice::from_ref(&ts), &[]);
         let readout = sample_readout();
         let audit = audit_trial_readout(&readout);
         let high_rigor_lit = PreclinicalRigorSummary {
@@ -2069,91 +2005,45 @@ mod tests {
             red_flags: Vec::new(),
         };
         let fda = FdaDrugLabel {
-            id: FdaLabelId::new(),
-            program_id: program.id,
-            asset_id: program.asset_id,
-            set_id: "s1".into(),
-            brand_name: "Drug".into(),
-            generic_name: "drug".into(),
-            manufacturer: None,
-            application_number: None,
-            pharm_class: Vec::new(),
-            route: Vec::new(),
-            indications_and_usage: None,
             boxed_warning: Some("BOX".into()),
             has_boxed_warning: true,
-            warnings_and_cautions: None,
-            adverse_reactions_summary: None,
-            clinical_pharmacology: None,
-            clinical_studies: None,
-            dosage_and_administration: None,
-            effective_time: None,
             is_soc_benchmark: true,
-            notes: String::new(),
-            fetched_at: now,
-            created_at: now,
-            updated_at: now,
+            ..fda_label(prog.asset_id, prog.id, "Drug")
         };
-        let trial = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: program.asset_id,
-            program_id: Some(program.id),
-            nct_id: "NCT99999999".into(),
+        let tr_trial = ClinicalTrial {
+            program_id: Some(prog.id),
             brief_title: "Phase 3 Randomized Double-Blind".into(),
-            phase: "PHASE3".into(),
-            overall_status: "ACTIVE_NOT_RECRUITING".into(),
             conditions: vec!["Psoriasis".into()],
             interventions: vec!["Drug".into()],
             enrollment: Some(400),
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
             protocol: Some(crate::domain::research::TrialProtocolDetails {
                 study_type: Some("INTERVENTIONAL".into()),
-                allocation: Some("RANDOMIZED".into()),
-                intervention_model: Some("PARALLEL".into()),
-                masking: Some("DOUBLE".into()),
                 masked_roles: vec!["PARTICIPANT".into(), "INVESTIGATOR".into()],
                 primary_purpose: Some("TREATMENT".into()),
                 enrollment_type: Some("ACTUAL".into()),
                 site_count: Some(50),
                 countries: vec!["United States".into()],
-                primary_outcomes: vec![crate::domain::research::TrialOutcome {
-                    measure: "Overall Survival".into(),
-                    time_frame: Some("24 months".into()),
-                    description: None,
-                }],
-                arm_groups: vec![
-                    crate::domain::research::TrialArmGroup {
-                        label: "Active".into(),
-                        arm_type: Some("EXPERIMENTAL".into()),
-                        description: None,
-                        intervention_names: Vec::new(),
-                    },
-                    crate::domain::research::TrialArmGroup {
-                        label: "Placebo".into(),
-                        arm_type: Some("PLACEBO_COMPARATOR".into()),
-                        description: None,
-                        intervention_names: Vec::new(),
-                    },
-                ],
-                ..Default::default()
+                primary_outcomes: vec![outcome("Overall Survival", "24 months")],
+                ..proto_randomized(
+                    "Overall Survival",
+                    vec![
+                        arm("Active", "EXPERIMENTAL"),
+                        arm("Placebo", "PLACEBO_COMPARATOR"),
+                    ],
+                )
             }),
-            endpoint_hardness_override: None,
-            source: "manual".into(),
-            external_id: None,
-            last_synced_at: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..trial(
+                prog.asset_id,
+                "NCT99999999",
+                "PHASE3",
+                "ACTIVE_NOT_RECRUITING",
+            )
         };
         let cal2 = calibrate_program_pos(
-            &program,
-            &[trial],
+            &prog,
+            &[tr_trial],
             &[(&readout, &audit)],
-            &[target_summary],
+            &[ts],
             &[high_rigor_lit],
             Some(&tr_full),
             &[fda],

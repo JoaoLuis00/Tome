@@ -735,25 +735,10 @@ fn score_and_headline(acc: &CandidateAccumulator) -> (DiscoveryFeedKind, i32, St
 mod tests {
     use super::*;
     use crate::domain::discovery::DiscoveryStateKind;
-    use crate::domain::funds::{FundHoldingDiff, FundQuarterSummary, PutCall, TrackedFund};
+    use crate::domain::funds::{FundHoldingDiff, FundQuarterSummary, PutCall};
     use crate::domain::research::TrialProtocolDetails;
+    use crate::engine::test_fixtures::{tracked_fund as make_fund, trial_hit, ymd as d};
     use crate::ids::TrackedFundId;
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
-    }
-
-    fn make_fund(name: &str, category: FundCategory) -> TrackedFund {
-        TrackedFund {
-            id: TrackedFundId::new(),
-            cik: "0001234567".into(),
-            name: name.into(),
-            short_name: name.into(),
-            category,
-            enabled: true,
-            created_at: Utc::now(),
-        }
-    }
 
     fn make_holding_diff(
         cusip: &str,
@@ -784,26 +769,37 @@ mod tests {
         }
     }
 
+    fn q_summary(
+        new_count: usize,
+        added_count: usize,
+        holdings: Vec<FundHoldingDiff>,
+    ) -> FundQuarterSummary {
+        FundQuarterSummary {
+            period_of_report: d(2026, 9, 30),
+            filing_date: d(2026, 11, 14),
+            prior_period_of_report: Some(d(2026, 6, 30)),
+            total_value_usd: dec!(100000000),
+            prior_total_value_usd: Some(dec!(90000000)),
+            total_positions: holdings.len(),
+            new_count,
+            added_count,
+            unchanged_count: 0,
+            trimmed_count: 0,
+            exited_count: 0,
+            holdings,
+        }
+    }
+
     #[test]
     fn conviction_clusters_require_two_new_adds_or_high_weight_and_exclude_held() {
         let f1 = make_fund("Baker Bros", FundCategory::BiotechSpecialist);
         let f2 = make_fund("RA Capital", FundCategory::BiotechSpecialist);
         let f3 = make_fund("Generalist", FundCategory::Generalist);
         let held_id = AssetId::new();
-
-        let s1 = FundQuarterSummary {
-            period_of_report: d(2026, 9, 30),
-            filing_date: d(2026, 11, 14),
-            prior_period_of_report: Some(d(2026, 6, 30)),
-            total_value_usd: dec!(100000000),
-            prior_total_value_usd: Some(dec!(90000000)),
-            total_positions: 2,
-            new_count: 1,
-            added_count: 1,
-            unchanged_count: 0,
-            trimmed_count: 0,
-            exited_count: 0,
-            holdings: vec![
+        let s1 = q_summary(
+            1,
+            1,
+            vec![
                 make_holding_diff(
                     "92337R101",
                     "VERA",
@@ -823,20 +819,11 @@ mod tests {
                     dec!(3.0),
                 ),
             ],
-        };
-        let s2 = FundQuarterSummary {
-            period_of_report: d(2026, 9, 30),
-            filing_date: d(2026, 11, 14),
-            prior_period_of_report: Some(d(2026, 6, 30)),
-            total_value_usd: dec!(100000000),
-            prior_total_value_usd: Some(dec!(90000000)),
-            total_positions: 2,
-            new_count: 0,
-            added_count: 2,
-            unchanged_count: 0,
-            trimmed_count: 0,
-            exited_count: 0,
-            holdings: vec![
+        );
+        let s2 = q_summary(
+            0,
+            2,
+            vec![
                 make_holding_diff(
                     "92337R101",
                     "VERA",
@@ -846,7 +833,6 @@ mod tests {
                     Some(dec!(40)),
                     dec!(1.2),
                 ),
-                // Only 1 generalist / minor add should not qualify via generalist alone
                 make_holding_diff(
                     "000000999",
                     "NOPE",
@@ -857,30 +843,23 @@ mod tests {
                     dec!(0.5),
                 ),
             ],
-        };
+        );
         let s3 = FundQuarterSummary {
-            period_of_report: d(2026, 9, 30),
-            filing_date: d(2026, 11, 14),
-            prior_period_of_report: Some(d(2026, 6, 30)),
-            total_value_usd: dec!(100000000),
             prior_total_value_usd: None,
-            total_positions: 1,
-            new_count: 1,
-            added_count: 0,
-            unchanged_count: 0,
-            trimmed_count: 0,
-            exited_count: 0,
-            holdings: vec![make_holding_diff(
-                "000000999",
-                "NOPE",
-                "Ignored Biotech",
-                None,
-                FundPositionAction::New,
-                None,
-                dec!(5.0),
-            )],
+            ..q_summary(
+                1,
+                0,
+                vec![make_holding_diff(
+                    "000000999",
+                    "NOPE",
+                    "Ignored Biotech",
+                    None,
+                    FundPositionAction::New,
+                    None,
+                    dec!(5.0),
+                )],
+            )
         };
-
         let quarters = vec![
             FundLatestQuarter {
                 fund: &f1,
@@ -895,10 +874,11 @@ mod tests {
                 summary: &s3,
             },
         ];
-        let held_ids = HashSet::from([held_id]);
-        let held_tickers = HashSet::from(["VKTX".to_string()]);
-
-        let clusters = detect_conviction_clusters(&quarters, &held_ids, &held_tickers);
+        let clusters = detect_conviction_clusters(
+            &quarters,
+            &HashSet::from([held_id]),
+            &HashSet::from(["VKTX".to_string()]),
+        );
         assert_eq!(clusters.len(), 1);
         assert_eq!(clusters[0].ticker.as_deref(), Some("VERA"));
         assert_eq!(clusters[0].detail.new_or_big_add_count, 2);
@@ -908,18 +888,13 @@ mod tests {
     fn trial_inflections_classify_randomized_start_and_pivotal_window() {
         let today = d(2026, 12, 17);
         let pivotal = ClinicalTrialSearchHit {
-            nct_id: "NCT06000001".into(),
             brief_title: "Phase 3 Study of X".into(),
             sponsor: "Vera Therapeutics".into(),
-            phase: "PHASE3".into(),
-            overall_status: "ACTIVE_NOT_RECRUITING".into(),
             conditions: vec!["IgAN".into()],
             interventions: vec!["atacicept".into()],
             enrollment: Some(250),
             primary_completion_date: Some(d(2027, 6, 1)),
-            primary_completion_precision: None,
-            completion_date: None,
-            protocol: None,
+            ..trial_hit("NCT06000001", "PHASE3", "ACTIVE_NOT_RECRUITING")
         };
         assert_eq!(
             classify_trial_inflection(&pivotal, today),
@@ -927,22 +902,18 @@ mod tests {
         );
 
         let new_rand = ClinicalTrialSearchHit {
-            nct_id: "NCT06000002".into(),
             brief_title: "Phase 2b Randomized Study".into(),
             sponsor: "Structure Therapeutics".into(),
-            phase: "PHASE2".into(),
-            overall_status: "RECRUITING".into(),
             conditions: vec!["Obesity".into()],
             interventions: vec!["GSBR-1290".into()],
             enrollment: Some(180),
             primary_completion_date: Some(d(2028, 8, 1)),
-            primary_completion_precision: None,
-            completion_date: None,
             protocol: Some(TrialProtocolDetails {
                 start_date: Some(d(2026, 10, 15)),
                 allocation: Some("RANDOMIZED".into()),
                 ..Default::default()
             }),
+            ..trial_hit("NCT06000002", "PHASE2", "RECRUITING")
         };
         assert_eq!(
             classify_trial_inflection(&new_rand, today),

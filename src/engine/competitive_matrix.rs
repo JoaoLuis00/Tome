@@ -740,60 +740,50 @@ mod tests {
     use super::*;
     use crate::domain::competitive_matrix::TrialBaselineVector;
 
+    #[allow(clippy::too_many_arguments)]
+    #[rustfmt::skip]
+    fn entry(
+        program_name: &str, sponsor: &str, trial_name: &str, phase: &str, is_candidate: bool,
+        endpoint_name: &str, efficacy_value: Decimal, sample_size_n: i64,
+        grade3_plus_ae_pct: Decimal, ae_discontinuation_pct: Decimal, dosing_schedule: &str,
+        estimated_launch_year: i32, baseline: TrialBaselineVector,
+    ) -> CompetitiveProgramEntry {
+        CompetitiveProgramEntry {
+            program_name: program_name.into(), sponsor: sponsor.into(), trial_name: trial_name.into(),
+            phase: phase.into(), is_candidate, endpoint_name: endpoint_name.into(), efficacy_value,
+            efficacy_unit: "%".into(), higher_is_better: true, sample_size_n,
+            grade3_plus_ae_pct: Some(grade3_plus_ae_pct),
+            ae_discontinuation_pct: Some(ae_discontinuation_pct),
+            dosing_schedule: dosing_schedule.into(), dosing_convenience_score: None,
+            estimated_launch_year: Some(estimated_launch_year), baseline,
+        }
+    }
+
     #[test]
     fn pasi90_biologic_naive_enrichment_erases_apparent_55_vs_45_lead() {
         // Classic I&I cross-trial illusion:
         // Candidate reports 55% PASI-90 in a Phase 2a cohort that was 80% biologic-naive,
         // compared against a Phase 3 RCT SoC benchmark of 45% PASI-90 in a 40% biologic-naive cohort.
-        let candidate = CompetitiveProgramEntry {
-            program_name: "IL23-Next".into(),
-            sponsor: "BioUpstart".into(),
-            trial_name: "P2a Open-Label".into(),
-            phase: "Phase 2a".into(),
-            is_candidate: true,
-            endpoint_name: "PASI-90 at Week 16".into(),
-            efficacy_value: dec!(55.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 45,
-            grade3_plus_ae_pct: Some(dec!(4.4)),
-            ae_discontinuation_pct: Some(dec!(2.2)),
-            dosing_schedule: "PO QD".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2029),
-            baseline: TrialBaselineVector {
-                biologic_naive_pct: Some(dec!(80.0)),
-                baseline_severity_score: Some(dec!(18.5)),
-                study_design: StudyDesignType::SingleArm,
-                geography_mix: GeographyMix::SingleRegion,
+        #[rustfmt::skip]
+        let candidate = entry(
+            "IL23-Next", "BioUpstart", "P2a Open-Label", "Phase 2a", true, "PASI-90 at Week 16",
+            dec!(55.0), 45, dec!(4.4), dec!(2.2), "PO QD", 2029,
+            TrialBaselineVector {
+                biologic_naive_pct: Some(dec!(80.0)), baseline_severity_score: Some(dec!(18.5)),
+                study_design: StudyDesignType::SingleArm, geography_mix: GeographyMix::SingleRegion,
                 ..Default::default()
             },
-        };
-
-        let comparator = CompetitiveProgramEntry {
-            program_name: "SoC-mAb".into(),
-            sponsor: "BigPharma".into(),
-            trial_name: "PIVOTAL-3".into(),
-            phase: "Phase 3".into(),
-            is_candidate: false,
-            endpoint_name: "PASI-90 at Week 16".into(),
-            efficacy_value: dec!(45.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 320,
-            grade3_plus_ae_pct: Some(dec!(5.1)),
-            ae_discontinuation_pct: Some(dec!(3.0)),
-            dosing_schedule: "SC Q8W".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2022),
-            baseline: TrialBaselineVector {
-                biologic_naive_pct: Some(dec!(40.0)),
-                baseline_severity_score: Some(dec!(20.0)),
-                study_design: StudyDesignType::RandomizedDoubleBlind,
-                geography_mix: GeographyMix::Global,
+        );
+        #[rustfmt::skip]
+        let comparator = entry(
+            "SoC-mAb", "BigPharma", "PIVOTAL-3", "Phase 3", false, "PASI-90 at Week 16",
+            dec!(45.0), 320, dec!(5.1), dec!(3.0), "SC Q8W", 2022,
+            TrialBaselineVector {
+                biologic_naive_pct: Some(dec!(40.0)), baseline_severity_score: Some(dec!(20.0)),
+                study_design: StudyDesignType::RandomizedDoubleBlind, geography_mix: GeographyMix::Global,
                 ..Default::default()
             },
-        };
+        );
 
         let report = compare_head_to_head(
             &[candidate, comparator],
@@ -822,61 +812,28 @@ mod tests {
 
     #[test]
     fn oncology_single_arm_inv_vs_randomized_bicr_applies_transparent_haircuts() {
-        let candidate = CompetitiveProgramEntry {
-            program_name: "ONC-ADC".into(),
-            sponsor: "BiotechA".into(),
-            trial_name: "Phase 1b Expansion".into(),
-            phase: "Phase 1b".into(),
-            is_candidate: true,
-            endpoint_name: "ORR".into(),
-            efficacy_value: dec!(52.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 40,
-            grade3_plus_ae_pct: Some(dec!(42.0)),
-            ae_discontinuation_pct: Some(dec!(12.5)),
-            dosing_schedule: "IV Q3W".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2028),
-            baseline: TrialBaselineVector {
-                median_prior_lines: Some(dec!(1.0)),
-                ecog_0_pct: Some(dec!(65.0)),
-                liver_mets_pct: Some(dec!(15.0)),
-                brain_mets_pct: Some(dec!(5.0)),
-                assessment_method: AssessmentMethod::Inv,
-                study_design: StudyDesignType::SingleArm,
-                biomarker_cutoff: Some("IHC 3+ only".into()),
-                ..Default::default()
+        #[rustfmt::skip]
+        let candidate = entry(
+            "ONC-ADC", "BiotechA", "Phase 1b Expansion", "Phase 1b", true, "ORR",
+            dec!(52.0), 40, dec!(42.0), dec!(12.5), "IV Q3W", 2028,
+            TrialBaselineVector {
+                median_prior_lines: Some(dec!(1.0)), ecog_0_pct: Some(dec!(65.0)),
+                liver_mets_pct: Some(dec!(15.0)), brain_mets_pct: Some(dec!(5.0)),
+                assessment_method: AssessmentMethod::Inv, study_design: StudyDesignType::SingleArm,
+                biomarker_cutoff: Some("IHC 3+ only".into()), ..Default::default()
             },
-        };
-
-        let soc = CompetitiveProgramEntry {
-            program_name: "SoC-ADC".into(),
-            sponsor: "BigOnc".into(),
-            trial_name: "DESTINY-P3".into(),
-            phase: "Phase 3".into(),
-            is_candidate: false,
-            endpoint_name: "ORR".into(),
-            efficacy_value: dec!(40.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 260,
-            grade3_plus_ae_pct: Some(dec!(46.0)),
-            ae_discontinuation_pct: Some(dec!(14.0)),
-            dosing_schedule: "IV Q3W".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2023),
-            baseline: TrialBaselineVector {
-                median_prior_lines: Some(dec!(2.0)),
-                ecog_0_pct: Some(dec!(45.0)),
-                liver_mets_pct: Some(dec!(35.0)),
-                brain_mets_pct: Some(dec!(18.0)),
-                assessment_method: AssessmentMethod::Bicr,
-                study_design: StudyDesignType::RandomizedOpenLabel,
-                biomarker_cutoff: Some("All-comers".into()),
-                ..Default::default()
+        );
+        #[rustfmt::skip]
+        let soc = entry(
+            "SoC-ADC", "BigOnc", "DESTINY-P3", "Phase 3", false, "ORR",
+            dec!(40.0), 260, dec!(46.0), dec!(14.0), "IV Q3W", 2023,
+            TrialBaselineVector {
+                median_prior_lines: Some(dec!(2.0)), ecog_0_pct: Some(dec!(45.0)),
+                liver_mets_pct: Some(dec!(35.0)), brain_mets_pct: Some(dec!(18.0)),
+                assessment_method: AssessmentMethod::Bicr, study_design: StudyDesignType::RandomizedOpenLabel,
+                biomarker_cutoff: Some("All-comers".into()), ..Default::default()
             },
-        };
+        );
 
         let cmp = compare_pair_debiased(&candidate, &soc, TherapeuticAreaWeighting::Oncology);
         assert_eq!(cmp.headline_delta, dec!(12.00));
@@ -896,55 +853,26 @@ mod tests {
 
     #[test]
     fn candidate_in_harder_population_receives_credit_and_zero_cherry_pick_index() {
-        let candidate = CompetitiveProgramEntry {
-            program_name: "ToughPop-Drug".into(),
-            sponsor: "BiotechB".into(),
-            trial_name: "Phase 3 Global".into(),
-            phase: "Phase 3".into(),
-            is_candidate: true,
-            endpoint_name: "ORR".into(),
-            efficacy_value: dec!(42.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 220,
-            grade3_plus_ae_pct: Some(dec!(30.0)),
-            ae_discontinuation_pct: Some(dec!(8.0)),
-            dosing_schedule: "PO QD".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2027),
-            baseline: TrialBaselineVector {
-                median_prior_lines: Some(dec!(3.0)),
-                liver_mets_pct: Some(dec!(45.0)),
-                assessment_method: AssessmentMethod::Bicr,
-                study_design: StudyDesignType::RandomizedDoubleBlind,
+        #[rustfmt::skip]
+        let candidate = entry(
+            "ToughPop-Drug", "BiotechB", "Phase 3 Global", "Phase 3", true, "ORR",
+            dec!(42.0), 220, dec!(30.0), dec!(8.0), "PO QD", 2027,
+            TrialBaselineVector {
+                median_prior_lines: Some(dec!(3.0)), liver_mets_pct: Some(dec!(45.0)),
+                assessment_method: AssessmentMethod::Bicr, study_design: StudyDesignType::RandomizedDoubleBlind,
                 ..Default::default()
             },
-        };
-
-        let rival = CompetitiveProgramEntry {
-            program_name: "EasyPop-Rival".into(),
-            sponsor: "RivalCo".into(),
-            trial_name: "Phase 2 Single-Arm".into(),
-            phase: "Phase 2".into(),
-            is_candidate: false,
-            endpoint_name: "ORR".into(),
-            efficacy_value: dec!(46.0),
-            efficacy_unit: "%".into(),
-            higher_is_better: true,
-            sample_size_n: 55,
-            grade3_plus_ae_pct: Some(dec!(35.0)),
-            ae_discontinuation_pct: Some(dec!(11.0)),
-            dosing_schedule: "IV Q2W".into(),
-            dosing_convenience_score: None,
-            estimated_launch_year: Some(2028),
-            baseline: TrialBaselineVector {
-                median_prior_lines: Some(dec!(1.5)),
-                liver_mets_pct: Some(dec!(20.0)),
-                assessment_method: AssessmentMethod::Inv,
-                study_design: StudyDesignType::SingleArm,
+        );
+        #[rustfmt::skip]
+        let rival = entry(
+            "EasyPop-Rival", "RivalCo", "Phase 2 Single-Arm", "Phase 2", false, "ORR",
+            dec!(46.0), 55, dec!(35.0), dec!(11.0), "IV Q2W", 2028,
+            TrialBaselineVector {
+                median_prior_lines: Some(dec!(1.5)), liver_mets_pct: Some(dec!(20.0)),
+                assessment_method: AssessmentMethod::Inv, study_design: StudyDesignType::SingleArm,
                 ..Default::default()
             },
-        };
+        );
 
         let cmp = compare_pair_debiased(&candidate, &rival, TherapeuticAreaWeighting::Oncology);
         assert_eq!(cmp.headline_delta, dec!(-4.00));

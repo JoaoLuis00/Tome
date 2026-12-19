@@ -681,17 +681,53 @@ mod tests {
 
     use super::*;
     use crate::domain::funds::FundCategory;
+    use crate::engine::test_fixtures::{tracked_fund, ymd};
     use crate::ids::FundFilingId;
 
     fn sample_fund(short: &str, cik: &str) -> TrackedFund {
         TrackedFund {
-            id: TrackedFundId::new(),
             cik: cik.into(),
             name: format!("{short} Advisors LP"),
             short_name: short.into(),
-            category: FundCategory::BiotechSpecialist,
-            enabled: true,
-            created_at: Utc::now(),
+            ..tracked_fund(short, FundCategory::BiotechSpecialist)
+        }
+    }
+
+    fn filing(
+        fund_id: TrackedFundId,
+        acc: &str,
+        period: NaiveDate,
+        fd: NaiveDate,
+        amendment_type: Option<AmendmentType>,
+        total_value_usd: Decimal,
+    ) -> Fund13fFiling {
+        Fund13fFiling {
+            id: FundFilingId::new(),
+            fund_id,
+            accession_number: acc.into(),
+            period_of_report: period,
+            filing_date: fd,
+            is_amendment: amendment_type.is_some(),
+            amendment_type,
+            total_value_usd,
+            synced_at: Utc::now(),
+        }
+    }
+
+    fn cusip_row(
+        cusip: &str,
+        ticker: Option<&str>,
+        name: Option<&str>,
+        source: &str,
+    ) -> CusipTickerMapping {
+        CusipTickerMapping {
+            cusip: cusip.into(),
+            ticker: ticker.map(Into::into),
+            exchange: ticker.map(|_| "US".into()),
+            figi: None,
+            name: name.map(Into::into),
+            source: source.into(),
+            updated_at: Utc::now(),
         }
     }
 
@@ -719,47 +755,34 @@ mod tests {
     #[test]
     fn resolves_restatement_and_new_holdings_amendments() {
         let fund_id = TrackedFundId::new();
-        let period = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
-        let base_id = FundFilingId::new();
-        let add_id = FundFilingId::new();
-        let restate_id = FundFilingId::new();
-
-        let base = Fund13fFiling {
-            id: base_id,
+        let period = ymd(2025, 12, 31);
+        let base = filing(
             fund_id,
-            accession_number: "0001-26-000001".into(),
-            period_of_report: period,
-            filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
-            is_amendment: false,
-            amendment_type: None,
-            total_value_usd: dec!(100),
-            synced_at: Utc::now(),
-        };
-        let add_amend = Fund13fFiling {
-            id: add_id,
+            "0001-26-000001",
+            period,
+            ymd(2026, 2, 14),
+            None,
+            dec!(100),
+        );
+        let add_amend = filing(
             fund_id,
-            accession_number: "0001-26-000002".into(),
-            period_of_report: period,
-            filing_date: NaiveDate::from_ymd_opt(2026, 2, 20).unwrap(),
-            is_amendment: true,
-            amendment_type: Some(AmendmentType::NewHoldings),
-            total_value_usd: dec!(50),
-            synced_at: Utc::now(),
-        };
-        let restate_amend = Fund13fFiling {
-            id: restate_id,
+            "0001-26-000002",
+            period,
+            ymd(2026, 2, 20),
+            Some(AmendmentType::NewHoldings),
+            dec!(50),
+        );
+        let restate_amend = filing(
             fund_id,
-            accession_number: "0001-26-000003".into(),
-            period_of_report: period,
-            filing_date: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
-            is_amendment: true,
-            amendment_type: Some(AmendmentType::Restatement),
-            total_value_usd: dec!(200),
-            synced_at: Utc::now(),
-        };
+            "0001-26-000003",
+            period,
+            ymd(2026, 3, 1),
+            Some(AmendmentType::Restatement),
+            dec!(200),
+        );
 
         let h_base = vec![holding(
-            base_id,
+            base.id,
             "92686J106",
             PutCall::Equity,
             "VIKING",
@@ -768,7 +791,7 @@ mod tests {
             None,
         )];
         let h_add = vec![holding(
-            add_id,
+            add_amend.id,
             "60770K107",
             PutCall::Equity,
             "MODERNA",
@@ -777,7 +800,7 @@ mod tests {
             None,
         )];
         let h_restate = vec![holding(
-            restate_id,
+            restate_amend.id,
             "92686J106",
             PutCall::Equity,
             "VIKING",
@@ -786,13 +809,11 @@ mod tests {
             None,
         )];
 
-        // Base + NewHoldings merges both.
         let (date1, merged) =
             resolve_effective_quarter_holdings(&[(&add_amend, &h_add), (&base, &h_base)]).unwrap();
         assert_eq!(date1, add_amend.filing_date);
         assert_eq!(merged.len(), 2);
 
-        // Subsequent Restatement replaces everything.
         let (date2, restated) = resolve_effective_quarter_holdings(&[
             (&restate_amend, &h_restate),
             (&add_amend, &h_add),
@@ -807,25 +828,21 @@ mod tests {
     #[test]
     fn computes_qoq_diff_ownership_and_consensus() {
         let vktx_id = AssetId::new();
-        let f_q3 = FundFilingId::new();
-        let f_q4 = FundFilingId::new();
-        let f2_q4 = FundFilingId::new();
-
-        let mut cusip_map = HashMap::new();
-        cusip_map.insert(
-            "92686J106".into(),
-            CusipTickerMapping {
-                cusip: "92686J106".into(),
-                ticker: Some("VKTX".into()),
-                exchange: Some("US".into()),
-                figi: None,
-                name: Some("VIKING THERAPEUTICS".into()),
-                source: "openfigi".into(),
-                updated_at: Utc::now(),
-            },
+        let (f_q3, f_q4, f2_q4) = (
+            FundFilingId::new(),
+            FundFilingId::new(),
+            FundFilingId::new(),
         );
-        let mut ticker_to_asset = HashMap::new();
-        ticker_to_asset.insert("VKTX".into(), vktx_id);
+        let cusip_map = HashMap::from([(
+            "92686J106".into(),
+            cusip_row(
+                "92686J106",
+                Some("VKTX"),
+                Some("VIKING THERAPEUTICS"),
+                "openfigi",
+            ),
+        )]);
+        let ticker_to_asset = HashMap::from([("VKTX".into(), vktx_id)]);
 
         let q3 = vec![
             holding(
@@ -912,22 +929,20 @@ mod tests {
                 None,
             ),
         ];
-
         let diff1 = compute_fund_quarter_diff(
-            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
-            NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+            ymd(2025, 12, 31),
+            ymd(2026, 2, 14),
             &q4,
-            Some(NaiveDate::from_ymd_opt(2025, 9, 30).unwrap()),
+            Some(ymd(2025, 9, 30)),
             Some(&q3),
             &cusip_map,
             &ticker_to_asset,
         );
-
-        assert_eq!(diff1.new_count, 2); // NEW CO + VIKING Call
-        assert_eq!(diff1.added_count, 1); // VIKING Equity
-        assert_eq!(diff1.trimmed_count, 1); // TRIMMED CO
-        assert_eq!(diff1.unchanged_count, 1); // FLAT CO
-        assert_eq!(diff1.exited_count, 1); // EXITED CO
+        assert_eq!(diff1.new_count, 2);
+        assert_eq!(diff1.added_count, 1);
+        assert_eq!(diff1.trimmed_count, 1);
+        assert_eq!(diff1.unchanged_count, 1);
+        assert_eq!(diff1.exited_count, 1);
 
         let vktx_eq = diff1
             .holdings
@@ -939,12 +954,11 @@ mod tests {
         assert_eq!(vktx_eq.share_delta_pct, Some(dec!(50.00)));
         assert_eq!(vktx_eq.asset_id, Some(vktx_id));
 
-        // Second fund initiates VKTX
         let fund1 = sample_fund("Baker Bros", "0001263508");
         let fund2 = sample_fund("RA Capital", "0001346824");
         let diff2 = compute_fund_quarter_diff(
-            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
-            NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+            ymd(2025, 12, 31),
+            ymd(2026, 2, 14),
             &[holding(
                 f2_q4,
                 "92686J106",
@@ -954,12 +968,11 @@ mod tests {
                 dec!(30000),
                 Some(vktx_id),
             )],
-            Some(NaiveDate::from_ymd_opt(2025, 9, 30).unwrap()),
+            Some(ymd(2025, 9, 30)),
             Some(&[]),
             &cusip_map,
             &ticker_to_asset,
         );
-
         let quarters = vec![
             FundLatestQuarter {
                 fund: &fund1,
@@ -970,14 +983,12 @@ mod tests {
                 summary: &diff2,
             },
         ];
-
         let ownership =
             compute_ticker_fund_ownership(vktx_id, "VKTX", Some(dec!(10000)), &quarters);
         assert_eq!(ownership.holders_count, 2);
         assert_eq!(ownership.added_or_new_count, 2);
         assert_eq!(ownership.total_tracked_shares, dec!(2000));
         assert_eq!(ownership.total_pct_of_shares_outstanding, Some(dec!(20.00)));
-        // 3 rows: Baker Bros equity, RA Capital equity, Baker Bros Call
         assert_eq!(ownership.rows.len(), 3);
 
         let consensus = compute_smart_money_consensus(&quarters, true);
@@ -993,34 +1004,25 @@ mod tests {
     #[test]
     fn empty_amendment_does_not_wipe_base_and_consensus_handles_cusip_change_and_puts() {
         let fund = sample_fund("Baker Bros", "0001263508");
-        let period = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
-        let base_id = FundFilingId::new();
-        let empty_amend_id = FundFilingId::new();
-
-        let base = Fund13fFiling {
-            id: base_id,
-            fund_id: fund.id,
-            accession_number: "0001-26-000001".into(),
-            period_of_report: period,
-            filing_date: NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
-            is_amendment: false,
-            amendment_type: None,
-            total_value_usd: dec!(100_000),
-            synced_at: Utc::now(),
-        };
-        let empty_amend = Fund13fFiling {
-            id: empty_amend_id,
-            fund_id: fund.id,
-            accession_number: "0001-26-000002".into(),
-            period_of_report: period,
-            filing_date: NaiveDate::from_ymd_opt(2026, 2, 20).unwrap(),
-            is_amendment: true,
-            amendment_type: Some(AmendmentType::Restatement),
-            total_value_usd: Decimal::ZERO,
-            synced_at: Utc::now(),
-        };
+        let period = ymd(2025, 12, 31);
+        let base = filing(
+            fund.id,
+            "0001-26-000001",
+            period,
+            ymd(2026, 2, 14),
+            None,
+            dec!(100_000),
+        );
+        let empty_amend = filing(
+            fund.id,
+            "0001-26-000002",
+            period,
+            ymd(2026, 2, 20),
+            Some(AmendmentType::Restatement),
+            Decimal::ZERO,
+        );
         let base_rows = vec![holding(
-            base_id,
+            base.id,
             "92686J106",
             PutCall::Equity,
             "VIKING",
@@ -1034,52 +1036,27 @@ mod tests {
         assert_eq!(effective.len(), 1);
         assert_eq!(effective[0].shares, dec!(1000));
 
-        // CUSIP change between Q3 (old CUSIP) and Q4 (new CUSIP), both mapped to VKTX,
-        // plus a bearish Put on another ticker.
-        let mut cusip_map = HashMap::new();
-        for c in ["111111111", "222222222"] {
-            cusip_map.insert(
-                c.into(),
-                CusipTickerMapping {
-                    cusip: c.into(),
-                    ticker: Some("VKTX".into()),
-                    exchange: Some("US".into()),
-                    figi: None,
-                    name: Some("VIKING".into()),
-                    source: "manual".into(),
-                    updated_at: Utc::now(),
-                },
-            );
-        }
-        cusip_map.insert(
-            "333333333".into(),
-            CusipTickerMapping {
-                cusip: "333333333".into(),
-                ticker: Some("PUTONLY".into()),
-                exchange: Some("US".into()),
-                figi: None,
-                name: Some("PUT ONLY CO".into()),
-                source: "manual".into(),
-                updated_at: Utc::now(),
-            },
-        );
-        // Cleared CUSIP override must clear stale stored asset_id.
         let stale_asset_id = AssetId::new();
-        cusip_map.insert(
-            "444444444".into(),
-            CusipTickerMapping {
-                cusip: "444444444".into(),
-                ticker: None,
-                exchange: None,
-                figi: None,
-                name: None,
-                source: "manual".into(),
-                updated_at: Utc::now(),
-            },
-        );
-
+        let cusip_map = HashMap::from([
+            (
+                "111111111".into(),
+                cusip_row("111111111", Some("VKTX"), Some("VIKING"), "manual"),
+            ),
+            (
+                "222222222".into(),
+                cusip_row("222222222", Some("VKTX"), Some("VIKING"), "manual"),
+            ),
+            (
+                "333333333".into(),
+                cusip_row("333333333", Some("PUTONLY"), Some("PUT ONLY CO"), "manual"),
+            ),
+            (
+                "444444444".into(),
+                cusip_row("444444444", None, None, "manual"),
+            ),
+        ]);
         let q3 = vec![holding(
-            base_id,
+            base.id,
             "111111111",
             PutCall::Equity,
             "VIKING OLD",
@@ -1089,7 +1066,7 @@ mod tests {
         )];
         let q4 = vec![
             holding(
-                base_id,
+                base.id,
                 "222222222",
                 PutCall::Equity,
                 "VIKING NEW",
@@ -1098,7 +1075,7 @@ mod tests {
                 None,
             ),
             holding(
-                base_id,
+                base.id,
                 "333333333",
                 PutCall::Put,
                 "PUT ONLY CO",
@@ -1107,7 +1084,7 @@ mod tests {
                 None,
             ),
             holding(
-                base_id,
+                base.id,
                 "444444444",
                 PutCall::Equity,
                 "CLEARED CO",
@@ -1116,22 +1093,24 @@ mod tests {
                 Some(stale_asset_id),
             ),
         ];
-
         let summary = compute_fund_quarter_diff(
             period,
             base.filing_date,
             &q4,
-            Some(NaiveDate::from_ymd_opt(2025, 9, 30).unwrap()),
+            Some(ymd(2025, 9, 30)),
             Some(&q3),
             &cusip_map,
             &HashMap::new(),
         );
-        let cleared_row = summary
-            .holdings
-            .iter()
-            .find(|h| h.cusip == "444444444")
-            .unwrap();
-        assert_eq!(cleared_row.asset_id, None);
+        assert_eq!(
+            summary
+                .holdings
+                .iter()
+                .find(|h| h.cusip == "444444444")
+                .unwrap()
+                .asset_id,
+            None
+        );
 
         let consensus = compute_smart_money_consensus(
             &[FundLatestQuarter {
@@ -1140,13 +1119,11 @@ mod tests {
             }],
             false,
         );
-        // Bearish Put must not appear in long Smart Money Consensus.
         assert!(
             consensus
                 .iter()
                 .all(|r| r.ticker.as_deref() != Some("PUTONLY"))
         );
-        // Merged VKTX position across CUSIP change is active & Added (+50%), not Exited.
         let vktx = consensus
             .iter()
             .find(|r| r.ticker.as_deref() == Some("VKTX"))
@@ -1160,32 +1137,21 @@ mod tests {
 
     #[test]
     fn multi_exchange_asset_matching_is_consistent_across_ownership_and_matrix() {
-        let us_id = AssetId::new();
-        let eu_id = AssetId::new();
+        let (us_id, eu_id) = (AssetId::new(), AssetId::new());
         let fund = sample_fund("Baker Bros", "0001263508");
-        let f_id = FundFilingId::new();
-
-        let mut cusip_map = HashMap::new();
-        cusip_map.insert(
+        let cusip_map = HashMap::from([(
             "92686J106".into(),
             CusipTickerMapping {
-                cusip: "92686J106".into(),
-                ticker: Some("VKTX".into()),
                 exchange: Some("NASDAQ".into()),
-                figi: None,
-                name: None,
-                source: "manual".into(),
-                updated_at: Utc::now(),
+                ..cusip_row("92686J106", Some("VKTX"), None, "manual")
             },
-        );
-        let mut t2a = HashMap::new();
-        t2a.insert("VKTX".into(), us_id);
-
+        )]);
+        let t2a = HashMap::from([("VKTX".into(), us_id)]);
         let summary = compute_fund_quarter_diff(
-            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
-            NaiveDate::from_ymd_opt(2026, 2, 14).unwrap(),
+            ymd(2025, 12, 31),
+            ymd(2026, 2, 14),
             &[holding(
-                f_id,
+                FundFilingId::new(),
                 "92686J106",
                 PutCall::Equity,
                 "VIKING",
@@ -1202,13 +1168,16 @@ mod tests {
             fund: &fund,
             summary: &summary,
         }];
-
-        let us_own = compute_ticker_fund_ownership(us_id, "VKTX", None, &fq);
-        let eu_own = compute_ticker_fund_ownership(eu_id, "VKTX", None, &fq);
+        assert_eq!(
+            compute_ticker_fund_ownership(us_id, "VKTX", None, &fq).holders_count,
+            1
+        );
+        assert_eq!(
+            compute_ticker_fund_ownership(eu_id, "VKTX", None, &fq).holders_count,
+            0
+        );
         let counts =
             compute_asset_fund_counts(&[(us_id, "VKTX".into()), (eu_id, "VKTX".into())], &fq);
-        assert_eq!(us_own.holders_count, 1);
-        assert_eq!(eu_own.holders_count, 0);
         assert_eq!(counts.get(&us_id), Some(&(1, 0)));
         assert_eq!(counts.get(&eu_id), None);
     }

@@ -31,5 +31,7 @@ pub mod silent_conviction;
 pub mod stat_forensics;
 pub mod surrogacy;
 pub mod target_biology;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 pub mod translational_forensics;
 pub mod trial_analysis;

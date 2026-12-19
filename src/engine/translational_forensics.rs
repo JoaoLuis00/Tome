@@ -776,18 +776,12 @@ mod tests {
 
     #[test]
     fn small_molecule_robust_window_and_monotonic_curve() {
+        #[rustfmt::skip]
         let spec = ModalityPkPdSpec::SmallMolecule {
-            fu_plasma: dec!(0.20),
-            kpuu: dec!(0.50),
-            half_life_hours: dec!(12),
-            dosing_interval_hours: dec!(24),
-            cmax_total_nm: dec!(2000),
-            cmin_total_nm: dec!(500),
-            biochemical_ic50_nm: dec!(5),
-            cellular_ic50_nm: dec!(10),
-            hill_n: dec!(1.0),
-            free_noael_nm: Some(dec!(2000)),
-            herg_ic50_nm: Some(dec!(20000)),
+            fu_plasma: dec!(0.20), kpuu: dec!(0.50), half_life_hours: dec!(12),
+            dosing_interval_hours: dec!(24), cmax_total_nm: dec!(2000), cmin_total_nm: dec!(500),
+            biochemical_ic50_nm: dec!(5), cellular_ic50_nm: dec!(10), hill_n: dec!(1.0),
+            free_noael_nm: Some(dec!(2000)), herg_ic50_nm: Some(dec!(20000)),
         };
 
         let res = simulate_modality_pk_pd(&spec).expect("valid small molecule spec");
@@ -828,16 +822,11 @@ mod tests {
         // High PPB (fu=0.01) + poor CNS penetration (kpuu=0.10):
         // Total Cmin = 500 nM >= biochemical IC50 (5 nM), looks 100x active on total!
         // Free compartment Cmin = 500 * 0.01 * 0.10 = 0.50 nM << cellular IC50 (20 nM).
+        #[rustfmt::skip]
         let spec = ModalityPkPdSpec::SmallMolecule {
-            fu_plasma: dec!(0.01),
-            kpuu: dec!(0.10),
-            half_life_hours: dec!(8),
-            dosing_interval_hours: dec!(24),
-            cmax_total_nm: dec!(2000),
-            cmin_total_nm: dec!(500),
-            biochemical_ic50_nm: dec!(5),
-            cellular_ic50_nm: dec!(20),
-            hill_n: dec!(1.0),
+            fu_plasma: dec!(0.01), kpuu: dec!(0.10), half_life_hours: dec!(8),
+            dosing_interval_hours: dec!(24), cmax_total_nm: dec!(2000), cmin_total_nm: dec!(500),
+            biochemical_ic50_nm: dec!(5), cellular_ic50_nm: dec!(20), hill_n: dec!(1.0),
             free_noael_nm: Some(dec!(40)), // TI = 40 / 20 = 2.0x -> warning
             herg_ic50_nm: Some(dec!(150)), // TI = 150 / 20 = 7.5x -> critical
         };
@@ -859,18 +848,13 @@ mod tests {
 
     #[test]
     fn monoclonal_antibody_fcrn_and_tmdd_sink_alert() {
+        #[rustfmt::skip]
         let spec = ModalityPkPdSpec::MonoclonalAntibody {
-            fu_plasma: dec!(1.0),
-            kpuu: dec!(0.20),
-            fcrn_half_life_days: dec!(21),
+            fu_plasma: dec!(1.0), kpuu: dec!(0.20), fcrn_half_life_days: dec!(21),
             dosing_interval_hours: dec!(504), // Q3W
-            cmax_total_nm: dec!(800),
-            cmin_total_nm: dec!(150),
-            tmdd_threshold_nm: Some(dec!(200)),
-            biochemical_ic50_nm: dec!(2),
-            cellular_ic50_nm: dec!(5),
-            hill_n: dec!(1.2),
-            free_noael_nm: Some(dec!(5000)),
+            cmax_total_nm: dec!(800), cmin_total_nm: dec!(150),
+            tmdd_threshold_nm: Some(dec!(200)), biochemical_ic50_nm: dec!(2),
+            cellular_ic50_nm: dec!(5), hill_n: dec!(1.2), free_noael_nm: Some(dec!(5000)),
         };
 
         let res = simulate_modality_pk_pd(&spec).expect("valid mAb spec");
@@ -886,19 +870,12 @@ mod tests {
     fn adc_scales_payload_exposure_by_dar() {
         // Intact ADC Cmin = 10 nM, DAR = 8 -> payload-equivalent total = 80 nM.
         // fu_plasma = 0.25, kpuu = 0.50 -> free compartment payload Cmin = 10.0 nM vs 2.0 nM IC50.
+        #[rustfmt::skip]
         let spec = ModalityPkPdSpec::Adc {
-            fu_plasma: dec!(0.25),
-            kpuu: dec!(0.50),
-            half_life_hours: dec!(96),
-            dosing_interval_hours: dec!(504),
-            cmax_total_nm: dec!(100),
-            cmin_total_nm: dec!(10),
-            dar: dec!(8),
-            payload_free_ic50_nm: dec!(2),
-            biochemical_ic50_nm: dec!(1),
-            hill_n: dec!(1.0),
-            free_noael_nm: Some(dec!(1000)),
-            herg_ic50_nm: None,
+            fu_plasma: dec!(0.25), kpuu: dec!(0.50), half_life_hours: dec!(96),
+            dosing_interval_hours: dec!(504), cmax_total_nm: dec!(100), cmin_total_nm: dec!(10),
+            dar: dec!(8), payload_free_ic50_nm: dec!(2), biochemical_ic50_nm: dec!(1),
+            hill_n: dec!(1.0), free_noael_nm: Some(dec!(1000)), herg_ic50_nm: None,
         };
 
         let res = simulate_modality_pk_pd(&spec).expect("valid ADC spec");
@@ -913,18 +890,12 @@ mod tests {
     #[test]
     fn oligonucleotide_tissue_half_life_and_hepatic_uptake() {
         // GalNAc siRNA: low plasma trough (20 nM) amplified by 15x hepatic uptake -> 30 nM free tissue.
+        #[rustfmt::skip]
         let spec = ModalityPkPdSpec::Oligonucleotide {
-            fu_plasma: dec!(0.10),
-            kpuu: dec!(1.0),
-            tissue_half_life_days: dec!(45),
-            hepatic_uptake_ratio: dec!(15),
-            dosing_interval_hours: dec!(2160), // quarterly
-            cmax_total_nm: dec!(200),
-            cmin_total_nm: dec!(20),
-            biochemical_ic50_nm: dec!(2),
-            cellular_ic50_nm: dec!(5),
-            hill_n: dec!(1.0),
-            free_noael_nm: Some(dec!(400)),
+            fu_plasma: dec!(0.10), kpuu: dec!(1.0), tissue_half_life_days: dec!(45),
+            hepatic_uptake_ratio: dec!(15), dosing_interval_hours: dec!(2160), // quarterly
+            cmax_total_nm: dec!(200), cmin_total_nm: dec!(20), biochemical_ic50_nm: dec!(2),
+            cellular_ic50_nm: dec!(5), hill_n: dec!(1.0), free_noael_nm: Some(dec!(400)),
         };
 
         let res = simulate_modality_pk_pd(&spec).expect("valid oligo spec");
@@ -938,33 +909,21 @@ mod tests {
 
     #[test]
     fn simulator_rejects_invalid_inputs() {
+        #[rustfmt::skip]
         let bad_fu = ModalityPkPdSpec::SmallMolecule {
-            fu_plasma: dec!(1.5),
-            kpuu: dec!(1.0),
-            half_life_hours: dec!(12),
-            dosing_interval_hours: dec!(24),
-            cmax_total_nm: dec!(100),
-            cmin_total_nm: dec!(50),
-            biochemical_ic50_nm: dec!(5),
-            cellular_ic50_nm: dec!(10),
-            hill_n: dec!(1.0),
-            free_noael_nm: None,
-            herg_ic50_nm: None,
+            fu_plasma: dec!(1.5), kpuu: dec!(1.0), half_life_hours: dec!(12),
+            dosing_interval_hours: dec!(24), cmax_total_nm: dec!(100), cmin_total_nm: dec!(50),
+            biochemical_ic50_nm: dec!(5), cellular_ic50_nm: dec!(10), hill_n: dec!(1.0),
+            free_noael_nm: None, herg_ic50_nm: None,
         };
         assert!(simulate_modality_pk_pd(&bad_fu).is_err());
 
+        #[rustfmt::skip]
         let inverted_pk = ModalityPkPdSpec::SmallMolecule {
-            fu_plasma: dec!(0.1),
-            kpuu: dec!(1.0),
-            half_life_hours: dec!(12),
-            dosing_interval_hours: dec!(24),
-            cmax_total_nm: dec!(20),
-            cmin_total_nm: dec!(50),
-            biochemical_ic50_nm: dec!(5),
-            cellular_ic50_nm: dec!(10),
-            hill_n: dec!(1.0),
-            free_noael_nm: None,
-            herg_ic50_nm: None,
+            fu_plasma: dec!(0.1), kpuu: dec!(1.0), half_life_hours: dec!(12),
+            dosing_interval_hours: dec!(24), cmax_total_nm: dec!(20), cmin_total_nm: dec!(50),
+            biochemical_ic50_nm: dec!(5), cellular_ic50_nm: dec!(10), hill_n: dec!(1.0),
+            free_noael_nm: None, herg_ic50_nm: None,
         };
         assert!(simulate_modality_pk_pd(&inverted_pk).is_err());
     }

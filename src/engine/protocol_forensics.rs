@@ -1117,8 +1117,8 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::domain::research::{TrialArmGroup, TrialOutcome};
-    use crate::ids::{AssetId, ClinicalTrialId};
+    use crate::engine::test_fixtures::{arm, outcome, trial};
+    use crate::ids::AssetId;
 
     fn make_trial(
         nct_id: &str,
@@ -1126,31 +1126,14 @@ mod tests {
         enrollment: i64,
         protocol: TrialProtocolDetails,
     ) -> ClinicalTrial {
-        let now = Utc::now();
         ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: None,
-            nct_id: nct_id.into(),
             brief_title: format!("Study {nct_id}"),
-            phase: phase.into(),
             overall_status: "RECRUITING".into(),
             conditions: vec!["NSCLC".into()],
             interventions: vec!["Drug X".into()],
             enrollment: Some(enrollment),
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
             protocol: Some(protocol),
-            endpoint_hardness_override: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: Some(nct_id.into()),
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..trial(AssetId::new(), nct_id, phase, "RECRUITING")
         }
     }
 
@@ -1174,17 +1157,11 @@ mod tests {
                      - QTcF > 470 ms"
                         .into(),
                 ),
-                primary_outcomes: vec![TrialOutcome {
-                    measure: "Objective Response Rate (ORR) per RECIST 1.1".into(),
-                    time_frame: Some("Up to 24 weeks".into()),
-                    description: None,
-                }],
-                arm_groups: vec![TrialArmGroup {
-                    label: "Drug X".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    description: None,
-                    intervention_names: vec!["Drug X".into()],
-                }],
+                primary_outcomes: vec![outcome(
+                    "Objective Response Rate (ORR) per RECIST 1.1",
+                    "Up to 24 weeks",
+                )],
+                arm_groups: vec![arm("Drug X", "EXPERIMENTAL")],
                 countries: vec!["United States".into(), "Germany".into()],
                 us_eu_site_share_pct: Some(dec!(100.0)),
                 has_dmc: Some(false),
@@ -1217,17 +1194,8 @@ mod tests {
                 eligibility_criteria: Some(
                     "Inclusion Criteria:\n- PD-L1 >= 50%\n- ECOG 0-1\n- 1 to 2 prior lines\nExclusion Criteria:\n- Active CNS disease".into(),
                 ),
-                primary_outcomes: vec![TrialOutcome {
-                    measure: "Objective Response Rate (ORR)".into(),
-                    time_frame: Some("24 weeks".into()),
-                    description: None,
-                }],
-                arm_groups: vec![TrialArmGroup {
-                    label: "Drug X".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    description: None,
-                    intervention_names: vec![],
-                }],
+                primary_outcomes: vec![outcome("Objective Response Rate (ORR)", "24 weeks")],
+                arm_groups: vec![arm("Drug X", "EXPERIMENTAL")],
                 countries: vec!["United States".into(), "France".into()],
                 us_eu_site_share_pct: Some(dec!(90.0)),
                 has_dmc: Some(false),
@@ -1243,24 +1211,10 @@ mod tests {
                 eligibility_criteria: Some(
                     "Inclusion Criteria:\n- All-comers NSCLC\n- ECOG 0-2\n- 1 to 4 prior lines\nExclusion Criteria:\n- Active CNS disease".into(),
                 ),
-                primary_outcomes: vec![TrialOutcome {
-                    measure: "Overall Survival (OS)".into(),
-                    time_frame: Some("24 months".into()),
-                    description: None,
-                }],
+                primary_outcomes: vec![outcome("Overall Survival (OS)", "24 months")],
                 arm_groups: vec![
-                    TrialArmGroup {
-                        label: "Drug X".into(),
-                        arm_type: Some("EXPERIMENTAL".into()),
-                        description: None,
-                        intervention_names: vec![],
-                    },
-                    TrialArmGroup {
-                        label: "Docetaxel".into(),
-                        arm_type: Some("ACTIVE_COMPARATOR".into()),
-                        description: None,
-                        intervention_names: vec![],
-                    },
+                    arm("Drug X", "EXPERIMENTAL"),
+                    arm("Docetaxel", "ACTIVE_COMPARATOR"),
                 ],
                 countries: vec![
                     "United States".into(),

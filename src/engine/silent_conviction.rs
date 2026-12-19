@@ -1287,15 +1287,12 @@ pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvic
 mod tests {
     use super::*;
     use crate::domain::silent_conviction::AtsProvider;
-
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).expect("valid date")
-    }
+    use crate::engine::test_fixtures::ymd as d;
 
     fn base_input() -> SilentConvictionInput {
         SilentConvictionInput {
-            program_name: "XYZ-101".to_string(),
-            sponsor_name: "Apex Bio".to_string(),
+            program_name: "XYZ-101".into(),
+            sponsor_name: "Apex Bio".into(),
             as_of_date: d(2026, 6, 1),
             pivotal_readout_date: Some(d(2026, 12, 15)),
             trials: Vec::new(),
@@ -1303,6 +1300,109 @@ mod tests {
             academic_works: Vec::new(),
             job_postings: Vec::new(),
             patents: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tr(
+        nct: &str,
+        title: &str,
+        sponsor: &str,
+        phase: Option<&str>,
+        status: &str,
+        study_type: &str,
+        start: NaiveDate,
+        pcd: Option<NaiveDate>,
+        enrollment: Option<u32>,
+        is_iit: bool,
+        parent: Option<&str>,
+    ) -> TrialRegistryRecord {
+        TrialRegistryRecord {
+            nct_id: nct.into(),
+            title: title.into(),
+            sponsor: sponsor.into(),
+            phase: phase.map(Into::into),
+            status: Some(status.into()),
+            study_type: Some(study_type.into()),
+            start_date: Some(start),
+            first_posted_date: Some(start),
+            primary_completion_date: pcd,
+            enrollment,
+            is_investigator_initiated: is_iit,
+            lead_institutions: Vec::new(),
+            linked_parent_nct_id: parent.map(Into::into),
+        }
+    }
+
+    fn delta(
+        nct: &str,
+        prev_phase: &str,
+        curr_phase: &str,
+        prev_pcd: NaiveDate,
+        curr_pcd: NaiveDate,
+        prev_n: u32,
+        curr_n: u32,
+    ) -> TrialTrajectoryDelta {
+        TrialTrajectoryDelta {
+            nct_id: nct.into(),
+            title: "Pivotal XYZ-101".into(),
+            previous_phase: Some(prev_phase.into()),
+            current_phase: Some(curr_phase.into()),
+            previous_primary_completion: Some(prev_pcd),
+            current_primary_completion: Some(curr_pcd),
+            previous_enrollment: Some(prev_n),
+            current_enrollment: Some(curr_n),
+            amended_date: Some(d(2026, 5, 1)),
+        }
+    }
+
+    fn work(id: &str, title: &str, date: NaiveDate, year: i32, inst: &str) -> AcademicWorkRecord {
+        AcademicWorkRecord {
+            work_id: id.into(),
+            title: title.into(),
+            publication_date: Some(date),
+            publication_year: Some(year),
+            cited_by_count: 10,
+            institutions: vec![inst.into()],
+            source_url: None,
+            is_clinical_or_translational: true,
+        }
+    }
+
+    fn job(
+        id: &str,
+        title: &str,
+        dept: &str,
+        posted: NaiveDate,
+        category: JobFunctionCategory,
+    ) -> JobPostingRecord {
+        JobPostingRecord {
+            external_id: id.into(),
+            title: title.into(),
+            department: Some(dept.into()),
+            location: None,
+            posted_date: Some(posted),
+            url: None,
+            ats: AtsProvider::Greenhouse,
+            category,
+        }
+    }
+
+    fn patent(
+        num: &str,
+        title: &str,
+        filed: NaiveDate,
+        kind: PatentSignalKind,
+    ) -> PatentFilingRecord {
+        PatentFilingRecord {
+            patent_number: num.into(),
+            title: title.into(),
+            abstract_text: None,
+            assignee: Some("Apex Bio".into()),
+            filing_date: Some(filed),
+            grant_date: None,
+            kind,
+            url: None,
         }
     }
 
@@ -1318,54 +1418,12 @@ mod tests {
 
     #[test]
     fn mid_trial_ole_and_eap_spawn_before_readout_scores_high() {
+        #[rustfmt::skip]
         let trials = vec![
-            TrialRegistryRecord {
-                nct_id: "NCT05000001".into(),
-                title: "Phase 3 Pivotal Study of XYZ-101".into(),
-                sponsor: "Apex Bio".into(),
-                phase: Some("PHASE3".into()),
-                status: Some("ACTIVE_NOT_RECRUITING".into()),
-                study_type: Some("INTERVENTIONAL".into()),
-                start_date: Some(d(2024, 1, 10)),
-                first_posted_date: Some(d(2024, 1, 5)),
-                primary_completion_date: Some(d(2026, 12, 15)),
-                enrollment: Some(320),
-                is_investigator_initiated: false,
-                lead_institutions: vec![],
-                linked_parent_nct_id: None,
-            },
-            TrialRegistryRecord {
-                nct_id: "NCT06000002".into(),
-                title: "Open-Label Extension Study of XYZ-101".into(),
-                sponsor: "Apex Bio".into(),
-                phase: Some("PHASE3".into()),
-                status: Some("RECRUITING".into()),
-                study_type: Some("INTERVENTIONAL".into()),
-                start_date: Some(d(2026, 3, 1)),
-                first_posted_date: Some(d(2026, 2, 15)),
-                primary_completion_date: Some(d(2028, 12, 1)),
-                enrollment: Some(250),
-                is_investigator_initiated: false,
-                lead_institutions: vec![],
-                linked_parent_nct_id: Some("NCT05000001".into()),
-            },
-            TrialRegistryRecord {
-                nct_id: "NCT06000003".into(),
-                title: "Expanded Access Program for XYZ-101".into(),
-                sponsor: "Apex Bio".into(),
-                phase: None,
-                status: Some("AVAILABLE".into()),
-                study_type: Some("EXPANDED_ACCESS".into()),
-                start_date: Some(d(2026, 4, 1)),
-                first_posted_date: Some(d(2026, 4, 1)),
-                primary_completion_date: None,
-                enrollment: None,
-                is_investigator_initiated: false,
-                lead_institutions: vec![],
-                linked_parent_nct_id: Some("NCT05000001".into()),
-            },
+            tr("NCT05000001", "Phase 3 Pivotal Study of XYZ-101", "Apex Bio", Some("PHASE3"), "ACTIVE_NOT_RECRUITING", "INTERVENTIONAL", d(2024, 1, 10), Some(d(2026, 12, 15)), Some(320), false, None),
+            tr("NCT06000002", "Open-Label Extension Study of XYZ-101", "Apex Bio", Some("PHASE3"), "RECRUITING", "INTERVENTIONAL", d(2026, 3, 1), Some(d(2028, 12, 1)), Some(250), false, Some("NCT05000001")),
+            tr("NCT06000003", "Expanded Access Program for XYZ-101", "Apex Bio", None, "AVAILABLE", "EXPANDED_ACCESS", d(2026, 4, 1), None, None, false, Some("NCT05000001")),
         ];
-
         let assessment = evaluate_ole_eap_spawns(&trials, Some(d(2026, 12, 15)));
         assert!(assessment.spawn_detected);
         assert_eq!(assessment.pre_readout_spawn_count, 2);
@@ -1375,17 +1433,15 @@ mod tests {
 
     #[test]
     fn pull_in_upsize_vs_push_out_downsize_divergence() {
-        let bullish = evaluate_pull_in_upsize(&[TrialTrajectoryDelta {
-            nct_id: "NCT05000001".into(),
-            title: "Pivotal XYZ-101".into(),
-            previous_phase: Some("PHASE2".into()),
-            current_phase: Some("PHASE2/PHASE3".into()),
-            previous_primary_completion: Some(d(2027, 3, 1)),
-            current_primary_completion: Some(d(2026, 10, 1)),
-            previous_enrollment: Some(120),
-            current_enrollment: Some(180),
-            amended_date: Some(d(2026, 5, 1)),
-        }]);
+        let bullish = evaluate_pull_in_upsize(&[delta(
+            "NCT05000001",
+            "PHASE2",
+            "PHASE2/PHASE3",
+            d(2027, 3, 1),
+            d(2026, 10, 1),
+            120,
+            180,
+        )]);
         assert_eq!(
             bullish.overall_classification,
             DivergenceClassification::BullishPullInUpsize
@@ -1394,17 +1450,15 @@ mod tests {
         assert!(bullish.findings[0].phase_expanded);
         assert_eq!(bullish.findings[0].enrollment_delta_pct, Some(dec!(50.00)));
 
-        let bearish = evaluate_pull_in_upsize(&[TrialTrajectoryDelta {
-            nct_id: "NCT05000099".into(),
-            title: "Delayed Trial".into(),
-            previous_phase: Some("PHASE3".into()),
-            current_phase: Some("PHASE3".into()),
-            previous_primary_completion: Some(d(2026, 6, 1)),
-            current_primary_completion: Some(d(2027, 1, 1)),
-            previous_enrollment: Some(200),
-            current_enrollment: Some(120),
-            amended_date: Some(d(2026, 5, 1)),
-        }]);
+        let bearish = evaluate_pull_in_upsize(&[delta(
+            "NCT05000099",
+            "PHASE3",
+            "PHASE3",
+            d(2026, 6, 1),
+            d(2027, 1, 1),
+            200,
+            120,
+        )]);
         assert_eq!(
             bearish.overall_classification,
             DivergenceClassification::BearishPushOutDownsize
@@ -1414,54 +1468,17 @@ mod tests {
 
     #[test]
     fn academic_iit_and_tier1_center_velocity_scoring() {
+        #[rustfmt::skip]
         let trials = vec![TrialRegistryRecord {
-            nct_id: "NCT07000010".into(),
-            title: "Investigator Study of XYZ-101 in Refractory AML".into(),
-            sponsor: "M.D. Anderson Cancer Center".into(),
-            phase: Some("PHASE2".into()),
-            status: Some("RECRUITING".into()),
-            study_type: Some("INTERVENTIONAL".into()),
-            start_date: Some(d(2025, 11, 1)),
-            first_posted_date: Some(d(2025, 10, 15)),
-            primary_completion_date: Some(d(2027, 6, 1)),
-            enrollment: Some(45),
-            is_investigator_initiated: true,
             lead_institutions: vec!["Memorial Sloan Kettering Cancer Center".into()],
-            linked_parent_nct_id: None,
+            ..tr("NCT07000010", "Investigator Study of XYZ-101 in Refractory AML", "M.D. Anderson Cancer Center", Some("PHASE2"), "RECRUITING", "INTERVENTIONAL", d(2025, 11, 1), Some(d(2027, 6, 1)), Some(45), true, None)
         }];
+        #[rustfmt::skip]
         let works = vec![
-            AcademicWorkRecord {
-                work_id: "W1".into(),
-                title: "Translational Biomarkers of XYZ-101".into(),
-                publication_date: Some(d(2026, 4, 10)),
-                publication_year: Some(2026),
-                cited_by_count: 14,
-                institutions: vec!["Dana-Farber Cancer Institute".into()],
-                source_url: None,
-                is_clinical_or_translational: true,
-            },
-            AcademicWorkRecord {
-                work_id: "W2".into(),
-                title: "Phase 1b Correlates of XYZ-101".into(),
-                publication_date: Some(d(2026, 2, 1)),
-                publication_year: Some(2026),
-                cited_by_count: 9,
-                institutions: vec!["Mayo Clinic".into()],
-                source_url: None,
-                is_clinical_or_translational: true,
-            },
-            AcademicWorkRecord {
-                work_id: "W0".into(),
-                title: "Preclinical Mechanism of XYZ-101".into(),
-                publication_date: Some(d(2025, 1, 15)),
-                publication_year: Some(2025),
-                cited_by_count: 30,
-                institutions: vec!["Stanford University".into()],
-                source_url: None,
-                is_clinical_or_translational: true,
-            },
+            work("W1", "Translational Biomarkers of XYZ-101", d(2026, 4, 10), 2026, "Dana-Farber Cancer Institute"),
+            work("W2", "Phase 1b Correlates of XYZ-101", d(2026, 2, 1), 2026, "Mayo Clinic"),
+            work("W0", "Preclinical Mechanism of XYZ-101", d(2025, 1, 15), 2025, "Stanford University"),
         ];
-
         let vel = evaluate_academic_velocity(&trials, &works, "Apex Bio", d(2026, 6, 1));
         assert_eq!(vel.iit_trial_count, 1);
         assert_eq!(vel.recent_works_12m, 2);
@@ -1490,59 +1507,14 @@ mod tests {
             JobFunctionCategory::ResearchDevelopment
         );
 
+        #[rustfmt::skip]
         let postings = vec![
-            JobPostingRecord {
-                external_id: "1".into(),
-                title: "VP, Commercial Launch Strategy".into(),
-                department: Some("Commercial".into()),
-                location: Some("Boston, MA".into()),
-                posted_date: Some(d(2026, 5, 10)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CommercialLaunch,
-            },
-            JobPostingRecord {
-                external_id: "2".into(),
-                title: "Director, Market Access & Payer Strategy".into(),
-                department: Some("Commercial".into()),
-                location: Some("Remote".into()),
-                posted_date: Some(d(2026, 5, 12)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CommercialLaunch,
-            },
-            JobPostingRecord {
-                external_id: "3".into(),
-                title: "Senior Manager, GMP Manufacturing & CMC".into(),
-                department: Some("Tech Ops".into()),
-                location: Some("Cambridge, MA".into()),
-                posted_date: Some(d(2026, 5, 15)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CmcManufacturing,
-            },
-            JobPostingRecord {
-                external_id: "4".into(),
-                title: "Medical Science Liaison".into(),
-                department: Some("Medical Affairs".into()),
-                location: Some("New York, NY".into()),
-                posted_date: Some(d(2026, 5, 18)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::RegulatoryMedicalAffairs,
-            },
-            JobPostingRecord {
-                external_id: "5".into(),
-                title: "Research Scientist".into(),
-                department: Some("R&D".into()),
-                location: Some("Boston, MA".into()),
-                posted_date: Some(d(2026, 5, 1)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::ResearchDevelopment,
-            },
+            job("1", "VP, Commercial Launch Strategy", "Commercial", d(2026, 5, 10), JobFunctionCategory::CommercialLaunch),
+            job("2", "Director, Market Access & Payer Strategy", "Commercial", d(2026, 5, 12), JobFunctionCategory::CommercialLaunch),
+            job("3", "Senior Manager, GMP Manufacturing & CMC", "Tech Ops", d(2026, 5, 15), JobFunctionCategory::CmcManufacturing),
+            job("4", "Medical Science Liaison", "Medical Affairs", d(2026, 5, 18), JobFunctionCategory::RegulatoryMedicalAffairs),
+            job("5", "Research Scientist", "R&D", d(2026, 5, 1), JobFunctionCategory::ResearchDevelopment),
         ];
-
         let assessment = evaluate_hiring_buildout(&postings, d(2026, 6, 1), Some(d(2026, 12, 15)));
         assert_eq!(assessment.commercial_cmc_share_pct, dec!(80.00));
         assert!(assessment.is_pre_readout_window);
@@ -1573,27 +1545,21 @@ mod tests {
 
         let patents = vec![
             PatentFilingRecord {
-                patent_number: "US12000111B2".into(),
-                title: "Crystalline Form A of XYZ-101".into(),
-                abstract_text: None,
-                assignee: Some("Apex Bio".into()),
-                filing_date: Some(d(2025, 8, 10)),
                 grant_date: Some(d(2026, 3, 1)),
-                kind: PatentSignalKind::PolymorphCrystalline,
-                url: None,
+                ..patent(
+                    "US12000111B2",
+                    "Crystalline Form A of XYZ-101",
+                    d(2025, 8, 10),
+                    PatentSignalKind::PolymorphCrystalline,
+                )
             },
-            PatentFilingRecord {
-                patent_number: "US12000222B2".into(),
-                title: "Extended-Release Oral Tablet Formulation of XYZ-101".into(),
-                abstract_text: None,
-                assignee: Some("Apex Bio".into()),
-                filing_date: Some(d(2025, 11, 20)),
-                grant_date: None,
-                kind: PatentSignalKind::FormulationDosing,
-                url: None,
-            },
+            patent(
+                "US12000222B2",
+                "Extended-Release Oral Tablet Formulation of XYZ-101",
+                d(2025, 11, 20),
+                PatentSignalKind::FormulationDosing,
+            ),
         ];
-
         let assessment = evaluate_patent_lockin(&patents, d(2026, 6, 1));
         assert_eq!(assessment.polymorph_crystalline_count, 1);
         assert_eq!(assessment.formulation_dosing_count, 1);
@@ -1603,95 +1569,58 @@ mod tests {
 
     #[test]
     fn composite_breakout_buildout_vs_retrenchment_warning() {
-        // Breakout buildout: multiple strong pillars aligning
         let mut bull = base_input();
-        bull.trials.push(TrialRegistryRecord {
-            nct_id: "NCT06000002".into(),
-            title: "Open-Label Extension Study of XYZ-101".into(),
-            sponsor: "Apex Bio".into(),
-            phase: Some("PHASE3".into()),
-            status: Some("RECRUITING".into()),
-            study_type: Some("INTERVENTIONAL".into()),
-            start_date: Some(d(2026, 3, 1)),
-            first_posted_date: Some(d(2026, 2, 15)),
-            primary_completion_date: Some(d(2028, 12, 1)),
-            enrollment: Some(250),
-            is_investigator_initiated: false,
-            lead_institutions: vec![],
-            linked_parent_nct_id: None,
-        });
-        bull.trial_deltas.push(TrialTrajectoryDelta {
-            nct_id: "NCT05000001".into(),
-            title: "Pivotal XYZ-101".into(),
-            previous_phase: Some("PHASE2".into()),
-            current_phase: Some("PHASE2/PHASE3".into()),
-            previous_primary_completion: Some(d(2027, 4, 1)),
-            current_primary_completion: Some(d(2026, 12, 15)),
-            previous_enrollment: Some(150),
-            current_enrollment: Some(220),
-            amended_date: Some(d(2026, 5, 1)),
-        });
-        bull.job_postings = vec![
-            JobPostingRecord {
-                external_id: "j1".into(),
-                title: "VP Commercial".into(),
-                department: Some("Commercial".into()),
-                location: None,
-                posted_date: Some(d(2026, 5, 1)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CommercialLaunch,
-            },
-            JobPostingRecord {
-                external_id: "j2".into(),
-                title: "Market Access Director".into(),
-                department: Some("Commercial".into()),
-                location: None,
-                posted_date: Some(d(2026, 5, 5)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CommercialLaunch,
-            },
-            JobPostingRecord {
-                external_id: "j3".into(),
-                title: "Director CMC Manufacturing".into(),
-                department: Some("CMC".into()),
-                location: None,
-                posted_date: Some(d(2026, 5, 10)),
-                url: None,
-                ats: AtsProvider::Greenhouse,
-                category: JobFunctionCategory::CmcManufacturing,
-            },
+        bull.trials.push(tr(
+            "NCT06000002",
+            "Open-Label Extension Study of XYZ-101",
+            "Apex Bio",
+            Some("PHASE3"),
+            "RECRUITING",
+            "INTERVENTIONAL",
+            d(2026, 3, 1),
+            Some(d(2028, 12, 1)),
+            Some(250),
+            false,
+            None,
+        ));
+        bull.trial_deltas.push(delta(
+            "NCT05000001",
+            "PHASE2",
+            "PHASE2/PHASE3",
+            d(2027, 4, 1),
+            d(2026, 12, 15),
+            150,
+            220,
+        ));
+        #[rustfmt::skip]
+        let bull_jobs = vec![
+            job("j1", "VP Commercial", "Commercial", d(2026, 5, 1), JobFunctionCategory::CommercialLaunch),
+            job("j2", "Market Access Director", "Commercial", d(2026, 5, 5), JobFunctionCategory::CommercialLaunch),
+            job("j3", "Director CMC Manufacturing", "CMC", d(2026, 5, 10), JobFunctionCategory::CmcManufacturing),
         ];
-        bull.patents.push(PatentFilingRecord {
-            patent_number: "US12123456B2".into(),
-            title: "Crystalline Polymorph Form I of XYZ-101".into(),
-            abstract_text: None,
-            assignee: Some("Apex Bio".into()),
-            filing_date: Some(d(2025, 10, 1)),
-            grant_date: None,
-            kind: PatentSignalKind::PolymorphCrystalline,
-            url: None,
-        });
+        bull.job_postings = bull_jobs;
+        bull.patents.push(patent(
+            "US12123456B2",
+            "Crystalline Polymorph Form I of XYZ-101",
+            d(2025, 10, 1),
+            PatentSignalKind::PolymorphCrystalline,
+        ));
 
         let bull_report = evaluate_silent_conviction(&bull);
         assert_eq!(bull_report.tier, ConvictionTier::BreakoutBuildout);
         assert!(bull_report.conviction_score >= dec!(80));
         assert!(bull_report.bullish_signal_count >= 4);
 
-        // Retrenchment warning: push-out + downsize with zero OLE/EAP offset
         let mut bear = base_input();
-        bear.trial_deltas.push(TrialTrajectoryDelta {
-            nct_id: "NCT05000099".into(),
-            title: "Pivotal XYZ-101".into(),
-            previous_phase: Some("PHASE3".into()),
-            current_phase: Some("PHASE3".into()),
-            previous_primary_completion: Some(d(2026, 7, 1)),
-            current_primary_completion: Some(d(2027, 3, 1)),
-            previous_enrollment: Some(250),
-            current_enrollment: Some(150),
-            amended_date: Some(d(2026, 5, 1)),
-        });
+        bear.trial_deltas.push(delta(
+            "NCT05000099",
+            "PHASE3",
+            "PHASE3",
+            d(2026, 7, 1),
+            d(2027, 3, 1),
+            250,
+            150,
+        ));
         let bear_report = evaluate_silent_conviction(&bear);
         assert_eq!(bear_report.tier, ConvictionTier::RetrenchmentWarning);
         assert!(bear_report.conviction_score < dec!(38));
@@ -1700,36 +1629,32 @@ mod tests {
 
     #[test]
     fn terminated_ole_is_ignored_and_mixed_divergence_is_classified() {
-        let terminated_ole = vec![TrialRegistryRecord {
-            nct_id: "NCT06999999".into(),
-            title: "Open-Label Extension Study of XYZ-101".into(),
-            sponsor: "Apex Bio".into(),
-            phase: Some("PHASE3".into()),
-            status: Some("TERMINATED".into()),
-            study_type: Some("INTERVENTIONAL".into()),
-            start_date: Some(d(2026, 1, 1)),
-            first_posted_date: Some(d(2026, 1, 1)),
-            primary_completion_date: Some(d(2028, 1, 1)),
-            enrollment: Some(100),
-            is_investigator_initiated: false,
-            lead_institutions: vec![],
-            linked_parent_nct_id: None,
-        }];
+        let terminated_ole = vec![tr(
+            "NCT06999999",
+            "Open-Label Extension Study of XYZ-101",
+            "Apex Bio",
+            Some("PHASE3"),
+            "TERMINATED",
+            "INTERVENTIONAL",
+            d(2026, 1, 1),
+            Some(d(2028, 1, 1)),
+            Some(100),
+            false,
+            None,
+        )];
         let ole = evaluate_ole_eap_spawns(&terminated_ole, Some(d(2026, 12, 15)));
         assert!(!ole.spawn_detected);
         assert_eq!(ole.sub_score, dec!(50));
 
-        let mixed = evaluate_pull_in_upsize(&[TrialTrajectoryDelta {
-            nct_id: "NCT05000055".into(),
-            title: "Mixed Trial".into(),
-            previous_phase: Some("PHASE3".into()),
-            current_phase: Some("PHASE3".into()),
-            previous_primary_completion: Some(d(2026, 6, 1)),
-            current_primary_completion: Some(d(2026, 10, 1)),
-            previous_enrollment: Some(100),
-            current_enrollment: Some(160),
-            amended_date: Some(d(2026, 5, 1)),
-        }]);
+        let mixed = evaluate_pull_in_upsize(&[delta(
+            "NCT05000055",
+            "PHASE3",
+            "PHASE3",
+            d(2026, 6, 1),
+            d(2026, 10, 1),
+            100,
+            160,
+        )]);
         assert_eq!(
             mixed.overall_classification,
             DivergenceClassification::MixedSignal

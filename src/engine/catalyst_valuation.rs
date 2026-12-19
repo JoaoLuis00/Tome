@@ -613,88 +613,57 @@ mod tests {
     use super::*;
     use crate::domain::clinical_evidence::TherapeuticArea;
     use crate::domain::research::{
-        CatalystImpact, CatalystType, DatePrecision, DrugModality, RunwayTier, TrialAmendment,
+        CatalystType, DatePrecision, DrugModality, RunwayTier, TrialAmendment,
         TrialAmendmentSeverity,
     };
-    use crate::ids::{AssetId, CatalystId, ClinicalTrialId, TrialRevisionId};
+    use crate::engine::test_fixtures::{catalyst, program};
+    use crate::ids::{AssetId, ClinicalTrialId, TrialRevisionId};
     use chrono::Utc;
 
     fn sample_program(asset_id: AssetId, peak_m: i64, pos: Decimal, is_lead: bool) -> DrugProgram {
-        let now = Utc::now();
         DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id,
-            name: if is_lead {
-                "VK2735".into()
-            } else {
-                "VK2809".into()
-            },
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP agonist".into(),
             indication: "Obesity".into(),
             therapeutic_area: Some(TherapeuticArea::Cardiometabolic),
-            stage: ProgramStage::Phase2,
             is_lead,
-            partner_name: None,
             peak_sales_usd: Some(Decimal::from(peak_m) * dec!(1_000_000)),
             probability_of_success: Some(pos),
-            ownership_pct: Some(dec!(100)),
             peak_sales_multiple: Some(dec!(4)),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(
+                asset_id,
+                if is_lead { "VK2735" } else { "VK2809" },
+                ProgramStage::Phase2,
+            )
         }
     }
 
     fn sample_runway(net_cash_m: i64, monthly_burn_m: i64, runway_mo: Decimal) -> RunwaySummary {
-        RunwaySummary {
+        #[rustfmt::skip]
+        let r = RunwaySummary {
             reporting_currency: "USD".into(),
-            total_cash: Some(Decimal::from(net_cash_m) * dec!(1_000_000)),
-            cash_is_override: false,
-            total_debt: Some(Decimal::ZERO),
-            debt_is_override: false,
+            total_cash: Some(Decimal::from(net_cash_m) * dec!(1_000_000)), cash_is_override: false,
+            total_debt: Some(Decimal::ZERO), debt_is_override: false,
             net_cash: Some(Decimal::from(net_cash_m) * dec!(1_000_000)),
             effective_quarterly_burn: Some(Decimal::from(monthly_burn_m * 3) * dec!(1_000_000)),
             burn_is_override: false,
             monthly_burn: Some(Decimal::from(monthly_burn_m) * dec!(1_000_000)),
-            runway_months: Some(runway_mo),
-            reported_runway_months: Some(runway_mo),
-            anchor_date: None,
-            elapsed_months: None,
-            cash_out_date: None,
-            status: RunwayStatus::Burning,
-            tier: RunwayTier::Healthy,
-            dilution_1y_pct: None,
-            dilution_3y_pct: None,
-            rd_expense_ttm: None,
-            shares_outstanding: None,
-            period_end_date: None,
-        }
+            runway_months: Some(runway_mo), reported_runway_months: Some(runway_mo),
+            anchor_date: None, elapsed_months: None, cash_out_date: None,
+            status: RunwayStatus::Burning, tier: RunwayTier::Healthy,
+            dilution_1y_pct: None, dilution_3y_pct: None, rd_expense_ttm: None,
+            shares_outstanding: None, period_end_date: None,
+        };
+        r
     }
 
     fn sample_catalyst(asset_id: AssetId, prog_id: DrugProgramId, date: NaiveDate) -> Catalyst {
-        let now = Utc::now();
         Catalyst {
-            id: CatalystId::new(),
-            asset_id,
             program_id: Some(prog_id),
-            trial_id: None,
-            title: "Phase 2b readout".into(),
             catalyst_type: CatalystType::Phase2Readout,
             date_precision: DatePrecision::Quarter,
-            target_date: date,
             date_label: "Q4 2026".into(),
-            impact: CatalystImpact::Binary,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..catalyst(asset_id, "Phase 2b readout", date)
         }
     }
 

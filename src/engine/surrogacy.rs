@@ -1066,37 +1066,48 @@ mod tests {
         );
     }
 
-    #[test]
-    fn strong_four_link_chain_scores_high_with_no_critical_alerts() {
-        let input = TranslationalChainInput {
-            program_name: "PCSK9-Next".into(),
+    fn strong_chain(
+        name: &str,
+        cmin: Decimal,
+        marker: &str,
+        surrogate: &str,
+    ) -> TranslationalChainInput {
+        TranslationalChainInput {
+            program_name: name.into(),
             link1_exposure: Link1ExposureInput {
-                cmin_u_over_ic90: Some(dec!(3.5)),
+                cmin_u_over_ic90: Some(cmin),
                 measured_in_humans: true,
                 ..Default::default()
             },
             link2_target_engagement: Link2TargetEngagementInput {
-                receptor_occupancy_pct: Some(dec!(92)),
-                target_threshold_pct: Some(dec!(80)),
+                receptor_occupancy_pct: Some(dec!(85)),
                 direct_disease_tissue_assay: true,
                 measured_in_humans: true,
                 ..Default::default()
             },
             link3_pd_biomarker: Link3PdBiomarkerInput {
-                biomarker_name: "LDL-C".into(),
-                observed_modulation_pct: Some(dec!(62)),
-                meaningful_threshold_pct: Some(dec!(50)),
+                biomarker_name: marker.into(),
+                observed_modulation_pct: Some(dec!(65)),
                 dose_response_confirmed: true,
                 placebo_adjusted_stat_sig: true,
                 assay_reproducible: true,
                 ..Default::default()
             },
             link4_surrogacy: Link4SurrogacyInput {
-                surrogate_id_or_name: Some("LDL-C".into()),
-                genetic_causal_validation: true,
+                surrogate_id_or_name: Some(surrogate.into()),
                 ..Default::default()
             },
-        };
+        }
+    }
+
+    #[test]
+    fn strong_four_link_chain_scores_high_with_no_critical_alerts() {
+        let mut input = strong_chain("PCSK9-Next", dec!(3.5), "LDL-C", "LDL-C");
+        input.link2_target_engagement.receptor_occupancy_pct = Some(dec!(92));
+        input.link2_target_engagement.target_threshold_pct = Some(dec!(80));
+        input.link3_pd_biomarker.observed_modulation_pct = Some(dec!(62));
+        input.link3_pd_biomarker.meaningful_threshold_pct = Some(dec!(50));
+        input.link4_surrogacy.genetic_causal_validation = true;
 
         let audit = evaluate_translational_chain(&input);
         assert_eq!(audit.links.len(), 4);
@@ -1109,34 +1120,10 @@ mod tests {
 
     #[test]
     fn weakest_link_bottleneck_drags_down_overall_confidence() {
-        // Links 1, 2, and 3 are strong, but Link 4 is HDL-C (FailedHistorical).
-        let input = TranslationalChainInput {
-            program_name: "CETP-Fail".into(),
-            link1_exposure: Link1ExposureInput {
-                cmin_u_over_ic90: Some(dec!(4.0)),
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link2_target_engagement: Link2TargetEngagementInput {
-                receptor_occupancy_pct: Some(dec!(95)),
-                direct_disease_tissue_assay: true,
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link3_pd_biomarker: Link3PdBiomarkerInput {
-                biomarker_name: "HDL-C".into(),
-                observed_modulation_pct: Some(dec!(90)),
-                meaningful_threshold_pct: Some(dec!(30)),
-                dose_response_confirmed: true,
-                placebo_adjusted_stat_sig: true,
-                assay_reproducible: true,
-                ..Default::default()
-            },
-            link4_surrogacy: Link4SurrogacyInput {
-                surrogate_id_or_name: Some("HDL-C".into()),
-                ..Default::default()
-            },
-        };
+        let mut input = strong_chain("CETP-Fail", dec!(4.0), "HDL-C", "HDL-C");
+        input.link2_target_engagement.receptor_occupancy_pct = Some(dec!(95));
+        input.link3_pd_biomarker.observed_modulation_pct = Some(dec!(90));
+        input.link3_pd_biomarker.meaningful_threshold_pct = Some(dec!(30));
 
         let audit = evaluate_translational_chain(&input);
         assert_eq!(
@@ -1144,7 +1131,6 @@ mod tests {
             TranslationalLink::BiomarkerToClinicalSurrogacy
         );
         assert!(audit.weakest_link_score <= dec!(18));
-        // Overall confidence must be bottleneck-capped near weakest link.
         assert!(audit.overall_confidence_score <= audit.weakest_link_score + dec!(15));
         assert_eq!(
             audit.overall_tier,
@@ -1162,68 +1148,31 @@ mod tests {
 
     #[test]
     fn custom_historical_class_miss_triggers_prior_biomarker_hit_alert() {
-        let input = TranslationalChainInput {
-            program_name: "Novel-CNS".into(),
-            link1_exposure: Link1ExposureInput {
-                cmin_u_over_ic90: Some(dec!(1.5)),
-                requires_cns_penetration: true,
-                tissue_kp_uu: Some(dec!(0.05)),
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link2_target_engagement: Link2TargetEngagementInput {
-                receptor_occupancy_pct: Some(dec!(85)),
-                direct_disease_tissue_assay: false,
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link3_pd_biomarker: Link3PdBiomarkerInput {
-                biomarker_name: "CSF TargetX".into(),
-                observed_modulation_pct: Some(dec!(70)),
-                dose_response_confirmed: true,
-                placebo_adjusted_stat_sig: true,
-                assay_reproducible: true,
-                ..Default::default()
-            },
-            link4_surrogacy: Link4SurrogacyInput {
-                surrogate_id_or_name: Some("CSF TargetX".into()),
-                r_squared_override: Some(dec!(0.30)),
-                fda_precedent_override: Some(FdaPrecedentStrength::Exploratory),
-                prior_class_biomarker_hits_with_clinical_miss: vec![HistoricalClassMiss {
-                    drug_or_class: "Competitor-1".into(),
-                    biomarker_outcome: "75% CSF TargetX reduction".into(),
-                    clinical_outcome: "Missed Phase 2b primary cognitive endpoint".into(),
-                    year: Some(2024),
-                }],
-                ..Default::default()
-            },
-        };
+        let mut input = strong_chain("Novel-CNS", dec!(1.5), "CSF TargetX", "CSF TargetX");
+        input.link1_exposure.requires_cns_penetration = true;
+        input.link1_exposure.tissue_kp_uu = Some(dec!(0.05));
+        input.link2_target_engagement.direct_disease_tissue_assay = false;
+        input.link3_pd_biomarker.observed_modulation_pct = Some(dec!(70));
+        input.link4_surrogacy.r_squared_override = Some(dec!(0.30));
+        input.link4_surrogacy.fda_precedent_override = Some(FdaPrecedentStrength::Exploratory);
+        input
+            .link4_surrogacy
+            .prior_class_biomarker_hits_with_clinical_miss = vec![HistoricalClassMiss {
+            drug_or_class: "Competitor-1".into(),
+            biomarker_outcome: "75% CSF TargetX reduction".into(),
+            clinical_outcome: "Missed Phase 2b primary cognitive endpoint".into(),
+            year: Some(2024),
+        }];
 
         let audit = evaluate_translational_chain(&input);
-        assert!(
-            audit
-                .alerts
-                .iter()
-                .any(|a| a.kind == TranslationalAlertKind::PriorBiomarkerHitClinicalMiss)
-        );
-        assert!(
-            audit
-                .alerts
-                .iter()
-                .any(|a| a.kind == TranslationalAlertKind::CnsExposureMismatch)
-        );
-        assert!(
-            audit
-                .alerts
-                .iter()
-                .any(|a| a.kind == TranslationalAlertKind::PeripheralOnlyTargetEngagement)
-        );
-        assert!(
-            audit
-                .alerts
-                .iter()
-                .any(|a| a.kind == TranslationalAlertKind::WeakSurrogateCorrelation)
-        );
+        for kind in [
+            TranslationalAlertKind::PriorBiomarkerHitClinicalMiss,
+            TranslationalAlertKind::CnsExposureMismatch,
+            TranslationalAlertKind::PeripheralOnlyTargetEngagement,
+            TranslationalAlertKind::WeakSurrogateCorrelation,
+        ] {
+            assert!(audit.alerts.iter().any(|a| a.kind == kind));
+        }
     }
 
     #[test]
@@ -1239,10 +1188,8 @@ mod tests {
             randomized: Some(true),
             sample_size_per_arm: Some(12),
             power_calculation_reported: Some(true),
-            vehicle_or_formulation_artifact: false,
-            vehicle_notes: String::new(),
+            ..Default::default()
         };
-
         let audit = audit_preclinical_study(&input);
         assert_eq!(audit.domain_scores.len(), 6);
         assert_eq!(audit.rubric_score, dec!(98));
@@ -1269,21 +1216,23 @@ mod tests {
             vehicle_or_formulation_artifact: true,
             vehicle_notes: "High-DMSO IP vehicle caused weight loss in control arm".into(),
         };
-
         let audit = audit_preclinical_study(&input);
         assert_eq!(
             audit.translatability_tier,
             PreclinicalTranslatabilityTier::HighTrapRisk
         );
         assert!(audit.rubric_score < dec!(20));
-
         let kinds: HashSet<PreclinicalTrapKind> = audit.red_flags.iter().map(|f| f.kind).collect();
-        assert!(kinds.contains(&PreclinicalTrapKind::ProphylacticDosing));
-        assert!(kinds.contains(&PreclinicalTrapKind::ExcessiveExposureMultiple));
-        assert!(kinds.contains(&PreclinicalTrapKind::WeakAnimalModel));
-        assert!(kinds.contains(&PreclinicalTrapKind::SpeciesHomologyMismatch));
-        assert!(kinds.contains(&PreclinicalTrapKind::ExperimentalRigorDeficit));
-        assert!(kinds.contains(&PreclinicalTrapKind::VehicleFormulationArtifact));
+        for k in [
+            PreclinicalTrapKind::ProphylacticDosing,
+            PreclinicalTrapKind::ExcessiveExposureMultiple,
+            PreclinicalTrapKind::WeakAnimalModel,
+            PreclinicalTrapKind::SpeciesHomologyMismatch,
+            PreclinicalTrapKind::ExperimentalRigorDeficit,
+            PreclinicalTrapKind::VehicleFormulationArtifact,
+        ] {
+            assert!(kinds.contains(&k));
+        }
     }
 
     #[test]
@@ -1300,26 +1249,33 @@ mod tests {
             power_calculation_reported: Some(true),
             ..Default::default()
         };
+        let audit_8x = audit_preclinical_study(&PreclinicalStudyInput {
+            mouse_to_human_auc_multiple: Some(dec!(8.0)),
+            ..base.clone()
+        });
+        assert_eq!(
+            audit_8x
+                .red_flags
+                .iter()
+                .find(|f| f.kind == PreclinicalTrapKind::ExcessiveExposureMultiple)
+                .unwrap()
+                .severity,
+            AlertSeverity::Moderate
+        );
 
-        let mut at_8x = base.clone();
-        at_8x.mouse_to_human_auc_multiple = Some(dec!(8.0));
-        let audit_8x = audit_preclinical_study(&at_8x);
-        let flag_8x = audit_8x
-            .red_flags
-            .iter()
-            .find(|f| f.kind == PreclinicalTrapKind::ExcessiveExposureMultiple)
-            .expect("8x should emit moderate flag");
-        assert_eq!(flag_8x.severity, AlertSeverity::Moderate);
-
-        let mut at_12x = base;
-        at_12x.mouse_to_human_auc_multiple = Some(dec!(12.0));
-        let audit_12x = audit_preclinical_study(&at_12x);
-        let flag_12x = audit_12x
-            .red_flags
-            .iter()
-            .find(|f| f.kind == PreclinicalTrapKind::ExcessiveExposureMultiple)
-            .expect("12x should emit critical flag");
-        assert_eq!(flag_12x.severity, AlertSeverity::Critical);
+        let audit_12x = audit_preclinical_study(&PreclinicalStudyInput {
+            mouse_to_human_auc_multiple: Some(dec!(12.0)),
+            ..base
+        });
+        assert_eq!(
+            audit_12x
+                .red_flags
+                .iter()
+                .find(|f| f.kind == PreclinicalTrapKind::ExcessiveExposureMultiple)
+                .unwrap()
+                .severity,
+            AlertSeverity::Critical
+        );
         assert_eq!(
             audit_12x.translatability_tier,
             PreclinicalTranslatabilityTier::Low
@@ -1328,11 +1284,10 @@ mod tests {
 
     #[test]
     fn unverified_chain_marks_all_links_unverified_and_emits_preclinical_only_alert() {
-        let input = TranslationalChainInput {
+        let audit = evaluate_translational_chain(&TranslationalChainInput {
             program_name: "Early-Preclinical".into(),
             ..Default::default()
-        };
-        let audit = evaluate_translational_chain(&input);
+        });
         assert!(
             audit
                 .links
@@ -1354,34 +1309,12 @@ mod tests {
 
     #[test]
     fn link1_exposure_bottleneck_identifies_free_drug_exposure_as_weakest_link() {
-        let input = TranslationalChainInput {
-            program_name: "Low-Exposure-Kinase".into(),
-            link1_exposure: Link1ExposureInput {
-                cmin_u_over_ic90: Some(dec!(0.10)),
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link2_target_engagement: Link2TargetEngagementInput {
-                receptor_occupancy_pct: Some(dec!(85)),
-                direct_disease_tissue_assay: true,
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link3_pd_biomarker: Link3PdBiomarkerInput {
-                biomarker_name: "HbA1c".into(),
-                observed_modulation_pct: Some(dec!(65)),
-                dose_response_confirmed: true,
-                placebo_adjusted_stat_sig: true,
-                assay_reproducible: true,
-                ..Default::default()
-            },
-            link4_surrogacy: Link4SurrogacyInput {
-                surrogate_id_or_name: Some("PASI90".into()),
-                ..Default::default()
-            },
-        };
-
-        let audit = evaluate_translational_chain(&input);
+        let audit = evaluate_translational_chain(&strong_chain(
+            "Low-Exposure-Kinase",
+            dec!(0.10),
+            "HbA1c",
+            "PASI90",
+        ));
         assert_eq!(audit.weakest_link, TranslationalLink::FreeDrugExposure);
         assert_eq!(audit.weakest_link_score, dec!(10));
         assert_eq!(audit.links[0].status, LinkStatus::Broken);
@@ -1390,34 +1323,10 @@ mod tests {
 
     #[test]
     fn amyloid_pet_registry_entry_fires_historical_concordance_alert() {
-        let input = TranslationalChainInput {
-            program_name: "Abeta-mAb".into(),
-            link1_exposure: Link1ExposureInput {
-                cmin_u_over_ic90: Some(dec!(1.5)),
-                requires_cns_penetration: true,
-                tissue_kp_uu: Some(dec!(0.35)),
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link2_target_engagement: Link2TargetEngagementInput {
-                receptor_occupancy_pct: Some(dec!(85)),
-                direct_disease_tissue_assay: true,
-                measured_in_humans: true,
-                ..Default::default()
-            },
-            link3_pd_biomarker: Link3PdBiomarkerInput {
-                biomarker_name: "Amyloid PET".into(),
-                observed_modulation_pct: Some(dec!(75)),
-                dose_response_confirmed: true,
-                placebo_adjusted_stat_sig: true,
-                assay_reproducible: true,
-                ..Default::default()
-            },
-            link4_surrogacy: Link4SurrogacyInput {
-                surrogate_id_or_name: Some("amyloid PET".into()),
-                ..Default::default()
-            },
-        };
+        let mut input = strong_chain("Abeta-mAb", dec!(1.5), "Amyloid PET", "amyloid PET");
+        input.link1_exposure.requires_cns_penetration = true;
+        input.link1_exposure.tissue_kp_uu = Some(dec!(0.35));
+        input.link3_pd_biomarker.observed_modulation_pct = Some(dec!(75));
 
         let audit = evaluate_translational_chain(&input);
         assert_eq!(

@@ -810,22 +810,16 @@ mod tests {
 
     use super::*;
     use crate::domain::alerts::DossierMarketSnapshot;
-    use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
-    use crate::domain::research::{AssetThesis, Conviction, ThesisStance};
+    use crate::domain::asset::Currency;
+    use crate::domain::clinical_evidence::FdaDrugLabel;
+    use crate::domain::research::{AssetThesis, Catalyst, Conviction, ThesisStance};
+    use crate::engine::test_fixtures::{asset, asset_ccy, base_dossier, catalyst, fda_label, ymd};
 
     #[test]
     fn renders_complete_markdown_dossier() {
-        let asset = Asset::new(
-            Ticker::new("VKTX"),
-            "Viking Therapeutics",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let asset = asset("VKTX");
         let now = Utc::now();
         let dossier = AssetDossier {
-            generated_at: now,
-            asset: asset.clone(),
             sec_cik: Some("0001607678".into()),
             ir_rss_url: Some("https://ir.vikingtherapeutics.com/rss".into()),
             market: Some(DossierMarketSnapshot {
@@ -849,28 +843,11 @@ mod tests {
                 body_md: "Oral + SC GLP-1/GIP dual agonist.".into(),
                 updated_at: now,
             }),
-            notes: Vec::new(),
-            analyst_ratings: Vec::new(),
-            biotech_financials: None,
-            runway: None,
-            programs: Vec::new(),
-            pipeline_valuation: None,
-            trials: Vec::new(),
-            catalysts: Vec::new(),
-            fund_ownership: None,
-            filings: Vec::new(),
-            press_releases: Vec::new(),
-            targets: Vec::new(),
-            literature: Vec::new(),
-            readouts: Vec::new(),
-            translational_assessments: Vec::new(),
-            fda_labels: Vec::new(),
-            catalyst_rubrics: Vec::new(),
-            operational_convergence: Vec::new(),
+            ..base_dossier(asset, now)
         };
 
         let md = render_dossier_markdown(&dossier);
-        assert!(md.contains("# VKTX — Viking Therapeutics (NASDAQ)"));
+        assert!(md.contains("# VKTX — VKTX Therapeutics (NASDAQ)"));
         assert!(md.contains("0001607678"));
         assert!(md.contains("$4.70B"));
         assert!(md.contains("Oral + SC GLP-1/GIP dual agonist."));
@@ -878,44 +855,42 @@ mod tests {
 
     #[test]
     fn markdown_dossier_handles_non_usd_currency_table_escaping_and_13f_options() {
-        use chrono::NaiveDate;
-
         use crate::domain::alerts::PressRelease;
         use crate::domain::funds::{
             FundCategory, FundPositionAction, PutCall, TickerFundOwnershipRow,
             TickerFundOwnershipSummary,
         };
-        use crate::domain::research::{
-            Catalyst, CatalystImpact, CatalystOutcome, CatalystType, DatePrecision, RunwaySummary,
-            RunwayTier,
-        };
-        use crate::ids::{CatalystId, TrackedFundId};
+        use crate::domain::research::{CatalystImpact, RunwaySummary, RunwayTier};
+        use crate::ids::TrackedFundId;
 
-        let asset = Asset::new(
-            Ticker::new("ARGX"),
-            "argenx SE",
-            "EBR",
-            Currency::Eur,
-            AssetType::Stock,
-        );
+        let asset = asset_ccy("ARGX", Currency::Eur);
         let now = Utc::now();
-        let d = NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let d = ymd(2026, 9, 30);
+        let row =
+            |short: &str, put_call, shares, value_usd, weight, action| TickerFundOwnershipRow {
+                fund_id: TrackedFundId::new(),
+                fund_name: short.into(),
+                fund_short_name: short.into(),
+                fund_category: FundCategory::BiotechSpecialist,
+                period_of_report: d,
+                filing_date: d,
+                cusip: "04016X101".into(),
+                put_call,
+                shares,
+                value_usd,
+                portfolio_weight_pct: weight,
+                pct_of_shares_outstanding: None,
+                share_delta: dec!(0),
+                share_delta_pct: None,
+                action,
+            };
         let dossier = AssetDossier {
-            generated_at: now,
-            asset: asset.clone(),
-            sec_cik: None,
-            ir_rss_url: None,
             market: Some(DossierMarketSnapshot {
                 price: Some(dec!(510.25)),
                 currency: Some(Currency::Eur),
-                day_change_pct: None,
                 market_cap: Some(dec!(30_500_000_000)),
                 ..DossierMarketSnapshot::default()
             }),
-            thesis: None,
-            notes: Vec::new(),
-            analyst_ratings: Vec::new(),
-            biotech_financials: None,
             runway: Some(RunwaySummary {
                 reporting_currency: "EUR".into(),
                 total_cash: Some(dec!(3_200_000_000)),
@@ -939,27 +914,9 @@ mod tests {
                 rd_expense_ttm: None,
                 shares_outstanding: None,
             }),
-            programs: Vec::new(),
-            pipeline_valuation: None,
-            trials: Vec::new(),
             catalysts: vec![Catalyst {
-                id: CatalystId::new(),
-                asset_id: asset.id(),
-                program_id: None,
-                trial_id: None,
-                title: "Phase 3 | CIDP\nReadout".into(),
-                catalyst_type: CatalystType::Phase3Readout,
-                date_precision: DatePrecision::Exact,
-                target_date: d,
-                date_label: "2026-09-30".into(),
                 impact: CatalystImpact::High,
-                outcome: CatalystOutcome::Upcoming,
-                outcome_notes: String::new(),
-                source: "manual".into(),
-                external_id: None,
-                notes: String::new(),
-                created_at: now,
-                updated_at: now,
+                ..catalyst(asset.id(), "Phase 3 | CIDP\nReadout", d)
             }],
             fund_ownership: Some(TickerFundOwnershipSummary {
                 holders_count: 2,
@@ -969,43 +926,24 @@ mod tests {
                 total_tracked_value_usd: dec!(75_000_000),
                 total_pct_of_shares_outstanding: None,
                 rows: vec![
-                    TickerFundOwnershipRow {
-                        fund_id: TrackedFundId::new(),
-                        fund_name: "Baker Bros Advisors".into(),
-                        fund_short_name: "Baker | Bros".into(),
-                        fund_category: FundCategory::BiotechSpecialist,
-                        period_of_report: d,
-                        filing_date: d,
-                        cusip: "04016X101".into(),
-                        put_call: PutCall::Call,
-                        shares: dec!(50000),
-                        value_usd: dec!(25_000_000),
-                        portfolio_weight_pct: dec!(2.5),
-                        pct_of_shares_outstanding: None,
-                        share_delta: dec!(50000),
-                        share_delta_pct: None,
-                        action: FundPositionAction::New,
-                    },
-                    TickerFundOwnershipRow {
-                        fund_id: TrackedFundId::new(),
-                        fund_name: "RA Capital".into(),
-                        fund_short_name: "RA Cap".into(),
-                        fund_category: FundCategory::BiotechSpecialist,
-                        period_of_report: d,
-                        filing_date: d,
-                        cusip: "04016X101".into(),
-                        put_call: PutCall::Put,
-                        shares: dec!(10000),
-                        value_usd: dec!(5_000_000),
-                        portfolio_weight_pct: dec!(0.5),
-                        pct_of_shares_outstanding: None,
-                        share_delta: dec!(0),
-                        share_delta_pct: None,
-                        action: FundPositionAction::Unchanged,
-                    },
+                    row(
+                        "Baker | Bros",
+                        PutCall::Call,
+                        dec!(50000),
+                        dec!(25_000_000),
+                        dec!(2.5),
+                        FundPositionAction::New,
+                    ),
+                    row(
+                        "RA Cap",
+                        PutCall::Put,
+                        dec!(10000),
+                        dec!(5_000_000),
+                        dec!(0.5),
+                        FundPositionAction::Unchanged,
+                    ),
                 ],
             }),
-            filings: Vec::new(),
             press_releases: vec![PressRelease {
                 asset_id: asset.id(),
                 guid: "pr-pipe".into(),
@@ -1016,13 +954,7 @@ mod tests {
                 is_material_pr: true,
                 fetched_at: now,
             }],
-            targets: Vec::new(),
-            literature: Vec::new(),
-            readouts: Vec::new(),
-            translational_assessments: Vec::new(),
-            fda_labels: Vec::new(),
-            catalyst_rubrics: Vec::new(),
-            operational_convergence: Vec::new(),
+            ..base_dossier(asset, now)
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -1054,8 +986,6 @@ mod tests {
 
     #[test]
     fn renders_targets_and_literature_with_preprint_and_date_fallbacks() {
-        use chrono::NaiveDate;
-
         use crate::domain::target_biology::{
             DossierTargetSummary, GeneticValidationTier, LiteraturePaper,
             PreclinicalRigorChecklist, PublicationSource, TargetBiologySummary,
@@ -1063,31 +993,8 @@ mod tests {
         use crate::ids::{BiologicalTargetId, LiteraturePaperId};
 
         let now = Utc::now();
-        let asset = Asset::new(
-            Ticker::new("KRSB"),
-            "KRAS Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let asset = asset("KRSB");
         let dossier = AssetDossier {
-            asset: asset.clone(),
-            generated_at: now,
-            sec_cik: None,
-            ir_rss_url: None,
-            market: None,
-            thesis: None,
-            notes: Vec::new(),
-            analyst_ratings: Vec::new(),
-            biotech_financials: None,
-            runway: None,
-            programs: Vec::new(),
-            pipeline_valuation: None,
-            trials: Vec::new(),
-            catalysts: Vec::new(),
-            fund_ownership: None,
-            filings: Vec::new(),
-            press_releases: Vec::new(),
             targets: vec![DossierTargetSummary {
                 target_id: BiologicalTargetId::new(),
                 hgnc_symbol: "KRAS".into(),
@@ -1122,7 +1029,7 @@ mod tests {
                 authors: "Smith J".into(),
                 journal: Some("bioRxiv".into()),
                 pub_year: None,
-                published_date: Some(NaiveDate::from_ymd_opt(2026, 2, 15).unwrap()),
+                published_date: Some(ymd(2026, 2, 15)),
                 abstract_text: None,
                 cited_by_count: 4,
                 is_open_access: true,
@@ -1143,11 +1050,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }],
-            readouts: Vec::new(),
-            translational_assessments: Vec::new(),
-            fda_labels: Vec::new(),
-            catalyst_rubrics: Vec::new(),
-            operational_convergence: Vec::new(),
+            ..base_dossier(asset, now)
         };
 
         let md = render_dossier_markdown(&dossier);
@@ -1164,43 +1067,16 @@ mod tests {
     #[test]
     fn renders_phase_7c_readouts_translational_flags_and_fda_labels_cleanly() {
         use crate::domain::clinical_evidence::{
-            DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
-            ReadoutAnalysisPopulation, ReadoutAuditReport, ReadoutEndpointType, ReadoutSource,
-            TranslationalPillarDetail, TranslationalPillarKey, TranslationalScoreSummary,
-            TrialReadout,
+            DossierReadoutSummary, DossierTranslationalSummary, ReadoutAnalysisPopulation,
+            ReadoutAuditReport, ReadoutEndpointType, ReadoutSource, TranslationalPillarDetail,
+            TranslationalPillarKey, TranslationalScoreSummary, TrialReadout,
         };
-        use crate::ids::{ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
-        use chrono::NaiveDate;
+        use crate::ids::{ClinicalTrialId, DrugProgramId, TrialReadoutId};
 
         let now = Utc::now();
-        let asset = Asset::new(
-            Ticker::new("EVID"),
-            "Evidence Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let asset = asset("EVID");
         let prog_id = DrugProgramId::new();
         let dossier = AssetDossier {
-            generated_at: now,
-            asset: asset.clone(),
-            sec_cik: None,
-            ir_rss_url: None,
-            market: None,
-            thesis: None,
-            notes: Vec::new(),
-            analyst_ratings: Vec::new(),
-            biotech_financials: None,
-            runway: None,
-            programs: Vec::new(),
-            pipeline_valuation: None,
-            trials: Vec::new(),
-            catalysts: Vec::new(),
-            fund_ownership: None,
-            filings: Vec::new(),
-            press_releases: Vec::new(),
-            targets: Vec::new(),
-            literature: Vec::new(),
             readouts: vec![DossierReadoutSummary {
                 nct_id: "NCT05550001".into(),
                 program_name: Some("EV-101 | Lead".into()),
@@ -1210,7 +1086,7 @@ mod tests {
                     asset_id: asset.id(),
                     program_id: Some(prog_id),
                     title: "Phase 2 Top-Line".into(),
-                    readout_date: Some(NaiveDate::from_ymd_opt(2026, 4, 10).unwrap()),
+                    readout_date: Some(ymd(2026, 4, 10)),
                     source: ReadoutSource::PressRelease,
                     source_url: None,
                     is_interim: false,
@@ -1262,60 +1138,21 @@ mod tests {
             }],
             fda_labels: vec![
                 FdaDrugLabel {
-                    id: FdaLabelId::new(),
-                    program_id: prog_id,
-                    asset_id: asset.id(),
                     set_id: "s1".into(),
-                    brand_name: "RINVOQ".into(),
                     generic_name: String::new(),
-                    manufacturer: None,
                     application_number: Some("NDA211675".into()),
                     pharm_class: vec!["JAK Inhibitor".into()],
-                    route: Vec::new(),
-                    indications_and_usage: None,
                     boxed_warning: Some("SERIOUS INFECTIONS".into()),
                     has_boxed_warning: true,
-                    warnings_and_cautions: None,
-                    adverse_reactions_summary: None,
-                    clinical_pharmacology: None,
-                    clinical_studies: None,
-                    dosage_and_administration: None,
-                    effective_time: None,
                     is_soc_benchmark: true,
-                    notes: String::new(),
-                    fetched_at: now,
-                    created_at: now,
-                    updated_at: now,
+                    ..fda_label(asset.id(), prog_id, "RINVOQ")
                 },
                 FdaDrugLabel {
-                    id: FdaLabelId::new(),
-                    program_id: prog_id,
-                    asset_id: asset.id(),
                     set_id: "s2".into(),
-                    brand_name: "Methotrexate".into(),
-                    generic_name: "methotrexate".into(),
-                    manufacturer: None,
-                    application_number: None,
-                    pharm_class: Vec::new(),
-                    route: Vec::new(),
-                    indications_and_usage: None,
-                    boxed_warning: None,
-                    has_boxed_warning: false,
-                    warnings_and_cautions: None,
-                    adverse_reactions_summary: None,
-                    clinical_pharmacology: None,
-                    clinical_studies: None,
-                    dosage_and_administration: None,
-                    effective_time: None,
-                    is_soc_benchmark: false,
-                    notes: String::new(),
-                    fetched_at: now,
-                    created_at: now,
-                    updated_at: now,
+                    ..fda_label(asset.id(), prog_id, "Methotrexate")
                 },
             ],
-            catalyst_rubrics: Vec::new(),
-            operational_convergence: Vec::new(),
+            ..base_dossier(asset, now)
         };
 
         let md = render_dossier_markdown(&dossier);

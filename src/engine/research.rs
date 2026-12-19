@@ -657,75 +657,37 @@ mod tests {
     #[test]
     fn pipeline_valuation_computes_rnpv_lite_and_excludes_discontinued() {
         use crate::domain::research::{DrugModality, DrugProgram};
-        use crate::ids::DrugProgramId;
+        use crate::engine::test_fixtures::program;
 
         let asset_id = AssetId::new();
-        let now = Utc::now();
         let lead = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id,
-            name: "VK2735".into(),
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP dual agonist".into(),
             indication: "Obesity".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
             peak_sales_usd: Some(dec!(4_000_000_000)),
             probability_of_success: Some(dec!(45)),
-            ownership_pct: Some(dec!(100)),
             peak_sales_multiple: Some(dec!(3.0)),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(asset_id, "VK2735", ProgramStage::Phase2)
         };
         let partner = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id,
-            name: "VK2809".into(),
-            modality: DrugModality::SmallMolecule,
             mechanism_of_action: "TR-beta agonist".into(),
             indication: "MASH".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2_3,
             is_lead: false,
             partner_name: Some("BigPharma".into()),
             peak_sales_usd: Some(dec!(1_000_000_000)),
             probability_of_success: Some(dec!(50)),
-            ownership_pct: Some(dec!(20)), // 20% royalty/ownership
-            peak_sales_multiple: None,     // defaults to 3.0x
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
+            ownership_pct: Some(dec!(20)),
             position: 1,
-            created_at: now,
-            updated_at: now,
+            ..program(asset_id, "VK2809", ProgramStage::Phase2_3)
         };
         let discontinued = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id,
-            name: "OLD-01".into(),
-            modality: DrugModality::SmallMolecule,
-            mechanism_of_action: String::new(),
             indication: "Legacy".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Discontinued,
             is_lead: false,
-            partner_name: None,
             peak_sales_usd: Some(dec!(2_000_000_000)),
             probability_of_success: Some(dec!(80)),
-            ownership_pct: Some(dec!(100)),
             peak_sales_multiple: Some(dec!(4.0)),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
             position: 2,
-            created_at: now,
-            updated_at: now,
+            ..program(asset_id, "OLD-01", ProgramStage::Discontinued)
         };
 
         // EV = $3.8B -> Lead risk-adj = $1.8B * 3 = $5.4B; Partner risk-adj = $100M * 3 = $300M -> Total = $5.7B
@@ -777,48 +739,28 @@ mod tests {
     #[test]
     fn trial_diff_detects_status_and_date_shifts() {
         use crate::domain::research::DatePrecision;
-        use crate::ids::ClinicalTrialId;
+        use crate::engine::test_fixtures::{trial, trial_hit, ymd};
 
-        let now = Utc::now();
         let existing = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: None,
-            nct_id: "NCT06068946".into(),
             brief_title: "VENTURE Phase 2".into(),
-            phase: "Phase 2".into(),
-            overall_status: "RECRUITING".into(),
             conditions: vec!["Obesity".into()],
             interventions: vec!["VK2735".into()],
             enrollment: Some(176),
-            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_date: Some(ymd(2026, 6, 30)),
             primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: NaiveDate::from_ymd_opt(2026, 12, 31),
-            prev_status: None,
-            prev_primary_completion_date: None,
-            protocol: None,
-            endpoint_hardness_override: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: Some("NCT06068946".into()),
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            completion_date: Some(ymd(2026, 12, 31)),
+            ..trial(AssetId::new(), "NCT06068946", "Phase 2", "RECRUITING")
         };
-
         let fresh = ClinicalTrialSearchHit {
-            nct_id: "NCT06068946".into(),
             brief_title: "VENTURE Phase 2".into(),
             sponsor: "Viking Therapeutics".into(),
-            phase: "Phase 2".into(),
-            overall_status: "ACTIVE_NOT_RECRUITING".into(),
             conditions: vec!["Obesity".into()],
             interventions: vec!["VK2735".into()],
             enrollment: Some(180),
-            primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+            primary_completion_date: Some(ymd(2026, 9, 30)),
             primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: NaiveDate::from_ymd_opt(2027, 3, 31),
-            protocol: None,
+            completion_date: Some(ymd(2027, 3, 31)),
+            ..trial_hit("NCT06068946", "Phase 2", "ACTIVE_NOT_RECRUITING")
         };
 
         let diff = diff_clinical_trial(&existing, &fresh);
@@ -827,14 +769,8 @@ mod tests {
         assert_eq!(diff.old_status.as_deref(), Some("RECRUITING"));
         assert_eq!(diff.new_status, "ACTIVE_NOT_RECRUITING");
         assert!(diff.primary_completion_changed);
-        assert_eq!(
-            diff.old_primary_completion_date,
-            NaiveDate::from_ymd_opt(2026, 6, 30)
-        );
-        assert_eq!(
-            diff.new_primary_completion_date,
-            NaiveDate::from_ymd_opt(2026, 9, 30)
-        );
+        assert_eq!(diff.old_primary_completion_date, Some(ymd(2026, 6, 30)));
+        assert_eq!(diff.new_primary_completion_date, Some(ymd(2026, 9, 30)));
     }
 
     #[test]
@@ -948,57 +884,30 @@ mod tests {
     #[test]
     fn trial_diff_is_case_insensitive_and_does_not_leak_stale_prev_fields() {
         use crate::domain::research::{ClinicalTrial, ClinicalTrialSearchHit, DatePrecision};
-        use crate::ids::ClinicalTrialId;
+        use crate::engine::test_fixtures::{trial, trial_hit, ymd};
 
-        let now = Utc::now();
         let existing = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: None,
-            nct_id: "NCT06068946".into(),
             brief_title: "VENTURE".into(),
-            phase: "Phase 2".into(),
-            overall_status: "recruiting".into(),
-            conditions: vec![],
-            interventions: vec![],
             enrollment: Some(180),
-            primary_completion_date: NaiveDate::from_ymd_opt(2026, 6, 30),
+            primary_completion_date: Some(ymd(2026, 6, 30)),
             primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: None,
             prev_status: Some("NOT_YET_RECRUITING".into()),
-            prev_primary_completion_date: NaiveDate::from_ymd_opt(2026, 3, 31),
-            protocol: None,
-            endpoint_hardness_override: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: Some("NCT06068946".into()),
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            prev_primary_completion_date: Some(ymd(2026, 3, 31)),
+            ..trial(AssetId::new(), "NCT06068946", "Phase 2", "recruiting")
         };
-
         let fresh = ClinicalTrialSearchHit {
-            nct_id: "NCT06068946".into(),
             brief_title: "VENTURE".into(),
             sponsor: "Viking".into(),
-            phase: "Phase 2".into(),
-            overall_status: "RECRUITING".into(),
-            conditions: vec![],
-            interventions: vec![],
             enrollment: Some(180),
-            primary_completion_date: NaiveDate::from_ymd_opt(2026, 9, 30),
+            primary_completion_date: Some(ymd(2026, 9, 30)),
             primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: None,
-            protocol: None,
+            ..trial_hit("NCT06068946", "Phase 2", "RECRUITING")
         };
 
         let diff = diff_clinical_trial(&existing, &fresh);
         assert!(!diff.status_changed);
         assert_eq!(diff.old_status, None);
         assert!(diff.primary_completion_changed);
-        assert_eq!(
-            diff.old_primary_completion_date,
-            NaiveDate::from_ymd_opt(2026, 6, 30)
-        );
+        assert_eq!(diff.old_primary_completion_date, Some(ymd(2026, 6, 30)));
     }
 }

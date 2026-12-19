@@ -869,55 +869,41 @@ fn fmt_usd_compact(v: Decimal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::asset::{AssetType, Currency, Ticker};
     use crate::domain::conviction::CausalFactorNode;
     use crate::domain::funds::TickerFundOwnershipRow;
     use crate::domain::research::{CatalystType, RunwayTier};
-    use crate::ids::{AssetId, CatalystId, MoaHypothesisId, TrackedFundId};
-
-    fn sample_asset() -> Asset {
-        Asset::new(
-            Ticker::new("VKTX"),
-            "Viking Therapeutics",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        )
-    }
+    use crate::engine::test_fixtures::{asset as mk_asset, catalyst, program, ymd};
+    use crate::ids::{AssetId, MoaHypothesisId, TrackedFundId};
 
     fn base_program(asset_id: AssetId) -> DrugProgram {
-        let now = Utc::now();
         DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id,
-            name: "VK2735".into(),
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP".into(),
             indication: "Obesity".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
             peak_sales_usd: Some(dec!(3_500_000_000)),
             probability_of_success: Some(dec!(45)),
-            ownership_pct: Some(dec!(100)),
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(asset_id, "VK2735", ProgramStage::Phase2)
         }
     }
 
     #[test]
     fn evaluates_all_7_rules_put_red_flag_ira_and_override() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let today = ymd(2026, 12, 15);
         let now = Utc::now();
-        let asset = sample_asset();
+        let asset = mk_asset("VKTX");
         let prog = base_program(asset.id());
 
+        let node = |factor_key, label: &str, p: Decimal, pct: Decimal| CausalFactorNode {
+            factor_key,
+            label: label.into(),
+            probability: p,
+            probability_pct: pct,
+            evidence_delta_log_odds: Decimal::ZERO,
+            bottleneck_rnpv_sensitivity: Decimal::ZERO,
+            is_top_bottleneck: false,
+            is_shared_biology: false,
+            evidence_notes: vec![],
+        };
         let conviction = ConvictionTreeResponse {
             program_id: prog.id,
             hypothesis_id: MoaHypothesisId::new(),
@@ -927,32 +913,31 @@ mod tests {
             top_bottleneck: CausalFactorKey::HReg,
             top_bottleneck_summary: "CMC".into(),
             factors: vec![
-                CausalFactorNode {
-                    factor_key: CausalFactorKey::HDrug,
-                    label: "Drug".into(),
-                    probability: dec!(0.75),
-                    probability_pct: dec!(75),
-                    evidence_delta_log_odds: Decimal::ZERO,
-                    bottleneck_rnpv_sensitivity: Decimal::ZERO,
-                    is_top_bottleneck: false,
-                    is_shared_biology: false,
-                    evidence_notes: vec![],
-                },
-                CausalFactorNode {
-                    factor_key: CausalFactorKey::HTrial,
-                    label: "Trial".into(),
-                    probability: dec!(0.70),
-                    probability_pct: dec!(70),
-                    evidence_delta_log_odds: Decimal::ZERO,
-                    bottleneck_rnpv_sensitivity: Decimal::ZERO,
-                    is_top_bottleneck: false,
-                    is_shared_biology: false,
-                    evidence_notes: vec![],
-                },
+                node(CausalFactorKey::HDrug, "Drug", dec!(0.75), dec!(75)),
+                node(CausalFactorKey::HTrial, "Trial", dec!(0.70), dec!(70)),
             ],
             recent_updates: vec![],
         };
 
+        let row = |name: &str, put_call, shares, val, wt, pct_so, delta, delta_pct, action| {
+            TickerFundOwnershipRow {
+                fund_id: TrackedFundId::new(),
+                fund_name: name.into(),
+                fund_short_name: name.into(),
+                fund_category: FundCategory::BiotechSpecialist,
+                period_of_report: today,
+                filing_date: today,
+                cusip: "92686J106".into(),
+                put_call,
+                shares,
+                value_usd: val,
+                portfolio_weight_pct: wt,
+                pct_of_shares_outstanding: pct_so,
+                share_delta: delta,
+                share_delta_pct: delta_pct,
+                action,
+            }
+        };
         let ownership = TickerFundOwnershipSummary {
             holders_count: 1,
             added_or_new_count: 0,
@@ -961,40 +946,28 @@ mod tests {
             total_tracked_value_usd: dec!(50000000),
             total_pct_of_shares_outstanding: Some(dec!(3.2)),
             rows: vec![
-                TickerFundOwnershipRow {
-                    fund_id: TrackedFundId::new(),
-                    fund_name: "RA Capital".into(),
-                    fund_short_name: "RA Cap".into(),
-                    fund_category: FundCategory::BiotechSpecialist,
-                    period_of_report: today,
-                    filing_date: today,
-                    cusip: "92686J106".into(),
-                    put_call: PutCall::Equity,
-                    shares: dec!(1000000),
-                    value_usd: dec!(50000000),
-                    portfolio_weight_pct: dec!(4.0),
-                    pct_of_shares_outstanding: Some(dec!(3.2)),
-                    share_delta: dec!(100000),
-                    share_delta_pct: Some(dec!(11)),
-                    action: FundPositionAction::Added,
-                },
-                TickerFundOwnershipRow {
-                    fund_id: TrackedFundId::new(),
-                    fund_name: "Bear Biotech Fund".into(),
-                    fund_short_name: "BearBio".into(),
-                    fund_category: FundCategory::BiotechSpecialist,
-                    period_of_report: today,
-                    filing_date: today,
-                    cusip: "92686J106".into(),
-                    put_call: PutCall::Put,
-                    shares: dec!(500000),
-                    value_usd: dec!(25000000),
-                    portfolio_weight_pct: dec!(2.0),
-                    pct_of_shares_outstanding: None,
-                    share_delta: dec!(500000),
-                    share_delta_pct: None,
-                    action: FundPositionAction::New,
-                },
+                row(
+                    "RA Capital",
+                    PutCall::Equity,
+                    dec!(1000000),
+                    dec!(50000000),
+                    dec!(4.0),
+                    Some(dec!(3.2)),
+                    dec!(100000),
+                    Some(dec!(11)),
+                    FundPositionAction::Added,
+                ),
+                row(
+                    "Bear Biotech Fund",
+                    PutCall::Put,
+                    dec!(500000),
+                    dec!(25000000),
+                    dec!(2.0),
+                    None,
+                    dec!(500000),
+                    None,
+                    FundPositionAction::New,
+                ),
             ],
         };
 
@@ -1012,7 +985,7 @@ mod tests {
             reported_runway_months: Some(dec!(67.5)),
             anchor_date: Some(today),
             elapsed_months: Some(Decimal::ZERO),
-            cash_out_date: Some(NaiveDate::from_ymd_opt(2032, 7, 1).unwrap()),
+            cash_out_date: Some(ymd(2032, 7, 1)),
             status: RunwayStatus::Burning,
             tier: RunwayTier::Healthy,
             dilution_1y_pct: Some(dec!(5.0)),
@@ -1021,36 +994,18 @@ mod tests {
             shares_outstanding: Some(dec!(110_000_000)),
             period_end_date: Some(today),
         };
-
         let cat = Catalyst {
-            id: CatalystId::new(),
-            asset_id: asset.id(),
             program_id: Some(prog.id),
-            trial_id: None,
             catalyst_type: CatalystType::Phase3Readout,
-            title: "Phase 3 Readout".into(),
-            target_date: NaiveDate::from_ymd_opt(2027, 6, 1).unwrap(),
-            date_precision: crate::domain::research::DatePrecision::Exact,
-            date_label: "2027-06-01".into(),
-            impact: CatalystImpact::Binary,
-            outcome: CatalystOutcome::Upcoming,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            outcome_notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..catalyst(asset.id(), "Phase 3 Readout", ymd(2027, 6, 1))
         };
-
         let mut quote = QuoteSummary::from_price("VKTX", dec!(40), now);
         quote.fifty_two_week_low = Some(dec!(30));
         quote.fifty_two_week_high = Some(dec!(80));
-
         let mut fund = AssetFundamentals::empty("VKTX", now);
         fund.target_mean = Some(dec!(95));
 
-        let mut overrides = HashMap::new();
-        overrides.insert(
+        let overrides = HashMap::from([(
             ScorecardRuleKey::Rule2AcquirerValue,
             ScorecardRuleOverride {
                 asset_id: asset.id(),
@@ -1063,7 +1018,7 @@ mod tests {
                 competing_p23_trial_count: None,
                 updated_at: now,
             },
-        );
+        )]);
 
         let sc = evaluate_investment_scorecard(&ScorecardInputs {
             asset: &asset,
@@ -1090,44 +1045,35 @@ mod tests {
         });
 
         assert_eq!(sc.rules.len(), 7);
-        assert_eq!(sc.rules[0].effective_status, RuleStatus::Pass); // Rule 1
-        assert_eq!(sc.rules[1].auto_status, RuleStatus::NeedsData); // Rule 2 auto
-        assert_eq!(sc.rules[1].effective_status, RuleStatus::Pass); // Rule 2 overridden
+        assert_eq!(sc.rules[0].effective_status, RuleStatus::Pass);
+        assert_eq!(sc.rules[1].auto_status, RuleStatus::NeedsData);
+        assert_eq!(sc.rules[1].effective_status, RuleStatus::Pass);
         assert!(sc.rules[1].is_overridden);
-        assert_eq!(sc.rules[2].effective_status, RuleStatus::Fail); // Rule 3 Put red flag (>= long count)
+        assert_eq!(sc.rules[2].effective_status, RuleStatus::Fail);
         assert!(sc.rules[2].flags.contains(&"PUT_RED_FLAG".to_string()));
-        assert_eq!(sc.rules[3].effective_status, RuleStatus::Pass); // Rule 4
-        assert_eq!(sc.rules[4].effective_status, RuleStatus::Pass); // Rule 5
+        assert_eq!(sc.rules[3].effective_status, RuleStatus::Pass);
+        assert_eq!(sc.rules[4].effective_status, RuleStatus::Pass);
         assert!(
             sc.rules[4]
                 .flags
                 .contains(&"IRA_9YR_SMALL_MOLECULE".to_string())
         );
-        assert_eq!(sc.rules[5].effective_status, RuleStatus::Pass); // Rule 6 (<=3)
-        assert_eq!(sc.rules[6].effective_status, RuleStatus::Pass); // Rule 7
-        assert_eq!(sc.pass_count, 6);
-        assert_eq!(sc.fail_count, 1);
-        assert_eq!(sc.overall_grade, "A");
+        assert_eq!(sc.rules[5].effective_status, RuleStatus::Pass);
+        assert_eq!(sc.rules[6].effective_status, RuleStatus::Pass);
+        assert_eq!(
+            (sc.pass_count, sc.fail_count, sc.overall_grade.as_str()),
+            (6, 1, "A")
+        );
     }
 
     #[test]
     fn rule_7_negative_ev_not_double_counted_and_empty_positive_ev_needs_data() {
         let now = Utc::now();
         let today = now.date_naive();
-        let asset = Asset::new(
-            Ticker::new("NEGEV"),
-            "Neg EV Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let asset = mk_asset("NEGEV");
         let prog = base_program(asset.id());
-        let empty_cm = HashMap::new();
-        let empty_ip = HashMap::new();
-        let overrides = HashMap::new();
-
-        // Negative EV + peak sales should yield Watch (single NEGATIVE_EV signal), not Pass.
-        let sc_neg = evaluate_investment_scorecard(&ScorecardInputs {
+        let (empty_cm, empty_ip, overrides) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let base_in = |programs, ev| ScorecardInputs {
             asset: &asset,
             today,
             evaluated_at: now,
@@ -1135,7 +1081,7 @@ mod tests {
             fundamentals: None,
             financials: None,
             runway: None,
-            programs: std::slice::from_ref(&prog),
+            programs,
             catalysts: &[],
             filings: &[],
             readouts: &[],
@@ -1144,39 +1090,22 @@ mod tests {
             ip_profiles: &empty_ip,
             lead_conviction: None,
             fund_ownership: None,
-            enterprise_value_usd: Some(dec!(-50_000_000)),
+            enterprise_value_usd: Some(ev),
             up_down_skew: None,
             financing_flags: &[],
             landscape_p23_competitor_count: None,
             overrides: &overrides,
-        });
-        assert_eq!(sc_neg.rules[6].auto_status, RuleStatus::Watch);
-
-        // Positive EV with zero asymmetry metrics should be NeedsData.
-        let sc_pos_empty = evaluate_investment_scorecard(&ScorecardInputs {
-            asset: &asset,
-            today,
-            evaluated_at: now,
-            quote: None,
-            fundamentals: None,
-            financials: None,
-            runway: None,
-            programs: &[],
-            catalysts: &[],
-            filings: &[],
-            readouts: &[],
-            competitive_matrices: &[],
-            commercial_models: &empty_cm,
-            ip_profiles: &empty_ip,
-            lead_conviction: None,
-            fund_ownership: None,
-            enterprise_value_usd: Some(dec!(200_000_000)),
-            up_down_skew: None,
-            financing_flags: &[],
-            landscape_p23_competitor_count: None,
-            overrides: &overrides,
-        });
-        assert_eq!(sc_pos_empty.rules[6].auto_status, RuleStatus::NeedsData);
+        };
+        assert_eq!(
+            evaluate_investment_scorecard(&base_in(std::slice::from_ref(&prog), dec!(-50_000_000)))
+                .rules[6]
+                .auto_status,
+            RuleStatus::Watch
+        );
+        assert_eq!(
+            evaluate_investment_scorecard(&base_in(&[], dec!(200_000_000))).rules[6].auto_status,
+            RuleStatus::NeedsData
+        );
         assert_eq!(fmt_usd_compact(dec!(-500)), "-$500");
     }
 }

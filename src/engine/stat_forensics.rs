@@ -988,22 +988,14 @@ mod tests {
     fn differential_censoring_breaks_tte_significance_in_2d_matrix() {
         // Oncology PFS readout: HR=0.68 (95% CI 0.48–0.96), 52 drug events vs 74 ctrl events,
         // N=100 vs 100, but 28 drug-arm patients censored vs only 8 control-arm (+20 excess).
+        #[rustfmt::skip]
         let ep = ReadoutEndpoint {
-            readout_id: TrialReadoutId::new(),
-            endpoint_name: "PFS (BICR)".to_string(),
-            hierarchy: EndpointHierarchy::Primary,
-            endpoint_type: EndpointType::TimeToEvent,
-            drug_n: Some(100),
-            drug_events: Some(52),
-            ctrl_n: Some(100),
-            ctrl_events: Some(74),
-            drug_censored: Some(28),
-            ctrl_censored: Some(8),
-            hazard_ratio: Some(dec!(0.68)),
-            ci_low: Some(dec!(0.48)),
-            ci_high: Some(dec!(0.96)),
-            p_value: Some(dec!(0.028)),
-            ..Default::default()
+            readout_id: TrialReadoutId::new(), endpoint_name: "PFS (BICR)".into(),
+            hierarchy: EndpointHierarchy::Primary, endpoint_type: EndpointType::TimeToEvent,
+            drug_n: Some(100), drug_events: Some(52), ctrl_n: Some(100), ctrl_events: Some(74),
+            drug_censored: Some(28), ctrl_censored: Some(8),
+            hazard_ratio: Some(dec!(0.68)), ci_low: Some(dec!(0.48)), ci_high: Some(dec!(0.96)),
+            p_value: Some(dec!(0.028)), ..Default::default()
         };
 
         let tp = compute_censoring_tipping_point(&ep).expect("tte tipping point");
@@ -1049,21 +1041,13 @@ mod tests {
     fn tte_winners_curse_shrinkage_exposes_underpowered_phase3() {
         // Small Phase 2 TTE readout: HR=0.62 (95% CI 0.40–0.96), 40 drug / 58 ctrl events, N=120 total.
         // Sponsor plans a Phase 3 with N=240 at alpha=0.05.
+        #[rustfmt::skip]
         let ep = ReadoutEndpoint {
-            readout_id: TrialReadoutId::new(),
-            endpoint_name: "PFS (Phase 2)".to_string(),
-            hierarchy: EndpointHierarchy::Primary,
-            endpoint_type: EndpointType::TimeToEvent,
-            drug_n: Some(60),
-            drug_events: Some(40),
-            ctrl_n: Some(60),
-            ctrl_events: Some(58),
-            hazard_ratio: Some(dec!(0.62)),
-            ci_low: Some(dec!(0.40)),
-            ci_high: Some(dec!(0.96)),
-            planned_phase3_n: Some(240),
-            planned_phase3_alpha: Some(dec!(0.05)),
-            ..Default::default()
+            readout_id: TrialReadoutId::new(), endpoint_name: "PFS (Phase 2)".into(),
+            hierarchy: EndpointHierarchy::Primary, endpoint_type: EndpointType::TimeToEvent,
+            drug_n: Some(60), drug_events: Some(40), ctrl_n: Some(60), ctrl_events: Some(58),
+            hazard_ratio: Some(dec!(0.62)), ci_low: Some(dec!(0.40)), ci_high: Some(dec!(0.96)),
+            planned_phase3_n: Some(240), planned_phase3_alpha: Some(dec!(0.05)), ..Default::default()
         };
 
         let wc = compute_winners_curse(&ep).expect("tte shrinkage");

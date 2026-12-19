@@ -1420,69 +1420,51 @@ mod tests {
         assert!(audit.overlapping_organs.contains(&"Hepatic".to_string()));
     }
 
+    fn base_readout(
+        title: &str,
+        source: ReadoutSource,
+        endpoint: &str,
+        endpoint_type: ReadoutEndpointType,
+        p_value: Decimal,
+        arms: Vec<ReadoutArmResult>,
+    ) -> TrialReadout {
+        let now = Utc::now();
+        #[rustfmt::skip]
+        let r = TrialReadout {
+            id: TrialReadoutId::new(), trial_id: ClinicalTrialId::new(),
+            asset_id: AssetId::new(), program_id: Some(DrugProgramId::new()),
+            title: title.into(), readout_date: None, source, source_url: None,
+            is_interim: false, primary_endpoint_name: endpoint.into(), endpoint_type,
+            analysis_population: ReadoutAnalysisPopulation::Itt, effect_size_label: String::new(),
+            hazard_ratio: None, ci_lower: None, ci_upper: None, p_value: Some(p_value),
+            p_value_is_nominal: false, alpha_threshold: Some(dec!(0.05)),
+            multiplicity_adjusted: true, primary_endpoint_met: Some(true), arms,
+            raw_notes: String::new(), created_at: now, updated_at: now,
+        };
+        r
+    }
+
     #[test]
     fn binary_curated_control_stress_test_flips_weak_control_win() {
-        let now = Utc::now();
-        let readout = TrialReadout {
-            id: TrialReadoutId::new(),
-            trial_id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: Some(DrugProgramId::new()),
-            title: "Phase 2 Readout".into(),
-            readout_date: None,
-            source: ReadoutSource::CtgovResults,
-            source_url: None,
-            is_interim: false,
-            primary_endpoint_name: "ACR20 at Week 12".into(),
-            endpoint_type: ReadoutEndpointType::Binary,
-            analysis_population: ReadoutAnalysisPopulation::Itt,
-            effect_size_label: String::new(),
-            hazard_ratio: None,
-            ci_lower: None,
-            ci_upper: None,
-            p_value: Some(dec!(0.012)),
-            p_value_is_nominal: false,
-            alpha_threshold: Some(dec!(0.05)),
-            multiplicity_adjusted: true,
-            primary_endpoint_met: Some(true),
-            arms: vec![
-                ReadoutArmResult {
-                    arm_name: "Drug X 100 mg".into(),
-                    is_control: false,
-                    enrolled_n: Some(60),
-                    analyzed_n: Some(60),
-                    response_rate_pct: Some(dec!(45.0)),
-                    ..Default::default()
-                },
-                ReadoutArmResult {
-                    arm_name: "Placebo".into(),
-                    is_control: true,
-                    enrolled_n: Some(60),
-                    analyzed_n: Some(60),
-                    response_rate_pct: Some(dec!(20.0)),
-                    ..Default::default()
-                },
+        #[rustfmt::skip]
+        let readout = base_readout(
+            "Phase 2 Readout", ReadoutSource::CtgovResults, "ACR20 at Week 12",
+            ReadoutEndpointType::Binary, dec!(0.012),
+            vec![
+                ReadoutArmResult { arm_name: "Drug X 100 mg".into(), is_control: false, enrolled_n: Some(60), analyzed_n: Some(60), response_rate_pct: Some(dec!(45.0)), ..Default::default() },
+                ReadoutArmResult { arm_name: "Placebo".into(), is_control: true, enrolled_n: Some(60), analyzed_n: Some(60), response_rate_pct: Some(dec!(20.0)), ..Default::default() },
             ],
-            raw_notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        };
+        );
 
         // Historical placebo in this indication averages 36% (not the unusually low 20% in-trial placebo)
+        #[rustfmt::skip]
         let benchmark = CuratedControlBenchmark {
-            id: ControlBenchmarkId::new(),
-            program_id: readout.program_id.unwrap(),
-            label: "Historical Phase 3 Placebo Pool".into(),
-            source_citation: "FDA Label Pool".into(),
-            endpoint_name: "ACR20 at Week 12".into(),
-            timepoint_weeks: Some(dec!(12)),
-            line_of_therapy: "2L".into(),
-            control_rate_or_mean: dec!(36.0),
-            control_sd: None,
-            control_n: 120,
-            is_binary_rate: true,
-            higher_is_better: true,
-            created_at: now,
+            id: ControlBenchmarkId::new(), program_id: readout.program_id.unwrap(),
+            label: "Historical Phase 3 Placebo Pool".into(), source_citation: "FDA Label Pool".into(),
+            endpoint_name: "ACR20 at Week 12".into(), timepoint_weeks: Some(dec!(12)),
+            line_of_therapy: "2L".into(), control_rate_or_mean: dec!(36.0),
+            control_sd: None, control_n: 120, is_binary_rate: true, higher_is_better: true,
+            created_at: Utc::now(),
         };
 
         let res = stress_test_against_curated_control(&readout, &benchmark);
@@ -1494,57 +1476,21 @@ mod tests {
 
     #[test]
     fn continuous_curated_control_welch_t_test_holds_for_strong_signal() {
-        let now = Utc::now();
-        let readout = TrialReadout {
-            id: TrialReadoutId::new(),
-            trial_id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: Some(DrugProgramId::new()),
-            title: "Obesity Phase 2".into(),
-            readout_date: None,
-            source: ReadoutSource::PressRelease,
-            source_url: None,
-            is_interim: false,
-            primary_endpoint_name: "Body Weight Change % at Week 13".into(),
-            endpoint_type: ReadoutEndpointType::Continuous,
-            analysis_population: ReadoutAnalysisPopulation::Itt,
-            effect_size_label: String::new(),
-            hazard_ratio: None,
-            ci_lower: None,
-            ci_upper: None,
-            p_value: Some(dec!(0.0001)),
-            p_value_is_nominal: false,
-            alpha_threshold: Some(dec!(0.05)),
-            multiplicity_adjusted: true,
-            primary_endpoint_met: Some(true),
-            arms: vec![ReadoutArmResult {
-                arm_name: "VK2735 15 mg".into(),
-                is_control: false,
-                enrolled_n: Some(35),
-                analyzed_n: Some(35),
-                mean_change: Some(dec!(-14.7)),
-                sd: Some(dec!(4.2)),
-                ..Default::default()
-            }],
-            raw_notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        };
+        #[rustfmt::skip]
+        let readout = base_readout(
+            "Obesity Phase 2", ReadoutSource::PressRelease, "Body Weight Change % at Week 13",
+            ReadoutEndpointType::Continuous, dec!(0.0001),
+            vec![ReadoutArmResult { arm_name: "VK2735 15 mg".into(), is_control: false, enrolled_n: Some(35), analyzed_n: Some(35), mean_change: Some(dec!(-14.7)), sd: Some(dec!(4.2)), ..Default::default() }],
+        );
 
+        #[rustfmt::skip]
         let benchmark = CuratedControlBenchmark {
-            id: ControlBenchmarkId::new(),
-            program_id: readout.program_id.unwrap(),
-            label: "Tirzepatide Historical Placebo".into(),
-            source_citation: "SURMOUNT-1".into(),
-            endpoint_name: "Body Weight Change %".into(),
-            timepoint_weeks: Some(dec!(13)),
-            line_of_therapy: "1L".into(),
-            control_rate_or_mean: dec!(-2.5),
-            control_sd: Some(dec!(3.8)),
-            control_n: 80,
-            is_binary_rate: false,
-            higher_is_better: false,
-            created_at: now,
+            id: ControlBenchmarkId::new(), program_id: readout.program_id.unwrap(),
+            label: "Tirzepatide Historical Placebo".into(), source_citation: "SURMOUNT-1".into(),
+            endpoint_name: "Body Weight Change %".into(), timepoint_weeks: Some(dec!(13)),
+            line_of_therapy: "1L".into(), control_rate_or_mean: dec!(-2.5),
+            control_sd: Some(dec!(3.8)), control_n: 80, is_binary_rate: false,
+            higher_is_better: false, created_at: Utc::now(),
         };
 
         let res = stress_test_against_curated_control(&readout, &benchmark);

@@ -1508,49 +1508,19 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::domain::asset::{AssetType, Currency, Ticker};
     use crate::domain::research::{CatalystType, RunwayTier};
-    use crate::ids::CatalystId;
-
-    fn sample_asset(sym: &str) -> Asset {
-        Asset::new(
-            Ticker::new(sym),
-            format!("{sym} Therapeutics"),
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        )
-    }
+    use crate::engine::test_fixtures::{asset, catalyst, trial, utc, ymd};
 
     #[test]
     fn catalyst_1d_held_promotes_weekly_digest_to_instant_push() {
-        let asset = sample_asset("VKTX");
-        let now = Utc.with_ymd_and_hms(2026, 8, 13, 12, 0, 0).unwrap();
-        let cat = Catalyst {
-            id: CatalystId::new(),
-            asset_id: asset.id(),
-            program_id: None,
-            trial_id: None,
-            title: "Phase 3 topline".into(),
-            catalyst_type: CatalystType::Phase3Readout,
-            date_precision: DatePrecision::Exact,
-            target_date: NaiveDate::from_ymd_opt(2026, 8, 14).unwrap(),
-            date_label: "2026-08-14".into(),
-            impact: CatalystImpact::Binary,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
-        };
-
+        let a = asset("VKTX");
+        let now = utc(2026, 8, 13, 12);
+        let cat = catalyst(a.id(), "Phase 3 topline", ymd(2026, 8, 14));
         let policies = policy_map(&default_alert_policies());
         let cfg = AlertEvalConfig::default();
 
         let held_alerts = evaluate_catalyst_alerts(
-            &asset,
+            &a,
             AlertScope::Held,
             std::slice::from_ref(&cat),
             &policies,
@@ -1566,10 +1536,8 @@ mod tests {
                 .contains(":2026-08-14:1d:held:instant_push")
         );
 
-        // Watchlist stays WeeklyDigest even at 1d, with a distinct dedupe key so
-        // buying the stock later the same day still triggers the promoted Held push.
         let watch_alerts = evaluate_catalyst_alerts(
-            &asset,
+            &a,
             AlertScope::Watchlist,
             std::slice::from_ref(&cat),
             &policies,
@@ -1583,41 +1551,42 @@ mod tests {
         );
         assert_ne!(held_alerts[0].dedupe_key, watch_alerts[0].dedupe_key);
 
-        // Rescheduling the catalyst changes target_date -> new dedupe key.
-        let mut rescheduled = cat.clone();
-        rescheduled.target_date = NaiveDate::from_ymd_opt(2026, 8, 20).unwrap();
-        let resched_now = Utc.with_ymd_and_hms(2026, 8, 19, 12, 0, 0).unwrap();
+        let rescheduled = Catalyst {
+            target_date: ymd(2026, 8, 20),
+            ..cat.clone()
+        };
         let resched_alerts = evaluate_catalyst_alerts(
-            &asset,
+            &a,
             AlertScope::Held,
             &[rescheduled],
             &policies,
             &cfg,
-            resched_now,
+            utc(2026, 8, 19, 12),
         );
         assert_eq!(resched_alerts.len(), 1);
         assert_ne!(resched_alerts[0].dedupe_key, held_alerts[0].dedupe_key);
 
-        // Fuzzy-date catalysts must NOT fire exact 1d Critical InstantPush alerts.
-        let mut fuzzy = cat;
-        fuzzy.date_precision = DatePrecision::Quarter;
-        fuzzy.date_label = "Q3 2026".into();
-        let fuzzy_alerts =
-            evaluate_catalyst_alerts(&asset, AlertScope::Held, &[fuzzy], &policies, &cfg, now);
-        assert!(fuzzy_alerts.is_empty());
+        let fuzzy = Catalyst {
+            date_precision: DatePrecision::Quarter,
+            date_label: "Q3 2026".into(),
+            ..cat
+        };
+        assert!(
+            evaluate_catalyst_alerts(&a, AlertScope::Held, &[fuzzy], &policies, &cfg, now)
+                .is_empty()
+        );
     }
 
     #[test]
     fn price_spike_respects_scope_policy_and_threshold() {
-        let asset = sample_asset("VKTX");
-        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        let a = asset("VKTX");
+        let now = utc(2026, 12, 4, 15);
         let policies = policy_map(&default_alert_policies());
         let cfg = AlertEvalConfig::default();
 
-        // Held default threshold is 10%, InstantPush
         assert!(
             evaluate_price_spike_alert(
-                &asset,
+                &a,
                 AlertScope::Held,
                 dec!(50),
                 dec!(9.5),
@@ -1629,7 +1598,7 @@ mod tests {
             .is_none()
         );
         let spike = evaluate_price_spike_alert(
-            &asset,
+            &a,
             AlertScope::Held,
             dec!(55),
             dec!(-12.4),
@@ -1641,27 +1610,22 @@ mod tests {
         .expect("spike emitted");
         assert_eq!(spike.delivery_mode, AlertDeliveryMode::InstantPush);
         assert!(spike.dedupe_key.ends_with(":2026-12-04:down"));
-
-        // Stale quote (>24h old, e.g. Sunday reading Friday's close) is skipped
-        let stale_as_of = now - Duration::hours(30);
         assert!(
             evaluate_price_spike_alert(
-                &asset,
+                &a,
                 AlertScope::Held,
                 dec!(55),
                 dec!(-15.0),
-                stale_as_of,
+                now - Duration::hours(30),
                 &policies,
                 &cfg,
                 now
             )
             .is_none()
         );
-
-        // Watchlist default for PriceSpike is Off
         assert!(
             evaluate_price_spike_alert(
-                &asset,
+                &a,
                 AlertScope::Watchlist,
                 dec!(55),
                 dec!(25),
@@ -1676,74 +1640,50 @@ mod tests {
 
     #[test]
     fn press_release_skips_stale_and_non_material_items() {
-        let asset = sample_asset("VKTX");
-        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        let a = asset("VKTX");
+        let now = utc(2026, 12, 4, 15);
         let policies = policy_map(&default_alert_policies());
         let cfg = AlertEvalConfig::default();
-
+        let pr =
+            |guid: &str, title: &str, url: Option<&str>, age_h: i64, is_material_pr| PressRelease {
+                asset_id: a.id(),
+                guid: guid.into(),
+                source: "GlobeNewswire".into(),
+                title: title.into(),
+                url: url.map(Into::into),
+                published_at: now - Duration::hours(age_h),
+                is_material_pr,
+                fetched_at: now,
+            };
         let prs = vec![
-            PressRelease {
-                asset_id: asset.id(),
-                guid: "fresh-mat".into(),
-                source: "GlobeNewswire".into(),
-                title: "FDA Grants Fast Track".into(),
-                url: Some("https://example.com/1".into()),
-                published_at: now - Duration::hours(2),
-                is_material_pr: true,
-                fetched_at: now,
-            },
-            PressRelease {
-                asset_id: asset.id(),
-                guid: "fresh-nonmat".into(),
-                source: "GlobeNewswire".into(),
-                title: "Appoints VP".into(),
-                url: None,
-                published_at: now - Duration::hours(1),
-                is_material_pr: false,
-                fetched_at: now,
-            },
-            PressRelease {
-                asset_id: asset.id(),
-                guid: "stale-mat".into(),
-                source: "GlobeNewswire".into(),
-                title: "Old FDA News".into(),
-                url: None,
-                published_at: now - Duration::hours(72),
-                is_material_pr: true,
-                fetched_at: now,
-            },
+            pr(
+                "fresh-mat",
+                "FDA Grants Fast Track",
+                Some("https://example.com/1"),
+                2,
+                true,
+            ),
+            pr("fresh-nonmat", "Appoints VP", None, 1, false),
+            pr("stale-mat", "Old FDA News", None, 72, true),
         ];
-
         let alerts =
-            evaluate_press_release_alerts(&asset, AlertScope::Held, &prs, &policies, &cfg, now);
+            evaluate_press_release_alerts(&a, AlertScope::Held, &prs, &policies, &cfg, now);
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].dedupe_key, format!("pr:{}:fresh-mat", asset.id()));
+        assert_eq!(alerts[0].dedupe_key, format!("pr:{}:fresh-mat", a.id()));
     }
 
     #[test]
     fn weekly_digest_prioritizes_held_before_watchlist_and_detects_fuzzy_windows() {
-        let held_asset = sample_asset("VKTX");
-        let watch_asset = sample_asset("CRNX");
-        let now = Utc.with_ymd_and_hms(2026, 6, 29, 8, 0, 0).unwrap(); // 2 days before Q3 starts
+        let held_asset = asset("VKTX");
+        let watch_asset = asset("CRNX");
+        let now = utc(2026, 6, 29, 8); // 2 days before Q3 starts
 
         let q3_cat = Catalyst {
-            id: CatalystId::new(),
-            asset_id: held_asset.id(),
-            program_id: None,
-            trial_id: None,
-            title: "Phase 2 data".into(),
             catalyst_type: CatalystType::Phase2Readout,
             date_precision: DatePrecision::Quarter,
-            target_date: NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
             date_label: "Q3 2026".into(),
             impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..catalyst(held_asset.id(), "Phase 2 data", ymd(2026, 9, 30))
         };
         let low_runway = RunwaySummary {
             reporting_currency: "USD".into(),
@@ -1759,7 +1699,7 @@ mod tests {
             reported_runway_months: Some(dec!(8.3)),
             anchor_date: None,
             elapsed_months: None,
-            cash_out_date: NaiveDate::from_ymd_opt(2027, 3, 1),
+            cash_out_date: Some(ymd(2027, 3, 1)),
             status: RunwayStatus::Burning,
             tier: RunwayTier::Critical,
             dilution_1y_pct: None,
@@ -1814,11 +1754,9 @@ mod tests {
         assert_eq!(digest.held.catalysts.len(), 1);
         assert_eq!(digest.held.low_runway.len(), 1);
         assert_eq!(digest.watchlist.low_runway.len(), 1);
-        // Pending CatalystUpcoming is deduplicated from `held.alerts` yet still tracked for notification.
         assert!(digest.held.alerts.is_empty());
         assert_eq!(digest.included_alert_ids(), vec![pending_cat_alert.id]);
 
-        // Turning LowRunway Off for Watchlist hides it from the digest.
         let mut custom_policies = policies.clone();
         custom_policies
             .get_mut(&AlertKind::LowRunway)
@@ -1836,19 +1774,14 @@ mod tests {
         assert!(filtered.watchlist.low_runway.is_empty());
 
         let md = render_digest_markdown(&digest);
-        let held_pos = md.find("Portfolio Holdings").unwrap();
-        let watch_pos = md.find("Watchlist").unwrap();
-        assert!(held_pos < watch_pos);
+        assert!(md.find("Portfolio Holdings").unwrap() < md.find("Watchlist").unwrap());
         assert!(md.contains("Q3 2026"));
     }
 
     #[test]
     fn should_send_weekly_digest_respects_iana_dst_and_iso_week_dedupe() {
-        // 2026-07-06 is a Monday in summer (America/New_York is UTC-4 during EDT).
-        // 11:30 UTC = 07:30 EDT (before 08:00), 12:05 UTC = 08:05 EDT (due!).
         let before = Utc.with_ymd_and_hms(2026, 7, 6, 11, 30, 0).unwrap();
         let after = Utc.with_ymd_and_hms(2026, 7, 6, 12, 5, 0).unwrap();
-
         assert_eq!(
             should_send_weekly_digest(before, "monday", "08:00", "America/New_York", None),
             None
@@ -1856,28 +1789,30 @@ mod tests {
         let due = should_send_weekly_digest(after, "monday", "08:00", "America/New_York", None)
             .expect("should fire at 08:05 EDT");
         assert_eq!(due, "2026-W28");
-
-        // Restart-safe dedupe prevents sending twice in the same ISO week
         assert_eq!(
             should_send_weekly_digest(after, "monday", "08:00", "America/New_York", Some(&due)),
             None
         );
-
-        // Catch-up window: if host was off on Monday, Tuesday morning still sends W28
-        let tuesday = Utc.with_ymd_and_hms(2026, 7, 7, 14, 0, 0).unwrap();
         assert_eq!(
-            should_send_weekly_digest(tuesday, "monday", "08:00", "America/New_York", None),
+            should_send_weekly_digest(
+                utc(2026, 7, 7, 14),
+                "monday",
+                "08:00",
+                "America/New_York",
+                None
+            ),
             Some("2026-W28".to_string())
         );
-
-        // Past 48h catch-up window does not fire mid-week
-        let thursday = Utc.with_ymd_and_hms(2026, 7, 9, 14, 0, 0).unwrap();
         assert_eq!(
-            should_send_weekly_digest(thursday, "monday", "08:00", "America/New_York", None),
+            should_send_weekly_digest(
+                utc(2026, 7, 9, 14),
+                "monday",
+                "08:00",
+                "America/New_York",
+                None
+            ),
             None
         );
-
-        // Invalid timezone returns None rather than silently using UTC
         assert_eq!(
             should_send_weekly_digest(after, "monday", "08:00", "Not/A_Zone", None),
             None
@@ -1886,40 +1821,32 @@ mod tests {
 
     #[test]
     fn sec_filing_window_respects_eastern_business_hours_and_weekends() {
-        // Monday 2026-05-11 10:00 EDT (14:00 UTC) -> open
-        let mon_open = Utc.with_ymd_and_hms(2026, 5, 11, 14, 0, 0).unwrap();
+        let mon_open = utc(2026, 5, 11, 14);
         assert!(is_sec_filing_window(mon_open));
         assert!(is_weekday_et(mon_open));
-
-        // Monday 2026-05-11 04:30 EDT (08:30 UTC) -> before 06:00 ET
-        let mon_early = Utc.with_ymd_and_hms(2026, 5, 11, 8, 30, 0).unwrap();
-        assert!(!is_sec_filing_window(mon_early));
-
-        // Monday 2026-05-11 22:30 EDT (Tuesday 02:30 UTC) -> after 22:00 ET
-        let mon_late = Utc.with_ymd_and_hms(2026, 5, 12, 2, 30, 0).unwrap();
-        assert!(!is_sec_filing_window(mon_late));
-
-        // Saturday 2026-05-16 14:00 UTC -> weekend closed
-        let sat = Utc.with_ymd_and_hms(2026, 5, 16, 14, 0, 0).unwrap();
+        assert!(!is_sec_filing_window(
+            Utc.with_ymd_and_hms(2026, 5, 11, 8, 30, 0).unwrap()
+        ));
+        assert!(!is_sec_filing_window(
+            Utc.with_ymd_and_hms(2026, 5, 12, 2, 30, 0).unwrap()
+        ));
+        let sat = utc(2026, 5, 16, 14);
         assert!(!is_sec_filing_window(sat));
         assert!(!is_weekday_et(sat));
     }
 
     #[test]
     fn fund_13f_polling_goes_quiet_once_latest_quarter_is_synced() {
-        // On 2026-05-10, most recently ended quarter is 2026-03-31
-        let now = Utc.with_ymd_and_hms(2026, 5, 10, 15, 0, 0).unwrap();
+        let now = utc(2026, 5, 10, 15);
         assert_eq!(
-            most_recently_ended_quarter(NaiveDate::from_ymd_opt(2026, 5, 10).unwrap()),
-            NaiveDate::from_ymd_opt(2026, 3, 31).unwrap()
+            most_recently_ended_quarter(ymd(2026, 5, 10)),
+            ymd(2026, 3, 31)
         );
         assert_eq!(
-            most_recently_ended_quarter(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()),
-            NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()
+            most_recently_ended_quarter(ymd(2026, 1, 5)),
+            ymd(2025, 12, 31)
         );
-
-        // Missing Q1 2026 (only has Q4 2025) -> polls once per 24h
-        let q4_2025 = NaiveDate::from_ymd_opt(2025, 12, 31);
+        let q4_2025 = Some(ymd(2025, 12, 31));
         assert!(should_poll_fund_13f(q4_2025, None, now));
         assert!(!should_poll_fund_13f(
             q4_2025,
@@ -1931,18 +1858,13 @@ mod tests {
             Some(now - Duration::hours(25)),
             now
         ));
-
-        // Already synced Q1 2026 -> completely quiet until Q2 ends
-        let q1_2026 = NaiveDate::from_ymd_opt(2026, 3, 31);
-        assert!(!should_poll_fund_13f(q1_2026, None, now));
+        assert!(!should_poll_fund_13f(Some(ymd(2026, 3, 31)), None, now));
     }
 
     #[test]
     fn asset_sec_polling_respects_policy_scope_and_interval() {
-        let now = Utc.with_ymd_and_hms(2026, 5, 11, 15, 0, 0).unwrap(); // Mon 11:00 EDT
+        let now = utc(2026, 5, 11, 15);
         let policies = policy_map(&default_alert_policies());
-
-        // Held: 3h interval
         assert!(should_poll_asset_sec(
             AlertScope::Held,
             Some(now - Duration::hours(4)),
@@ -1959,8 +1881,6 @@ mod tests {
             now,
             &policies
         ));
-
-        // Watchlist: 24h interval
         assert!(!should_poll_asset_sec(
             AlertScope::Watchlist,
             Some(now - Duration::hours(12)),
@@ -1978,7 +1898,6 @@ mod tests {
             &policies
         ));
 
-        // All SEC policies Off -> skips completely
         let mut all_off = policies.clone();
         for kind in [
             AlertKind::SecMaterial8K,
@@ -2004,43 +1923,18 @@ mod tests {
     #[test]
     fn trial_shift_amendment_dedupe_key_is_bounded_and_distinct() {
         use crate::domain::research::{TrialAmendment, TrialAmendmentKind};
-        use crate::ids::ClinicalTrialId;
 
         let now = Utc::now();
-        let asset = sample_asset("VKTX");
+        let a = asset("VKTX");
         let policies = policy_map(&default_alert_policies());
-        let trial_id = ClinicalTrialId::new();
-        let trial = ClinicalTrial {
-            id: trial_id,
-            asset_id: asset.id(),
-            program_id: None,
-            nct_id: "NCT05551234".into(),
+        let tr = ClinicalTrial {
             brief_title: "Pivotal Phase 3".into(),
-            phase: "Phase 3".into(),
-            overall_status: "RECRUITING".into(),
-            conditions: vec![],
-            interventions: vec![],
             enrollment: Some(300),
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
-            protocol: None,
-            endpoint_hardness_override: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: None,
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..trial(a.id(), "NCT05551234", "Phase 3", "RECRUITING")
         };
-
-        let long_ep_a = "A".repeat(600);
-        let long_ep_b = "B".repeat(600);
-        let diff_a = TrialDiff {
-            trial_id,
-            nct_id: trial.nct_id.clone(),
+        let make_diff = |new_val: String| TrialDiff {
+            trial_id: tr.id,
+            nct_id: tr.nct_id.clone(),
             status_changed: false,
             old_status: None,
             new_status: "RECRUITING".into(),
@@ -2051,31 +1945,22 @@ mod tests {
                 kind: TrialAmendmentKind::PrimaryEndpointChanged,
                 field: "primary_outcomes".into(),
                 old_value: Some("Overall Survival".into()),
-                new_value: Some(long_ep_a),
+                new_value: Some(new_val),
                 severity: TrialAmendmentSeverity::Critical,
                 summary: "Primary endpoint(s) amended (1 -> 1 measures)".into(),
             }],
         };
-        let diff_b = TrialDiff {
-            amendments: vec![TrialAmendment {
-                kind: TrialAmendmentKind::PrimaryEndpointChanged,
-                field: "primary_outcomes".into(),
-                old_value: Some("Overall Survival".into()),
-                new_value: Some(long_ep_b),
-                severity: TrialAmendmentSeverity::Critical,
-                summary: "Primary endpoint(s) amended (1 -> 1 measures)".into(),
-            }],
-            ..diff_a.clone()
-        };
+        let diff_a = make_diff("A".repeat(600));
+        let diff_b = make_diff("B".repeat(600));
 
         let alert_a1 =
-            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_a, &policies, now)
+            evaluate_trial_shift_alert(&a, AlertScope::Held, &tr, &diff_a, &policies, now)
                 .expect("alert a1");
         let alert_a2 =
-            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_a, &policies, now)
+            evaluate_trial_shift_alert(&a, AlertScope::Held, &tr, &diff_a, &policies, now)
                 .expect("alert a2");
         let alert_b =
-            evaluate_trial_shift_alert(&asset, AlertScope::Held, &trial, &diff_b, &policies, now)
+            evaluate_trial_shift_alert(&a, AlertScope::Held, &tr, &diff_b, &policies, now)
                 .expect("alert b");
 
         assert!(alert_a1.dedupe_key.len() < 128);
@@ -2086,75 +1971,38 @@ mod tests {
 
     #[test]
     fn class_read_through_alerts_fire_for_trial_halt_and_catalyst_miss() {
-        use crate::domain::asset::{AssetType, Currency, Ticker};
-        use crate::domain::research::{
-            CatalystImpact, CatalystType, ClinicalTrial, TrialProtocolDetails,
-        };
-        use crate::ids::{CatalystId, ClinicalTrialId};
+        use crate::domain::research::{CatalystImpact, CatalystType, TrialProtocolDetails};
 
         let now = Utc::now();
-        let policies: HashMap<AlertKind, AlertPolicy> = default_alert_policies()
-            .into_iter()
-            .map(|p| (p.alert_kind, p))
-            .collect();
-
-        let rival = Asset::new(
-            Ticker::new("RIVL"),
-            "Rival Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        let held = Asset::new(
-            Ticker::new("MINE"),
-            "My Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-
-        let peers = vec![ClassReadThroughPeer {
+        let policies = policy_map(&default_alert_policies());
+        let rival = asset("RIVL");
+        let held = asset("MINE");
+        let peer = |scope, targets: &[&str], progs: &[&str]| ClassReadThroughPeer {
             asset: held.clone(),
-            scope: AlertScope::Held,
-            shared_targets: vec!["KRAS".into()],
-            affected_programs: vec!["MINE-101".into()],
+            scope,
+            shared_targets: targets.iter().map(|s| (*s).into()).collect(),
+            affected_programs: progs.iter().map(|s| (*s).into()).collect(),
             signed_outcome: None,
             attribution_summary: None,
-        }];
-
-        let trial = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: rival.id(),
-            program_id: None,
-            nct_id: "NCT05550001".into(),
+        };
+        let peers = vec![peer(AlertScope::Held, &["KRAS"], &["MINE-101"])];
+        let tr = ClinicalTrial {
             brief_title: "Phase 2 KRAS study".into(),
-            phase: "PHASE2".into(),
-            overall_status: "TERMINATED".into(),
             enrollment: Some(120),
             conditions: vec!["NSCLC".into()],
             interventions: vec!["RIVL-1".into()],
-            primary_completion_date: None,
             primary_completion_precision: Some(DatePrecision::Exact),
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
-            last_synced_at: Some(now),
-            source: "clinicaltrials_gov".into(),
-            external_id: Some("NCT05550001".into()),
             protocol: Some(TrialProtocolDetails {
                 why_stopped: Some("Lack of efficacy at interim".into()),
                 ..Default::default()
             }),
-            endpoint_hardness_override: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..trial(rival.id(), "NCT05550001", "PHASE2", "TERMINATED")
         };
 
         let trial_alerts = evaluate_class_read_through_trial_alerts(
             &rival,
             Some("RIVL-1"),
-            &trial,
+            &tr,
             Some("RECRUITING"),
             &peers,
             &policies,
@@ -2166,58 +2014,42 @@ mod tests {
         assert_eq!(trial_alerts[0].asset_id, Some(held.id()));
         assert!(trial_alerts[0].title.contains("KRAS"));
         assert!(trial_alerts[0].body.contains("Lack of efficacy"));
-
-        // Unchanged status should NOT re-fire
-        let duplicate = evaluate_class_read_through_trial_alerts(
-            &rival,
-            Some("RIVL-1"),
-            &trial,
-            Some("TERMINATED"),
-            &peers,
-            &policies,
-            now,
-        );
-        assert!(duplicate.is_empty());
-
-        // Missing/blank old_status should NOT fire (no observed transition)
         assert!(
             evaluate_class_read_through_trial_alerts(
                 &rival,
                 Some("RIVL-1"),
-                &trial,
+                &tr,
+                Some("TERMINATED"),
+                &peers,
+                &policies,
+                now
+            )
+            .is_empty()
+        );
+        assert!(
+            evaluate_class_read_through_trial_alerts(
+                &rival,
+                Some("RIVL-1"),
+                &tr,
                 None,
                 &peers,
                 &policies,
-                now,
+                now
             )
             .is_empty()
         );
 
-        // Missed catalyst should fire ClassReadThrough on transition
-        let catalyst = Catalyst {
-            id: CatalystId::new(),
-            asset_id: rival.id(),
-            program_id: None,
-            trial_id: None,
-            title: "Phase 2 Topline".into(),
+        let cat = Catalyst {
             catalyst_type: CatalystType::default(),
-            date_precision: DatePrecision::Exact,
-            target_date: now.date_naive(),
-            date_label: now.date_naive().to_string(),
             impact: CatalystImpact::High,
             outcome: CatalystOutcome::Miss,
             outcome_notes: "Missed PFS primary endpoint".into(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..catalyst(rival.id(), "Phase 2 Topline", now.date_naive())
         };
-
         let cat_alerts = evaluate_class_read_through_catalyst_alerts(
             &rival,
             Some("RIVL-1"),
-            &catalyst,
+            &cat,
             Some(CatalystOutcome::Upcoming),
             &peers,
             &policies,
@@ -2226,52 +2058,28 @@ mod tests {
         assert_eq!(cat_alerts.len(), 1);
         assert_eq!(cat_alerts[0].kind, AlertKind::ClassReadThrough);
         assert!(cat_alerts[0].body.contains("Missed PFS primary endpoint"));
-
-        // Editing an already-missed catalyst should NOT re-fire
         assert!(
             evaluate_class_read_through_catalyst_alerts(
                 &rival,
                 Some("RIVL-1"),
-                &catalyst,
+                &cat,
                 Some(CatalystOutcome::Miss),
                 &peers,
                 &policies,
-                now,
+                now
             )
             .is_empty()
         );
 
-        // Duplicate peer entries merge targets/programs into one alert
         let dup_peers = vec![
-            ClassReadThroughPeer {
-                asset: held.clone(),
-                scope: AlertScope::Watchlist,
-                shared_targets: vec!["KRAS".into(), " ".into()],
-                affected_programs: vec!["MINE-101".into()],
-                signed_outcome: None,
-                attribution_summary: None,
-            },
-            ClassReadThroughPeer {
-                asset: held.clone(),
-                scope: AlertScope::Held,
-                shared_targets: vec!["EGFR".into(), "KRAS".into()],
-                affected_programs: vec!["MINE-202".into()],
-                signed_outcome: None,
-                attribution_summary: None,
-            },
-            ClassReadThroughPeer {
-                asset: held.clone(),
-                scope: AlertScope::Fund,
-                shared_targets: vec!["BRAF".into()],
-                affected_programs: vec![],
-                signed_outcome: None,
-                attribution_summary: None,
-            },
+            peer(AlertScope::Watchlist, &["KRAS", " "], &["MINE-101"]),
+            peer(AlertScope::Held, &["EGFR", "KRAS"], &["MINE-202"]),
+            peer(AlertScope::Fund, &["BRAF"], &[]),
         ];
         let merged_alerts = evaluate_class_read_through_catalyst_alerts(
             &rival,
             Some(" "),
-            &catalyst,
+            &cat,
             Some(CatalystOutcome::Upcoming),
             &dup_peers,
             &policies,

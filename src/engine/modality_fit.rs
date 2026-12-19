@@ -1763,57 +1763,23 @@ mod tests {
 
     #[test]
     fn escape_pathway_stress_test_ranks_top_3_and_evaluates_defenses() {
+        #[rustfmt::skip]
+        let edges = vec![
+            // Parallel bypass: EGFR -> PIK3CA and MET -> PIK3CA
+            edge("EGFR", "PIK3CA", PathwayEdgeKind::Activates, "Signaling by EGFR", dec!(0.95)),
+            edge("MET", "PIK3CA", PathwayEdgeKind::Activates, "Signaling by MET", dec!(0.92)),
+            // Direct parallel compensatory: EGFR <-> ERBB3
+            edge("EGFR", "ERBB3", PathwayEdgeKind::CompensatesParallel, "Signaling by ERBB2/3", dec!(0.90)),
+            // Downstream reactivation: EGFR -> KRAS -> RAF1
+            edge("EGFR", "KRAS", PathwayEdgeKind::Activates, "MAPK cascade", dec!(0.90)),
+            edge("KRAS", "RAF1", PathwayEdgeKind::Activates, "MAPK cascade", dec!(0.88)),
+            // Upstream feedback: DUSP6 -> EGFR feedback
+            edge("DUSP6", "EGFR", PathwayEdgeKind::FeedbackLoop, "MAPK negative feedback", dec!(0.80)),
+        ];
         let input = EscapeStressTestInput {
             target_symbol: "EGFR".into(),
             therapeutic_area: TherapeuticArea::Oncology,
-            edges: vec![
-                // Parallel bypass: EGFR -> PIK3CA and MET -> PIK3CA
-                edge(
-                    "EGFR",
-                    "PIK3CA",
-                    PathwayEdgeKind::Activates,
-                    "Signaling by EGFR",
-                    dec!(0.95),
-                ),
-                edge(
-                    "MET",
-                    "PIK3CA",
-                    PathwayEdgeKind::Activates,
-                    "Signaling by MET",
-                    dec!(0.92),
-                ),
-                // Direct parallel compensatory: EGFR <-> ERBB3
-                edge(
-                    "EGFR",
-                    "ERBB3",
-                    PathwayEdgeKind::CompensatesParallel,
-                    "Signaling by ERBB2/3",
-                    dec!(0.90),
-                ),
-                // Downstream reactivation: EGFR -> KRAS -> RAF1
-                edge(
-                    "EGFR",
-                    "KRAS",
-                    PathwayEdgeKind::Activates,
-                    "MAPK cascade",
-                    dec!(0.90),
-                ),
-                edge(
-                    "KRAS",
-                    "RAF1",
-                    PathwayEdgeKind::Activates,
-                    "MAPK cascade",
-                    dec!(0.88),
-                ),
-                // Upstream feedback: DUSP6 -> EGFR feedback
-                edge(
-                    "DUSP6",
-                    "EGFR",
-                    PathwayEdgeKind::FeedbackLoop,
-                    "MAPK negative feedback",
-                    dec!(0.80),
-                ),
-            ],
+            edges,
             combination_targets: vec!["MET".into()],
             excluded_biomarkers: vec!["KRAS G12C".into()],
         };

@@ -514,6 +514,7 @@ mod tests {
         DepMapLineageDependency, GeneticDirectionality, TargetDiseaseAssociation,
         TargetGeneticConstraint, TargetKnownDrugRef, TargetTractabilityBucket,
     };
+    use crate::engine::test_fixtures::{target_profile, trial_hit};
     use crate::ids::BiologicalTargetId;
 
     fn sample_target(
@@ -541,12 +542,7 @@ mod tests {
     fn base_profile(symbol: &str) -> TargetBiologyProfile {
         TargetBiologyProfile {
             ensembl_id: "ENSG00000133703".into(),
-            approved_symbol: symbol.into(),
-            approved_name: format!("{symbol} protein"),
             biotype: Some("protein_coding".into()),
-            uniprot_id: None,
-            function_descriptions: vec![],
-            pathways: vec![],
             associated_diseases: vec![TargetDiseaseAssociation {
                 disease_id: "EFO_0001".into(),
                 disease_name: "Non-small cell lung carcinoma".into(),
@@ -570,8 +566,6 @@ mod tests {
                     value: false,
                 },
             ],
-            baseline_expressions: vec![],
-            safety_liabilities: vec![],
             subcellular_locations: vec!["Nucleus".into(), "Cytosol".into()],
             genetic_constraint: Some(TargetGeneticConstraint {
                 pli: Some(dec!(0.99)),
@@ -584,9 +578,7 @@ mod tests {
                 dependent_cell_lines: Some(42),
                 total_cell_lines: Some(110),
             }],
-            interactions: vec![],
-            known_drugs: vec![],
-            fetched_at: Utc::now(),
+            ..target_profile(symbol)
         }
     }
 
@@ -658,21 +650,16 @@ mod tests {
     fn deduplicates_ctgov_industry_trials_and_ignores_academic_or_terminated() {
         let mk_hit = |nct: &str, sponsor: &str, cls: &str, status: &str, drug: &str| {
             ClinicalTrialSearchHit {
-                nct_id: nct.into(),
                 brief_title: format!("Study of {drug}"),
                 sponsor: sponsor.into(),
-                phase: "Phase 2".into(),
-                overall_status: status.into(),
                 conditions: vec!["NSCLC".into()],
                 interventions: vec![drug.into()],
                 enrollment: Some(120),
-                primary_completion_date: None,
-                primary_completion_precision: None,
-                completion_date: None,
                 protocol: Some(TrialProtocolDetails {
                     sponsor_class: Some(cls.into()),
                     ..Default::default()
                 }),
+                ..trial_hit(nct, "Phase 2", status)
             }
         };
 

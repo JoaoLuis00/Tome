@@ -561,35 +561,17 @@ mod tests {
         ReadoutAuditFlag, ReadoutAuditReport, ReadoutFlagSeverity,
     };
     use crate::domain::protocol_forensics::RiskTier;
-    use crate::domain::research::{
-        ClinicalTrial, DrugModality, ProgramStage, TrialProtocolDetails,
-    };
+    use crate::domain::research::{ClinicalTrial, ProgramStage, TrialProtocolDetails};
     use crate::domain::safety_forensics::{SafetyForensicsFlag, TrialSafetyForensicsResponse};
+    use crate::engine::test_fixtures::{program, trial};
     use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId};
 
     fn sample_program(name: &str) -> DrugProgram {
-        let now = Utc::now();
         DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: AssetId::new(),
-            name: name.into(),
-            modality: DrugModality::SmallMolecule,
             mechanism_of_action: "Inhibitor".into(),
             indication: "NSCLC".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
-            peak_sales_usd: None,
-            probability_of_success: None,
             ownership_pct: None,
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
+            ..program(AssetId::new(), name, ProgramStage::Phase2)
         }
     }
 
@@ -803,37 +785,16 @@ mod tests {
 
     #[test]
     fn trial_design_flaw_attributed_from_operational_why_stopped_or_low_grade() {
-        let now = Utc::now();
-        let trial = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: None,
-            nct_id: "NCT09999999".into(),
-            brief_title: "Study".into(),
-            phase: "PHASE2".into(),
-            overall_status: "TERMINATED".into(),
+        let t = ClinicalTrial {
             enrollment: Some(20),
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
-            conditions: Vec::new(),
-            interventions: Vec::new(),
-            endpoint_hardness_override: None,
-            source: "manual".into(),
-            external_id: None,
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
             protocol: Some(TrialProtocolDetails {
                 why_stopped: Some("Slow patient enrollment and strategic reprioritization".into()),
                 ..Default::default()
             }),
+            ..trial(AssetId::new(), "NCT09999999", "PHASE2", "TERMINATED")
         };
         assert_eq!(
-            attribute_rival_failure(Some(&trial), None, None),
+            attribute_rival_failure(Some(&t), None, None),
             RivalFailureAttribution::TrialDesignFlaw
         );
 

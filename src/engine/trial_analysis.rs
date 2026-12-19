@@ -995,68 +995,55 @@ pub fn compute_lead_trial_rigor(trials: &[ClinicalTrial]) -> Option<TrialRigorSc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::research::{DatePrecision, TrialArmGroup, TrialProtocolDetails};
-    use crate::ids::{AssetId, ClinicalTrialId};
+    use crate::domain::research::{DatePrecision, TrialProtocolDetails};
+    use crate::engine::test_fixtures::{arm, outcome, proto_randomized, trial, trial_hit, ymd};
+    use crate::ids::AssetId;
 
     fn sample_trial(
         phase: &str,
         enrollment: Option<i64>,
         protocol: Option<TrialProtocolDetails>,
     ) -> ClinicalTrial {
-        let now = Utc::now();
         ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: AssetId::new(),
-            program_id: None,
-            nct_id: "NCT05551234".into(),
             brief_title: "Phase 3 Randomized Study".into(),
-            phase: phase.into(),
-            overall_status: "RECRUITING".into(),
             conditions: vec!["MASH".into()],
             interventions: vec!["Drug X".into(), "Placebo".into()],
             enrollment,
-            primary_completion_date: NaiveDate::from_ymd_opt(2027, 6, 30),
+            primary_completion_date: Some(ymd(2027, 6, 30)),
             primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: NaiveDate::from_ymd_opt(2028, 6, 30),
-            prev_status: None,
-            prev_primary_completion_date: None,
+            completion_date: Some(ymd(2028, 6, 30)),
             protocol,
-            endpoint_hardness_override: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: Some("NCT05551234".into()),
-            last_synced_at: Some(now),
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..trial(AssetId::new(), "NCT05551234", phase, "RECRUITING")
+        }
+    }
+
+    fn hit_from(existing: &ClinicalTrial) -> ClinicalTrialSearchHit {
+        ClinicalTrialSearchHit {
+            brief_title: existing.brief_title.clone(),
+            sponsor: "BioCo".into(),
+            conditions: existing.conditions.clone(),
+            interventions: existing.interventions.clone(),
+            enrollment: existing.enrollment,
+            primary_completion_date: existing.primary_completion_date,
+            primary_completion_precision: existing.primary_completion_precision,
+            completion_date: existing.completion_date,
+            ..trial_hit(&existing.nct_id, &existing.phase, &existing.overall_status)
         }
     }
 
     #[test]
     fn phase3_double_blind_placebo_hard_endpoint_scores_a() {
         let proto = TrialProtocolDetails {
-            allocation: Some("RANDOMIZED".into()),
-            intervention_model: Some("PARALLEL".into()),
-            masking: Some("DOUBLE".into()),
             site_count: Some(45),
             countries: vec!["United States".into(), "Germany".into()],
-            arm_groups: vec![
-                TrialArmGroup {
-                    label: "Drug X".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
-            ],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Overall Survival (OS)".into(),
-                time_frame: Some("Up to 36 months".into()),
-                description: None,
-            }],
-            ..Default::default()
+            primary_outcomes: vec![outcome("Overall Survival (OS)", "Up to 36 months")],
+            ..proto_randomized(
+                "Overall Survival (OS)",
+                vec![
+                    arm("Drug X", "EXPERIMENTAL"),
+                    arm("Placebo", "PLACEBO_COMPARATOR"),
+                ],
+            )
         };
         let trial = sample_trial("Phase 3", Some(420), Some(proto));
         let score = score_trial_design(&trial).expect("should score");
@@ -1074,16 +1061,11 @@ mod tests {
             masking: Some("NONE".into()),
             site_count: Some(1),
             countries: vec!["United States".into()],
-            arm_groups: vec![TrialArmGroup {
-                label: "Drug Y".into(),
-                arm_type: Some("EXPERIMENTAL".into()),
-                ..Default::default()
-            }],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Exploratory serum cytokine biomarker change".into(),
-                time_frame: Some("12 weeks".into()),
-                description: None,
-            }],
+            arm_groups: vec![arm("Drug Y", "EXPERIMENTAL")],
+            primary_outcomes: vec![outcome(
+                "Exploratory serum cytokine biomarker change",
+                "12 weeks",
+            )],
             ..Default::default()
         };
         let trial = sample_trial("Phase 2", Some(18), Some(proto));
@@ -1098,27 +1080,15 @@ mod tests {
     #[test]
     fn endpoint_hardness_override_changes_score() {
         let proto = TrialProtocolDetails {
-            allocation: Some("RANDOMIZED".into()),
-            masking: Some("DOUBLE".into()),
+            intervention_model: None,
             site_count: Some(10),
-            arm_groups: vec![
-                TrialArmGroup {
-                    label: "Active".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
-            ],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Custom composite index".into(),
-                time_frame: Some("24 weeks".into()),
-                description: None,
-            }],
-            ..Default::default()
+            ..proto_randomized(
+                "Custom composite index",
+                vec![
+                    arm("Active", "EXPERIMENTAL"),
+                    arm("Placebo", "PLACEBO_COMPARATOR"),
+                ],
+            )
         };
         let mut trial = sample_trial("Phase 2", Some(130), Some(proto));
         let base = score_trial_design(&trial).unwrap();
@@ -1136,25 +1106,12 @@ mod tests {
     fn first_protocol_backfill_does_not_emit_false_amendments() {
         let existing = sample_trial("Phase 2", Some(100), None);
         let fresh = ClinicalTrialSearchHit {
-            nct_id: existing.nct_id.clone(),
-            brief_title: existing.brief_title.clone(),
-            sponsor: "BioCo".into(),
-            phase: existing.phase.clone(),
-            overall_status: existing.overall_status.clone(),
-            conditions: existing.conditions.clone(),
-            interventions: existing.interventions.clone(),
-            enrollment: existing.enrollment,
-            primary_completion_date: existing.primary_completion_date,
-            primary_completion_precision: existing.primary_completion_precision,
-            completion_date: existing.completion_date,
             protocol: Some(TrialProtocolDetails {
-                primary_outcomes: vec![TrialOutcome {
-                    measure: "PFS".into(),
-                    ..Default::default()
-                }],
+                primary_outcomes: vec![outcome("PFS", "")],
                 has_results: true,
                 ..Default::default()
             }),
+            ..hit_from(&existing)
         };
         let diff = diff_trial_protocol(&existing, &fresh);
         assert!(!diff.has_changes());
@@ -1164,65 +1121,28 @@ mod tests {
     #[test]
     fn protocol_amendment_detects_enrollment_cut_endpoint_swap_and_results() {
         let old_proto = TrialProtocolDetails {
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Overall Survival".into(),
-                ..Default::default()
-            }],
+            primary_outcomes: vec![outcome("Overall Survival", "")],
             arm_groups: vec![
-                TrialArmGroup {
-                    label: "High Dose".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Low Dose".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
+                arm("High Dose", "EXPERIMENTAL"),
+                arm("Low Dose", "EXPERIMENTAL"),
+                arm("Placebo", "PLACEBO_COMPARATOR"),
             ],
-            has_results: false,
             ..Default::default()
         };
         let existing = sample_trial("Phase 3", Some(400), Some(old_proto));
-
         let new_proto = TrialProtocolDetails {
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Progression-Free Survival".into(),
-                ..Default::default()
-            }],
+            primary_outcomes: vec![outcome("Progression-Free Survival", "")],
             arm_groups: vec![
-                TrialArmGroup {
-                    label: "High Dose".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
+                arm("High Dose", "EXPERIMENTAL"),
+                arm("Placebo", "PLACEBO_COMPARATOR"),
             ],
             has_results: true,
             ..Default::default()
         };
         let fresh = ClinicalTrialSearchHit {
-            nct_id: existing.nct_id.clone(),
-            brief_title: existing.brief_title.clone(),
-            sponsor: "BioCo".into(),
-            phase: existing.phase.clone(),
-            overall_status: existing.overall_status.clone(),
-            conditions: existing.conditions.clone(),
-            interventions: existing.interventions.clone(),
             enrollment: Some(280), // -30% cut
-            primary_completion_date: existing.primary_completion_date,
-            primary_completion_precision: existing.primary_completion_precision,
-            completion_date: existing.completion_date,
             protocol: Some(new_proto),
+            ..hit_from(&existing)
         };
 
         let (_, diff, rev) = apply_trial_hit(&existing, &fresh, Utc::now());
@@ -1255,66 +1175,68 @@ mod tests {
 
     #[test]
     fn landscape_summary_categorizes_rivals_and_graveyard_stop_reasons() {
-        let hit_active = ClinicalTrialSearchHit {
-            nct_id: "NCT00000001".into(),
-            brief_title: "Active Rival".into(),
-            sponsor: "BigPharma".into(),
-            phase: "Phase 3".into(),
-            overall_status: "RECRUITING".into(),
-            conditions: vec!["MASH".into()],
-            interventions: vec!["Rival".into()],
-            enrollment: Some(500),
-            primary_completion_date: NaiveDate::from_ymd_opt(2027, 3, 31),
-            primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: None,
-            protocol: Some(TrialProtocolDetails {
-                sponsor_class: Some("INDUSTRY".into()),
-                ..Default::default()
-            }),
+        let make_hit = |nct, title: &str, sponsor: &str, phase, status, enrollment, pcd, proto| {
+            ClinicalTrialSearchHit {
+                brief_title: title.into(),
+                sponsor: sponsor.into(),
+                conditions: vec!["MASH".into()],
+                enrollment: Some(enrollment),
+                primary_completion_date: pcd,
+                primary_completion_precision: pcd.map(|_| DatePrecision::Month),
+                protocol: Some(proto),
+                ..trial_hit(nct, phase, status)
+            }
         };
-        let hit_futility = ClinicalTrialSearchHit {
-            nct_id: "NCT00000002".into(),
-            brief_title: "Failed Rival".into(),
-            sponsor: "OldBio".into(),
-            phase: "Phase 2".into(),
-            overall_status: "TERMINATED".into(),
-            conditions: vec!["MASH".into()],
-            interventions: vec!["OldDrug".into()],
-            enrollment: Some(150),
-            primary_completion_date: NaiveDate::from_ymd_opt(2024, 6, 30),
-            primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: None,
-            protocol: Some(TrialProtocolDetails {
-                sponsor_class: Some("INDUSTRY".into()),
-                why_stopped: Some("Terminated for futility at interim analysis".into()),
-                has_results: true,
-                ..Default::default()
-            }),
-        };
-        let hit_safety = ClinicalTrialSearchHit {
-            nct_id: "NCT00000003".into(),
-            brief_title: "Toxic Rival".into(),
-            sponsor: "ToxBio".into(),
-            phase: "Phase 2".into(),
-            overall_status: "SUSPENDED".into(),
-            conditions: vec!["MASH".into()],
-            interventions: vec!["ToxDrug".into()],
-            enrollment: Some(80),
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            protocol: Some(TrialProtocolDetails {
-                why_stopped: Some("FDA clinical hold due to hepatotoxicity".into()),
-                ..Default::default()
-            }),
-        };
+        let hits = vec![
+            make_hit(
+                "NCT00000001",
+                "Active Rival",
+                "BigPharma",
+                "Phase 3",
+                "RECRUITING",
+                500,
+                Some(ymd(2027, 3, 31)),
+                TrialProtocolDetails {
+                    sponsor_class: Some("INDUSTRY".into()),
+                    ..Default::default()
+                },
+            ),
+            make_hit(
+                "NCT00000002",
+                "Failed Rival",
+                "OldBio",
+                "Phase 2",
+                "TERMINATED",
+                150,
+                Some(ymd(2024, 6, 30)),
+                TrialProtocolDetails {
+                    sponsor_class: Some("INDUSTRY".into()),
+                    why_stopped: Some("Terminated for futility at interim analysis".into()),
+                    has_results: true,
+                    ..Default::default()
+                },
+            ),
+            make_hit(
+                "NCT00000003",
+                "Toxic Rival",
+                "ToxBio",
+                "Phase 2",
+                "SUSPENDED",
+                80,
+                None,
+                TrialProtocolDetails {
+                    why_stopped: Some("FDA clinical hold due to hepatotoxicity".into()),
+                    ..Default::default()
+                },
+            ),
+        ];
 
         let resp = summarize_landscape(
             LandscapeQuery {
                 condition: "MASH".into(),
                 ..Default::default()
             },
-            vec![hit_active, hit_futility, hit_safety],
+            hits,
         );
         assert_eq!(resp.summary.total_hits, 3);
         assert_eq!(resp.summary.active_count, 1);
@@ -1323,7 +1245,7 @@ mod tests {
         assert_eq!(resp.summary.with_results_count, 1);
         assert_eq!(
             resp.summary.earliest_active_completion,
-            NaiveDate::from_ymd_opt(2027, 3, 31)
+            Some(ymd(2027, 3, 31))
         );
         assert!(
             resp.summary
@@ -1341,10 +1263,10 @@ mod tests {
 
     #[test]
     fn endpoint_hardness_uses_word_boundaries_and_avoids_substring_false_positives() {
-        let qtc = vec![TrialOutcome {
-            measure: "Change from baseline in QTcF corrected interval".into(),
-            ..Default::default()
-        }];
+        let qtc = vec![outcome(
+            "Change from baseline in QTcF corrected interval",
+            "",
+        )];
         assert_eq!(
             classify_endpoint_hardness(&qtc, "Phase 1"),
             EndpointHardness::SafetyPk
@@ -1353,49 +1275,36 @@ mod tests {
             classify_endpoint_hardness(&qtc, "Phase 2"),
             EndpointHardness::Unknown
         );
-
-        let pharma = vec![TrialOutcome {
-            measure: "Pharmaceutical acceptability questionnaire".into(),
-            ..Default::default()
-        }];
         assert_eq!(
-            classify_endpoint_hardness(&pharma, "Phase 2"),
+            classify_endpoint_hardness(
+                &[outcome("Pharmaceutical acceptability questionnaire", "")],
+                "Phase 2"
+            ),
             EndpointHardness::Unknown
         );
-
-        let rt_pcr = vec![TrialOutcome {
-            measure: "Viral RNA positivity by RT-PCR assay".into(),
-            ..Default::default()
-        }];
         assert_eq!(
-            classify_endpoint_hardness(&rt_pcr, "Phase 2"),
+            classify_endpoint_hardness(
+                &[outcome("Viral RNA positivity by RT-PCR assay", "")],
+                "Phase 2"
+            ),
             EndpointHardness::ExploratoryBiomarker
         );
-
-        let pcr_oncology = vec![TrialOutcome {
-            measure: "Rate of pCR at surgery".into(),
-            ..Default::default()
-        }];
         assert_eq!(
-            classify_endpoint_hardness(&pcr_oncology, "Phase 3"),
+            classify_endpoint_hardness(&[outcome("Rate of pCR at surgery", "")], "Phase 3"),
             EndpointHardness::ValidatedSurrogate
         );
-
-        let pet_imaging = vec![TrialOutcome {
-            measure: "Change in amyloid plaque burden via (PET) scan".into(),
-            ..Default::default()
-        }];
         assert_eq!(
-            classify_endpoint_hardness(&pet_imaging, "Phase 2"),
+            classify_endpoint_hardness(
+                &[outcome(
+                    "Change in amyloid plaque burden via (PET) scan",
+                    ""
+                )],
+                "Phase 2"
+            ),
             EndpointHardness::ExploratoryBiomarker
         );
-
-        let teaes = vec![TrialOutcome {
-            measure: "Incidence of TEAEs and DLTs".into(),
-            ..Default::default()
-        }];
         assert_eq!(
-            classify_endpoint_hardness(&teaes, "Phase 1"),
+            classify_endpoint_hardness(&[outcome("Incidence of TEAEs and DLTs", "")], "Phase 1"),
             EndpointHardness::SafetyPk
         );
     }
@@ -1425,20 +1334,7 @@ mod tests {
     #[test]
     fn apply_trial_hit_without_protocol_does_not_synthesize_stub_protocol() {
         let existing = sample_trial("Phase 2", Some(100), None);
-        let hit = ClinicalTrialSearchHit {
-            nct_id: existing.nct_id.clone(),
-            brief_title: existing.brief_title.clone(),
-            sponsor: "BioCo".into(),
-            phase: existing.phase.clone(),
-            overall_status: existing.overall_status.clone(),
-            conditions: existing.conditions.clone(),
-            interventions: existing.interventions.clone(),
-            enrollment: existing.enrollment,
-            primary_completion_date: existing.primary_completion_date,
-            primary_completion_precision: existing.primary_completion_precision,
-            completion_date: existing.completion_date,
-            protocol: None,
-        };
+        let hit = hit_from(&existing);
         let (next, diff, rev) = apply_trial_hit(&existing, &hit, Utc::now());
         assert!(next.protocol.is_none());
         assert!(score_trial_design(&next).is_none());
@@ -1448,30 +1344,17 @@ mod tests {
 
     #[test]
     fn results_posted_is_not_a_red_flag_and_lead_rigor_prefers_active_trials() {
+        let arms = || {
+            vec![
+                arm("Drug", "EXPERIMENTAL"),
+                arm("Placebo", "PLACEBO_COMPARATOR"),
+            ]
+        };
         let strong_proto = TrialProtocolDetails {
-            allocation: Some("RANDOMIZED".into()),
-            intervention_model: Some("PARALLEL".into()),
-            masking: Some("DOUBLE".into()),
             site_count: Some(25),
             countries: vec!["United States".into()],
             has_results: true,
-            arm_groups: vec![
-                TrialArmGroup {
-                    label: "Drug".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
-            ],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Overall Survival".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
+            ..proto_randomized("Overall Survival", arms())
         };
         let mut terminated_p3 = sample_trial("Phase 3", Some(400), Some(strong_proto.clone()));
         terminated_p3.overall_status = "TERMINATED".into();
@@ -1491,26 +1374,9 @@ mod tests {
         );
 
         let active_p2_proto = TrialProtocolDetails {
-            allocation: Some("RANDOMIZED".into()),
-            masking: Some("DOUBLE".into()),
+            intervention_model: None,
             site_count: Some(10),
-            arm_groups: vec![
-                TrialArmGroup {
-                    label: "Drug".into(),
-                    arm_type: Some("EXPERIMENTAL".into()),
-                    ..Default::default()
-                },
-                TrialArmGroup {
-                    label: "Placebo".into(),
-                    arm_type: Some("PLACEBO_COMPARATOR".into()),
-                    ..Default::default()
-                },
-            ],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Progression-Free Survival".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
+            ..proto_randomized("Progression-Free Survival", arms())
         };
         let active_p2 = sample_trial("Phase 2", Some(120), Some(active_p2_proto));
         let active_p2_score = score_trial_design(&active_p2).unwrap();
@@ -1534,54 +1400,25 @@ mod tests {
                 "France".into(),
                 "Spain".into(),
             ],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Progression-Free Survival".into(),
-                time_frame: Some("12 months".into()),
-                description: None,
-            }],
-            secondary_outcomes: vec![TrialOutcome {
-                measure: "Overall Survival".into(),
-                time_frame: Some("24 months".into()),
-                description: None,
-            }],
+            primary_outcomes: vec![outcome("Progression-Free Survival", "12 months")],
+            secondary_outcomes: vec![outcome("Overall Survival", "24 months")],
             eligibility_criteria: Some(
                 "Inclusion Criteria:\n- ECOG 0-1\n- PD-L1 >= 50%\n- 1 prior line".into(),
             ),
             ..Default::default()
         };
         let existing = sample_trial("Phase 3", Some(300), Some(old_proto));
-
         let new_proto = TrialProtocolDetails {
             site_count: Some(22), // -45% -> Critical SiteFootprintShrunk
             countries: vec!["United States".into(), "Germany".into()],
-            primary_outcomes: vec![TrialOutcome {
-                measure: "Progression-Free Survival".into(),
-                time_frame: Some("18 months".into()), // OutcomeTimeframeChanged
-                description: None,
-            }],
-            secondary_outcomes: vec![TrialOutcome {
-                measure: "Objective Response Rate".into(),
-                time_frame: Some("12 months".into()),
-                description: None,
-            }],
-            eligibility_criteria: Some(
-                "Inclusion Criteria:\n- ECOG 0-2\n- All-comers\n- 1 to 3 prior lines of systemic therapy".into(),
-            ),
+            primary_outcomes: vec![outcome("Progression-Free Survival", "18 months")],
+            secondary_outcomes: vec![outcome("Objective Response Rate", "12 months")],
+            eligibility_criteria: Some("Inclusion Criteria:\n- ECOG 0-2\n- All-comers\n- 1 to 3 prior lines of systemic therapy".into()),
             ..Default::default()
         };
         let fresh = ClinicalTrialSearchHit {
-            nct_id: existing.nct_id.clone(),
-            brief_title: existing.brief_title.clone(),
-            sponsor: "Sponsor".into(),
-            phase: "Phase 3".into(),
-            overall_status: existing.overall_status.clone(),
-            conditions: existing.conditions.clone(),
-            interventions: existing.interventions.clone(),
-            enrollment: Some(300),
-            primary_completion_date: existing.primary_completion_date,
-            primary_completion_precision: None,
-            completion_date: existing.completion_date,
             protocol: Some(new_proto),
+            ..hit_from(&existing)
         };
 
         let diff = diff_trial_protocol(&existing, &fresh);

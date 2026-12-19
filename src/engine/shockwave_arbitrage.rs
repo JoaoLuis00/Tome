@@ -896,51 +896,99 @@ mod tests {
         DeliveryPkProfile, PatentTransferHop, PriorClinicalTrialRecord,
     };
 
+    #[allow(clippy::too_many_arguments)]
+    fn ev(
+        ticker: &str,
+        target: &str,
+        pathway: &str,
+        indication: &str,
+        outcome: ReadoutOutcome,
+        event_modality: DrugModality,
+        event_delivery_pk: DeliveryPkProfile,
+        peers: Vec<ShockwavePeerInput>,
+    ) -> ShockwaveEventInput {
+        ShockwaveEventInput {
+            event_ticker: ticker.into(),
+            event_program: format!("{ticker}-1"),
+            target: target.into(),
+            pathway: pathway.into(),
+            indication: indication.into(),
+            outcome,
+            event_modality,
+            event_delivery_pk,
+            event_selectivity_ratio: None,
+            failure_mechanism_notes: None,
+            peers,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peer(
+        ticker: &str,
+        target: &str,
+        pathway: &str,
+        indication: &str,
+        modality: DrugModality,
+        delivery_pk: DeliveryPkProfile,
+        target_overlap: TargetPathwayOverlap,
+        stock_drawdown_pct: Decimal,
+    ) -> ShockwavePeerInput {
+        ShockwavePeerInput {
+            ticker: ticker.into(),
+            company_name: ticker.into(),
+            program_name: format!("{ticker}-1"),
+            target: target.into(),
+            pathway: pathway.into(),
+            indication: indication.into(),
+            modality,
+            delivery_pk,
+            target_overlap,
+            stock_drawdown_pct,
+            selectivity_ratio: None,
+            differentiation_notes: Vec::new(),
+        }
+    }
+
+    fn shelf(ticker: &str, syn: &str) -> ShelfProvenanceInput {
+        ShelfProvenanceInput {
+            current_ticker: ticker.into(),
+            current_sponsor: "NewCo Therapeutics".into(),
+            program_name: format!("{ticker}-1"),
+            inchikey: None,
+            synonyms: vec![syn.into()],
+            prior_trials: Vec::new(),
+            patent_transfers: Vec::new(),
+            current_stage: ProgramStage::Phase2,
+            highest_derisked_phase_at_shelving: None,
+            shelving_notes: Vec::new(),
+            is_focused_biotech_acquirer: true,
+            upfront_deal_value_usd_m: None,
+        }
+    }
+
+    fn prior_trial(nct: &str, sponsor: &str, name: &str, why: &str) -> PriorClinicalTrialRecord {
+        PriorClinicalTrialRecord {
+            nct_id: nct.into(),
+            lead_sponsor: sponsor.into(),
+            collaborators: Vec::new(),
+            other_names: vec![name.into()],
+            max_phase: ProgramStage::Phase2,
+            overall_status: "TERMINATED".into(),
+            why_stopped: Some(why.into()),
+        }
+    }
+
     #[test]
     fn off_target_safety_blowup_flags_sympathy_crash_and_read_through_risk() {
+        #[rustfmt::skip]
         let input = ShockwaveEventInput {
-            event_ticker: "BLOW".into(),
-            event_program: "BLW-101".into(),
-            target: "TYK2".into(),
-            pathway: "JAK-STAT".into(),
-            indication: "Plaque Psoriasis".into(),
-            outcome: ReadoutOutcome::OffTargetSafetyBlowup,
-            event_modality: DrugModality::SmallMolecule,
-            event_delivery_pk: DeliveryPkProfile::OralSystemic,
             event_selectivity_ratio: Some(dec!(3)),
             failure_mechanism_notes: Some("JAK1/2 off-target hematologic toxicity".into()),
-            peers: vec![
-                ShockwavePeerInput {
-                    ticker: "CLEAN".into(),
-                    company_name: "CleanSelect Bio".into(),
-                    program_name: "CLN-200".into(),
-                    target: "TYK2".into(),
-                    pathway: "JAK-STAT".into(),
-                    indication: "Plaque Psoriasis".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralSystemic,
-                    target_overlap: TargetPathwayOverlap::SameTargetDistinctBinding,
-                    stock_drawdown_pct: dec!(-24.0),
-                    selectivity_ratio: Some(dec!(120)),
-                    differentiation_notes: vec!["Allosteric JH2 binder >100x selective".into()],
-                },
-                ShockwavePeerInput {
-                    ticker: "METOO".into(),
-                    company_name: "MeToo Kinase".into(),
-                    program_name: "MTK-10".into(),
-                    target: "TYK2".into(),
-                    pathway: "JAK-STAT".into(),
-                    indication: "Plaque Psoriasis".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralSystemic,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-18.0),
-                    selectivity_ratio: Some(dec!(4)),
-                    differentiation_notes: vec![],
-                },
-            ],
+            ..ev("BLOW", "TYK2", "JAK-STAT", "Plaque Psoriasis", ReadoutOutcome::OffTargetSafetyBlowup, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
+                ShockwavePeerInput { selectivity_ratio: Some(dec!(120)), differentiation_notes: vec!["Allosteric JH2 binder >100x selective".into()], ..peer("CLEAN", "TYK2", "JAK-STAT", "Plaque Psoriasis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::SameTargetDistinctBinding, dec!(-24.0)) },
+                ShockwavePeerInput { selectivity_ratio: Some(dec!(4)), ..peer("METOO", "TYK2", "JAK-STAT", "Plaque Psoriasis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-18.0)) },
+            ])
         };
-
         let report = scan_readout_shockwave(&input);
         assert_eq!(report.sympathy_crash_count, 1);
         assert_eq!(report.read_through_risk_count, 1);
@@ -973,125 +1021,50 @@ mod tests {
 
     #[test]
     fn positive_efficacy_creates_validation_tailwind_for_differentiated_peer() {
-        let input = ShockwaveEventInput {
-            event_ticker: "LEAD".into(),
-            event_program: "LD-1".into(),
-            target: "TL1A".into(),
-            pathway: "TNFSF15-DR3".into(),
-            indication: "Ulcerative Colitis".into(),
-            outcome: ReadoutOutcome::PositiveEfficacy,
-            event_modality: DrugModality::Antibody,
-            event_delivery_pk: DeliveryPkProfile::IvSystemic,
-            event_selectivity_ratio: None,
-            failure_mechanism_notes: None,
-            peers: vec![
-                ShockwavePeerInput {
-                    ticker: "SUBQ".into(),
-                    company_name: "SubQ Bio".into(),
-                    program_name: "SQ-TL1A".into(),
-                    target: "TL1A".into(),
-                    pathway: "TNFSF15-DR3".into(),
-                    indication: "Ulcerative Colitis".into(),
-                    modality: DrugModality::Antibody,
-                    delivery_pk: DeliveryPkProfile::SubcutaneousDepot,
-                    target_overlap: TargetPathwayOverlap::SameTargetDistinctBinding,
-                    stock_drawdown_pct: dec!(2.5),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec!["Q8W subcutaneous half-life extended".into()],
-                },
-                ShockwavePeerInput {
-                    ticker: "UNREL".into(),
-                    company_name: "Unrelated IBD".into(),
-                    program_name: "U-9".into(),
-                    target: "S1PR1".into(),
-                    pathway: "Sphingosine".into(),
-                    indication: "Ulcerative Colitis".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralSystemic,
-                    target_overlap: TargetPathwayOverlap::RelatedIndicationDistinctTarget,
-                    stock_drawdown_pct: dec!(1.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec![],
-                },
-            ],
-        };
-
+        #[rustfmt::skip]
+        let input = ev("LEAD", "TL1A", "TNFSF15-DR3", "Ulcerative Colitis", ReadoutOutcome::PositiveEfficacy, DrugModality::Antibody, DeliveryPkProfile::IvSystemic, vec![
+            ShockwavePeerInput { differentiation_notes: vec!["Q8W subcutaneous half-life extended".into()], ..peer("SUBQ", "TL1A", "TNFSF15-DR3", "Ulcerative Colitis", DrugModality::Antibody, DeliveryPkProfile::SubcutaneousDepot, TargetPathwayOverlap::SameTargetDistinctBinding, dec!(2.5)) },
+            peer("UNREL", "S1PR1", "Sphingosine", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::RelatedIndicationDistinctTarget, dec!(1.0)),
+        ]);
         let report = scan_readout_shockwave(&input);
         assert_eq!(report.validation_tailwind_count, 1);
         assert_eq!(report.neutral_peer_count, 1);
         assert_eq!(report.top_alpha_opportunity.as_deref(), Some("SUBQ"));
-
-        let subq = &report.assessments[0];
-        assert_eq!(subq.ticker, "SUBQ");
+        assert_eq!(report.assessments[0].ticker, "SUBQ");
         assert_eq!(
-            subq.classification,
+            report.assessments[0].classification,
             ShockwavePeerClassification::ValidationTailwind
         );
-        assert!(subq.shockwave_alpha_score >= dec!(65));
+        assert!(report.assessments[0].shockwave_alpha_score >= dec!(65));
     }
 
     #[test]
     fn on_target_safety_blowup_penalizes_systemic_exact_peer_but_spares_gut_restricted() {
+        #[rustfmt::skip]
         let input = ShockwaveEventInput {
-            event_ticker: "SYST".into(),
-            event_program: "SYS-9".into(),
-            target: "Pan-JAK".into(),
-            pathway: "JAK-STAT".into(),
-            indication: "Ulcerative Colitis".into(),
-            outcome: ReadoutOutcome::OnTargetSafetyBlowup,
-            event_modality: DrugModality::SmallMolecule,
-            event_delivery_pk: DeliveryPkProfile::OralSystemic,
-            event_selectivity_ratio: None,
             failure_mechanism_notes: Some("On-target systemic MACE / thrombosis".into()),
-            peers: vec![
-                ShockwavePeerInput {
-                    ticker: "GUTX".into(),
-                    company_name: "GutLocal Bio".into(),
-                    program_name: "GUT-1".into(),
-                    target: "Pan-JAK".into(),
-                    pathway: "JAK-STAT".into(),
-                    indication: "Ulcerative Colitis".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralGutRestricted,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-19.5),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec!["<1% systemic bioavailability".into()],
-                },
-                ShockwavePeerInput {
-                    ticker: "SYST2".into(),
-                    company_name: "Systemic Peer".into(),
-                    program_name: "SYS-2".into(),
-                    target: "Pan-JAK".into(),
-                    pathway: "JAK-STAT".into(),
-                    indication: "Ulcerative Colitis".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralSystemic,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-20.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec![],
-                },
-            ],
+            ..ev("SYST", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", ReadoutOutcome::OnTargetSafetyBlowup, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
+                ShockwavePeerInput { differentiation_notes: vec!["<1% systemic bioavailability".into()], ..peer("GUTX", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralGutRestricted, TargetPathwayOverlap::ExactTarget, dec!(-19.5)) },
+                peer("SYST2", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-20.0)),
+            ])
         };
-
         let report = scan_readout_shockwave(&input);
-        let gutx = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "GUTX")
-            .unwrap();
-        let syst2 = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "SYST2")
-            .unwrap();
         assert_eq!(
-            gutx.classification,
+            report
+                .assessments
+                .iter()
+                .find(|a| a.ticker == "GUTX")
+                .unwrap()
+                .classification,
             ShockwavePeerClassification::SympathyCrashOpportunity
         );
         assert_eq!(
-            syst2.classification,
+            report
+                .assessments
+                .iter()
+                .find(|a| a.ticker == "SYST2")
+                .unwrap()
+                .classification,
             ShockwavePeerClassification::ReadThroughRisk
         );
     }
@@ -1099,23 +1072,14 @@ mod tests {
     #[test]
     fn shelf_arbitrage_rewards_non_scientific_phase2_big_pharma_origin() {
         let input = ShelfProvenanceInput {
-            current_ticker: "NEWT".into(),
-            current_sponsor: "NewCo Therapeutics".into(),
-            program_name: "NWT-401".into(),
             inchikey: Some("XLYOFNOQVPJJNP-UHFFFAOYSA-N".into()),
             synonyms: vec!["NWT-401".into(), "PF-06821497".into()],
-            prior_trials: vec![PriorClinicalTrialRecord {
-                nct_id: "NCT03460977".into(),
-                lead_sponsor: "Pfizer".into(),
-                collaborators: vec![],
-                other_names: vec!["PF-06821497".into()],
-                max_phase: ProgramStage::Phase2,
-                overall_status: "TERMINATED".into(),
-                why_stopped: Some(
-                    "Strategic reprioritization following merger portfolio overlap; not due to safety or efficacy."
-                        .into(),
-                ),
-            }],
+            prior_trials: vec![prior_trial(
+                "NCT03460977",
+                "Pfizer",
+                "PF-06821497",
+                "Strategic reprioritization following merger portfolio overlap; not due to safety or efficacy.",
+            )],
             patent_transfers: vec![PatentTransferHop {
                 patent_or_application_id: "US10858342B2".into(),
                 assignor: "PFIZER INC.".into(),
@@ -1123,13 +1087,10 @@ mod tests {
                 recorded_date: Some("2024-06-15".into()),
                 conveyance_text: "ASSIGNMENT OF ASSIGNORS INTEREST".into(),
             }],
-            current_stage: ProgramStage::Phase2,
-            highest_derisked_phase_at_shelving: None,
             shelving_notes: vec!["FTC divestiture / portfolio overlap post-merger".into()],
-            is_focused_biotech_acquirer: true,
             upfront_deal_value_usd_m: Some(dec!(15)),
+            ..shelf("NEWT", "NWT-401")
         };
-
         let report = evaluate_shelf_arbitrage(&input);
         assert!(report.big_pharma_origin_detected);
         assert_eq!(report.ancestral_big_pharma, vec!["Pfizer".to_string()]);
@@ -1155,30 +1116,15 @@ mod tests {
     #[test]
     fn shelf_arbitrage_penalizes_scientific_failure_even_with_big_pharma_origin() {
         let input = ShelfProvenanceInput {
-            current_ticker: "ZOMB".into(),
-            current_sponsor: "Zombie Bio".into(),
-            program_name: "ZMB-1".into(),
-            inchikey: None,
-            synonyms: vec!["AZD9999".into()],
-            prior_trials: vec![PriorClinicalTrialRecord {
-                nct_id: "NCT04000001".into(),
-                lead_sponsor: "AstraZeneca".into(),
-                collaborators: vec![],
-                other_names: vec!["AZD9999".into()],
-                max_phase: ProgramStage::Phase2,
-                overall_status: "TERMINATED".into(),
-                why_stopped: Some(
-                    "Terminated for futility; failed to meet primary endpoint.".into(),
-                ),
-            }],
-            patent_transfers: vec![],
-            current_stage: ProgramStage::Phase2,
+            prior_trials: vec![prior_trial(
+                "NCT04000001",
+                "AstraZeneca",
+                "AZD9999",
+                "Terminated for futility; failed to meet primary endpoint.",
+            )],
             highest_derisked_phase_at_shelving: Some(ProgramStage::Phase2),
-            shelving_notes: vec![],
-            is_focused_biotech_acquirer: true,
-            upfront_deal_value_usd_m: None,
+            ..shelf("ZOMB", "AZD9999")
         };
-
         let report = evaluate_shelf_arbitrage(&input);
         assert!(report.big_pharma_origin_detected);
         assert_eq!(report.ancestral_big_pharma, vec!["AstraZeneca".to_string()]);
@@ -1212,115 +1158,68 @@ mod tests {
 
     #[test]
     fn pk_formulation_failure_flags_distinct_delivery_sympathy_crash_and_same_pk_risk() {
+        #[rustfmt::skip]
         let input = ShockwaveEventInput {
-            event_ticker: "POORPK".into(),
-            event_program: "PPK-1".into(),
-            target: "LRRK2".into(),
-            pathway: "Autophagy".into(),
-            indication: "Parkinson's Disease".into(),
-            outcome: ReadoutOutcome::PkFormulationFailure,
-            event_modality: DrugModality::SmallMolecule,
-            event_delivery_pk: DeliveryPkProfile::OralSystemic,
-            event_selectivity_ratio: None,
             failure_mechanism_notes: Some("Insufficient CSF trough exposure".into()),
-            peers: vec![
-                ShockwavePeerInput {
-                    ticker: "BRAIN".into(),
-                    company_name: "BrainPenetrant Bio".into(),
-                    program_name: "BP-2".into(),
-                    target: "LRRK2".into(),
-                    pathway: "Autophagy".into(),
-                    indication: "Parkinson's Disease".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralCnsPenetrant,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-16.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec!["Kp,uu > 0.8".into()],
-                },
-                ShockwavePeerInput {
-                    ticker: "SAMEPK".into(),
-                    company_name: "SamePK Bio".into(),
-                    program_name: "SPK-1".into(),
-                    target: "LRRK2".into(),
-                    pathway: "Autophagy".into(),
-                    indication: "Parkinson's Disease".into(),
-                    modality: DrugModality::SmallMolecule,
-                    delivery_pk: DeliveryPkProfile::OralSystemic,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-14.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec![],
-                },
-            ],
+            ..ev("POORPK", "LRRK2", "Autophagy", "Parkinson's Disease", ReadoutOutcome::PkFormulationFailure, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
+                ShockwavePeerInput { differentiation_notes: vec!["Kp,uu > 0.8".into()], ..peer("BRAIN", "LRRK2", "Autophagy", "Parkinson's Disease", DrugModality::SmallMolecule, DeliveryPkProfile::OralCnsPenetrant, TargetPathwayOverlap::ExactTarget, dec!(-16.0)) },
+                peer("SAMEPK", "LRRK2", "Autophagy", "Parkinson's Disease", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-14.0)),
+            ])
         };
-
         let report = scan_readout_shockwave(&input);
-        let brain = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "BRAIN")
-            .unwrap();
-        let samepk = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "SAMEPK")
-            .unwrap();
         assert_eq!(
-            brain.classification,
+            report
+                .assessments
+                .iter()
+                .find(|a| a.ticker == "BRAIN")
+                .unwrap()
+                .classification,
             ShockwavePeerClassification::SympathyCrashOpportunity
         );
         assert_eq!(
-            samepk.classification,
+            report
+                .assessments
+                .iter()
+                .find(|a| a.ticker == "SAMEPK")
+                .unwrap()
+                .classification,
             ShockwavePeerClassification::ReadThroughRisk
         );
     }
 
     #[test]
     fn efficacy_failure_flags_exact_target_risk_and_spares_distinct_target_sympathy_crash() {
-        let input = ShockwaveEventInput {
-            event_ticker: "MISS".into(),
-            event_program: "MS-1".into(),
-            target: "TIGIT".into(),
-            pathway: "Checkpoint".into(),
-            indication: "NSCLC".into(),
-            outcome: ReadoutOutcome::EfficacyFailure,
-            event_modality: DrugModality::Antibody,
-            event_delivery_pk: DeliveryPkProfile::IvSystemic,
-            event_selectivity_ratio: None,
-            failure_mechanism_notes: None,
-            peers: vec![
-                ShockwavePeerInput {
-                    ticker: "CLONE".into(),
-                    company_name: "CloneTigit".into(),
-                    program_name: "CT-1".into(),
-                    target: "TIGIT".into(),
-                    pathway: "Checkpoint".into(),
-                    indication: "NSCLC".into(),
-                    modality: DrugModality::Antibody,
-                    delivery_pk: DeliveryPkProfile::IvSystemic,
-                    target_overlap: TargetPathwayOverlap::ExactTarget,
-                    stock_drawdown_pct: dec!(-30.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec![],
-                },
-                ShockwavePeerInput {
-                    ticker: "DIFF".into(),
-                    company_name: "DistinctADC".into(),
-                    program_name: "DA-7".into(),
-                    target: "TROP2".into(),
-                    pathway: "Cytotoxic".into(),
-                    indication: "NSCLC".into(),
-                    modality: DrugModality::Adc,
-                    delivery_pk: DeliveryPkProfile::TargetedAdcConjugate,
-                    target_overlap: TargetPathwayOverlap::RelatedIndicationDistinctTarget,
-                    stock_drawdown_pct: dec!(-12.0),
-                    selectivity_ratio: None,
-                    differentiation_notes: vec![],
-                },
+        let input = ev(
+            "MISS",
+            "TIGIT",
+            "Checkpoint",
+            "NSCLC",
+            ReadoutOutcome::EfficacyFailure,
+            DrugModality::Antibody,
+            DeliveryPkProfile::IvSystemic,
+            vec![
+                peer(
+                    "CLONE",
+                    "TIGIT",
+                    "Checkpoint",
+                    "NSCLC",
+                    DrugModality::Antibody,
+                    DeliveryPkProfile::IvSystemic,
+                    TargetPathwayOverlap::ExactTarget,
+                    dec!(-30.0),
+                ),
+                peer(
+                    "DIFF",
+                    "TROP2",
+                    "Cytotoxic",
+                    "NSCLC",
+                    DrugModality::Adc,
+                    DeliveryPkProfile::TargetedAdcConjugate,
+                    TargetPathwayOverlap::RelatedIndicationDistinctTarget,
+                    dec!(-12.0),
+                ),
             ],
-        };
-
+        );
         let report = scan_readout_shockwave(&input);
         assert_eq!(report.read_through_risk_count, 1);
         assert_eq!(report.sympathy_crash_count, 1);
@@ -1329,24 +1228,14 @@ mod tests {
 
     #[test]
     fn all_seventeen_seeded_big_pharma_sponsors_match_and_unknown_shelving_scores_moderately() {
+        #[rustfmt::skip]
         let samples = [
-            ("Pfizer Inc.", "Pfizer"),
-            ("F. Hoffmann-La Roche", "Roche"),
-            ("Novartis Pharmaceuticals", "Novartis"),
-            ("Bristol-Myers Squibb", "BMS"),
-            ("Merck Sharp & Dohme", "Merck"),
-            ("AstraZeneca AB", "AstraZeneca"),
-            ("Sanofi-Aventis", "Sanofi"),
-            ("GlaxoSmithKline", "GSK"),
-            ("Eli Lilly and Company", "Eli Lilly"),
-            ("AbbVie Inc.", "AbbVie"),
-            ("Janssen Biotech", "J&J / Janssen"),
-            ("Amgen Inc.", "Amgen"),
-            ("Takeda Pharmaceutical", "Takeda"),
-            ("Biogen Idec", "Biogen"),
-            ("Gilead Sciences", "Gilead"),
-            ("Boehringer Ingelheim", "Boehringer Ingelheim"),
-            ("Bayer AG", "Bayer"),
+            ("Pfizer Inc.", "Pfizer"), ("F. Hoffmann-La Roche", "Roche"), ("Novartis Pharmaceuticals", "Novartis"),
+            ("Bristol-Myers Squibb", "BMS"), ("Merck Sharp & Dohme", "Merck"), ("AstraZeneca AB", "AstraZeneca"),
+            ("Sanofi-Aventis", "Sanofi"), ("GlaxoSmithKline", "GSK"), ("Eli Lilly and Company", "Eli Lilly"),
+            ("AbbVie Inc.", "AbbVie"), ("Janssen Biotech", "J&J / Janssen"), ("Amgen Inc.", "Amgen"),
+            ("Takeda Pharmaceutical", "Takeda"), ("Biogen Idec", "Biogen"), ("Gilead Sciences", "Gilead"),
+            ("Boehringer Ingelheim", "Boehringer Ingelheim"), ("Bayer AG", "Bayer"),
         ];
         for (raw, expected) in samples {
             assert_eq!(
@@ -1355,22 +1244,11 @@ mod tests {
                 "failed on {raw}"
             );
         }
-
-        let unknown_input = ShelfProvenanceInput {
-            current_ticker: "UNKN".into(),
-            current_sponsor: "Focused Bio".into(),
-            program_name: "UK-1".into(),
-            inchikey: None,
-            synonyms: vec!["GSK2857916".into()],
-            prior_trials: vec![],
-            patent_transfers: vec![],
+        let report = evaluate_shelf_arbitrage(&ShelfProvenanceInput {
             current_stage: ProgramStage::Phase1_2,
             highest_derisked_phase_at_shelving: Some(ProgramStage::Phase1_2),
-            shelving_notes: vec![],
-            is_focused_biotech_acquirer: true,
-            upfront_deal_value_usd_m: None,
-        };
-        let report = evaluate_shelf_arbitrage(&unknown_input);
+            ..shelf("UNKN", "GSK2857916")
+        });
         assert!(report.big_pharma_origin_detected);
         assert_eq!(report.shelving_reason, ShelvingReason::Unknown);
         assert!(report.shelf_arbitrage_score > dec!(40) && report.shelf_arbitrage_score < dec!(80));
