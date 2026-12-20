@@ -1,0 +1,23 @@
+{
+  "tome-index-refresh": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ../scripts/gen_index.py --if-stale --hook",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../scripts/gen_index.py --if-stale --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

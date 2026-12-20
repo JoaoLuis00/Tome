@@ -1,0 +1,14 @@
+# Search ignore rules for ripgrep (rg), fd, and similar tools
+target/
+web/node_modules/
+web/dist/
+web/playwright-report/
+web/test-results/
+Cargo.lock
+web/package-lock.json
+*.db
+*.db-shm
+*.db-wal
+docs/assets/
+.system_generated/
+.agents/index/

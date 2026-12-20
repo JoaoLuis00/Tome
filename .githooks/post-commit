@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Refresh .agents/index/ after each commit (fast, non-blocking).
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+python3 "$ROOT/scripts/gen_index.py" --quiet >/dev/null 2>&1 || true

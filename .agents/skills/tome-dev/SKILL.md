@@ -2,10 +2,10 @@
 name: tome-dev
 description: >-
   Project-specific API cheatsheet and file landmarks for Tome (yahoo_finance_api
-  4.2.0 usage, lightweight-charts v5 usage, rust-embed frontend rebuild flow, and
-  grep landmarks for large files). Activate when modifying market data fetching,
-  Svelte charts, Axum routes, SQLite migrations, or CLI subcommands so you do not
-  re-scan crate sources or whole 2,000-line files.
+  4.2.0 usage, lightweight-charts v5 usage, build.rs frontend rebuild flow, and
+  index/grep landmarks for large files). Activate when modifying market data
+  fetching, Svelte charts, Axum routes, SQLite migrations, or CLI subcommands so
+  you do not re-scan crate sources or whole 2,000-line files.
 ---
 
 # Tome Internals & API Cheatsheet
@@ -34,9 +34,9 @@ description: >-
    ```bash
    bash -lc 'npm --prefix web run check && npm --prefix web run build'
    ```
-2. Refresh `rust-embed` + verify Rust (sandboxed, `WaitMsBeforeAsync: 10000`):
+2. Verify Rust (`build.rs` auto-embeds `web/dist/`, sandboxed, `WaitMsBeforeAsync: 10000`):
    ```bash
-   touch src/app/server.rs && cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
+   cargo fmt && cargo clippy -q --all-targets -- -D warnings && cargo test -q
    ```
 
 ## Demo Sandbox & UI Screenshot Capture
@@ -65,32 +65,24 @@ description: >-
 
 Stylesheet import order in `web/src/main.ts` (**later files override earlier ones** — check `archival.css` first for Archival Desk overrides before editing `styles.css` or `research.css`):
 
-1. `web/src/styles/tokens.css` (~207 lines) — color/font/spacing CSS variables, light & dark themes, semantic tokens (`--pos`, `--neg`, `--warn`).
-2. `web/src/styles.css` (~2.3k lines) — legacy base layout, buttons (`.btn`, `.btn-ghost`), tables (`.data-table`), modals, `OverviewView`, `TransactionsView`, `TickerView` base (`grep -n "^/\*" web/src/styles.css`).
-3. `web/src/styles/research.css` (~2.0k lines) — `TickerResearchView`, `TickerFilingsRunway`, `TickerCatalystsView`, `TickerPipelineView`, `TickerPressReleases`, `TickerFundOwnership`, `ResearchHubView`, `BiotechMatrix`, `CatalystCalendar`, `HedgeFundsView`, `AlertsInbox`.
-4. `web/src/styles/trial-intelligence.css` (~340 lines) — `TrialDetailDrawer`, `ProgramLandscapeModal`.
-5. `web/src/styles/target-biology.css` (~494 lines) — `TargetHubView`, `LiteraturePanel`.
-6. `web/src/styles/clinical-evidence.css` (~429 lines) — `ProgramEvidenceDrawer`, `TrialReadoutsPanel`.
-7. `web/src/styles/workspace.css` (~378 lines) — `TopBar`, `TabBar`, `WatchlistRail`, workspace shell grid.
-8. `web/src/styles/archival.css` (~1.9k lines) — Archival Desk theme overrides across workspace, ticker dock, filings/catalysts/pipeline controls, and hub views.
-9. `web/src/styles/command-palette.css` (~430 lines) — `CommandPalette`.
+1. `web/src/styles/tokens.css` — color/font/spacing CSS variables, light & dark themes, semantic tokens (`--pos`, `--neg`, `--warn`).
+2. `web/src/styles.css` (~2.2k lines) — base layout, buttons, tables, modals, `OverviewView`, `TransactionsView`, `TickerView` (`grep -n "^/\*" web/src/styles.css`).
+3. `web/src/styles/research.css` (~2.0k lines) — ticker research tabs & hub views (`TickerResearchView`, `BiotechMatrix`, `CatalystCalendar`, `HedgeFundsView`, `AlertsInbox`, `DiscoveryRadar`).
+4. `web/src/styles/primitives.css` — shared feature UI primitives.
+5. `web/src/styles/trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `moa-alpha.css`, `forensics.css`, `phase9a.css`, `phase9b.css`, `phase9c.css` — feature-scoped styles.
+6. `web/src/styles/workspace.css` — `TopBar`, `TabBar`, `WatchlistRail`, workspace shell grid.
+7. `web/src/styles/archival.css` (~1.9k lines) — Archival Desk theme overrides across workspace, ticker dock, filings/catalysts/pipeline controls, and hub views.
+8. `web/src/styles/command-palette.css` — `CommandPalette`.
 
-## Module Layout & Large-File Grep Landmarks
+## Generated Index & Large-File Landmarks
 
-- `src/app/server.rs` + `src/app/server/`:
-  - Routes, `ResearchServices` & `WebAssets` embed: `src/app/server.rs` (`grep -n "\.route(" src/app/server.rs`)
-  - Core handlers: `portfolios.rs`, `assets.rs`, `transactions.rs`, `snapshot.rs`, `performance.rs`, `market.rs`, `watchlist.rs`, `command_palette.rs`, `tests.rs`
-  - Research / 7A–7C handlers: `research.rs`, `filings.rs`, `pipeline.rs`, `funds.rs`, `alerts.rs`, `target_biology.rs`, `clinical_evidence.rs`
-- `src/app/cli.rs` + `src/app/cli/`:
-  - Dispatch & resolvers: `src/app/cli.rs`
-  - Submodules: `args.rs`, `manage.rs`, `reports.rs`, `research.rs`, `funds.rs`, `alerts.rs`, `format.rs`, `tests.rs`
-- `src/app/storage.rs` + `src/app/storage/`:
-  - `Store` & error/cache types: `src/app/storage.rs`
-  - Submodules: `migrations.rs` (v1–v14), `portfolio.rs`, `cache.rs`, `research.rs`, `filings.rs`, `pipeline.rs`, `funds.rs`, `alerts.rs`, `target_biology.rs`, `clinical_evidence.rs`, `tests.rs`
-- `src/app/research_providers/`:
-  - `sec_edgar.rs`, `sec_13f.rs`, `clinical_trials.rs`, `press_releases.rs`, `open_targets.rs`, `europe_pmc.rs`, `openfda.rs`
-- `web/src/styles.css` + `web/src/styles/`:
-  - Base sections: `grep -n "^/\*" web/src/styles.css`
-  - Modular styles: `tokens.css`, `workspace.css`, `archival.css`, `research.css`, `trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `command-palette.css`
-- `web/src/components/TickerView.svelte` (~1.5k lines):
-  - Script vs template vs style split: `grep -n "^<script\|^</script>\|^<style" web/src/components/TickerView.svelte`
+Query `.agents/index/` first with `rg` instead of scanning the codebase (auto-refreshed via `.agents/hooks.json` on session start / source edits and `.githooks/` on commit/merge/checkout/rebase; manual refresh: `python3 scripts/gen_index.py`, <0.5s sandboxed). For structural Rust/TS queries or refactors, use `ast-grep` (not `sg`).
+
+- `.agents/index/symbols.tsv` — `path:line`, kind, symbol name, and signature for Rust `pub`/`pub(crate)` items (excluding test modules), TS exports, and Svelte components/functions.
+- `.agents/index/routes.tsv` — all Axum REST routes (`method`, `path`, `handler`, `file:line`) across `src/app/server.rs` and every `src/app/server/*.rs` subrouter.
+- `.agents/index/tables.tsv` — all SQLite tables (v1–v23) with line numbers in `src/app/storage/migrations.rs` and column lists.
+- `.agents/index/slices.md` — vertical-slice file map by layer plus summaries of grouped modules (`phase9a`, `phase9b`, `phase9c`, `causal_synthesis`, etc.).
+
+Quick fallback landmarks for large files:
+- `web/src/styles.css`: `grep -n "^/\*" web/src/styles.css`
+- `web/src/components/TickerView.svelte` (~1.8k lines): `grep -n "^<script\|^</script>\|^<style" web/src/components/TickerView.svelte`
