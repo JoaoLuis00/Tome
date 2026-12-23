@@ -69,6 +69,18 @@ pub(crate) fn build_asset_scorecard(
     today: NaiveDate,
     live_landscape_p23: Option<usize>,
 ) -> Result<InvestmentScorecard, ApiError> {
+    build_asset_scorecard_with_ipo(store, asset_id, today, live_landscape_p23, None)
+}
+
+/// Variant of `build_asset_scorecard` that reuses a pre-loaded `IpoContext` to avoid
+/// repeated bulk SQLite queries inside multi-asset callers (e.g. Discovery Radar).
+pub(crate) fn build_asset_scorecard_with_ipo(
+    store: &Store,
+    asset_id: AssetId,
+    today: NaiveDate,
+    live_landscape_p23: Option<usize>,
+    shared_ipo_ctx: Option<&super::ipo::IpoContext>,
+) -> Result<InvestmentScorecard, ApiError> {
     let asset = store
         .get_asset(asset_id)?
         .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
@@ -161,7 +173,14 @@ pub(crate) fn build_asset_scorecard(
     }
 
     let overrides = store.list_scorecard_overrides(asset_id)?;
-    let ipo_ctx = super::ipo::IpoContext::load(store)?;
+    let owned_ipo_ctx;
+    let ipo_ctx = match shared_ipo_ctx {
+        Some(ctx) => ctx,
+        None => {
+            owned_ipo_ctx = super::ipo::IpoContext::load(store)?;
+            &owned_ipo_ctx
+        }
+    };
     let ipo_status = ipo_ctx.resolve_for_asset(
         store,
         &asset,

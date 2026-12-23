@@ -20,6 +20,7 @@ use crate::research_data::Fetched13fFiling;
 #[derive(Debug, Default)]
 pub struct Cusip13fHistory {
     pub earliest_by_cusip: HashMap<String, NaiveDate>,
+    pub latest_by_cusip: HashMap<String, NaiveDate>,
     pub distinct_quarters: usize,
     pub latest_period: Option<NaiveDate>,
 }
@@ -574,7 +575,7 @@ impl Store {
     /// Returns multi-quarter 13F history across all enabled tracked funds' synced filings.
     pub fn list_cusip_earliest_13f_periods(&self) -> Result<Cusip13fHistory, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT h.cusip, MIN(f.period_of_report)
+            "SELECT h.cusip, MIN(f.period_of_report), MAX(f.period_of_report)
              FROM fund_13f_holdings h
              JOIN fund_13f_filings f ON f.id = h.filing_id
              JOIN tracked_funds tf ON tf.id = f.fund_id
@@ -584,13 +585,19 @@ impl Store {
         let rows = stmt.query_map([], |row| {
             let cusip: String = row.get(0)?;
             let earliest_str: String = row.get(1)?;
-            Ok((cusip, earliest_str))
+            let latest_str: String = row.get(2)?;
+            Ok((cusip, earliest_str, latest_str))
         })?;
-        let mut by_cusip = HashMap::new();
+        let mut earliest_by_cusip = HashMap::new();
+        let mut latest_by_cusip = HashMap::new();
         for row in rows {
-            let (cusip, earliest_str) = row?;
+            let (cusip, earliest_str, latest_str) = row?;
+            let key = cusip.to_ascii_uppercase();
             if let Ok(d) = NaiveDate::parse_from_str(&earliest_str, "%Y-%m-%d") {
-                by_cusip.insert(cusip.to_ascii_uppercase(), d);
+                earliest_by_cusip.insert(key.clone(), d);
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(&latest_str, "%Y-%m-%d") {
+                latest_by_cusip.insert(key, d);
             }
         }
 
@@ -607,7 +614,8 @@ impl Store {
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
 
         Ok(Cusip13fHistory {
-            earliest_by_cusip: by_cusip,
+            earliest_by_cusip,
+            latest_by_cusip,
             distinct_quarters: distinct_qtrs.max(0) as usize,
             latest_period,
         })

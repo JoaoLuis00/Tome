@@ -25,6 +25,7 @@ const MAX_ENRICH_TICKERS_PER_SYNC: usize = 15;
 pub(crate) struct IpoContext {
     ipo_cache: HashMap<String, CachedIssuerIpo>,
     earliest_13f_by_cusip: HashMap<String, NaiveDate>,
+    latest_13f_by_cusip: HashMap<String, NaiveDate>,
     prior_13f_quarters_synced: usize,
     latest_global_13f_period: Option<NaiveDate>,
     earliest_price_by_symbol: HashMap<String, NaiveDate>,
@@ -39,6 +40,7 @@ impl IpoContext {
         Ok(Self {
             ipo_cache,
             earliest_13f_by_cusip: history.earliest_by_cusip,
+            latest_13f_by_cusip: history.latest_by_cusip,
             prior_13f_quarters_synced,
             latest_global_13f_period: history.latest_period,
             earliest_price_by_symbol,
@@ -178,13 +180,18 @@ impl IpoContext {
             .as_deref()
             .and_then(|t| self.earliest_price_by_symbol.get(t).copied());
         let earliest_13f_period = self.earliest_13f_by_cusip.get(&cusip_upper).copied();
+        let latest_13f_period = self
+            .latest_13f_by_cusip
+            .get(&cusip_upper)
+            .copied()
+            .or(self.latest_global_13f_period);
 
         Ok(detect_ipo_status(&IpoDetectionInput {
             today,
             filings: &filings,
             market_first_trade_date: market_first_trade,
             earliest_daily_price_date,
-            latest_13f_period: self.latest_global_13f_period,
+            latest_13f_period,
             earliest_13f_period,
             prior_13f_quarters_synced: self.prior_13f_quarters_synced,
             new_specialist_count: specialist_new_count,
@@ -261,13 +268,17 @@ impl IpoContext {
         let earliest_13f_period = cusip_upper
             .as_deref()
             .and_then(|c| self.earliest_13f_by_cusip.get(c).copied());
+        let latest_13f_period = cusip_upper
+            .as_deref()
+            .and_then(|c| self.latest_13f_by_cusip.get(c).copied())
+            .or(self.latest_global_13f_period);
 
         Ok(detect_ipo_status(&IpoDetectionInput {
             today,
             filings: &filings,
             market_first_trade_date: market_first_trade,
             earliest_daily_price_date,
-            latest_13f_period: self.latest_global_13f_period,
+            latest_13f_period,
             earliest_13f_period,
             prior_13f_quarters_synced: self.prior_13f_quarters_synced,
             new_specialist_count: 0,

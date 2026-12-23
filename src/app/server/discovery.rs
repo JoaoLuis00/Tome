@@ -425,7 +425,13 @@ pub(crate) fn build_discovery_radar_from_store(
         candidate_asset_ids.insert(d.asset_id);
     }
     for asset_id in &candidate_asset_ids {
-        if let Ok(sc) = build_asset_scorecard(store, *asset_id, today, None) {
+        if let Ok(sc) = super::scorecard::build_asset_scorecard_with_ipo(
+            store,
+            *asset_id,
+            today,
+            None,
+            Some(&ipo_ctx),
+        ) {
             if let Some(ref ipo) = sc.ipo_status
                 && let Some(asset) = asset_by_id.get(asset_id)
             {

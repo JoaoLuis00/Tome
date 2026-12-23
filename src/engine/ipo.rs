@@ -76,7 +76,7 @@ pub fn detect_ipo_status(input: &IpoDetectionInput<'_>) -> Option<IpoStatus> {
             earliest_periodic.is_some_and(|d| d < ipo_date - Duration::days(30));
         let prior_13f_exists = input
             .earliest_13f_period
-            .is_some_and(|p| p < ipo_date - Duration::days(15));
+            .is_some_and(|p| p < ipo_date - Duration::days(5));
         let prior_market_exists = input
             .market_first_trade_date
             .is_some_and(|d| d < ipo_date - Duration::days(45));
@@ -101,7 +101,7 @@ pub fn detect_ipo_status(input: &IpoDetectionInput<'_>) -> Option<IpoStatus> {
             && !has_old_daily_price
             && input
                 .earliest_13f_period
-                .is_none_or(|p| p >= first_trade - Duration::days(15))
+                .is_none_or(|p| p >= first_trade - Duration::days(5))
         {
             return Some(build_confirmed_status(
                 first_trade,
@@ -121,6 +121,7 @@ pub fn detect_ipo_status(input: &IpoDetectionInput<'_>) -> Option<IpoStatus> {
         input.dilution_1y_pct,
         input.latest_13f_period,
         input.earliest_13f_period,
+        input.prior_13f_quarters_synced,
         input.new_specialist_count,
     ) {
         return Some(build_confirmed_status(
@@ -174,8 +175,9 @@ pub fn is_ipo_debut_quarter(
     if earliest_13f_period.is_some_and(|ep| ep < latest_p) {
         return false;
     }
+    // Allow small negative delta (up to -5d) when 424B4 is filed T+1/T+2 right after quarter-end.
     let delta_days = (latest_p - ipo_date).num_days();
-    (0..=IPO_DEBUT_QUARTER_MAX_DAYS).contains(&delta_days)
+    (-5..=IPO_DEBUT_QUARTER_MAX_DAYS).contains(&delta_days)
 }
 
 fn build_confirmed_status(
@@ -252,7 +254,8 @@ fn detect_sec_ipo_date(
         return Some(date);
     }
 
-    // Fallback to S-1 / F-1 / EFFECT only if not withdrawn and corroborated by trading/13F/EFFECT.
+    // Fallback to earliest S-1 / F-1 / EFFECT within the window so a later resale S-1 never
+    // masks an earlier EFFECT or shifts the anchor after the debut 13F quarter.
     let reg_anchor = filings
         .iter()
         .filter(|f| {
@@ -264,7 +267,7 @@ fn detect_sec_ipo_date(
                 )
         })
         .map(|f| f.filing_date)
-        .max();
+        .min();
 
     let reg_date = reg_anchor?;
     if latest_rw.is_some_and(|rw| rw >= reg_date) {
@@ -293,6 +296,7 @@ fn detect_sec_ipo_date(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_sec_reverse_merger_date(
     filings: &[SecFiling],
     window_start: NaiveDate,
@@ -300,6 +304,7 @@ fn detect_sec_reverse_merger_date(
     dilution_1y_pct: Option<Decimal>,
     latest_13f_period: Option<NaiveDate>,
     earliest_13f_period: Option<NaiveDate>,
+    prior_13f_quarters_synced: usize,
     new_specialist_count: usize,
 ) -> Option<NaiveDate> {
     let merger_8k_date = filings
@@ -318,7 +323,8 @@ fn detect_sec_reverse_merger_date(
             && (f.filing_date - merger_8k_date).num_days().abs() <= 180
     });
     let has_massive_share_conversion = dilution_1y_pct.is_some_and(|d| d >= dec!(500));
-    let has_debut_syndicate = latest_13f_period.is_some()
+    let has_debut_syndicate = prior_13f_quarters_synced >= MIN_PRIOR_13F_QUARTERS_FOR_HEURISTIC
+        && latest_13f_period.is_some()
         && earliest_13f_period == latest_13f_period
         && new_specialist_count >= 2;
 
