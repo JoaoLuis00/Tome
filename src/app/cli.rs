@@ -3,14 +3,17 @@
 
 mod alerts;
 mod args;
+mod brief;
 mod format;
 mod funds;
 mod manage;
+mod output;
 mod quick_screen;
 mod reports;
 mod research;
 #[cfg(test)]
 mod tests;
+mod watchlist;
 
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -37,7 +40,7 @@ use crate::research_data::ResearchDataError;
 
 pub use args::{
     AlertsCommand, AssetCommand, Cli, Command, FundsCommand, PortfolioCommand, ResearchCommand,
-    TxCommand,
+    TxCommand, WatchlistCommand,
 };
 
 use format::{format_money, format_qty, short_id};
@@ -275,6 +278,7 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
     research_services: &ResearchServices,
     out: &mut W,
 ) -> Result<(), CliError> {
+    let output = output::OutputOptions::from_cli(cli.compact, cli.fields.as_deref());
     match cli.command {
         Command::Portfolio { action } => manage::handle_portfolio(action, store, out),
         Command::Asset { action } => manage::handle_asset(action, store, provider, out).await,
@@ -393,7 +397,7 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
         }
         Command::Tx { action } => manage::handle_tx(action, store, &cli.portfolio, out),
         Command::Holdings { all, json } => {
-            reports::handle_holdings(store, &cli.portfolio, all, json, out)
+            reports::handle_holdings(store, &cli.portfolio, all, json, &output, out)
         }
         Command::Snapshot {
             offline,
@@ -407,6 +411,7 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
                 offline,
                 ttl_mins,
                 json,
+                &output,
                 out,
             )
             .await
@@ -425,24 +430,31 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
                 offline,
                 ttl_mins,
                 json,
+                &output,
                 out,
             )
             .await
         }
         Command::Research { action } => {
-            research::handle_research(action, store, provider, research_services, out).await
+            research::handle_research(action, store, provider, research_services, &output, out)
+                .await
         }
         Command::Catalysts {
             held,
             days,
             all,
+            limit,
+            summary,
             json,
-        } => research::handle_catalysts(store, held, days, all, json, out),
+        } => research::handle_catalysts(store, held, days, all, limit, summary, json, &output, out),
+        Command::Watchlist { action } => {
+            watchlist::handle_watchlist(action, store, provider, &output, out).await
+        }
         Command::Funds { action } => {
-            funds::handle_funds(action, store, research_services, out).await
+            funds::handle_funds(action, store, research_services, &output, out).await
         }
         Command::Alerts { action } => {
-            alerts::handle_alerts(action, store, provider, research_services, out).await
+            alerts::handle_alerts(action, store, provider, research_services, &output, out).await
         }
         Command::Serve { .. } => {
             writeln!(out, "Use `cli::run` to start the HTTP server.")?;
@@ -593,12 +605,4 @@ fn resolve_transaction_id(
         1 => Ok(matches[0]),
         _ => Err(CliError::AmbiguousTransactionId(raw.to_string())),
     }
-}
-
-pub(super) fn write_json<W: Write, T: serde::Serialize + ?Sized>(
-    out: &mut W,
-    value: &T,
-) -> Result<(), CliError> {
-    writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
-    Ok(())
 }

@@ -31,9 +31,10 @@ use crate::engine::trial_analysis::{
 use crate::ids::ClinicalTrialId;
 use crate::market_data::MarketDataProvider;
 
-use super::format::{Align, format_money, render_table};
+use super::format::{Align, format_money};
+use super::output::OutputOptions;
 use super::research::{format_compact, resolve_sec_user_agent_cli};
-use super::{CliError, resolve_existing_asset, write_json};
+use super::{CliError, resolve_existing_asset};
 
 const MAX_DISCOVERED_TRIALS: usize = 15;
 const TRIAL_SEARCH_PAGE_SIZE: usize = 30;
@@ -190,17 +191,17 @@ pub(super) async fn discover_active_trials_for_asset(
 }
 
 #[derive(Serialize)]
-struct QuickScreenCliSyncSummary {
-    quote_synced: bool,
-    fundamentals_synced: bool,
-    filings_total: usize,
-    filings_docs_cached: usize,
-    xbrl_synced: bool,
-    trials_discovered: usize,
-    trials_synced: usize,
-    prs_fetched: usize,
+pub(super) struct QuickScreenCliSyncSummary {
+    pub quote_synced: bool,
+    pub fundamentals_synced: bool,
+    pub filings_total: usize,
+    pub filings_docs_cached: usize,
+    pub xbrl_synced: bool,
+    pub trials_discovered: usize,
+    pub trials_synced: usize,
+    pub prs_fetched: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -223,6 +224,7 @@ struct QuickScreenScorecardSummary {
     fail_count: usize,
     needs_data_count: usize,
     verdict: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     rules: Vec<ScorecardRuleResult>,
 }
 
@@ -269,10 +271,11 @@ struct QuickScreenSummaryRow {
     scorecard: QuickScreenScorecardSummary,
     top_catalysts: Vec<QuickScreenCatalyst>,
     forensics: QuickScreenForensicsSummary,
-    sync_summary: QuickScreenCliSyncSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_summary: Option<QuickScreenCliSyncSummary>,
 }
 
-async fn resolve_or_register_for_quick_screen<P: MarketDataProvider>(
+pub(super) async fn resolve_or_register_for_quick_screen<P: MarketDataProvider>(
     store: &Store,
     provider: &P,
     raw_ticker: &str,
@@ -332,7 +335,7 @@ async fn resolve_or_register_for_quick_screen<P: MarketDataProvider>(
     Ok((fallback, true))
 }
 
-async fn run_resilient_full_sync<P: MarketDataProvider>(
+pub(super) async fn run_resilient_full_sync<P: MarketDataProvider>(
     store: &Store,
     provider: &P,
     services: &ResearchServices,
@@ -544,7 +547,9 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     exchange: Option<&str>,
     stage_watchlist: bool,
     offline: bool,
+    summary: bool,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let mut seen = HashSet::new();
@@ -680,7 +685,7 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
             fail_count: sc.fail_count,
             needs_data_count: sc.needs_data_count,
             verdict: sc.summary_verdict,
-            rules: sc.rules,
+            rules: if summary { Vec::new() } else { sc.rules },
         };
 
         let mut top_catalysts: Vec<QuickScreenCatalyst> = store
@@ -784,12 +789,12 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
             scorecard,
             top_catalysts,
             forensics,
-            sync_summary,
+            sync_summary: if summary { None } else { Some(sync_summary) },
         });
     }
 
     if as_json {
-        write_json(out, &rows)?;
+        output.write_json(out, &rows)?;
         return Ok(());
     }
 
@@ -877,7 +882,7 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     write!(
         out,
         "{}",
-        render_table(
+        output.render_table_or_tsv(
             &[
                 "TICKER",
                 "PRICE",
@@ -906,12 +911,17 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
         )
     )?;
 
-    let any_warnings = rows.iter().any(|r| !r.sync_summary.warnings.is_empty());
+    let any_warnings = rows
+        .iter()
+        .filter_map(|r| r.sync_summary.as_ref())
+        .any(|s| !s.warnings.is_empty());
     if any_warnings {
         writeln!(out, "\nWarnings:")?;
         for r in &rows {
-            for w in &r.sync_summary.warnings {
-                writeln!(out, "  {}: {w}", r.ticker)?;
+            if let Some(s) = &r.sync_summary {
+                for w in &s.warnings {
+                    writeln!(out, "  {}: {w}", r.ticker)?;
+                }
             }
         }
     }
@@ -919,7 +929,7 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     Ok(())
 }
 
-fn truncate_text(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();

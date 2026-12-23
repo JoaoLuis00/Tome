@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::CliError;
 use super::args::FundsCommand;
+use super::output::{OutputOptions, render_tsv};
 use crate::app::server::ResearchServices;
 use crate::app::storage::Store;
 use crate::domain::funds::{
@@ -56,10 +57,11 @@ pub(super) async fn handle_funds<W: Write>(
     action: FundsCommand,
     store: &Store,
     services: &ResearchServices,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     match action {
-        FundsCommand::List { json } => handle_list(store, json, out),
+        FundsCommand::List { limit, json } => handle_list(store, limit, json, output, out),
         FundsCommand::Add {
             cik,
             name,
@@ -70,17 +72,41 @@ pub(super) async fn handle_funds<W: Write>(
             fund,
             quarters,
             json,
-        } => handle_sync(store, services, fund.as_deref(), quarters, json, out).await,
+        } => {
+            handle_sync(
+                store,
+                services,
+                fund.as_deref(),
+                quarters,
+                json,
+                output,
+                out,
+            )
+            .await
+        }
         FundsCommand::Consensus {
             limit,
             all_legs,
+            summary,
             json,
-        } => handle_consensus(store, limit, !all_legs, json, out),
+        } => handle_consensus(store, limit, !all_legs, summary, json, output, out),
     }
 }
 
-fn handle_list<W: Write>(store: &Store, as_json: bool, out: &mut W) -> Result<(), CliError> {
-    let funds = store.list_tracked_funds()?;
+fn handle_list<W: Write>(
+    store: &Store,
+    limit: Option<usize>,
+    as_json: bool,
+    output: &OutputOptions,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let mut funds = store.list_tracked_funds()?;
+    if let Some(lim) = limit
+        && lim > 0
+        && funds.len() > lim
+    {
+        funds.truncate(lim);
+    }
     let filings = store.list_all_fund_13f_filings()?;
 
     let mut latest_period: HashMap<TrackedFundId, NaiveDate> = HashMap::new();
@@ -110,11 +136,50 @@ fn handle_list<W: Write>(store: &Store, as_json: bool, out: &mut W) -> Result<()
                 }
             })
             .collect();
-        return super::write_json(out, &items);
+        return output.write_json(out, &items);
     }
 
     if funds.is_empty() {
         writeln!(out, "No tracked funds.")?;
+        return Ok(());
+    }
+
+    if output.compact {
+        let rows: Vec<Vec<String>> = funds
+            .into_iter()
+            .map(|f| {
+                let count = filing_count.get(&f.id).copied().unwrap_or(0);
+                let period = latest_period
+                    .get(&f.id)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "—".into());
+                vec![
+                    f.short_name,
+                    f.cik,
+                    f.category.as_str().to_string(),
+                    if f.enabled { "yes".into() } else { "no".into() },
+                    count.to_string(),
+                    period,
+                    f.name,
+                ]
+            })
+            .collect();
+        write!(
+            out,
+            "{}",
+            render_tsv(
+                &[
+                    "SHORT_NAME",
+                    "CIK",
+                    "CATEGORY",
+                    "ENABLED",
+                    "FILINGS",
+                    "LATEST_QTR",
+                    "NAME"
+                ],
+                &rows
+            )
+        )?;
         return Ok(());
     }
 
@@ -192,6 +257,7 @@ async fn handle_sync<W: Write>(
     fund_query: Option<&str>,
     quarters: usize,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let max_quarters = quarters.clamp(1, 8);
@@ -425,7 +491,7 @@ async fn handle_sync<W: Write>(
     }
 
     if as_json {
-        super::write_json(out, &summaries)?;
+        output.write_json(out, &summaries)?;
     } else {
         for item in &summaries {
             if let Some(ref err) = item.error {
@@ -465,11 +531,27 @@ async fn handle_sync<W: Write>(
     Ok(())
 }
 
+#[derive(Serialize)]
+struct ConsensusSummaryRow {
+    ticker: Option<String>,
+    cusip: String,
+    issuer_name: String,
+    holders_count: usize,
+    new_count: usize,
+    added_count: usize,
+    trimmed_count: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    total_value_usd: Decimal,
+    funds: Vec<String>,
+}
+
 fn handle_consensus<W: Write>(
     store: &Store,
     limit: usize,
     equity_only: bool,
+    summary: bool,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let funds = store.list_tracked_funds()?;
@@ -572,13 +654,68 @@ fn handle_consensus<W: Write>(
     }
 
     if as_json {
-        return super::write_json(out, &rows);
+        if summary {
+            let slim: Vec<ConsensusSummaryRow> = rows
+                .into_iter()
+                .map(|r| ConsensusSummaryRow {
+                    ticker: r.ticker,
+                    cusip: r.cusip,
+                    issuer_name: r.issuer_name,
+                    holders_count: r.holders_count,
+                    new_count: r.new_count,
+                    added_count: r.added_count,
+                    trimmed_count: r.trimmed_count,
+                    total_value_usd: r.total_value_usd,
+                    funds: r.funds.into_iter().map(|f| f.short_name).collect(),
+                })
+                .collect();
+            return output.write_json(out, &slim);
+        }
+        return output.write_json(out, &rows);
     }
 
     if rows.is_empty() {
         writeln!(
             out,
             "No synced 13F holdings yet. Run `tome funds sync` first."
+        )?;
+        return Ok(());
+    }
+
+    if output.compact {
+        let tsv_rows: Vec<Vec<String>> = rows
+            .into_iter()
+            .map(|r| {
+                let sym = r.ticker.unwrap_or(r.cusip);
+                let fund_list: Vec<String> = r.funds.into_iter().map(|f| f.short_name).collect();
+                vec![
+                    sym,
+                    r.holders_count.to_string(),
+                    r.new_count.to_string(),
+                    r.added_count.to_string(),
+                    r.trimmed_count.to_string(),
+                    format_compact_usd(r.total_value_usd),
+                    truncate(&r.issuer_name, 26),
+                    fund_list.join(","),
+                ]
+            })
+            .collect();
+        write!(
+            out,
+            "{}",
+            render_tsv(
+                &[
+                    "TICKER",
+                    "FUNDS",
+                    "NEW",
+                    "ADD",
+                    "TRIM",
+                    "VALUE_USD",
+                    "ISSUER",
+                    "FUND_NAMES"
+                ],
+                &tsv_rows
+            )
         )?;
         return Ok(());
     }

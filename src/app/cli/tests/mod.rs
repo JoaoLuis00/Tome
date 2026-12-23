@@ -7,6 +7,7 @@ use crate::market_data::{AssetMetadata, MockProvider, SearchResult};
 use super::format::short_id;
 use super::{Cli, CliError, execute_with, execute_with_research};
 
+mod agent_cli;
 mod alerts;
 mod funds;
 mod manage_and_reports;
