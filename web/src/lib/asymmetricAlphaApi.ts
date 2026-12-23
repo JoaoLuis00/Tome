@@ -742,7 +742,7 @@ export interface ProgramShelfProvenanceResponse {
 // Typed API Client
 // ============================================================================
 
-export const phase9cApi = {
+export const asymmetricAlphaApi = {
   // Feature #8: Silent Conviction
   evaluateSilentConviction: (input: SilentConvictionInput) =>
     post<SilentConvictionReport>('/api/research/silent-conviction/evaluate', input),

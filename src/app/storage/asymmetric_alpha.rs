@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase9c_migration_v20_and_crud_roundtrip() {
+    fn asymmetric_alpha_migration_v20_and_crud_roundtrip() {
         let store = Store::open_in_memory().unwrap();
         let version: i64 = store
             .conn

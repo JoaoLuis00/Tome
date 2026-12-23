@@ -5,7 +5,7 @@
     READOUT_OUTCOME_LABELS,
     SHOCKWAVE_CLASS_LABELS,
     TARGET_OVERLAP_LABELS,
-    phase9cApi,
+    asymmetricAlphaApi,
     type DeliveryPkProfile,
     type ReadoutOutcome,
     type SavedShockwaveScanResponse,
@@ -13,7 +13,7 @@
     type ShockwavePeerClassification,
     type ShockwaveScanReport,
     type TargetPathwayOverlap,
-  } from '../../lib/phase9cApi';
+  } from '../../lib/asymmetricAlphaApi';
   import type { DrugModality } from '../../lib/researchTypes';
 
   interface Props {
@@ -117,7 +117,7 @@
   async function loadSavedScans() {
     loadingScans = true;
     try {
-      const res = await phase9cApi.listShockwaveScans();
+      const res = await asymmetricAlphaApi.listShockwaveScans();
       savedScans = res.scans;
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : 'Failed to load saved shockwave scans';
@@ -249,7 +249,7 @@
     scanning = true;
     error = null;
     try {
-      report = await phase9cApi.scanShockwave(buildInput());
+      report = await asymmetricAlphaApi.scanShockwave(buildInput());
     } catch (err) {
       error = err instanceof ApiClientError ? err.message : 'Shockwave scan failed';
     } finally {
@@ -265,7 +265,7 @@
     saving = true;
     error = null;
     try {
-      const res = await phase9cApi.saveShockwaveScan({
+      const res = await asymmetricAlphaApi.saveShockwaveScan({
         id: activeScanId ?? undefined,
         label: scanLabel.trim() || undefined,
         input: buildInput(),
@@ -284,7 +284,7 @@
 
   async function removeScan(id: string) {
     try {
-      await phase9cApi.deleteShockwaveScan(id);
+      await asymmetricAlphaApi.deleteShockwaveScan(id);
       if (activeScanId === id) {
         activeScanId = null;
       }

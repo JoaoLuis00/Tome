@@ -3,11 +3,11 @@
   import { PK_PD_TIER_LABELS } from '../../lib/forensicsTypes';
   import {
     PKPD_MODALITY_LABELS,
-    phase9bApi,
+    translationalModalityApi,
     type ModalityPkPdSpec,
     type PkPdModalityKey,
     type PkPdSimulationResult,
-  } from '../../lib/phase9bApi';
+  } from '../../lib/translationalModalityApi';
   import type { DrugModality } from '../../lib/researchTypes';
 
   let {
@@ -232,7 +232,7 @@
     simulating = true;
     error = null;
     try {
-      const res = await phase9bApi.simulatePkPd(buildSpec());
+      const res = await translationalModalityApi.simulatePkPd(buildSpec());
       if (seq !== simSeq) return;
       simulation = res;
     } catch (e) {
@@ -255,7 +255,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9bApi.getProgramPkPdSpec(id);
+      const res = await translationalModalityApi.getProgramPkPdSpec(id);
       if (seq !== loadSeq || id !== programId) return;
       updatedAt = res.updated_at;
       if (res.spec) {
@@ -277,7 +277,7 @@
     saving = true;
     error = null;
     try {
-      const res = await phase9bApi.putProgramPkPdSpec(programId, {
+      const res = await translationalModalityApi.putProgramPkPdSpec(programId, {
         spec: buildSpec(),
       });
       simulation = res.simulation;

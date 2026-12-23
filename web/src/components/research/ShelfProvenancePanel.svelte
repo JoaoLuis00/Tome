@@ -4,13 +4,13 @@
     NON_SCIENTIFIC_DRIVER_LABELS,
     PROVENANCE_SOURCE_LABELS,
     SHELVING_REASON_LABELS,
-    phase9cApi,
+    asymmetricAlphaApi,
     type PatentTransferHop,
     type PriorClinicalTrialRecord,
     type ShelfArbitrageReport,
     type ShelfProvenanceInput,
     type ShelvingReason,
-  } from '../../lib/phase9cApi';
+  } from '../../lib/asymmetricAlphaApi';
   import { PROGRAM_STAGE_LABELS, type ProgramStage } from '../../lib/researchTypes';
 
   interface Props {
@@ -108,7 +108,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9cApi.getProgramShelfProvenance(pid);
+      const res = await asymmetricAlphaApi.getProgramShelfProvenance(pid);
       if (seq !== loadSeq) return;
       report = res.report;
       updatedAt = res.updated_at;
@@ -181,7 +181,7 @@
         is_focused_biotech_acquirer: draftFocusedAcquirer,
         upfront_deal_value_usd_m: draftUpfrontM.trim() || null,
       };
-      const res = await phase9cApi.putProgramShelfProvenance(programId, payload);
+      const res = await asymmetricAlphaApi.putProgramShelfProvenance(programId, payload);
       report = res.report;
       updatedAt = res.updated_at;
       hydrateDraft(res.input);

@@ -9,7 +9,7 @@
     PRECLINICAL_TIER_LABELS,
     SURROGATE_TA_LABELS,
     TRANSLATIONAL_LINK_SHORT_LABELS,
-    phase9bApi,
+    translationalModalityApi,
     type FdaPrecedentStrength,
     type LinkStatus,
     type PreclinicalAnimalModel,
@@ -21,7 +21,7 @@
     type TranslationalChainAudit,
     type TranslationalChainInput,
     type TranslationalLink,
-  } from '../../lib/phase9bApi';
+  } from '../../lib/translationalModalityApi';
 
   let {
     programId,
@@ -219,7 +219,7 @@
   async function fetchSurrogates() {
     surrogatesLoading = true;
     try {
-      const res = await phase9bApi.listSurrogates({
+      const res = await translationalModalityApi.listSurrogates({
         ta: surrogateTa,
         q: surrogateQuery,
       });
@@ -288,9 +288,9 @@
     error = null;
     try {
       const [chainRes, preRes, surRes] = await Promise.all([
-        phase9bApi.getProgramTranslationalChain(id),
-        phase9bApi.getProgramPreclinicalAudit(id),
-        phase9bApi.listSurrogates(),
+        translationalModalityApi.getProgramTranslationalChain(id),
+        translationalModalityApi.getProgramPreclinicalAudit(id),
+        translationalModalityApi.listSurrogates(),
       ]);
       if (seq !== loadSeq || id !== programId) return;
       surrogates = surRes.surrogates;
@@ -300,7 +300,7 @@
         chainAudit = chainRes.audit;
       } else {
         resetChainDefaults();
-        const evaluated = await phase9bApi.evaluateSurrogacy(buildChainInput());
+        const evaluated = await translationalModalityApi.evaluateSurrogacy(buildChainInput());
         if (seq !== loadSeq || id !== programId) return;
         chainAudit = evaluated;
       }
@@ -324,7 +324,7 @@
     evaluatingChain = true;
     error = null;
     try {
-      chainAudit = await phase9bApi.evaluateSurrogacy(buildChainInput());
+      chainAudit = await translationalModalityApi.evaluateSurrogacy(buildChainInput());
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : 'Evaluation failed';
     } finally {
@@ -336,7 +336,7 @@
     savingChain = true;
     error = null;
     try {
-      const res = await phase9bApi.putProgramTranslationalChain(programId, buildChainInput());
+      const res = await translationalModalityApi.putProgramTranslationalChain(programId, buildChainInput());
       chainAudit = res.audit;
       chainUpdatedAt = res.updated_at;
       onToast?.('Translational chain audit saved');
@@ -351,7 +351,7 @@
     savingPreclinical = true;
     error = null;
     try {
-      const res = await phase9bApi.putProgramPreclinicalAudit(programId, buildPreclinicalInput());
+      const res = await translationalModalityApi.putProgramPreclinicalAudit(programId, buildPreclinicalInput());
       preclinicalAudit = res.audit;
       preclinicalUpdatedAt = res.updated_at;
       onToast?.('Preclinical study rubric saved');

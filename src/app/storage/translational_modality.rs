@@ -375,7 +375,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase9b_migration_v19_and_crud_roundtrip() {
+    fn translational_modality_migration_v19_and_crud_roundtrip() {
         let store = Store::open_in_memory().unwrap();
         let version: i64 = store
             .conn

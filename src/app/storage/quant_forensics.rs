@@ -543,7 +543,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase9a_migration_v18_and_crud_roundtrip() {
+    fn quant_forensics_migration_v18_and_crud_roundtrip() {
         let store = Store::open_in_memory().unwrap();
         let version: i64 = store
             .conn
@@ -697,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn phase9a_upserts_preserve_original_created_at() {
+    fn quant_forensics_upserts_preserve_original_created_at() {
         let store = Store::open_in_memory().unwrap();
         let mut ep = ReadoutEndpoint {
             readout_id: crate::ids::TrialReadoutId::new(),

@@ -1,4 +1,4 @@
-//! Phase 9C Asymmetric Biotech Alpha REST handlers:
+//! Asymmetric Biotech Alpha REST handlers:
 //! - Silent Conviction Engine (Operational/Academic/Hiring/Patent Exhaust):
 //!   `POST /api/research/silent-conviction/evaluate`
 //!   `GET/PUT /api/research/programs/{id}/silent-conviction`

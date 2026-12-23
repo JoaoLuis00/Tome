@@ -1,4 +1,4 @@
-//! Phase 9B Translational & Modality-Fit Forensics REST handlers:
+//! Translational & Modality-Fit Forensics REST handlers:
 //! - Modality PK/PD Window Simulator:
 //!   `POST /api/research/pkpd/simulate`
 //!   `GET/PUT /api/research/programs/{id}/pkpd-spec`

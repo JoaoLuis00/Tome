@@ -490,7 +490,7 @@ export interface ProgramRnpvRegulatoryResponse {
 // API Client
 // ============================================================================
 
-export const phase9aApi = {
+export const quantForensicsApi = {
   // 1. Stat Forensics
   listTrialEndpoints: (nctId: string) =>
     request<StoredReadoutEndpoint[]>(

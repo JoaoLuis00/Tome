@@ -75,6 +75,7 @@ macro_rules! eval_saved_handlers {
 
 mod alerts;
 mod assets;
+mod asymmetric_alpha;
 mod catalyst_sizing;
 mod causal_synthesis;
 mod clinical_evidence;
@@ -87,12 +88,10 @@ mod market;
 mod moa_exposure;
 mod moa_radar;
 mod performance;
-mod phase9a;
-mod phase9b;
-mod phase9c;
 mod pipeline;
 mod portfolios;
 mod protocol_forensics;
+mod quant_forensics;
 mod research;
 mod scorecard;
 mod snapshot;
@@ -102,6 +101,7 @@ pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
 mod transactions;
+mod translational_modality;
 mod watchlist;
 
 pub(crate) use catalyst_sizing::build_asset_catalyst_risk;
@@ -851,9 +851,9 @@ where
         .merge(moa_radar::routes::<P>())
         .merge(protocol_forensics::routes::<P>())
         .merge(causal_synthesis::routes::<P>())
-        .merge(phase9a::routes::<P>())
-        .merge(phase9b::routes::<P>())
-        .merge(phase9c::routes::<P>())
+        .merge(quant_forensics::routes::<P>())
+        .merge(translational_modality::routes::<P>())
+        .merge(asymmetric_alpha::routes::<P>())
         .merge(scorecard::routes::<P>())
         .merge(discovery::routes::<P>())
         .fallback(serve_static)

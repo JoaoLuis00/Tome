@@ -5,7 +5,7 @@
     CORNERING_TIER_LABELS,
     EXECUTIVE_ROLE_LABELS,
     FINANCING_QUALITY_LABELS,
-    phase9cApi,
+    asymmetricAlphaApi,
     type ApexSpecialistFund,
     type ApexTier,
     type BlockerCap,
@@ -18,7 +18,7 @@
     type FinancingQuality,
     type InsiderBuyInput,
     type SpecialistHoldingInput,
-  } from '../../lib/phase9cApi';
+  } from '../../lib/asymmetricAlphaApi';
 
   interface Props {
     ticker: string;
@@ -200,7 +200,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9cApi.getCompanyCapTableForensics(sym);
+      const res = await asymmetricAlphaApi.getCompanyCapTableForensics(sym);
       if (seq !== loadSeq) return;
       report = res.report;
       updatedAt = res.updated_at;
@@ -217,7 +217,7 @@
     const seq = ++dirSeq;
     dirLoading = true;
     try {
-      const res = await phase9cApi.listApexSpecialists({
+      const res = await asymmetricAlphaApi.listApexSpecialists({
         tier: dirTier || undefined,
         q: dirQuery.trim() || undefined,
       });
@@ -375,7 +375,7 @@
         insider_buys,
         cic_8k_events,
       };
-      const res = await phase9cApi.putCompanyCapTableForensics(ticker, payload);
+      const res = await asymmetricAlphaApi.putCompanyCapTableForensics(ticker, payload);
       report = res.report;
       updatedAt = res.updated_at;
       hydrateDraft(res.input);

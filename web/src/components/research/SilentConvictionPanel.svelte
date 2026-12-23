@@ -6,7 +6,7 @@
     JOB_FUNCTION_LABELS,
     PATENT_SIGNAL_LABELS,
     SIGNAL_CATEGORY_LABELS,
-    phase9cApi,
+    asymmetricAlphaApi,
     type AcademicWorkRecord,
     type AtsProvider,
     type ConvictionTier,
@@ -18,7 +18,7 @@
     type SilentConvictionReport,
     type TrialRegistryRecord,
     type TrialTrajectoryDelta,
-  } from '../../lib/phase9cApi';
+  } from '../../lib/asymmetricAlphaApi';
 
   interface Props {
     programId: string;
@@ -108,7 +108,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9cApi.getProgramSilentConviction(pid);
+      const res = await asymmetricAlphaApi.getProgramSilentConviction(pid);
       if (seq !== loadSeq) return;
       report = res.report;
       updatedAt = res.updated_at;
@@ -257,7 +257,7 @@
             grant_date: optDate(p.grant_date),
           })),
       };
-      const res = await phase9cApi.putProgramSilentConviction(programId, payload);
+      const res = await asymmetricAlphaApi.putProgramSilentConviction(programId, payload);
       report = res.report;
       updatedAt = res.updated_at;
       hydrateDraft(res.input);

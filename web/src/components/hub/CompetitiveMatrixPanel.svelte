@@ -2,7 +2,7 @@
   import { ApiClientError } from '../../lib/api';
   import { optStr } from '../../lib/format';
   import {
-    phase9aApi,
+    quantForensicsApi,
     type AssessmentMethod,
     type CompetitiveMatrixReport,
     type CompetitiveMatrixSet,
@@ -11,7 +11,7 @@
     type GeographyMix,
     type StudyDesignType,
     type TherapeuticAreaWeighting,
-  } from '../../lib/phase9aApi';
+  } from '../../lib/quantForensicsApi';
 
   interface Props {
     defaultTargetOrIndication?: string;
@@ -92,7 +92,7 @@
     loadingSets = true;
     error = null;
     try {
-      const list = await phase9aApi.listCompetitiveMatrices();
+      const list = await quantForensicsApi.listCompetitiveMatrices();
       sets = list;
       if (list.length > 0 && !selectedSetId) {
         selectSet(list[0]);
@@ -123,7 +123,7 @@
     comparing = true;
     error = null;
     try {
-      report = await phase9aApi.compareSavedCompetitiveMatrix(id);
+      report = await quantForensicsApi.compareSavedCompetitiveMatrix(id);
     } catch (e) {
       error = e instanceof ApiClientError ? e.message : String(e);
     } finally {
@@ -152,7 +152,7 @@
     comparing = true;
     error = null;
     try {
-      report = await phase9aApi.compareCompetitiveMatrixInline({
+      report = await quantForensicsApi.compareCompetitiveMatrixInline({
         therapeutic_area: therapeuticArea,
         entries: sanitizeEntries(),
       });
@@ -171,7 +171,7 @@
     saving = true;
     error = null;
     try {
-      const saved = await phase9aApi.upsertCompetitiveMatrix({
+      const saved = await quantForensicsApi.upsertCompetitiveMatrix({
         id: selectedSetId || undefined,
         name: matrixName.trim(),
         target_or_indication: targetOrIndication.trim(),
@@ -201,7 +201,7 @@
     const target = sets.find((s) => s.id === selectedSetId);
     error = null;
     try {
-      await phase9aApi.deleteCompetitiveMatrix(selectedSetId);
+      await quantForensicsApi.deleteCompetitiveMatrix(selectedSetId);
       sets = sets.filter((s) => s.id !== selectedSetId);
       onToast?.(`Deleted matrix "${target?.name ?? selectedSetId}"`);
       if (sets.length > 0) {

@@ -2,7 +2,7 @@
   import { ApiClientError } from '../../lib/api';
   import { fmtUsdCompact } from '../../lib/format';
   import {
-    phase9aApi,
+    quantForensicsApi,
     type CommercialModel,
     type ExclusivityType,
     type ExpeditedDesignation,
@@ -11,7 +11,7 @@
     type ProgramRnpvRegulatoryResponse,
     type RampCurve,
     type RegulatoryCompressionInput,
-  } from '../../lib/phase9aApi';
+  } from '../../lib/quantForensicsApi';
 
   interface Props {
     programId: string;
@@ -249,8 +249,8 @@
     error = null;
     try {
       const [stored, rnpvRes] = await Promise.all([
-        phase9aApi.getProgramCommercialIp(id),
-        phase9aApi.getProgramRnpvRegulatory(id),
+        quantForensicsApi.getProgramCommercialIp(id),
+        quantForensicsApi.getProgramRnpvRegulatory(id),
       ]);
       if (seq !== loadSeq || id !== programId) return;
       if (stored.commercial_model) {
@@ -279,7 +279,7 @@
     try {
       const commercial_model = buildCommercialModel();
       const ip_profile = buildIpProfile();
-      const saved = await phase9aApi.putProgramCommercialIp(programId, {
+      const saved = await quantForensicsApi.putProgramCommercialIp(programId, {
         commercial_model,
         ip_profile,
       });
@@ -297,7 +297,7 @@
     running = true;
     error = null;
     try {
-      result = await phase9aApi.postProgramRnpvRegulatory(programId, {
+      result = await quantForensicsApi.postProgramRnpvRegulatory(programId, {
         commercial_model: buildCommercialModel(),
         ip_profile: buildIpProfile(),
         valuation_year: NOW_YEAR,
