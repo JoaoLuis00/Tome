@@ -1,12 +1,16 @@
-//! Free RSS press-release provider: wire-filtered Yahoo Finance ticker RSS
-//! plus optional per-asset direct Company IR RSS/Atom feeds.
+//! Free RSS press-release provider: optional per-asset direct Company IR RSS/Atom
+//! feeds, wire-filtered Google News RSS (GlobeNewswire, Business Wire, PR Newswire,
+//! Accesswire, Newsfile, Cision, EQS News), and legacy Yahoo Finance RSS fallback.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::Reader;
 use quick_xml::events::{BytesText, Event};
+use reqwest::StatusCode;
+use tokio::sync::Mutex;
 
 use crate::domain::alerts::{PressRelease, validate_http_url, validate_public_http_url};
 use crate::domain::asset::Asset;
@@ -15,8 +19,14 @@ use crate::research_data::{BoxFuture, PressReleaseProvider, ResearchDataError};
 
 const PROVIDER_KEY: &str = "rss";
 const USER_AGENT: &str = "TomeResearchBot/1.0 (https://github.com/JoaoLuis00/Tome)";
+const GOOGLE_NEWS_MIN_INTERVAL: Duration = Duration::from_millis(700);
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
+const MAX_RETRY_AFTER_SECS: u64 = 5;
 
-/// Recognized institutional press-release newswires for filtering Yahoo Finance RSS.
+/// Wire domains used for Google News RSS press-release queries.
+const WIRE_SITE_FILTER: &str = "(site:globenewswire.com OR site:businesswire.com OR site:prnewswire.com OR site:accesswire.com OR site:newsfilecorp.com OR site:cision.com OR site:eqs-news.com)";
+
+/// Recognized institutional press-release newswires for wire filtering.
 const PRESS_RELEASE_WIRES: &[&str] = &[
     "globenewswire",
     "business wire",
@@ -26,13 +36,16 @@ const PRESS_RELEASE_WIRES: &[&str] = &[
     "accesswire",
     "cision",
     "eqs news",
+    "eqs-news",
     "rns",
+    "newsfilecorp",
     "newsfile",
 ];
 
 #[derive(Debug, Clone)]
 pub struct RssPressReleaseProvider {
     client: reqwest::Client,
+    google_news_last_req: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Default for RssPressReleaseProvider {
@@ -58,7 +71,21 @@ impl RssPressReleaseProvider {
             .user_agent(USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        Self {
+            client,
+            google_news_last_req: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn pace_google_news(&self) {
+        let mut guard = self.google_news_last_req.lock().await;
+        if let Some(prev) = *guard {
+            let elapsed = prev.elapsed();
+            if elapsed < GOOGLE_NEWS_MIN_INTERVAL {
+                tokio::time::sleep(GOOGLE_NEWS_MIN_INTERVAL - elapsed).await;
+            }
+        }
+        *guard = Some(Instant::now());
     }
 
     async fn fetch_feed_xml(&self, url: &str) -> Result<String, ResearchDataError> {
@@ -85,6 +112,55 @@ impl RssPressReleaseProvider {
                 reason: format!("failed reading response body from {url}: {e}"),
             })
     }
+
+    async fn fetch_google_news_xml(&self, url: &str) -> Result<String, ResearchDataError> {
+        for attempt in 0..2 {
+            self.pace_google_news().await;
+            let resp =
+                self.client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| ResearchDataError::FetchFailed {
+                        provider: PROVIDER_KEY.into(),
+                        reason: format!("request to {url} failed: {e}"),
+                    })?;
+            let status = resp.status();
+            if status.is_success() {
+                return resp
+                    .text()
+                    .await
+                    .map_err(|e| ResearchDataError::FetchFailed {
+                        provider: PROVIDER_KEY.into(),
+                        reason: format!("failed reading response body from {url}: {e}"),
+                    });
+            }
+            if attempt == 0
+                && matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                )
+            {
+                let wait = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs.clamp(1, MAX_RETRY_AFTER_SECS)))
+                    .unwrap_or(DEFAULT_RETRY_BACKOFF);
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Err(ResearchDataError::FetchFailed {
+                provider: PROVIDER_KEY.into(),
+                reason: format!("HTTP {status} from {url}"),
+            });
+        }
+        Err(ResearchDataError::FetchFailed {
+            provider: PROVIDER_KEY.into(),
+            reason: format!("retry exhausted for {url}"),
+        })
+    }
 }
 
 impl PressReleaseProvider for RssPressReleaseProvider {
@@ -99,6 +175,8 @@ impl PressReleaseProvider for RssPressReleaseProvider {
         keywords: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<PressRelease>, ResearchDataError>> {
         let asset_id = asset.id();
+        let ticker = asset.ticker().as_str().to_string();
+        let company_name = asset.name().to_string();
         let symbol = asset
             .yahoo_symbol()
             .unwrap_or_else(|| asset.ticker().as_str())
@@ -116,6 +194,17 @@ impl PressReleaseProvider for RssPressReleaseProvider {
             let mut seen_titles: HashSet<String> = HashSet::new();
             let mut last_err: Option<ResearchDataError> = None;
             let mut succeeded_any = false;
+
+            let mut push_unique = |parsed: Vec<PressRelease>| {
+                for pr in parsed {
+                    let title_key = normalize_title_key(&pr.title);
+                    if seen_guids.insert(pr.guid.clone())
+                        && (title_key.is_empty() || seen_titles.insert(title_key))
+                    {
+                        results.push(pr);
+                    }
+                }
+            };
 
             // 1. Direct Company IR RSS/Atom feed (if configured) — always official wire.
             if let Some(ref url) = ir_url {
@@ -137,14 +226,7 @@ impl PressReleaseProvider for RssPressReleaseProvider {
                         ) {
                             Ok(parsed) => {
                                 succeeded_any = true;
-                                for pr in parsed {
-                                    let title_key = pr.title.to_ascii_lowercase();
-                                    if seen_guids.insert(pr.guid.clone())
-                                        && seen_titles.insert(title_key)
-                                    {
-                                        results.push(pr);
-                                    }
-                                }
+                                push_unique(parsed);
                             }
                             Err(e) => last_err = Some(e),
                         },
@@ -153,7 +235,36 @@ impl PressReleaseProvider for RssPressReleaseProvider {
                 }
             }
 
-            // 2. Wire-filtered Yahoo Finance ticker RSS.
+            // 2. Wire-filtered Google News RSS (primary automatic wire coverage).
+            if let Some(gnews_url) = build_google_news_wire_url(&company_name, &ticker, &symbol) {
+                match self.fetch_google_news_xml(&gnews_url).await {
+                    Ok(xml) => match parse_google_news_wire_items(
+                        &xml,
+                        asset_id,
+                        &company_name,
+                        &ticker,
+                        &kw,
+                        now,
+                    ) {
+                        Ok(parsed) => {
+                            succeeded_any = true;
+                            push_unique(parsed);
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            // 3. Wire-filtered Yahoo Finance ticker RSS (best-effort supplemental fallback).
             let yahoo_url = format!(
                 "https://feeds.finance.yahoo.com/rss/2.0/headline?s={}&region=US&lang=en-US",
                 url_encode_query(&symbol)
@@ -163,14 +274,7 @@ impl PressReleaseProvider for RssPressReleaseProvider {
                     match parse_feed_items_checked(&xml, asset_id, false, "Yahoo RSS", &kw, now) {
                         Ok(parsed) => {
                             succeeded_any = true;
-                            for pr in parsed {
-                                let title_key = pr.title.to_ascii_lowercase();
-                                if seen_guids.insert(pr.guid.clone())
-                                    && seen_titles.insert(title_key)
-                                {
-                                    results.push(pr);
-                                }
-                            }
+                            push_unique(parsed);
                         }
                         Err(e) => {
                             if last_err.is_none() {
@@ -204,6 +308,7 @@ struct RawFeedItem {
     fallback_link: Option<String>,
     description: String,
     source: String,
+    source_url: Option<String>,
     published_raw: String,
     updated_raw: String,
 }
@@ -214,6 +319,16 @@ impl RawFeedItem {
             .as_deref()
             .or(self.fallback_link.as_deref())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FeedMode<'a> {
+    DirectIr,
+    YahooWire,
+    GoogleNewsWire {
+        company_name: &'a str,
+        ticker: &'a str,
+    },
 }
 
 /// Parse RSS 2.0 `<item>` or Atom `<entry>` XML into wire-filtered [`PressRelease`]s.
@@ -246,12 +361,52 @@ pub fn parse_feed_items_checked(
     keywords: &[String],
     fetched_at: DateTime<Utc>,
 ) -> Result<Vec<PressRelease>, ResearchDataError> {
+    let mode = if is_direct_ir {
+        FeedMode::DirectIr
+    } else {
+        FeedMode::YahooWire
+    };
+    parse_feed_items_with_mode(xml, asset_id, mode, default_source, keywords, fetched_at)
+}
+
+/// Parse a wire-filtered Google News RSS search feed for a specific company/ticker,
+/// stripping trailing publisher suffixes, dropping lawsuit solicitation spam and
+/// unrelated-issuer earnings bleed-through, and tagging biotech materiality.
+pub fn parse_google_news_wire_items(
+    xml: &str,
+    asset_id: AssetId,
+    company_name: &str,
+    ticker: &str,
+    keywords: &[String],
+    fetched_at: DateTime<Utc>,
+) -> Result<Vec<PressRelease>, ResearchDataError> {
+    parse_feed_items_with_mode(
+        xml,
+        asset_id,
+        FeedMode::GoogleNewsWire {
+            company_name,
+            ticker,
+        },
+        "Newswire",
+        keywords,
+        fetched_at,
+    )
+}
+
+fn parse_feed_items_with_mode(
+    xml: &str,
+    asset_id: AssetId,
+    mode: FeedMode<'_>,
+    default_source: &str,
+    keywords: &[String],
+    fetched_at: DateTime<Utc>,
+) -> Result<Vec<PressRelease>, ResearchDataError> {
     let raw_items = extract_raw_items(xml)?;
     let mut out = Vec::new();
 
     for item in raw_items {
-        let title = collapse_whitespace(&item.title);
-        if title.is_empty() {
+        let raw_title = collapse_whitespace(&item.title);
+        if raw_title.is_empty() {
             continue;
         }
 
@@ -259,34 +414,83 @@ pub fn parse_feed_items_checked(
             .resolved_link()
             .and_then(|raw| validate_http_url(raw).ok());
 
-        let detected_wire = detect_wire(
-            &item.source,
-            &title,
-            &item.description,
-            safe_link.as_deref(),
-        );
-        if !is_direct_ir && detected_wire.is_none() {
-            // Skip non-wire commentary / blog articles from Yahoo RSS.
+        let detected_wire = if matches!(mode, FeedMode::GoogleNewsWire { .. }) {
+            detect_wire_from_source(&item.source, item.source_url.as_deref())
+        } else {
+            detect_wire(
+                &item.source,
+                item.source_url.as_deref(),
+                &raw_title,
+                &item.description,
+                safe_link.as_deref(),
+            )
+        };
+
+        let trimmed_source = collapse_whitespace(&item.source);
+        let source = match mode {
+            FeedMode::DirectIr => {
+                if !trimmed_source.is_empty() {
+                    trimmed_source.clone()
+                } else {
+                    default_source.to_string()
+                }
+            }
+            FeedMode::YahooWire => {
+                let Some(wire) = detected_wire.clone() else {
+                    // Skip non-wire commentary / blog articles from Yahoo RSS.
+                    continue;
+                };
+                wire
+            }
+            FeedMode::GoogleNewsWire { company_name, .. } => {
+                if let Some(wire) = detected_wire.clone() {
+                    wire
+                } else if is_company_ir_source(
+                    &trimmed_source,
+                    item.source_url.as_deref(),
+                    company_name,
+                ) {
+                    trimmed_source.clone()
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let title = if matches!(mode, FeedMode::GoogleNewsWire { .. }) {
+            strip_trailing_source_suffix(&raw_title, &trimmed_source, detected_wire.as_deref())
+        } else {
+            raw_title
+        };
+        if title.is_empty() {
             continue;
         }
 
-        let source = if is_direct_ir {
-            let trimmed_source = collapse_whitespace(&item.source);
-            if !trimmed_source.is_empty() {
-                trimmed_source
-            } else {
-                default_source.to_string()
-            }
-        } else {
-            detected_wire.unwrap_or_else(|| default_source.to_string())
-        };
+        if !matches!(mode, FeedMode::DirectIr) && is_lawsuit_solicitation_spam(&title) {
+            continue;
+        }
+
+        if let FeedMode::GoogleNewsWire {
+            company_name,
+            ticker,
+        } = mode
+            && !is_relevant_to_company(
+                &title,
+                &trimmed_source,
+                item.source_url.as_deref(),
+                company_name,
+                ticker,
+            )
+        {
+            continue;
+        }
 
         let guid = if !item.guid.trim().is_empty() {
             item.guid.trim().to_string()
         } else if let Some(ref link) = safe_link {
             link.clone()
         } else {
-            format!("title:{}", title.to_ascii_lowercase())
+            format!("title:{}", normalize_title_key(&title))
         };
 
         // Prefer explicit publication timestamp over `<updated>`, and avoid stamping
@@ -294,7 +498,13 @@ pub fn parse_feed_items_checked(
         let published_at = parse_feed_timestamp(&item.published_raw)
             .or_else(|| parse_feed_timestamp(&item.updated_raw))
             .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
-        let is_material_pr = matches_material_keywords(&title, &item.description, keywords);
+        let match_desc = if matches!(mode, FeedMode::GoogleNewsWire { .. }) {
+            // Google News `<description>` only echoes the anchor link + publisher name.
+            ""
+        } else {
+            &item.description
+        };
+        let is_material_pr = matches_material_keywords(&title, match_desc, keywords);
 
         out.push(PressRelease {
             asset_id,
@@ -336,6 +546,15 @@ fn extract_raw_items(xml: &str) -> Result<Vec<RawFeedItem>, ResearchDataError> {
                 } else if let Some(ref mut item) = current {
                     if tag_stack.is_empty() && local == "link" {
                         record_link_attr(item, e, prefix.as_deref());
+                    } else if tag_stack.is_empty()
+                        && local == "source"
+                        && item.source_url.is_none()
+                        && let Some(url) = extract_attr(e, b"url")
+                    {
+                        let trimmed = url.trim();
+                        if !trimmed.is_empty() {
+                            item.source_url = Some(trimmed.to_string());
+                        }
                     }
                     tag_stack.push((prefix, local));
                 }
@@ -560,12 +779,26 @@ fn extract_attr(e: &quick_xml::events::BytesStart<'_>, attr_name: &[u8]) -> Opti
     None
 }
 
-fn detect_wire(source: &str, title: &str, description: &str, link: Option<&str>) -> Option<String> {
+fn detect_wire_from_source(source: &str, source_url: Option<&str>) -> Option<String> {
     let source_l = source.to_ascii_lowercase();
+    let source_url_l = source_url.unwrap_or("").to_ascii_lowercase();
     for wire in PRESS_RELEASE_WIRES {
-        if wire_matches(&source_l, wire) {
+        if wire_matches(&source_l, wire) || (*wire != "rns" && wire_matches(&source_url_l, wire)) {
             return Some(canonical_wire_name(wire).to_string());
         }
+    }
+    None
+}
+
+fn detect_wire(
+    source: &str,
+    source_url: Option<&str>,
+    title: &str,
+    description: &str,
+    link: Option<&str>,
+) -> Option<String> {
+    if let Some(wire) = detect_wire_from_source(source, source_url) {
+        return Some(wire);
     }
     let title_l = title.to_ascii_lowercase();
     let desc_l = description.to_ascii_lowercase();
@@ -598,11 +831,480 @@ fn canonical_wire_name(wire: &str) -> &'static str {
         "pr newswire" | "prnewswire" => "PR Newswire",
         "accesswire" => "Accesswire",
         "cision" => "Cision",
-        "eqs news" => "EQS News",
+        "eqs news" | "eqs-news" => "EQS News",
         "rns" => "RNS",
-        "newsfile" => "Newsfile",
+        "newsfile" | "newsfilecorp" => "Newsfile",
         _ => "Newswire",
     }
+}
+
+/// Normalize a press-release headline for cross-source deduplication (lowercase,
+/// alphanumeric words only, collapsed spaces).
+pub(crate) fn normalize_title_key(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut last_was_space = true;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            last_was_space = false;
+        } else if !last_was_space {
+            out.push(' ');
+            last_was_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Strip trailing corporate suffixes (Inc., Corp., PLC, N.V., SE, Ltd., etc.)
+/// and parenthetical share-class qualifiers (`(ADR)`, `(Class A)`) so wire search
+/// queries match natural press-release company names.
+pub fn clean_company_name(raw_name: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "incorporated",
+        "corporation",
+        "limited",
+        "holdings",
+        "holding",
+        "company",
+        "group",
+        "corp",
+        "gmbh",
+        "inc",
+        "ltd",
+        "plc",
+        "llc",
+        "n.v",
+        "s.a",
+        "a/s",
+        "l.p",
+        "nv",
+        "sa",
+        "ab",
+        "ag",
+        "se",
+        "lp",
+        "co",
+    ];
+    let mut sanitized: String = raw_name
+        .chars()
+        .map(|c| if c == '"' { ' ' } else { c })
+        .collect();
+    // Strip trailing parenthetical qualifiers like "(ADR)", "(ADS)", "(Class A)".
+    loop {
+        let trimmed = sanitized.trim_end();
+        if let Some(without_close) = trimmed.strip_suffix(')')
+            && let Some(open_idx) = without_close.rfind('(')
+        {
+            let prefix = without_close[..open_idx].trim_end();
+            if prefix.len() >= 2 {
+                sanitized = prefix.to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    let mut tokens: Vec<&str> = sanitized.split_whitespace().collect();
+    while tokens.len() >= 2 {
+        let last_norm = tokens
+            .last()
+            .copied()
+            .unwrap_or("")
+            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'))
+            .to_ascii_lowercase();
+        let prev_norm = tokens[tokens.len() - 2]
+            .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':'))
+            .to_ascii_lowercase();
+        // Preserve names like "Eli Lilly and Company".
+        if matches!(prev_norm.as_str(), "and" | "&" | "of" | "the") {
+            break;
+        }
+        if SUFFIXES.contains(&last_norm.as_str()) {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '-' | ' '))
+        .to_string()
+}
+
+/// Build the Google News RSS search URL scoped to institutional press-release wires.
+pub fn build_google_news_wire_url(
+    company_name: &str,
+    ticker: &str,
+    yahoo_symbol: &str,
+) -> Option<String> {
+    let base_ticker = ticker
+        .split('.')
+        .next()
+        .unwrap_or(ticker)
+        .trim()
+        .to_ascii_uppercase();
+    let cleaned = clean_company_name(company_name);
+    let use_company_name = cleaned.len() >= 3
+        && !cleaned.eq_ignore_ascii_case(ticker.trim())
+        && !cleaned.eq_ignore_ascii_case(yahoo_symbol.trim())
+        && !cleaned.eq_ignore_ascii_case(&base_ticker);
+    let has_non_us_suffix = ticker.contains('.') || yahoo_symbol.contains('.');
+
+    let query = if use_company_name {
+        format!("\"{cleaned}\" {WIRE_SITE_FILTER} when:1y")
+    } else if !base_ticker.is_empty() {
+        if has_non_us_suffix {
+            format!("\"{base_ticker}\" {WIRE_SITE_FILTER} when:1y")
+        } else {
+            format!("\"{base_ticker}\" (NASDAQ OR NYSE OR AMEX) {WIRE_SITE_FILTER} when:1y")
+        }
+    } else {
+        return None;
+    };
+
+    Some(format!(
+        "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+        url_encode_query(&query)
+    ))
+}
+
+fn strip_trailing_source_suffix(
+    title: &str,
+    raw_source: &str,
+    detected_wire: Option<&str>,
+) -> String {
+    let Some((head, tail)) = title.rsplit_once(" - ") else {
+        return title.to_string();
+    };
+    let head = head.trim();
+    let tail_l = tail.trim().to_ascii_lowercase();
+    if head.is_empty() || tail_l.is_empty() {
+        return title.to_string();
+    }
+    let matches_raw_source =
+        !raw_source.is_empty() && tail_l == raw_source.trim().to_ascii_lowercase();
+    let matches_wire = detected_wire.is_some_and(|w| tail_l == w.to_ascii_lowercase())
+        || PRESS_RELEASE_WIRES
+            .iter()
+            .any(|w| *w != "rns" && tail_l == *w);
+    if matches_raw_source || matches_wire {
+        head.to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn is_company_ir_source(source: &str, source_url: Option<&str>, company_name: &str) -> bool {
+    let source_l = source.to_ascii_lowercase();
+    let url_l = source_url.unwrap_or("").to_ascii_lowercase();
+    let looks_like_ir = source_l.contains("investor")
+        || source_l.contains("newsroom")
+        || url_l.contains("://ir.")
+        || url_l.contains("investors.")
+        || url_l.contains("investor.");
+    if !looks_like_ir {
+        return false;
+    }
+    let cleaned = clean_company_name(company_name).to_ascii_lowercase();
+    let cleaned_compact: String = cleaned
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.len() >= 3
+        && (source_l.contains(&cleaned)
+            || (cleaned_compact.len() >= 4 && url_l.contains(&cleaned_compact)))
+    {
+        return true;
+    }
+    if let Some(stem) = distinctive_company_stem(company_name) {
+        return contains_word_bounded(&source_l, &stem, false) || url_l.contains(&stem);
+    }
+    false
+}
+
+/// Returns a distinctive single-word stem for multi-word biotech names like
+/// `"Viking Therapeutics"` -> `Some("viking")` or `"Eli Lilly and Company"` -> `Some("lilly")`,
+/// returning `None` when every token is generic (e.g. `"Structure Therapeutics"`).
+fn distinctive_company_stem(company_name: &str) -> Option<String> {
+    const GENERIC_WORDS: &[&str] = &[
+        "advanced",
+        "american",
+        "apex",
+        "applied",
+        "arc",
+        "atlas",
+        "bio",
+        "biopharma",
+        "biosciences",
+        "biotech",
+        "biotechnology",
+        "biotherapeutics",
+        "bridge",
+        "capital",
+        "clinical",
+        "company",
+        "compass",
+        "diagnostics",
+        "first",
+        "frontier",
+        "general",
+        "genetics",
+        "genomics",
+        "global",
+        "group",
+        "health",
+        "healthcare",
+        "holdings",
+        "horizon",
+        "international",
+        "laboratories",
+        "life",
+        "medical",
+        "medicines",
+        "national",
+        "new",
+        "next",
+        "north",
+        "oncology",
+        "pacific",
+        "partners",
+        "pharma",
+        "pharmaceutical",
+        "pharmaceuticals",
+        "pioneer",
+        "precision",
+        "prime",
+        "research",
+        "science",
+        "sciences",
+        "solid",
+        "solutions",
+        "structure",
+        "summit",
+        "systems",
+        "technologies",
+        "technology",
+        "therapeutics",
+        "united",
+        "universal",
+        "ventures",
+        "wave",
+    ];
+    let cleaned = clean_company_name(company_name);
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    for word in words {
+        let token = word
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase();
+        if token.len() >= 5 && !GENERIC_WORDS.contains(&token.as_str()) {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Drop shareholder class-action / securities-litigation solicitation PRs issued
+/// by plaintiff law firms across commercial newswires.
+pub fn is_lawsuit_solicitation_spam(title: &str) -> bool {
+    let t = title.to_ascii_lowercase();
+
+    const EXPLICIT_PHRASES: &[&str] = &[
+        "lead plaintiff",
+        "securities fraud lawsuit",
+        "securities fraud class action",
+        "securities class action",
+        "shareholder class action",
+        "class action lawsuit",
+        "class action against",
+        "class action filed",
+        "opportunity to lead",
+        "reminds investors of",
+        "encourages investors",
+        "urges investors",
+        "alerts investors",
+        "recovery of losses",
+        "contact the firm",
+        "breaches of fiduciary",
+    ];
+    if EXPLICIT_PHRASES.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+
+    const PLAINTIFF_FIRMS: &[&str] = &[
+        "halper sadeh",
+        "pomerantz law",
+        "pomerantz llp",
+        "rosen law firm",
+        "kaplan fox",
+        "levi & korsinsky",
+        "bronstein, gewirtz",
+        "glancy prongay",
+        "kahn swick",
+        "schall law",
+        "faruqi & faruqi",
+        "portnoy law",
+        "hagens berman",
+        "gross law firm",
+        "djs law group",
+        "kirby mcinerney",
+        "law offices of frank r. cruz",
+        "law offices of howard g. smith",
+        "law offices of vincent wong",
+        "robbins geller",
+        "robbins llp",
+        "berger montague",
+        "bleichmar fonti",
+        "kessler topaz",
+        "bragar eagel",
+        "bernstein liebhard",
+        "block & leviton",
+        "wolf haldenstein",
+        "gainey mckenna",
+        "holzer & holzer",
+        "weiss law",
+        "rigrodsky law",
+        "brodsky & smith",
+        "monteverde & associates",
+        "lifshitz law",
+        "moore kuehn",
+        "grabar law",
+    ];
+    if PLAINTIFF_FIRMS.iter().any(|f| t.contains(f)) {
+        return true;
+    }
+
+    let has_alert_tag = [
+        "shareholder alert",
+        "investor alert",
+        "stock alert",
+        "deadline alert",
+        "litigation alert",
+        "equity alert",
+        "investigation alert",
+    ]
+    .iter()
+    .any(|a| t.contains(a));
+    let has_solicitation_cue = [
+        "law firm",
+        "law offices",
+        "investigates",
+        "investigation",
+        "class action",
+        "shareholders",
+        "investors",
+        "losses",
+    ]
+    .iter()
+    .any(|c| t.contains(c))
+        || contains_word_bounded(&t, "llp", false);
+    if has_alert_tag && has_solicitation_cue {
+        return true;
+    }
+
+    let has_law_firm = t.contains("law firm")
+        || t.contains("law offices")
+        || contains_word_bounded(&t, "llp", false);
+    if has_law_firm
+        && (t.contains("investigates")
+            || t.contains("announces investigation")
+            || t.contains("files lawsuit")
+            || t.contains("alerts "))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Filter out unrelated-issuer corporate releases and market-research SEO reports
+/// while keeping both company-named PRs and drug-/conference-led clinical headlines.
+fn is_relevant_to_company(
+    title: &str,
+    source: &str,
+    source_url: Option<&str>,
+    company_name: &str,
+    ticker: &str,
+) -> bool {
+    let t = title.to_ascii_lowercase();
+    let cleaned = clean_company_name(company_name).to_ascii_lowercase();
+    let base_ticker = ticker
+        .split('.')
+        .next()
+        .unwrap_or(ticker)
+        .trim()
+        .to_ascii_lowercase();
+
+    let matches_cleaned_name = !cleaned.is_empty()
+        && cleaned.len() >= 3
+        && if cleaned.len() <= 5 {
+            contains_word_bounded(&t, &cleaned, false)
+        } else {
+            t.contains(&cleaned)
+        };
+
+    let mentions_company = matches_cleaned_name
+        || distinctive_company_stem(company_name)
+            .is_some_and(|stem| contains_word_bounded(&t, &stem, false))
+        || (!base_ticker.is_empty()
+            && if base_ticker.len() >= 4 {
+                contains_word_bounded(&t, &base_ticker, false)
+            } else {
+                t.contains(&format!("nasdaq: {base_ticker}"))
+                    || t.contains(&format!("nasdaq:{base_ticker}"))
+                    || t.contains(&format!("nyse: {base_ticker}"))
+                    || t.contains(&format!("nyse:{base_ticker}"))
+                    || t.contains(&format!("amex: {base_ticker}"))
+                    || t.contains(&format!("${base_ticker}"))
+            })
+        || is_company_ir_source(source, source_url, company_name);
+
+    if mentions_company {
+        return true;
+    }
+
+    // Drop market-research SEO reports that list dozens of public companies in the body.
+    const MARKET_REPORT_SPAM: &[&str] = &[
+        "market size",
+        "market report",
+        "market forecast",
+        "market analysis",
+        "market share",
+        "market growth",
+        "researchandmarkets",
+        "marketresearch",
+        "precedence research",
+        "grand view research",
+        "fortune business insights",
+        "mordor intelligence",
+        "cagr of",
+    ];
+    if MARKET_REPORT_SPAM.iter().any(|p| t.contains(p)) {
+        return false;
+    }
+
+    // Drop routine corporate releases clearly issued by a *different* company
+    // (e.g. "Schrödinger Reports Third Quarter 2026 Financial Results" matching a
+    // partner mentioned in the body), while preserving drug-/conference-led headlines
+    // like "Late-Breaking Cretostimogene Data at SUO Annual Meeting".
+    const OTHER_ISSUER_VERBS: &[&str] = &[
+        " reports ",
+        " announces ",
+        " prices ",
+        " closes ",
+        " appoints ",
+        " names ",
+        " declares ",
+        " schedules ",
+        " to host ",
+        " to report ",
+        " to participate ",
+        " to present ",
+    ];
+    !OTHER_ISSUER_VERBS.iter().any(|v| t.contains(v))
 }
 
 /// Returns true if the headline or summary matches any configured material keyword.
@@ -903,5 +1605,249 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn google_news_wire_parser_handles_conferences_fda_designations_spam_and_bleedthrough() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+            <item>
+                <guid isPermaLink="false">gnews-1</guid>
+                <title>Late-Breaking Cretostimogene Data at ASCO GI Reinforces Clinical Benefit - GlobeNewswire</title>
+                <link>https://news.google.com/rss/articles/abc1</link>
+                <pubDate>Fri, 04 Dec 2026 08:00:00 GMT</pubDate>
+                <description>&lt;a href="https://news.google.com/rss/articles/abc1"&gt;Late-Breaking...&lt;/a&gt; GlobeNewswire</description>
+                <source url="https://www.globenewswire.com">GlobeNewswire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-2</guid>
+                <title>CG Oncology Receives FDA Fast Track and Orphan Drug Designations - Business Wire</title>
+                <link>https://news.google.com/rss/articles/abc2</link>
+                <pubDate>Thu, 03 Dec 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.businesswire.com">Business Wire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-3</guid>
+                <title>CGON Stock Alert: Halper Sadeh LLC Investigates CG Oncology, Inc. for Potential Breaches - Business Wire</title>
+                <link>https://news.google.com/rss/articles/abc3</link>
+                <pubDate>Wed, 02 Dec 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.businesswire.com">Business Wire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-4</guid>
+                <title>Schrodinger Reports Third Quarter 2026 Financial Results - Business Wire</title>
+                <link>https://news.google.com/rss/articles/abc4</link>
+                <pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.businesswire.com">Business Wire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-5</guid>
+                <title>Global Bladder Cancer Drugs Market Size to Reach $18 Billion by 2032 - GlobeNewswire</title>
+                <link>https://news.google.com/rss/articles/abc5</link>
+                <pubDate>Mon, 30 Nov 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.globenewswire.com">GlobeNewswire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-6</guid>
+                <title>CG Oncology to Present Interim Poster Update at ESMO Congress - CG Oncology Investors</title>
+                <link>https://news.google.com/rss/articles/abc6</link>
+                <pubDate>Sun, 29 Nov 2026 12:00:00 GMT</pubDate>
+                <source url="https://investors.cgoncology.com">CG Oncology Investors</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-7</guid>
+                <title>CG Oncology Announces Patent Litigation Settlement with Rival - PR Newswire</title>
+                <link>https://news.google.com/rss/articles/abc7</link>
+                <pubDate>Sat, 28 Nov 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.prnewswire.com">PR Newswire</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-8</guid>
+                <title>CG Oncology Stock Is Up 5% Today via Business Wire Commentary - Motley Fool</title>
+                <link>https://news.google.com/rss/articles/abc8</link>
+                <pubDate>Fri, 27 Nov 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.fool.com">Motley Fool</source>
+            </item>
+            <item>
+                <guid isPermaLink="false">gnews-9</guid>
+                <title>Cretostimogene Update Accepted for Oral Presentation - Investor Relations</title>
+                <link>https://news.google.com/rss/articles/abc9</link>
+                <pubDate>Thu, 26 Nov 2026 12:00:00 GMT</pubDate>
+                <source url="https://ir.cgoncology.com">Investor Relations</source>
+            </item>
+        </channel></rss>"#;
+
+        let asset_id = AssetId::new();
+        let keywords =
+            crate::engine::alerts::parse_pr_keywords(crate::domain::alerts::DEFAULT_PR_KEYWORDS);
+        let items = parse_google_news_wire_items(
+            xml,
+            asset_id,
+            "CG Oncology, Inc.",
+            "CGON",
+            &keywords,
+            Utc::now(),
+        )
+        .expect("valid Google News RSS");
+
+        let guids: Vec<&str> = items.iter().map(|i| i.guid.as_str()).collect();
+        // Kept: gnews-1 (drug-led ASCO GI), gnews-2 (FDA Fast Track/Orphan),
+        //       gnews-6 (Company IR poster at ESMO), gnews-7 (genuine patent settlement),
+        //       gnews-9 (Company IR matched via source_url ir.cgoncology.com).
+        // Dropped: gnews-3 (law firm spam), gnews-4 (other issuer earnings),
+        //          gnews-5 (market size report), gnews-8 (Motley Fool blog even mentioning Business Wire).
+        assert_eq!(
+            guids,
+            vec!["gnews-1", "gnews-2", "gnews-6", "gnews-7", "gnews-9"]
+        );
+
+        assert_eq!(
+            items[0].title,
+            "Late-Breaking Cretostimogene Data at ASCO GI Reinforces Clinical Benefit"
+        );
+        assert_eq!(items[0].source, "GlobeNewswire");
+        assert!(items[0].is_material_pr);
+
+        assert_eq!(
+            items[1].title,
+            "CG Oncology Receives FDA Fast Track and Orphan Drug Designations"
+        );
+        assert_eq!(items[1].source, "Business Wire");
+        assert!(items[1].is_material_pr);
+
+        assert_eq!(
+            items[2].title,
+            "CG Oncology to Present Interim Poster Update at ESMO Congress"
+        );
+        assert_eq!(items[2].source, "CG Oncology Investors");
+        assert!(items[2].is_material_pr);
+
+        assert_eq!(
+            items[3].title,
+            "CG Oncology Announces Patent Litigation Settlement with Rival"
+        );
+        assert!(!items[3].is_material_pr);
+    }
+
+    #[test]
+    fn company_name_cleaning_query_builder_and_keyword_boundaries() {
+        assert_eq!(
+            clean_company_name("Enliven Therapeutics, Inc."),
+            "Enliven Therapeutics"
+        );
+        assert_eq!(clean_company_name("argenx SE"), "argenx");
+        assert_eq!(clean_company_name("Genmab A/S"), "Genmab");
+        assert_eq!(clean_company_name("Novo Nordisk A/S (ADR)"), "Novo Nordisk");
+        assert_eq!(clean_company_name("Alphabet Inc. (Class A)"), "Alphabet");
+        assert_eq!(
+            clean_company_name("Eli Lilly and Company"),
+            "Eli Lilly and Company"
+        );
+
+        let named_url = build_google_news_wire_url("Nuvalent, Inc.", "NUVL", "NUVL").unwrap();
+        assert!(named_url.contains("news.google.com/rss/search?q="));
+        assert!(named_url.contains("%22Nuvalent%22"));
+        assert!(named_url.contains("globenewswire.com"));
+
+        // Ticker-only fallback avoids bare word collisions on US tickers, omits US exchanges on non-US suffixes.
+        let stub_url = build_google_news_wire_url("CAT", "CAT", "CAT").unwrap();
+        assert!(stub_url.contains("%22CAT%22"));
+        assert!(stub_url.contains("NASDAQ"));
+        let non_us_stub = build_google_news_wire_url("AZN.L", "AZN.L", "AZN.L").unwrap();
+        assert!(non_us_stub.contains("%22AZN%22"));
+        assert!(!non_us_stub.contains("NASDAQ"));
+
+        // Unicode preservation in title dedupe normalization.
+        assert_eq!(
+            normalize_title_key("Schrödinger Announces Q3 Results!"),
+            "schrödinger announces q3 results"
+        );
+
+        // Short conference/regulatory acronyms respect word boundaries.
+        let keywords =
+            crate::engine::alerts::parse_pr_keywords(crate::domain::alerts::DEFAULT_PR_KEYWORDS);
+        assert!(!matches_material_keywords(
+            "Company Reports Strong Cash Balance and Email Update",
+            "",
+            &keywords
+        ));
+        assert!(!matches_material_keywords(
+            "Imposter Syndrome Workshop for Commercial Staff",
+            "",
+            &keywords
+        ));
+        assert!(matches_material_keywords(
+            "Oral Presentation Accepted for ASH 2026 Annual Meeting",
+            "",
+            &keywords
+        ));
+        assert!(matches_material_keywords(
+            "EMA CHMP Issues Positive Opinion and RMAT Update",
+            "",
+            &keywords
+        ));
+
+        // Cross-company acquisition mentioning target stays relevant.
+        assert!(is_relevant_to_company(
+            "Vertex to Acquire Crinetics Pharmaceuticals",
+            "Business Wire",
+            None,
+            "Crinetics Pharmaceuticals, Inc.",
+            "CRNX"
+        ));
+        // Shortened well-known second token ("Lilly" from "Eli Lilly and Company") stays relevant.
+        assert!(is_relevant_to_company(
+            "Lilly Announces Positive Phase 3 Tirzepatide Results",
+            "PR Newswire",
+            None,
+            "Eli Lilly and Company",
+            "LLY"
+        ));
+        // Short 3-char cleaned name ("Arm") uses word boundaries so "Pharma" doesn't falsely match.
+        assert!(!is_relevant_to_company(
+            "Acme Pharma Reports Third Quarter Financial Results",
+            "Business Wire",
+            None,
+            "Arm Holdings plc",
+            "ARM"
+        ));
+        // Generic first word "Structure" must not falsely match unrelated issuer PRs.
+        assert!(!is_relevant_to_company(
+            "Schrodinger Reports Third Quarter 2026 Financial Results",
+            "Business Wire",
+            None,
+            "Structure Therapeutics Inc.",
+            "GPCR"
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network smoke test against Google News / Yahoo wire RSS"]
+    async fn live_wire_smoke_test_small_midcap_biotechs() {
+        use crate::domain::asset::{AssetType, Currency, Ticker};
+
+        let provider = RssPressReleaseProvider::new();
+        let keywords =
+            crate::engine::alerts::parse_pr_keywords(crate::domain::alerts::DEFAULT_PR_KEYWORDS);
+        for (sym, name) in [
+            ("VKTX", "Viking Therapeutics, Inc."),
+            ("CGON", "CG Oncology, Inc."),
+        ] {
+            let asset = Asset::new(
+                Ticker::new(sym),
+                name,
+                "NASDAQ",
+                Currency::Usd,
+                AssetType::Stock,
+            );
+            let prs = provider
+                .fetch_press_releases(&asset, None, &keywords)
+                .await
+                .unwrap_or_else(|e| panic!("failed fetching PRs for {sym}: {e}"));
+            assert!(
+                !prs.is_empty(),
+                "expected non-empty wire press releases for {sym}"
+            );
+        }
     }
 }

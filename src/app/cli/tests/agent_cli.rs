@@ -371,12 +371,30 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
         }])
         .unwrap();
 
+    store
+        .save_press_releases(
+            asset.id(),
+            &[crate::domain::alerts::PressRelease {
+                asset_id: asset.id(),
+                guid: "brief-pr-1".into(),
+                source: "GlobeNewswire".into(),
+                title: "Viking Announces ASCO GI Oral Presentation for VK2735".into(),
+                url: Some("https://www.globenewswire.com/news-release/vktx".into()),
+                published_at: now,
+                is_material_pr: true,
+                fetched_at: now,
+            }],
+        )
+        .unwrap();
+
     // Human-readable brief
     let text = run_cli_text(&store, &provider, &["tome", "research", "brief", "VKTX"]).await;
     assert!(text.contains("VKTX — Viking Therapeutics, Inc."));
     assert!(text.contains("Price 42.50 USD"));
     assert!(text.contains("Phase 3 VANQUISH topline readout"));
     assert!(text.contains("1 unread / 1 recent"));
+    assert!(text.contains("PRs      : 1 recent (1 material)"));
+    assert!(text.contains("ASCO GI Oral Presentation"));
 
     // Compact text brief
     let compact_txt = run_cli_text(
@@ -388,6 +406,12 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
     assert!(compact_txt.contains("VKTX\tNASDAQ\tWATCH\tprice=42.50 USD"));
     assert!(compact_txt.contains("CATALYST\t"));
     assert!(compact_txt.contains("ALERT\t"));
+    assert!(compact_txt.contains("PR\t"));
+    assert!(compact_txt.contains("\tMATERIAL\tGlobeNewswire\t"));
+    assert!(
+        !compact_txt.contains("PRs      :"),
+        "compact TSV output must not leak human-readable PR header"
+    );
 
     // Global --compact + --fields JSON projection
     let projected = run_cli_text(
@@ -397,7 +421,7 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
             "tome",
             "--compact",
             "--fields",
-            "ticker,scorecard,top_catalysts",
+            "ticker,scorecard,top_catalysts,recent_press_releases",
             "research",
             "brief",
             "VKTX",
@@ -409,13 +433,18 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
     assert_eq!(projected.lines().count(), 1);
     let parsed: serde_json::Value = serde_json::from_str(&projected).unwrap();
     let obj = parsed.as_object().unwrap();
-    assert_eq!(obj.len(), 3);
+    assert_eq!(obj.len(), 4);
     assert_eq!(obj["ticker"], "VKTX");
     assert!(
         obj["scorecard"].get("rules").is_none(),
         "--summary should omit rules"
     );
     assert_eq!(obj["top_catalysts"].as_array().unwrap().len(), 1);
+    assert_eq!(obj["recent_press_releases"].as_array().unwrap().len(), 1);
+    assert!(
+        obj["recent_press_releases"][0].get("url").is_none(),
+        "--summary/--compact should omit PR URL"
+    );
 
     // Alerts list + Catalysts + Funds list compact/limit/summary
     let alerts_json = run_cli_text(

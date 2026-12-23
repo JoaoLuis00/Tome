@@ -56,7 +56,7 @@ pub const DEFAULT_CATALYST_LEAD_DAYS: &str = "7,1";
 pub const DEFAULT_RUNWAY_WARNING_MONTHS: &str = "12";
 pub const DEFAULT_PRICE_SPIKE_HELD_PCT: &str = "10";
 pub const DEFAULT_PRICE_SPIKE_WATCH_PCT: &str = "15";
-pub const DEFAULT_PR_KEYWORDS: &str = "FDA,PDUFA,Phase,topline,clinical,CRL,approval,offering,hold,trial,NDA,BLA,IND,breakthrough,orphan,fast track,readout,interim,efficacy,safety,acquisition,merger,partnership";
+pub const DEFAULT_PR_KEYWORDS: &str = "FDA,PDUFA,Phase,topline,clinical,CRL,approval,offering,hold,trial,NDA,BLA,IND,breakthrough,orphan,fast track,RMAT,priority review,designation,EMA,CHMP,readout,interim,efficacy,safety,pivotal,registrational,enrollment,clearance,ASCO,ESMO,ASH,AACR,EHA,abstract,oral presentation,late-breaking,poster,data presentation,acquisition,merger,partnership";
 
 // ---------------------------------------------------------------------------
 // Press Releases & Asset Feeds
