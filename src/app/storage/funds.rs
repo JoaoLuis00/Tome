@@ -12,9 +12,18 @@ use crate::domain::funds::{
     AmendmentType, CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundCategory, PutCall,
     TrackedFund, normalize_cusip,
 };
-use crate::domain::research::normalize_sec_cik;
+use crate::domain::research::{CachedIssuerIpo, normalize_sec_cik};
 use crate::ids::{AssetId, FundFilingId, TrackedFundId};
 use crate::research_data::Fetched13fFiling;
+
+/// Aggregated multi-quarter 13F appearance history across enabled tracked funds.
+#[derive(Debug, Default)]
+pub struct Cusip13fHistory {
+    pub earliest_by_cusip: HashMap<String, NaiveDate>,
+    pub latest_by_cusip: HashMap<String, NaiveDate>,
+    pub distinct_quarters: usize,
+    pub latest_period: Option<NaiveDate>,
+}
 
 impl Store {
     pub fn list_tracked_funds(&self) -> Result<Vec<TrackedFund>, StorageError> {
@@ -479,6 +488,159 @@ impl Store {
             [],
         )?;
         Ok(updated)
+    }
+
+    /// Upsert a cached listing/first-trade date entry keyed by uppercase ticker or CUSIP.
+    pub fn upsert_issuer_ipo_cache(&self, entry: &CachedIssuerIpo) -> Result<(), StorageError> {
+        let key = entry.lookup_key.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let ticker = entry
+            .ticker
+            .as_deref()
+            .map(|t| t.trim().to_ascii_uppercase())
+            .filter(|t| !t.is_empty());
+        let cusip = entry
+            .cusip
+            .as_deref()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty());
+        self.conn.execute(
+            "INSERT INTO issuer_ipo_cache (lookup_key, ticker, cusip, first_trade_date, source, checked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(lookup_key) DO UPDATE SET
+                ticker = COALESCE(excluded.ticker, issuer_ipo_cache.ticker),
+                cusip = COALESCE(excluded.cusip, issuer_ipo_cache.cusip),
+                first_trade_date = COALESCE(excluded.first_trade_date, issuer_ipo_cache.first_trade_date),
+                source = excluded.source,
+                checked_at = excluded.checked_at",
+            params![
+                key,
+                ticker,
+                cusip,
+                entry.first_trade_date.map(|d| d.format("%Y-%m-%d").to_string()),
+                entry.source,
+                entry.checked_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads all cached listing/first-trade date records indexed by uppercase `lookup_key`
+    /// (plus secondary indexes by `ticker` and `cusip` when present).
+    pub fn list_issuer_ipo_cache(&self) -> Result<HashMap<String, CachedIssuerIpo>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT lookup_key, ticker, cusip, first_trade_date, source, checked_at
+             FROM issuer_ipo_cache",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let lookup_key: String = row.get(0)?;
+            let ticker: Option<String> = row.get(1)?;
+            let cusip: Option<String> = row.get(2)?;
+            let first_trade_str: Option<String> = row.get(3)?;
+            let source: String = row.get(4)?;
+            let checked_str: String = row.get(5)?;
+            let first_trade_date = first_trade_str
+                .as_deref()
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let checked_at = DateTime::parse_from_rfc3339(&checked_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(CachedIssuerIpo {
+                lookup_key,
+                ticker,
+                cusip,
+                first_trade_date,
+                source,
+                checked_at,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let entry = row?;
+            if let Some(ref t) = entry.ticker {
+                out.entry(t.to_ascii_uppercase())
+                    .or_insert_with(|| entry.clone());
+            }
+            if let Some(ref c) = entry.cusip {
+                out.entry(c.to_ascii_uppercase())
+                    .or_insert_with(|| entry.clone());
+            }
+            out.insert(entry.lookup_key.to_ascii_uppercase(), entry);
+        }
+        Ok(out)
+    }
+
+    /// Returns multi-quarter 13F history across all enabled tracked funds' synced filings.
+    pub fn list_cusip_earliest_13f_periods(&self) -> Result<Cusip13fHistory, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT h.cusip, MIN(f.period_of_report), MAX(f.period_of_report)
+             FROM fund_13f_holdings h
+             JOIN fund_13f_filings f ON f.id = h.filing_id
+             JOIN tracked_funds tf ON tf.id = f.fund_id
+             WHERE tf.enabled = 1
+             GROUP BY h.cusip",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let cusip: String = row.get(0)?;
+            let earliest_str: String = row.get(1)?;
+            let latest_str: String = row.get(2)?;
+            Ok((cusip, earliest_str, latest_str))
+        })?;
+        let mut earliest_by_cusip = HashMap::new();
+        let mut latest_by_cusip = HashMap::new();
+        for row in rows {
+            let (cusip, earliest_str, latest_str) = row?;
+            let key = cusip.to_ascii_uppercase();
+            if let Ok(d) = NaiveDate::parse_from_str(&earliest_str, "%Y-%m-%d") {
+                earliest_by_cusip.insert(key.clone(), d);
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(&latest_str, "%Y-%m-%d") {
+                latest_by_cusip.insert(key, d);
+            }
+        }
+
+        let (distinct_qtrs, latest_str): (i64, Option<String>) = self.conn.query_row(
+            "SELECT COUNT(DISTINCT f.period_of_report), MAX(f.period_of_report)
+             FROM fund_13f_filings f
+             JOIN tracked_funds tf ON tf.id = f.fund_id
+             WHERE tf.enabled = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let latest_period = latest_str
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+
+        Ok(Cusip13fHistory {
+            earliest_by_cusip,
+            latest_by_cusip,
+            distinct_quarters: distinct_qtrs.max(0) as usize,
+            latest_period,
+        })
+    }
+
+    /// Loads earliest cached daily price date per uppercase symbol from `daily_price_meta`.
+    pub fn list_earliest_daily_price_dates(
+        &self,
+    ) -> Result<HashMap<String, NaiveDate>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT symbol, earliest_date FROM daily_price_meta")?;
+        let rows = stmt.query_map([], |row| {
+            let sym: String = row.get(0)?;
+            let date_str: String = row.get(1)?;
+            Ok((sym, date_str))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (sym, date_str) = row?;
+            if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
+                out.insert(sym.to_ascii_uppercase(), d);
+            }
+        }
+        Ok(out)
     }
 }
 

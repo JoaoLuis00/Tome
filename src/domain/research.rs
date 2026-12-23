@@ -161,6 +161,85 @@ impl FilingCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpoConfidence {
+    Confirmed,
+    Heuristic,
+}
+
+impl IpoConfidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Heuristic => "heuristic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpoSignalSource {
+    SecIpoFiling,
+    SecReverseMerger,
+    MarketFirstTrade,
+    First13fSyndicate,
+}
+
+impl IpoSignalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SecIpoFiling => "sec_ipo_filing",
+            Self::SecReverseMerger => "sec_reverse_merger",
+            Self::MarketFirstTrade => "market_first_trade",
+            Self::First13fSyndicate => "first_13f_syndicate",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sec_ipo_filing" => Some(Self::SecIpoFiling),
+            "sec_reverse_merger" => Some(Self::SecReverseMerger),
+            "market_first_trade" => Some(Self::MarketFirstTrade),
+            "first_13f_syndicate" => Some(Self::First13fSyndicate),
+            _ => None,
+        }
+    }
+}
+
+/// Recent IPO / reverse-merger listing context attached to 13F consensus,
+/// ticker ownership, Discovery Radar candidates, and the 7-Rule Scorecard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpoStatus {
+    /// Best-known public listing/IPO date (from SEC 8-A12B/424B4/S-1 or market first trade).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_date: Option<NaiveDate>,
+    /// Days elapsed from `ipo_date` to evaluation date (when `ipo_date` is known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_since_ipo: Option<i64>,
+    /// True when the issuer listed within the trailing 365 days (or matched a debut-13F heuristic).
+    pub is_recent_ipo: bool,
+    /// True when the latest 13F quarter is the issuer's IPO debut quarter (pre-IPO VC shares
+    /// appearing on Form 13F for the first time, rather than open-market QoQ adds).
+    pub is_ipo_debut_quarter: bool,
+    pub confidence: IpoConfidence,
+    pub source: IpoSignalSource,
+    /// Concise human-readable badge label (e.g. `Recent IPO` or `First 13F Qtr`).
+    pub label: String,
+}
+
+/// Persisted lightweight listing-date cache entry for registered or unsynced 13F issuers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedIssuerIpo {
+    pub lookup_key: String,
+    pub ticker: Option<String>,
+    pub cusip: Option<String>,
+    pub first_trade_date: Option<NaiveDate>,
+    pub source: String,
+    pub checked_at: DateTime<Utc>,
+}
+
+/// Cached SEC filing record (10-K, 10-Q, 8-K, S-3, Form 4, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecFiling {
     pub asset_id: AssetId,

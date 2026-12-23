@@ -1,5 +1,7 @@
 // ---- Phase 6D: Specialist Hedge Funds (SEC Form 13F-HR) ----
 
+import type { IpoStatus } from './core';
+
 export type FundCategory =
   | 'biotech_specialist'
   | 'healthcare_generalist'
@@ -119,6 +121,7 @@ export interface SmartMoneyConsensusRow {
   total_shares: string;
   total_value_usd: string;
   net_value_delta_usd: string;
+  ipo_status?: IpoStatus | null;
   funds: ConsensusFundBrief[];
 }
 
@@ -153,5 +156,6 @@ export interface TickerFundOwnershipSummary {
   total_tracked_shares: string;
   total_tracked_value_usd: string;
   total_pct_of_shares_outstanding?: string | null;
+  ipo_status?: IpoStatus | null;
   rows: TickerFundOwnershipRow[];
 }

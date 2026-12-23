@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::research::IpoStatus;
 use crate::ids::AssetId;
 
 string_enum! {
@@ -160,6 +161,8 @@ pub struct InvestmentScorecard {
     pub overall_score_pct: Option<Decimal>,
     pub overall_grade: String,
     pub summary_verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_status: Option<IpoStatus>,
 }
 
 /// Compact summary embedded in `BiotechMatrixRow` and Opportunity Discovery cards.

@@ -140,6 +140,10 @@ impl YahooFinanceProvider {
         summary.fifty_two_week_high = meta.fifty_two_week_high;
         summary.fifty_two_week_low = meta.fifty_two_week_low;
         summary.volume = volume;
+        summary.first_trade_date = meta
+            .first_trade_date
+            .and_then(|ts| DateTime::from_timestamp(i64::from(ts), 0))
+            .map(|dt| dt.date_naive());
         Ok(summary)
     }
 

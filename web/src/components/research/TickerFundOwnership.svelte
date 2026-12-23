@@ -54,7 +54,20 @@
 <section class="res-card">
   <div class="res-card-head">
     <div>
-      <span class="micro-label">Tracked Specialist Hedge Funds (13F-HR)</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="micro-label">Tracked Specialist Hedge Funds (13F-HR)</span>
+        {#if summary?.ipo_status?.is_recent_ipo}
+          <span
+            class="ipo-pill"
+            class:heuristic={summary.ipo_status.confidence === 'heuristic'}
+            title={summary.ipo_status.is_ipo_debut_quarter
+              ? `${summary.ipo_status.label} — debut 13F quarter (NEW positions include pre-IPO backers)`
+              : summary.ipo_status.label}
+          >
+            {summary.ipo_status.label}
+          </span>
+        {/if}
+      </div>
       {#if !error && summary && summary.holders_count > 0}
         <div class="fund-own-summary mono">
           <strong>{summary.holders_count}</strong>
@@ -67,7 +80,13 @@
           {/if}
           {#if summary.added_or_new_count > 0}
             <span>·</span>
-            <span class="up">+{summary.added_or_new_count} added/new</span>
+            {#if summary.ipo_status?.is_ipo_debut_quarter}
+              <span class="muted" title="Debut 13F quarter post-IPO; NEW rows include pre-IPO holders">
+                {summary.added_or_new_count} debut 13F
+              </span>
+            {:else}
+              <span class="up">+{summary.added_or_new_count} added/new</span>
+            {/if}
           {/if}
           {#if summary.trimmed_or_exited_count > 0}
             <span>·</span>
@@ -128,9 +147,18 @@
                   : '—'}
               </td>
               <td class="num" style="white-space:nowrap">
-                <span class="fund-action-pill {row.action} mono">
-                  {actionBadge(row.action, row.share_delta_pct)}
-                </span>
+                {#if row.action === 'new' && summary.ipo_status?.is_ipo_debut_quarter}
+                  <span
+                    class="fund-action-pill ipo-debut mono"
+                    title="First 13F quarter post-IPO — pre-IPO / IPO position"
+                  >
+                    IPO DEBUT
+                  </span>
+                {:else}
+                  <span class="fund-action-pill {row.action} mono">
+                    {actionBadge(row.action, row.share_delta_pct)}
+                  </span>
+                {/if}
               </td>
             </tr>
           {/each}

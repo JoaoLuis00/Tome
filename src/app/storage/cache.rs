@@ -80,6 +80,17 @@ impl Store {
                 json,
             ],
         )?;
+        if let Some(first_trade) = quote.first_trade_date {
+            let entry = crate::domain::research::CachedIssuerIpo {
+                lookup_key: normalized.clone(),
+                ticker: Some(normalized),
+                cusip: None,
+                first_trade_date: Some(first_trade),
+                source: "market_first_trade".to_string(),
+                checked_at: quote.as_of,
+            };
+            let _ = self.upsert_issuer_ipo_cache(&entry);
+        }
         Ok(())
     }
 

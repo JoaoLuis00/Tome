@@ -18,7 +18,7 @@ use crate::domain::discovery::{
     canonical_candidate_key,
 };
 use crate::domain::funds::{FundCategory, FundPositionAction};
-use crate::domain::research::{ClinicalTrialSearchHit, RunwayStatus, RunwaySummary};
+use crate::domain::research::{ClinicalTrialSearchHit, IpoStatus, RunwayStatus, RunwaySummary};
 use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::engine::funds::{FundLatestQuarter, compute_smart_money_consensus};
 use crate::ids::AssetId;
@@ -49,6 +49,22 @@ pub fn detect_conviction_clusters(
     held_asset_ids: &HashSet<AssetId>,
     held_tickers: &HashSet<String>,
 ) -> Vec<ConvictionClusterCandidate> {
+    detect_conviction_clusters_with_ipo(
+        latest_quarters,
+        held_asset_ids,
+        held_tickers,
+        &HashMap::new(),
+    )
+}
+
+/// Feed 1 detector that qualifies/discounts IPO debut-quarter 13F `NEW` appearances
+/// so pre-IPO VC conversions do not fire false open-market `NEW/ADD` clusters.
+pub fn detect_conviction_clusters_with_ipo(
+    latest_quarters: &[FundLatestQuarter<'_>],
+    held_asset_ids: &HashSet<AssetId>,
+    held_tickers: &HashSet<String>,
+    ipo_by_key: &HashMap<String, IpoStatus>,
+) -> Vec<ConvictionClusterCandidate> {
     let specialist_quarters: Vec<FundLatestQuarter<'_>> = latest_quarters
         .iter()
         .filter(|fq| fq.fund.enabled && fq.fund.category == FundCategory::BiotechSpecialist)
@@ -69,15 +85,26 @@ pub fn detect_conviction_clusters(
         if row.asset_id.is_some_and(|id| held_asset_ids.contains(&id)) {
             continue;
         }
-        if let Some(ref ticker) = row.ticker {
-            let norm = ticker.trim().to_ascii_uppercase();
-            if !norm.is_empty() && held_tickers.contains(&norm) {
-                continue;
-            }
+        let norm_ticker = row
+            .ticker
+            .as_deref()
+            .map(|t| t.trim().to_ascii_uppercase())
+            .filter(|t| !t.is_empty());
+        if let Some(ref ticker) = norm_ticker
+            && held_tickers.contains(ticker)
+        {
+            continue;
         }
         if row.holders_count == 0 {
             continue;
         }
+
+        let ipo_status = norm_ticker
+            .as_deref()
+            .and_then(|t| ipo_by_key.get(t))
+            .or_else(|| ipo_by_key.get(&row.cusip.to_ascii_uppercase()))
+            .cloned();
+        let is_debut_quarter = ipo_status.as_ref().is_some_and(|s| s.is_ipo_debut_quarter);
 
         let mut new_or_big_add_count = 0_usize;
         let mut high_conviction_count = 0_usize;
@@ -90,7 +117,7 @@ pub fn detect_conviction_clusters(
             if fb.portfolio_weight_pct > max_fund_weight_pct {
                 max_fund_weight_pct = fb.portfolio_weight_pct;
             }
-            let is_new_or_big_add = fb.action == FundPositionAction::New
+            let is_new_or_big_add = (!is_debut_quarter && fb.action == FundPositionAction::New)
                 || (fb.action == FundPositionAction::Added
                     && fb.share_delta_pct.is_some_and(|pct| pct >= dec!(25)));
             if is_new_or_big_add {
@@ -113,6 +140,7 @@ pub fn detect_conviction_clusters(
                     high_conviction_count,
                     max_fund_weight_pct,
                     total_specialist_value_usd: row.total_value_usd,
+                    ipo_status,
                     funds: row.funds,
                 },
             });
@@ -353,6 +381,7 @@ pub struct DiscoveryRadarInputs<'a> {
     pub asset_names_by_ticker: &'a HashMap<String, String>,
     pub states_by_key: &'a HashMap<String, DiscoveryCandidateState>,
     pub scorecards_by_asset: &'a HashMap<AssetId, ScorecardCompactSummary>,
+    pub ipo_status_by_key: &'a HashMap<String, IpoStatus>,
 }
 
 struct CandidateAccumulator {
@@ -588,6 +617,26 @@ pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadar
         let scorecard = acc
             .asset_id
             .and_then(|id| inputs.scorecards_by_asset.get(&id).cloned());
+        let ipo_status = acc
+            .conviction_cluster
+            .as_ref()
+            .and_then(|c| c.ipo_status.clone())
+            .or_else(|| {
+                acc.ticker.as_deref().and_then(|t| {
+                    inputs
+                        .ipo_status_by_key
+                        .get(&t.to_ascii_uppercase())
+                        .cloned()
+                })
+            })
+            .or_else(|| {
+                acc.cusip.as_deref().and_then(|c| {
+                    inputs
+                        .ipo_status_by_key
+                        .get(&c.to_ascii_uppercase())
+                        .cloned()
+                })
+            });
 
         visible.push(DiscoveryCandidate {
             candidate_key: acc.candidate_key,
@@ -607,6 +656,7 @@ pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadar
             dislocation: acc.dislocation,
             hidden_state,
             scorecard,
+            ipo_status,
         });
     }
 
@@ -660,16 +710,33 @@ fn score_and_headline(acc: &CandidateAccumulator) -> (DiscoveryFeedKind, i32, St
     }
 
     if let Some(ref c) = acc.conviction_cluster {
-        let pts = 35 + (c.new_or_big_add_count as i32) * 8 + (c.high_conviction_count as i32) * 5;
+        let is_debut = c
+            .ipo_status
+            .as_ref()
+            .is_some_and(|s| s.is_ipo_debut_quarter);
+        let base_pts = if is_debut && c.new_or_big_add_count == 0 {
+            22
+        } else {
+            35
+        };
+        let pts =
+            base_pts + (c.new_or_big_add_count as i32) * 8 + (c.high_conviction_count as i32) * 5;
         total += pts;
         if pts > best_part {
             best_part = pts;
             best_feed = DiscoveryFeedKind::ConvictionCluster;
         }
-        headlines.push(format!(
-            "{} specialist funds ({} NEW/ADD>=25%, max {:.1}% wt)",
-            c.specialist_holders_count, c.new_or_big_add_count, c.max_fund_weight_pct
-        ));
+        if is_debut && c.new_or_big_add_count == 0 {
+            headlines.push(format!(
+                "IPO debut · {} specialist funds (pre-IPO/IPO positions, max {:.1}% wt)",
+                c.specialist_holders_count, c.max_fund_weight_pct
+            ));
+        } else {
+            headlines.push(format!(
+                "{} specialist funds ({} NEW/ADD>=25%, max {:.1}% wt)",
+                c.specialist_holders_count, c.new_or_big_add_count, c.max_fund_weight_pct
+            ));
+        }
     }
 
     if let Some(ref d) = acc.dislocation {
@@ -1035,6 +1102,7 @@ mod tests {
         let empty_set = HashSet::new();
         let empty_ids = HashSet::new();
         let scorecards = HashMap::new();
+        let empty_ipo = HashMap::new();
 
         let hidden_resp = build_discovery_radar(DiscoveryRadarInputs {
             today,
@@ -1054,6 +1122,7 @@ mod tests {
             asset_names_by_ticker: &asset_names_by_ticker,
             states_by_key: &states,
             scorecards_by_asset: &scorecards,
+            ipo_status_by_key: &empty_ipo,
         });
         assert_eq!(hidden_resp.counts.hidden_count, 1);
         assert!(hidden_resp.candidates.is_empty());
@@ -1076,6 +1145,7 @@ mod tests {
             asset_names_by_ticker: &asset_names_by_ticker,
             states_by_key: &states,
             scorecards_by_asset: &scorecards,
+            ipo_status_by_key: &empty_ipo,
         });
         assert_eq!(shown_resp.candidates.len(), 1);
         assert_eq!(shown_resp.candidates[0].feeds.len(), 2);

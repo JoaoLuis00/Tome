@@ -84,6 +84,7 @@ mod discovery;
 mod filings;
 mod forensics;
 mod funds;
+pub(crate) mod ipo;
 mod market;
 mod moa_exposure;
 mod moa_radar;
@@ -117,6 +118,7 @@ pub(crate) use filings::{
 };
 pub(crate) use forensics::build_asset_forensics;
 pub(crate) use funds::{load_latest_fund_quarters, sync_fund_inner};
+pub(crate) use ipo::IpoContext;
 pub(crate) use moa_exposure::build_portfolio_moa_exposure;
 pub(crate) use moa_radar::build_offline_targets_radar;
 pub(crate) use pipeline::load_cached_usd_fx_rates;

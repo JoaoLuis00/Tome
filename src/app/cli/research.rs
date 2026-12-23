@@ -1439,6 +1439,7 @@ fn handle_research_scorecard<W: Write>(
                 "fail_count": sc.fail_count,
                 "needs_data_count": sc.needs_data_count,
                 "summary_verdict": sc.summary_verdict,
+                "ipo_status": sc.ipo_status,
                 "rules": sc.rules.iter().map(|r| json!({
                     "rule_number": r.rule_number,
                     "title": r.title,
@@ -1479,9 +1480,14 @@ fn handle_research_scorecard<W: Write>(
                 ]
             })
             .collect();
+        let ipo_tag = sc
+            .ipo_status
+            .as_ref()
+            .map(|s| format!("\tipo={}", s.label))
+            .unwrap_or_default();
         writeln!(
             out,
-            "{}\tgrade={}\tscore={score_str}\tpass={}\twatch={}\tfail={}\tverdict={}",
+            "{}\tgrade={}\tscore={score_str}\tpass={}\twatch={}\tfail={}\tverdict={}{ipo_tag}",
             sc.ticker,
             sc.overall_grade,
             sc.pass_count,
@@ -1499,9 +1505,14 @@ fn handle_research_scorecard<W: Write>(
         return Ok(());
     }
 
+    let ipo_header = sc
+        .ipo_status
+        .as_ref()
+        .map(|s| format!("  [{}]", s.label))
+        .unwrap_or_default();
     writeln!(
         out,
-        "7-Rule Biotech Scorecard — {}  [Grade {} · {} · {}]",
+        "7-Rule Biotech Scorecard — {}  [Grade {} · {} · {}]{ipo_header}",
         sc.ticker, sc.overall_grade, score_str, sc.summary_verdict
     )?;
     if summary {
@@ -1637,6 +1648,7 @@ async fn handle_research_discover<W: Write>(
                     "held": c.is_held,
                     "in_watchlist": c.in_watchlist,
                     "grade": c.scorecard.as_ref().map(|s| &s.overall_grade),
+                    "ipo_status": c.ipo_status,
                     "headline": c.headline,
                 })).collect::<Vec<_>>(),
             });
@@ -1678,13 +1690,17 @@ async fn handle_research_discover<W: Write>(
                         )
                     })
                     .unwrap_or_else(|| "—".to_string());
+                let signal = match c.ipo_status.as_ref() {
+                    Some(ipo) => format!("[{}] {}", ipo.label, c.headline),
+                    None => c.headline.clone(),
+                };
                 vec![
                     sym,
                     c.signal_score.to_string(),
                     feeds,
                     state_str.to_string(),
                     sc_str,
-                    c.headline.clone(),
+                    signal,
                 ]
             })
             .collect();
@@ -1748,10 +1764,14 @@ async fn handle_research_discover<W: Write>(
                 )
             })
             .unwrap_or_else(|| "—".to_string());
+        let signal = match c.ipo_status.as_ref() {
+            Some(ipo) => format!("[{}] {}", ipo.label, c.headline),
+            None => c.headline.clone(),
+        };
         writeln!(
             out,
             "{:<8} {:<5} {:<26} {:<10} {:<10} {}",
-            sym, c.signal_score, feeds, state_str, sc_str, c.headline
+            sym, c.signal_score, feeds, state_str, sc_str, signal
         )?;
     }
     Ok(())

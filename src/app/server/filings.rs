@@ -1218,6 +1218,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         .collect();
     let db_settings = store.list_settings()?;
     let binary_settings = parse_binary_risk_settings(&db_settings);
+    let ipo_ctx = super::ipo::IpoContext::load(&store)?;
     let smart_money_filing_age_days = store
         .list_all_fund_13f_filings()?
         .into_iter()
@@ -1391,6 +1392,17 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             ))
         };
         let asset_overrides = overrides_map.remove(&id).unwrap_or_default();
+        let ipo_status = ipo_ctx
+            .resolve_for_asset(
+                &store,
+                &asset,
+                Some(&asset_filings),
+                fund_ownership.as_ref(),
+                runway.as_ref().and_then(|r| r.dilution_1y_pct),
+                today,
+            )
+            .ok()
+            .flatten();
         let scorecard = evaluate_investment_scorecard(&ScorecardInputs {
             asset: &asset,
             today,
@@ -1413,6 +1425,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             financing_flags: &financing_flags,
             landscape_p23_competitor_count: None,
             overrides: &asset_overrides,
+            ipo_status: ipo_status.as_ref(),
         })
         .compact();
 

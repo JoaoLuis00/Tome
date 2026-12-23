@@ -70,6 +70,7 @@ async fn command_palette_index_returns_local_assets_catalysts_funds_and_alerts()
                 fifty_two_week_high: None,
                 fifty_two_week_low: None,
                 volume: None,
+                first_trade_date: None,
                 as_of: Utc::now(),
             },
         )

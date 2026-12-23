@@ -1204,5 +1204,25 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 24 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE issuer_ipo_cache (
+                lookup_key       TEXT PRIMARY KEY,
+                ticker           TEXT,
+                cusip            TEXT,
+                first_trade_date TEXT,
+                source           TEXT NOT NULL,
+                checked_at       TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_issuer_ipo_ticker ON issuer_ipo_cache(ticker);
+            CREATE INDEX idx_issuer_ipo_cusip  ON issuer_ipo_cache(cusip);
+
+            PRAGMA user_version = 24;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

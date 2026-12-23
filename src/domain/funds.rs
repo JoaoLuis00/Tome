@@ -10,6 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::research::IpoStatus;
 use crate::ids::{AssetId, FundFilingId, TrackedFundId};
 
 string_enum! {
@@ -231,6 +232,8 @@ pub struct TickerFundOwnershipSummary {
     pub total_tracked_value_usd: Decimal,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub total_pct_of_shares_outstanding: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_status: Option<IpoStatus>,
     pub rows: Vec<TickerFundOwnershipRow>,
 }
 
@@ -266,6 +269,8 @@ pub struct SmartMoneyConsensusRow {
     pub total_value_usd: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub net_value_delta_usd: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_status: Option<IpoStatus>,
     pub funds: Vec<ConsensusFundBrief>,
 }
 

@@ -16,7 +16,7 @@ use crate::domain::conviction::{CausalFactorKey, ConvictionTreeResponse};
 use crate::domain::funds::{FundCategory, FundPositionAction, PutCall, TickerFundOwnershipSummary};
 use crate::domain::research::{
     BiotechFinancials, Catalyst, CatalystImpact, CatalystOutcome, DrugModality, DrugProgram,
-    ProgramStage, RunwayStatus, RunwaySummary, SecFiling,
+    IpoStatus, ProgramStage, RunwayStatus, RunwaySummary, SecFiling,
 };
 use crate::domain::scorecard::{
     InvestmentScorecard, RuleStatus, ScorecardRuleKey, ScorecardRuleOverride, ScorecardRuleResult,
@@ -47,6 +47,7 @@ pub struct ScorecardInputs<'a> {
     pub financing_flags: &'a [FinancingTrapFlag],
     pub landscape_p23_competitor_count: Option<usize>,
     pub overrides: &'a HashMap<ScorecardRuleKey, ScorecardRuleOverride>,
+    pub ipo_status: Option<&'a IpoStatus>,
 }
 
 /// Evaluates all 7 biotech investment rules deterministically and applies any
@@ -135,6 +136,7 @@ pub fn evaluate_investment_scorecard(inputs: &ScorecardInputs<'_>) -> Investment
         overall_score_pct,
         overall_grade,
         summary_verdict,
+        ipo_status: inputs.ipo_status.cloned(),
     }
 }
 
@@ -408,8 +410,11 @@ fn eval_rule_3(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
         );
     }
 
+    let is_ipo_debut_quarter = inputs.ipo_status.is_some_and(|s| s.is_ipo_debut_quarter);
+
     let mut active_holders = 0usize;
-    let mut added_count = 0usize;
+    let mut new_count = 0usize;
+    let mut added_only_count = 0usize;
     let mut trimmed_count = 0usize;
     let mut exited_count = 0usize;
     let mut put_holders = 0usize;
@@ -439,7 +444,8 @@ fn eval_rule_3(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
                     has_pct_so = true;
                 }
                 match r.action {
-                    FundPositionAction::New | FundPositionAction::Added => added_count += 1,
+                    FundPositionAction::New => new_count += 1,
+                    FundPositionAction::Added => added_only_count += 1,
                     FundPositionAction::Trimmed => trimmed_count += 1,
                     FundPositionAction::Unchanged | FundPositionAction::Exited => {}
                 }
@@ -447,15 +453,26 @@ fn eval_rule_3(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
         }
     }
 
+    // In the IPO debut quarter, pre-IPO specialist VCs appear on 13F as `NEW` for the first time;
+    // do not misclassify those debut conversions as open-market cluster adds.
+    let open_market_adds = if is_ipo_debut_quarter {
+        added_only_count
+    } else {
+        new_count + added_only_count
+    };
+
     let mut flags = Vec::new();
     if put_holders > 0 {
         flags.push("PUT_RED_FLAG".to_string());
     }
-    if added_count >= 2 {
+    if is_ipo_debut_quarter && new_count > 0 {
+        flags.push("RECENT_IPO_13F_DEBUT".to_string());
+    }
+    if open_market_adds >= 2 {
         flags.push("SPECIALIST_CLUSTER_ADD".to_string());
     }
 
-    let net_flow = added_count as isize - (trimmed_count + exited_count) as isize;
+    let net_flow = open_market_adds as isize - (trimmed_count + exited_count) as isize;
     let auto_status = if (put_holders > 0 && put_holders >= active_holders)
         || (active_holders == 0 && exited_count >= 1)
     {
@@ -478,9 +495,15 @@ fn eval_rule_3(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
     if max_weight > Decimal::ZERO {
         parts.push(format!("max fund wt {max_weight:.1}%"));
     }
-    parts.push(format!(
-        "QoQ +{added_count} / -{trimmed_count} trim / -{exited_count} exit"
-    ));
+    if is_ipo_debut_quarter && new_count > 0 {
+        parts.push(format!(
+            "IPO debut 13F ({new_count} pre-IPO/IPO position(s), not QoQ adds)"
+        ));
+    } else {
+        parts.push(format!(
+            "QoQ +{open_market_adds} / -{trimmed_count} trim / -{exited_count} exit"
+        ));
+    }
     if put_holders > 0 {
         parts.push(format!("{put_holders} Put position(s) flagged"));
     }
@@ -524,6 +547,18 @@ fn eval_rule_4(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
         .financing_flags
         .contains(&FinancingTrapFlag::PreCatalystDilutionCliff);
 
+    let is_recent_ipo = inputs.ipo_status.is_some_and(|s| s.is_recent_ipo);
+    let ipo_date = inputs.ipo_status.and_then(|s| s.ipo_date);
+    let has_post_ipo_follow_on = ipo_date.is_some_and(|d| {
+        inputs.filings.iter().any(|f| {
+            f.filing_date > d + chrono::Duration::days(30)
+                && matches!(
+                    f.form_type.trim().to_ascii_uppercase().as_str(),
+                    "S-3" | "S-3ASR" | "424B5" | "424B4" | "F-3" | "F-3ASR"
+                )
+        })
+    });
+
     let mut flags = Vec::new();
     if recent_shelf {
         flags.push("SHELF_ACTIVE".to_string());
@@ -531,10 +566,19 @@ fn eval_rule_4(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
     if has_funding_cliff {
         flags.push("FUNDING_CLIFF".to_string());
     }
+    let mut ipo_conversion_note: Option<String> = None;
     if let Some(d1) = runway.dilution_1y_pct
         && d1 >= dec!(25)
     {
-        flags.push("HIGH_DILUTION_1Y".to_string());
+        if is_recent_ipo && !has_post_ipo_follow_on {
+            flags.push("IPO_SHARE_CONVERSION".to_string());
+            let date_suffix = ipo_date.map(|d| format!(" (IPO {d})")).unwrap_or_default();
+            ipo_conversion_note = Some(format!(
+                "1Y share jump (+{d1:.0}%) reflects IPO preferred-to-common conversion{date_suffix}"
+            ));
+        } else {
+            flags.push("HIGH_DILUTION_1Y".to_string());
+        }
     }
 
     let mut parts = Vec::new();
@@ -543,14 +587,27 @@ fn eval_rule_4(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
         if let Some(cash) = runway.total_cash {
             parts.push(format!("Cash {}", fmt_usd_compact(cash)));
         }
+        if let Some(note) = ipo_conversion_note {
+            parts.push(note);
+        }
         return apply_override(key, RuleStatus::Pass, parts.join(" · "), flags, ov);
     }
 
     let Some(months) = runway.runway_months else {
+        if let Some(note) = ipo_conversion_note {
+            parts.push(note);
+        }
         return apply_override(
             key,
             RuleStatus::NeedsData,
-            "Runway unknown (missing cash or quarterly burn)".to_string(),
+            if parts.is_empty() {
+                "Runway unknown (missing cash or quarterly burn)".to_string()
+            } else {
+                format!(
+                    "Runway unknown (missing cash or quarterly burn) · {}",
+                    parts.join(" · ")
+                )
+            },
             flags,
             ov,
         );
@@ -559,6 +616,9 @@ fn eval_rule_4(inputs: &ScorecardInputs<'_>) -> ScorecardRuleResult {
     parts.push(format!("{months}m runway"));
     if let Some(cash_out) = runway.cash_out_date {
         parts.push(format!("cash-out {cash_out}"));
+    }
+    if let Some(note) = ipo_conversion_note {
+        parts.push(note);
     }
 
     let headroom_months = match (runway.cash_out_date, next_major_cat) {
@@ -945,6 +1005,7 @@ mod tests {
             total_tracked_shares: dec!(1000000),
             total_tracked_value_usd: dec!(50000000),
             total_pct_of_shares_outstanding: Some(dec!(3.2)),
+            ipo_status: None,
             rows: vec![
                 row(
                     "RA Capital",
@@ -1042,6 +1103,7 @@ mod tests {
             financing_flags: &[],
             landscape_p23_competitor_count: Some(3),
             overrides: &overrides,
+            ipo_status: None,
         });
 
         assert_eq!(sc.rules.len(), 7);
@@ -1095,6 +1157,7 @@ mod tests {
             financing_flags: &[],
             landscape_p23_competitor_count: None,
             overrides: &overrides,
+            ipo_status: None,
         };
         assert_eq!(
             evaluate_investment_scorecard(&base_in(std::slice::from_ref(&prog), dec!(-50_000_000)))
@@ -1107,5 +1170,179 @@ mod tests {
             RuleStatus::NeedsData
         );
         assert_eq!(fmt_usd_compact(dec!(-500)), "-$500");
+    }
+
+    #[test]
+    fn recent_ipo_qualifies_rule3_debut_13f_and_rule4_share_conversion_but_flags_post_ipo_offering()
+    {
+        use crate::domain::funds::TickerFundOwnershipRow;
+        use crate::domain::research::{FilingCategory, IpoConfidence, IpoSignalSource};
+        use crate::ids::TrackedFundId;
+
+        let now = Utc::now();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let ipo_date = chrono::NaiveDate::from_ymd_opt(2026, 9, 20).unwrap();
+        let q3 = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let asset = mk_asset("ADRX");
+        let (empty_cm, empty_ip, overrides) = (HashMap::new(), HashMap::new(), HashMap::new());
+
+        let mk_row = |short: &str| TickerFundOwnershipRow {
+            fund_id: TrackedFundId::new(),
+            fund_name: short.into(),
+            fund_short_name: short.into(),
+            fund_category: FundCategory::BiotechSpecialist,
+            period_of_report: q3,
+            filing_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 14).unwrap(),
+            cusip: "000000001".into(),
+            put_call: PutCall::Equity,
+            shares: dec!(1_000_000),
+            value_usd: dec!(25_000_000),
+            portfolio_weight_pct: dec!(2.5),
+            pct_of_shares_outstanding: Some(dec!(4.0)),
+            share_delta: dec!(1_000_000),
+            share_delta_pct: None,
+            action: FundPositionAction::New,
+        };
+
+        let ownership = TickerFundOwnershipSummary {
+            holders_count: 2,
+            added_or_new_count: 2,
+            trimmed_or_exited_count: 0,
+            total_tracked_shares: dec!(2_000_000),
+            total_tracked_value_usd: dec!(50_000_000),
+            total_pct_of_shares_outstanding: Some(dec!(8.0)),
+            ipo_status: None,
+            rows: vec![mk_row("OrbiMed"), mk_row("RA Capital")],
+        };
+
+        let runway = RunwaySummary {
+            reporting_currency: "USD".into(),
+            total_cash: Some(dec!(400_000_000)),
+            cash_is_override: false,
+            total_debt: Some(Decimal::ZERO),
+            debt_is_override: false,
+            net_cash: Some(dec!(400_000_000)),
+            effective_quarterly_burn: Some(dec!(30_000_000)),
+            burn_is_override: false,
+            monthly_burn: Some(dec!(10_000_000)),
+            runway_months: Some(dec!(36.0)),
+            reported_runway_months: Some(dec!(40.0)),
+            anchor_date: Some(q3),
+            elapsed_months: Some(dec!(4.0)),
+            cash_out_date: Some(chrono::NaiveDate::from_ymd_opt(2029, 12, 23).unwrap()),
+            tier: crate::domain::research::RunwayTier::Healthy,
+            status: RunwayStatus::Burning,
+            shares_outstanding: Some(dec!(40_200_000)),
+            dilution_1y_pct: Some(dec!(24500.0)),
+            dilution_3y_pct: None,
+            rd_expense_ttm: None,
+            period_end_date: Some(q3),
+        };
+
+        let ipo_status = IpoStatus {
+            ipo_date: Some(ipo_date),
+            days_since_ipo: Some(94),
+            is_recent_ipo: true,
+            is_ipo_debut_quarter: true,
+            confidence: IpoConfidence::Confirmed,
+            source: IpoSignalSource::SecIpoFiling,
+            label: "Recent IPO (2026-09-20)".into(),
+        };
+
+        let sc = evaluate_investment_scorecard(&ScorecardInputs {
+            asset: &asset,
+            today,
+            evaluated_at: now,
+            quote: None,
+            fundamentals: None,
+            financials: None,
+            runway: Some(&runway),
+            programs: &[],
+            catalysts: &[],
+            filings: &[],
+            readouts: &[],
+            competitive_matrices: &[],
+            commercial_models: &empty_cm,
+            ip_profiles: &empty_ip,
+            lead_conviction: None,
+            fund_ownership: Some(&ownership),
+            enterprise_value_usd: None,
+            up_down_skew: None,
+            financing_flags: &[],
+            landscape_p23_competitor_count: None,
+            overrides: &overrides,
+            ipo_status: Some(&ipo_status),
+        });
+
+        // Rule 3: still Pass on specialist backing, but qualifies debut 13F instead of SPECIALIST_CLUSTER_ADD
+        assert_eq!(sc.rules[2].auto_status, RuleStatus::Pass);
+        assert!(
+            !sc.rules[2]
+                .flags
+                .contains(&"SPECIALIST_CLUSTER_ADD".to_string())
+        );
+        assert!(
+            sc.rules[2]
+                .flags
+                .contains(&"RECENT_IPO_13F_DEBUT".to_string())
+        );
+        assert!(sc.rules[2].evidence.contains("IPO debut 13F"));
+
+        // Rule 4: replaces HIGH_DILUTION_1Y with IPO_SHARE_CONVERSION
+        assert!(!sc.rules[3].flags.contains(&"HIGH_DILUTION_1Y".to_string()));
+        assert!(
+            sc.rules[3]
+                .flags
+                .contains(&"IPO_SHARE_CONVERSION".to_string())
+        );
+        assert!(
+            sc.rules[3]
+                .evidence
+                .contains("IPO preferred-to-common conversion")
+        );
+
+        // If a genuine post-IPO secondary offering (>30d after IPO) is filed, HIGH_DILUTION_1Y fires
+        let follow_on = SecFiling {
+            asset_id: asset.id(),
+            accession_number: "0001-26-0009".into(),
+            form_type: "424B4".into(),
+            category: FilingCategory::Dilution,
+            filing_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+            report_date: None,
+            primary_document: None,
+            description: None,
+            sec_url: "https://sec.test".into(),
+            source: "sec_edgar".into(),
+            items: Vec::new(),
+        };
+        let sc_post_offering = evaluate_investment_scorecard(&ScorecardInputs {
+            asset: &asset,
+            today,
+            evaluated_at: now,
+            quote: None,
+            fundamentals: None,
+            financials: None,
+            runway: Some(&runway),
+            programs: &[],
+            catalysts: &[],
+            filings: &[follow_on],
+            readouts: &[],
+            competitive_matrices: &[],
+            commercial_models: &empty_cm,
+            ip_profiles: &empty_ip,
+            lead_conviction: None,
+            fund_ownership: Some(&ownership),
+            enterprise_value_usd: None,
+            up_down_skew: None,
+            financing_flags: &[],
+            landscape_p23_competitor_count: None,
+            overrides: &overrides,
+            ipo_status: Some(&ipo_status),
+        });
+        assert!(
+            sc_post_offering.rules[3]
+                .flags
+                .contains(&"HIGH_DILUTION_1Y".to_string())
+        );
     }
 }

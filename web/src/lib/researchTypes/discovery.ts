@@ -1,4 +1,5 @@
 import type { Asset } from '../types';
+import type { IpoStatus } from './core';
 import type { ConsensusFundBrief } from './funds';
 import type { InvestmentScorecard, ScorecardCompactSummary } from './scorecard';
 
@@ -62,6 +63,7 @@ export interface ConvictionClusterDetail {
   high_conviction_count: number;
   max_fund_weight_pct: string;
   total_specialist_value_usd: string;
+  ipo_status?: IpoStatus | null;
   funds: ConsensusFundBrief[];
 }
 
@@ -110,6 +112,7 @@ export interface DiscoveryCandidate {
   dislocation: DislocationDetail | null;
   hidden_state: DiscoveryCandidateState | null;
   scorecard: ScorecardCompactSummary | null;
+  ipo_status?: IpoStatus | null;
 }
 
 export interface DiscoveryFeedCounts {
