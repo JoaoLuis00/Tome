@@ -35,7 +35,10 @@ use crate::engine::alerts::{
 };
 use crate::engine::discovery::trial_hit_to_inflection;
 use crate::engine::dossier::render_dossier_markdown;
-use crate::engine::filing_extract::{build_readout_draft, extract_filing_signals};
+use crate::engine::filing_extract::{
+    build_readout_draft, extract_filing_highlights, extract_filing_signals,
+    strip_filing_boilerplate,
+};
 use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::apply_trial_hit;
@@ -43,7 +46,9 @@ use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 use crate::research_data::ResearchDataError;
 
+use super::brief::handle_research_brief;
 use super::format::format_money;
+use super::output::{OutputOptions, render_tsv};
 use super::quick_screen::{
     discover_active_trials_for_asset, handle_quick_screen, sync_market_data_for_asset,
 };
@@ -120,6 +125,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
     store: &Store,
     provider: &P,
     services: &ResearchServices,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     match action {
@@ -506,7 +512,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     pr_error,
                     alerts_created,
                 };
-                super::write_json(out, &payload)?;
+                output.write_json(out, &payload)?;
                 return Ok(());
             }
 
@@ -596,6 +602,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
         ResearchCommand::Runway {
             ticker,
             exchange,
+            summary: summary_mode,
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
@@ -608,13 +615,55 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 .map(|f| compute_runway(f, Utc::now().date_naive()));
 
             if as_json {
-                let payload = RunwayJsonOutput {
-                    ticker: asset.ticker().as_str().to_string(),
-                    cik,
-                    financials,
-                    summary,
-                };
-                super::write_json(out, &payload)?;
+                if summary_mode {
+                    let slim = json!({
+                        "ticker": asset.ticker().as_str(),
+                        "cik": cik,
+                        "total_cash": summary.as_ref().and_then(|s| s.total_cash).map(|v| v.to_string()),
+                        "quarterly_burn": summary.as_ref().and_then(|s| s.effective_quarterly_burn).map(|v| v.to_string()),
+                        "runway_months": summary.as_ref().and_then(|s| s.runway_months).map(|v| v.to_string()),
+                        "tier": summary.as_ref().map(|s| s.tier),
+                        "status": summary.as_ref().map(|s| s.status),
+                        "cash_out_date": summary.as_ref().and_then(|s| s.cash_out_date),
+                    });
+                    output.write_json(out, &slim)?;
+                } else {
+                    let payload = RunwayJsonOutput {
+                        ticker: asset.ticker().as_str().to_string(),
+                        cik,
+                        financials,
+                        summary,
+                    };
+                    output.write_json(out, &payload)?;
+                }
+                return Ok(());
+            }
+
+            if output.compact || summary_mode {
+                let cash = summary
+                    .as_ref()
+                    .and_then(|s| s.total_cash)
+                    .map(format_compact)
+                    .unwrap_or_else(|| "—".into());
+                let burn = summary
+                    .as_ref()
+                    .and_then(|s| s.effective_quarterly_burn)
+                    .map(format_compact)
+                    .unwrap_or_else(|| "—".into());
+                let months = summary
+                    .as_ref()
+                    .and_then(|s| s.runway_months)
+                    .map(|m| format!("{m}m"))
+                    .unwrap_or_else(|| "—".into());
+                let tier = summary
+                    .as_ref()
+                    .map(|s| format!("{:?}", s.tier))
+                    .unwrap_or_else(|| "—".into());
+                writeln!(
+                    out,
+                    "{}\tcash={cash}\tqburn={burn}\trunway={months}\ttier={tier}",
+                    asset.ticker()
+                )?;
                 return Ok(());
             }
 
@@ -650,19 +699,23 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             exchange,
             md: _,
             json: as_json,
-            output,
+            output: output_path,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
             let dossier =
                 build_asset_dossier(store, asset.id())?.ok_or(CliError::AssetNotFound(ticker))?;
 
             let rendered = if as_json {
-                serde_json::to_string_pretty(&dossier)?
+                if output.compact {
+                    serde_json::to_string(&dossier)?
+                } else {
+                    serde_json::to_string_pretty(&dossier)?
+                }
             } else {
                 render_dossier_markdown(&dossier)
             };
 
-            if let Some(path) = output {
+            if let Some(path) = output_path {
                 std::fs::write(&path, &rendered)?;
                 writeln!(
                     out,
@@ -682,6 +735,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
         ResearchCommand::Risk {
             ticker,
             exchange,
+            summary: summary_mode,
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
@@ -689,10 +743,59 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let report = build_asset_catalyst_risk(store, asset.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &report)?;
+                if summary_mode {
+                    let iv = &report.implied_valuation;
+                    let slim = json!({
+                        "ticker": asset.ticker().as_str(),
+                        "bear_implied_pos_pct": iv.bear_implied_pos_pct.map(|v| v.to_string()),
+                        "base_implied_pos_pct": iv.base_implied_pos_pct.map(|v| v.to_string()),
+                        "bull_implied_pos_pct": iv.bull_implied_pos_pct.map(|v| v.to_string()),
+                        "evidence_pos_pct": iv.evidence_pos_pct.map(|v| v.to_string()),
+                        "pos_edge_pp": iv.pos_edge_pp.map(|v| v.to_string()),
+                        "implied_peak_sales_usd": iv.implied_peak_sales_usd.map(|v| v.to_string()),
+                        "mispricing_signals": report.mispricing_signals.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        "catalyst_payoffs_count": report.catalyst_payoffs.len(),
+                    });
+                    output.write_json(out, &slim)?;
+                } else {
+                    output.write_json(out, &report)?;
+                }
                 return Ok(());
             }
             let iv = &report.implied_valuation;
+            if output.compact || summary_mode {
+                let sigs: Vec<_> = report
+                    .mispricing_signals
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                writeln!(
+                    out,
+                    "{}\tpos_bear={}\tpos_base={}\tpos_bull={}\tevidence_pos={}\tpeak_sales={}\tsignals={}",
+                    asset.ticker(),
+                    iv.bear_implied_pos_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    iv.base_implied_pos_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    iv.bull_implied_pos_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    iv.evidence_pos_pct
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "—".into()),
+                    iv.implied_peak_sales_usd
+                        .map(format_compact)
+                        .unwrap_or_else(|| "—".into()),
+                    if sigs.is_empty() {
+                        "none".into()
+                    } else {
+                        sigs.join(",")
+                    },
+                )?;
+                return Ok(());
+            }
             writeln!(
                 out,
                 "Catalyst Risk & Reverse-Implied Valuation — {} ({})",
@@ -762,7 +865,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let report = build_portfolio_moa_exposure(store, portfolio.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &report)?;
+                output.write_json(out, &report)?;
                 return Ok(());
             }
             writeln!(out, "Portfolio MoA Exposure — {}", portfolio.name())?;
@@ -802,6 +905,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
         ResearchCommand::Forensics {
             ticker,
             exchange,
+            summary: summary_mode,
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
@@ -809,7 +913,36 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let report = build_asset_forensics(store, asset.id(), today)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &report)?;
+                if summary_mode {
+                    let slim = json!({
+                        "ticker": asset.ticker().as_str(),
+                        "distress_level": report.distress_level.map(|l| l.as_str()),
+                        "cluster_count": report.clusters.len(),
+                        "clusters": report.clusters.iter().map(|c| &c.title).collect::<Vec<_>>(),
+                        "material_8k_count": report.recent_material_8k_items.len(),
+                    });
+                    output.write_json(out, &slim)?;
+                } else {
+                    output.write_json(out, &report)?;
+                }
+                return Ok(());
+            }
+            if output.compact || summary_mode {
+                let cluster_titles: Vec<&str> =
+                    report.clusters.iter().map(|c| c.title.as_str()).collect();
+                writeln!(
+                    out,
+                    "{}\tdistress={}\tclusters={}\tmaterial_8k={}\ttitles={}",
+                    asset.ticker(),
+                    report.distress_level.map(|l| l.as_str()).unwrap_or("none"),
+                    report.clusters.len(),
+                    report.recent_material_8k_items.len(),
+                    if cluster_titles.is_empty() {
+                        "—".into()
+                    } else {
+                        cluster_titles.join("; ")
+                    }
+                )?;
                 return Ok(());
             }
             writeln!(
@@ -867,7 +1000,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let radar = build_offline_targets_radar(store, ta_filter)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &radar)?;
+                output.write_json(out, &radar)?;
                 return Ok(());
             }
             if radar.points.is_empty() {
@@ -910,7 +1043,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let pivotal = find_tracked_trial_by_nct(store, &pivotal_nct)?;
             let result = cross_examine_protocols(&early, &pivotal, Utc::now());
             if as_json {
-                super::write_json(out, &result)?;
+                output.write_json(out, &result)?;
                 return Ok(());
             }
             writeln!(
@@ -963,7 +1096,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let report = build_offline_trial_safety_forensics(store, trial.id)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &report)?;
+                output.write_json(out, &report)?;
                 return Ok(());
             }
             writeln!(
@@ -1040,7 +1173,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     .into_iter()
                     .map(|(name, tree)| json!({ "program_name": name, "conviction_tree": tree }))
                     .collect();
-                super::write_json(out, &payload)?;
+                output.write_json(out, &payload)?;
                 return Ok(());
             }
             if trees.is_empty() {
@@ -1075,7 +1208,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             let scorecard = build_offline_calibration_scorecard(store)
                 .map_err(|e| CliError::InvalidInput(e.to_string()))?;
             if as_json {
-                super::write_json(out, &scorecard)?;
+                output.write_json(out, &scorecard)?;
                 return Ok(());
             }
             writeln!(
@@ -1132,7 +1265,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     .into_iter()
                     .map(|(name, pk_pd)| json!({ "program_name": name, "pk_pd": pk_pd }))
                     .collect();
-                super::write_json(out, &payload)?;
+                output.write_json(out, &payload)?;
                 return Ok(());
             }
             if rows.is_empty() {
@@ -1176,6 +1309,9 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             latest,
             search,
             signals: show_signals,
+            body_only,
+            highlights,
+            summary,
             max_chars,
             limit,
             json: as_json,
@@ -1188,21 +1324,58 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             latest,
             search.as_deref(),
             show_signals,
+            body_only,
+            highlights,
+            summary,
             max_chars,
             limit,
             as_json,
+            output,
             out,
         ),
         ResearchCommand::Scorecard {
             ticker,
             exchange,
+            summary,
             json: as_json,
-        } => handle_research_scorecard(store, &ticker, exchange.as_deref(), as_json, out),
+        } => handle_research_scorecard(
+            store,
+            &ticker,
+            exchange.as_deref(),
+            summary,
+            as_json,
+            output,
+            out,
+        ),
+        ResearchCommand::Brief {
+            ticker,
+            exchange,
+            sync,
+            limit,
+            summary,
+            json: as_json,
+        } => {
+            handle_research_brief(
+                store,
+                provider,
+                services,
+                &ticker,
+                exchange.as_deref(),
+                sync,
+                limit,
+                summary,
+                as_json,
+                output,
+                out,
+            )
+            .await
+        }
         ResearchCommand::Discover {
             feed,
             sync,
             include_hidden,
             limit,
+            summary,
             json: as_json,
         } => {
             handle_research_discover(
@@ -1212,7 +1385,9 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 sync,
                 include_hidden,
                 limit,
+                summary,
                 as_json,
+                output,
                 out,
             )
             .await
@@ -1222,6 +1397,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             exchange,
             watchlist,
             offline,
+            summary,
             json: as_json,
         } => {
             handle_quick_screen(
@@ -1232,7 +1408,9 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 exchange.as_deref(),
                 watchlist,
                 offline,
+                summary,
                 as_json,
+                output,
                 out,
             )
             .await
@@ -1244,7 +1422,9 @@ fn handle_research_scorecard<W: Write>(
     store: &Store,
     ticker: &str,
     exchange: Option<&str>,
+    summary: bool,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let asset = require_existing_asset(store, ticker, exchange)?;
@@ -1253,7 +1433,27 @@ fn handle_research_scorecard<W: Write>(
         .map_err(|e| CliError::InvalidInput(e.to_string()))?;
 
     if as_json {
-        super::write_json(out, &sc)?;
+        if summary {
+            let slim = json!({
+                "ticker": sc.ticker,
+                "overall_grade": sc.overall_grade,
+                "overall_score_pct": sc.overall_score_pct.map(|s| s.to_string()),
+                "pass_count": sc.pass_count,
+                "watch_count": sc.watch_count,
+                "fail_count": sc.fail_count,
+                "needs_data_count": sc.needs_data_count,
+                "summary_verdict": sc.summary_verdict,
+                "rules": sc.rules.iter().map(|r| json!({
+                    "rule_number": r.rule_number,
+                    "title": r.title,
+                    "status": r.effective_status.label(),
+                    "flags": r.flags,
+                })).collect::<Vec<_>>(),
+            });
+            output.write_json(out, &slim)?;
+        } else {
+            output.write_json(out, &sc)?;
+        }
         return Ok(());
     }
 
@@ -1261,11 +1461,56 @@ fn handle_research_scorecard<W: Write>(
         .overall_score_pct
         .map(|s| format!("{s}%"))
         .unwrap_or_else(|| "—".to_string());
+    if output.compact {
+        let rows: Vec<Vec<String>> = sc
+            .rules
+            .iter()
+            .map(|r| {
+                let status_label = if r.is_overridden {
+                    format!("{}*", r.effective_status.label())
+                } else {
+                    r.effective_status.label().to_string()
+                };
+                vec![
+                    format!("R{}", r.rule_number),
+                    r.title.clone(),
+                    status_label,
+                    if summary {
+                        r.flags.join(",")
+                    } else {
+                        r.evidence.clone()
+                    },
+                ]
+            })
+            .collect();
+        writeln!(
+            out,
+            "{}\tgrade={}\tscore={score_str}\tpass={}\twatch={}\tfail={}\tverdict={}",
+            sc.ticker,
+            sc.overall_grade,
+            sc.pass_count,
+            sc.watch_count,
+            sc.fail_count,
+            sc.summary_verdict
+        )?;
+        if !summary {
+            write!(
+                out,
+                "{}",
+                render_tsv(&["RULE", "TITLE", "STATUS", "EVIDENCE"], &rows)
+            )?;
+        }
+        return Ok(());
+    }
+
     writeln!(
         out,
         "7-Rule Biotech Scorecard — {}  [Grade {} · {} · {}]",
         sc.ticker, sc.overall_grade, score_str, sc.summary_verdict
     )?;
+    if summary {
+        return Ok(());
+    }
     writeln!(
         out,
         "{:<3} {:<34} {:<6} {:<11} EVIDENCE / FLAGS",
@@ -1305,7 +1550,9 @@ async fn handle_research_discover<W: Write>(
     sync: bool,
     include_hidden: bool,
     limit: usize,
+    summary: bool,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let feed_filter = {
@@ -1382,7 +1629,77 @@ async fn handle_research_discover<W: Write>(
     }
 
     if as_json {
-        super::write_json(out, &resp)?;
+        if summary {
+            let slim = json!({
+                "as_of": resp.as_of,
+                "counts": resp.counts,
+                "candidates": resp.candidates.iter().map(|c| json!({
+                    "ticker": c.ticker,
+                    "name": c.name,
+                    "signal_score": c.signal_score,
+                    "feeds": c.feeds.iter().map(|f| f.label()).collect::<Vec<_>>(),
+                    "held": c.is_held,
+                    "in_watchlist": c.in_watchlist,
+                    "grade": c.scorecard.as_ref().map(|s| &s.overall_grade),
+                    "headline": c.headline,
+                })).collect::<Vec<_>>(),
+            });
+            output.write_json(out, &slim)?;
+        } else {
+            output.write_json(out, &resp)?;
+        }
+        return Ok(());
+    }
+
+    if output.compact {
+        let tsv_rows: Vec<Vec<String>> = resp
+            .candidates
+            .iter()
+            .map(|c| {
+                let sym = c.ticker.as_deref().unwrap_or("—").to_string();
+                let feeds = c
+                    .feeds
+                    .iter()
+                    .map(|f| f.label())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let state_str = if c.is_held {
+                    "HELD"
+                } else if c.in_watchlist {
+                    "WATCHLIST"
+                } else if c.hidden_state.is_some() {
+                    "HIDDEN"
+                } else {
+                    "NEW"
+                };
+                let sc_str = c
+                    .scorecard
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "{}({}P/{}W/{}F)",
+                            s.overall_grade, s.pass_count, s.watch_count, s.fail_count
+                        )
+                    })
+                    .unwrap_or_else(|| "—".to_string());
+                vec![
+                    sym,
+                    c.signal_score.to_string(),
+                    feeds,
+                    state_str.to_string(),
+                    sc_str,
+                    c.headline.clone(),
+                ]
+            })
+            .collect();
+        write!(
+            out,
+            "{}",
+            render_tsv(
+                &["TICKER", "SCORE", "FEEDS", "STATE", "SCORECARD", "SIGNAL"],
+                &tsv_rows
+            )
+        )?;
         return Ok(());
     }
 
@@ -1479,9 +1796,13 @@ fn handle_research_filings<W: Write>(
     latest: bool,
     search: Option<&str>,
     show_signals: bool,
+    body_only: bool,
+    highlights: bool,
+    summary: bool,
     max_chars: usize,
     limit: usize,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let asset = require_existing_asset(store, ticker, exchange)?;
@@ -1528,11 +1849,11 @@ fn handle_research_filings<W: Write>(
             .collect();
 
         if as_json {
-            let payload: Vec<CliFilingDocRecord> = matches
+            let payload: Vec<serde_json::Value> = matches
                 .into_iter()
-                .map(|d| to_cli_doc_record(d, &meta_map))
+                .map(|d| to_cli_doc_json(d, &meta_map, body_only, highlights, summary, max_chars))
                 .collect();
-            super::write_json(out, &payload)?;
+            output.write_json(out, &payload)?;
             return Ok(());
         }
 
@@ -1621,11 +1942,11 @@ fn handle_research_filings<W: Write>(
         };
 
         if as_json {
-            let payload: Vec<CliFilingDocRecord> = selected
+            let payload: Vec<serde_json::Value> = selected
                 .into_iter()
-                .map(|d| to_cli_doc_record(d, &meta_map))
+                .map(|d| to_cli_doc_json(d, &meta_map, body_only, highlights, summary, max_chars))
                 .collect();
-            super::write_json(out, &payload)?;
+            output.write_json(out, &payload)?;
             return Ok(());
         }
 
@@ -1641,21 +1962,30 @@ fn handle_research_filings<W: Write>(
             let form = meta
                 .and_then(|m| m.form_type.as_deref())
                 .unwrap_or(&doc.doc_type);
+            let mode_tag = if highlights {
+                " [highlights]"
+            } else if body_only {
+                " [body-only]"
+            } else {
+                ""
+            };
             writeln!(
                 out,
-                "{} | {form} | {} ({}) | {} | {} chars",
+                "{} | {form} | {} ({}) | {} | {} chars{mode_tag}",
                 asset.ticker(),
                 doc.doc_type,
                 doc.doc_role,
                 fdate,
                 doc.char_count
             )?;
-            writeln!(
-                out,
-                "Accession: {}  File: {}",
-                doc.accession_number, doc.filename
-            )?;
-            writeln!(out, "URL: {}", doc.sec_url)?;
+            if !output.compact {
+                writeln!(
+                    out,
+                    "Accession: {}  File: {}",
+                    doc.accession_number, doc.filename
+                )?;
+                writeln!(out, "URL: {}", doc.sec_url)?;
+            }
 
             let sig = extract_filing_signals(&doc.plain_text);
             let has_any_signal = !sig.nct_ids.is_empty()
@@ -1684,24 +2014,32 @@ fn handle_research_filings<W: Write>(
                 )?;
             }
 
-            writeln!(out, "{}", "-".repeat(80))?;
-            let text_out = if max_chars == 0 || doc.plain_text.chars().count() <= max_chars {
-                doc.plain_text.as_str()
+            if summary {
+                writeln!(out, "Excerpt: {}", doc.excerpt)?;
+                continue;
+            }
+
+            if !output.compact {
+                writeln!(out, "{}", "-".repeat(80))?;
+            }
+            let transformed =
+                transform_filing_text(&doc.plain_text, body_only, highlights, max_chars);
+            let total_transformed = transformed.chars().count();
+            let text_out = if highlights || max_chars == 0 || total_transformed <= max_chars {
+                transformed.as_str()
             } else {
-                let cutoff = doc
-                    .plain_text
+                let cutoff = transformed
                     .char_indices()
                     .nth(max_chars)
                     .map(|(i, _)| i)
-                    .unwrap_or(doc.plain_text.len());
-                &doc.plain_text[..cutoff]
+                    .unwrap_or(transformed.len());
+                &transformed[..cutoff]
             };
             writeln!(out, "{text_out}")?;
-            if max_chars > 0 && doc.plain_text.chars().count() > max_chars {
+            if !highlights && max_chars > 0 && total_transformed > max_chars {
                 writeln!(
                     out,
-                    "\n[... truncated at {max_chars} chars of {}; pass --max-chars 0 for full text]",
-                    doc.char_count
+                    "\n[... truncated at {max_chars} chars of {total_transformed}; pass --max-chars 0 for full text]",
                 )?;
             }
         }
@@ -1710,12 +2048,44 @@ fn handle_research_filings<W: Write>(
 
     // Compact table mode (default)
     if as_json {
-        let payload: Vec<CliFilingDocRecord> = docs
+        let payload: Vec<serde_json::Value> = docs
             .iter()
             .take(limit.max(1))
-            .map(|d| to_cli_doc_record(d, &meta_map))
+            .map(|d| to_cli_doc_json(d, &meta_map, body_only, highlights, summary, max_chars))
             .collect();
-        super::write_json(out, &payload)?;
+        output.write_json(out, &payload)?;
+        return Ok(());
+    }
+
+    if output.compact {
+        let tsv_rows: Vec<Vec<String>> = docs
+            .iter()
+            .take(limit.max(1))
+            .map(|doc| {
+                let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
+                let fdate = meta
+                    .and_then(|m| m.filing_date)
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let excerpt: String = doc.excerpt.chars().take(90).collect();
+                vec![
+                    fdate,
+                    doc.doc_type.clone(),
+                    doc.doc_role.clone(),
+                    doc.accession_number.clone(),
+                    doc.char_count.to_string(),
+                    excerpt,
+                ]
+            })
+            .collect();
+        write!(
+            out,
+            "{}",
+            render_tsv(
+                &["FILED", "TYPE", "ROLE", "ACCESSION", "CHARS", "EXCERPT"],
+                &tsv_rows
+            )
+        )?;
         return Ok(());
     }
 
@@ -1769,22 +2139,66 @@ fn handle_research_filings<W: Write>(
     Ok(())
 }
 
-fn to_cli_doc_record(
+fn transform_filing_text(
+    plain_text: &str,
+    body_only: bool,
+    highlights: bool,
+    max_chars: usize,
+) -> String {
+    if highlights {
+        extract_filing_highlights(plain_text, max_chars)
+    } else if body_only {
+        strip_filing_boilerplate(plain_text)
+    } else {
+        plain_text.to_string()
+    }
+}
+
+fn to_cli_doc_json(
     doc: &SecFilingDocument,
     meta_map: &HashMap<(String, String), crate::domain::research::SecFilingDocumentMeta>,
-) -> CliFilingDocRecord {
+    body_only: bool,
+    highlights: bool,
+    summary: bool,
+    max_chars: usize,
+) -> serde_json::Value {
     let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
     let filing_date = meta.and_then(|m| m.filing_date);
     let form_type = meta.and_then(|m| m.form_type.clone());
     let signals = extract_filing_signals(&doc.plain_text);
     let readout_draft = build_readout_draft(doc, filing_date, form_type.as_deref());
-    CliFilingDocRecord {
-        document: doc.clone(),
+
+    if summary {
+        return json!({
+            "accession_number": doc.accession_number,
+            "doc_role": doc.doc_role,
+            "doc_type": doc.doc_type,
+            "filename": doc.filename,
+            "filing_date": filing_date,
+            "form_type": form_type,
+            "char_count": doc.char_count,
+            "excerpt": doc.excerpt,
+            "sec_url": doc.sec_url,
+            "signals": signals,
+            "readout_draft": readout_draft,
+        });
+    }
+
+    let mut doc_clone = doc.clone();
+    if body_only || highlights {
+        let trimmed = transform_filing_text(&doc.plain_text, body_only, highlights, max_chars);
+        doc_clone.char_count = trimmed.chars().count();
+        doc_clone.plain_text = trimmed;
+    }
+
+    serde_json::to_value(CliFilingDocRecord {
+        document: doc_clone,
         filing_date,
         form_type,
         signals,
         readout_draft,
-    }
+    })
+    .unwrap_or_else(|_| json!({}))
 }
 
 fn write_filing_signals_summary<W: Write>(
@@ -1917,12 +2331,16 @@ pub(super) fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliErr
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_catalysts<W: Write>(
     store: &Store,
     held_only: bool,
     days: Option<i64>,
     include_all: bool,
+    limit: Option<usize>,
+    summary: bool,
     as_json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     if let Some(d) = days
@@ -1997,13 +2415,76 @@ pub(super) fn handle_catalysts<W: Write>(
         });
     }
 
+    if let Some(lim) = limit
+        && lim > 0
+        && rows.len() > lim
+    {
+        rows.truncate(lim);
+    }
+
     if as_json {
-        super::write_json(out, &rows)?;
+        if summary {
+            let slim: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "date_label": r.catalyst.date_label,
+                        "target_date": r.catalyst.target_date,
+                        "days_until": r.days_until,
+                        "ticker": r.ticker,
+                        "scope": r.scope,
+                        "type": r.catalyst.catalyst_type.as_str(),
+                        "impact": r.catalyst.impact.as_str(),
+                        "outcome": r.catalyst.outcome.as_str(),
+                        "title": r.catalyst.title,
+                    })
+                })
+                .collect();
+            output.write_json(out, &slim)?;
+        } else {
+            output.write_json(out, &rows)?;
+        }
         return Ok(());
     }
 
     if rows.is_empty() {
         writeln!(out, "No matching catalysts found.")?;
+        return Ok(());
+    }
+
+    if output.compact {
+        let tsv_rows: Vec<Vec<String>> = rows
+            .into_iter()
+            .map(|r| {
+                let countdown = if r.days_until == 0 {
+                    "today".to_string()
+                } else if r.days_until > 0 {
+                    format!("+{}d", r.days_until)
+                } else {
+                    format!("{}d", r.days_until)
+                };
+                vec![
+                    r.catalyst.date_label,
+                    countdown,
+                    r.ticker,
+                    r.scope.to_string(),
+                    r.catalyst.catalyst_type.as_str().to_string(),
+                    r.catalyst.impact.as_str().to_string(),
+                    r.catalyst.outcome.as_str().to_string(),
+                    r.catalyst.title,
+                ]
+            })
+            .collect();
+        write!(
+            out,
+            "{}",
+            render_tsv(
+                &[
+                    "DATE", "IN", "TICKER", "SCOPE", "TYPE", "IMPACT", "OUTCOME", "TITLE"
+                ],
+                &tsv_rows
+            )
+        )?;
         return Ok(());
     }
 

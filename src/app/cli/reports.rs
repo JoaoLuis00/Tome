@@ -22,11 +22,14 @@ use super::format::{
 };
 use super::{CliError, resolve_portfolio};
 
+use super::output::OutputOptions;
+
 pub(super) fn handle_holdings<W: Write>(
     store: &Store,
     portfolio_name: &str,
     include_closed: bool,
     json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let portfolio = resolve_portfolio(store, portfolio_name)?;
@@ -53,7 +56,7 @@ pub(super) fn handle_holdings<W: Write>(
 
     if json {
         let payload: Vec<&Position> = positions.iter().map(|(_, p)| p).collect();
-        return super::write_json(out, &payload);
+        return output.write_json(out, &payload);
     }
 
     writeln!(
@@ -113,6 +116,7 @@ pub(super) fn handle_holdings<W: Write>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
     store: &Store,
     provider: &P,
@@ -120,6 +124,7 @@ pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
     offline: bool,
     ttl_mins: i64,
     json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let portfolio = resolve_portfolio(store, portfolio_name)?;
@@ -163,7 +168,7 @@ pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
     let snapshot = generate_snapshot(base_currency, &txs, &assets, &market_data, &fx_rates)?;
 
     if json {
-        return super::write_json(out, &snapshot);
+        return output.write_json(out, &snapshot);
     }
 
     render_snapshot(&portfolio, &snapshot, &assets, offline, out)?;
@@ -320,6 +325,7 @@ pub(super) async fn handle_performance<P: MarketDataProvider, W: Write>(
     offline: bool,
     ttl_mins: i64,
     json: bool,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let range = PerformanceRange::parse(range_raw)
@@ -387,7 +393,7 @@ pub(super) async fn handle_performance<P: MarketDataProvider, W: Write>(
     };
 
     if json {
-        return super::write_json(out, &perf);
+        return output.write_json(out, &perf);
     }
 
     let base = portfolio.base_currency();

@@ -5,11 +5,12 @@ use std::io::Write;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use serde::Serialize;
 
 use crate::app::notifier::Notifier;
 use crate::app::poller::{AlertCheckReport, ResolvedAlertSettings, WeeklyDigestReport};
 use crate::app::server::ResearchServices;
-use crate::app::storage::{CatalystFilter, Store};
+use crate::app::storage::{AlertFilter, CatalystFilter, Store};
 use crate::domain::alerts::{AlertDeliveryMode, AlertScope, NewResearchAlert, PressRelease};
 use crate::domain::asset::Asset;
 use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
@@ -22,20 +23,149 @@ use crate::engine::research::compute_runway;
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 
-use super::{AlertsCommand, CliError};
+use super::output::{OutputOptions, render_tsv};
+use super::{AlertsCommand, CliError, require_existing_asset};
+
+#[derive(Serialize)]
+struct CompactAlertItem {
+    id: String,
+    ticker: Option<String>,
+    severity: String,
+    kind: String,
+    delivery_mode: String,
+    unread: bool,
+    triggered_at: String,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+}
 
 pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
     action: AlertsCommand,
     store: &Store,
     provider: &P,
     services: &ResearchServices,
+    output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
     let notifier = Notifier::new();
     match action {
+        AlertsCommand::List {
+            unread,
+            ticker,
+            limit,
+            summary,
+            json: as_json,
+        } => {
+            let asset_id = match ticker.as_deref() {
+                Some(sym) => Some(require_existing_asset(store, sym, None)?.id()),
+                None => None,
+            };
+            let alerts = store.list_research_alerts(&AlertFilter {
+                unread_only: unread,
+                kind: None,
+                scope: None,
+                asset_id,
+                limit: Some(limit.clamp(1, 500)),
+            })?;
+            let asset_tickers: HashMap<AssetId, String> = store
+                .list_assets()?
+                .into_iter()
+                .map(|a| (a.id(), a.ticker().as_str().to_string()))
+                .collect();
+
+            if as_json {
+                if summary {
+                    let slim: Vec<CompactAlertItem> = alerts
+                        .into_iter()
+                        .map(|a| CompactAlertItem {
+                            id: a.id.to_string(),
+                            ticker: a.asset_id.and_then(|id| asset_tickers.get(&id).cloned()),
+                            severity: a.severity.as_str().to_string(),
+                            kind: a.kind.as_str().to_string(),
+                            delivery_mode: a.delivery_mode.as_str().to_string(),
+                            unread: a.read_at.is_none(),
+                            triggered_at: a.triggered_at.to_rfc3339(),
+                            title: a.title,
+                            body: None,
+                        })
+                        .collect();
+                    return output.write_json(out, &slim);
+                }
+                return output.write_json(out, &alerts);
+            }
+
+            if alerts.is_empty() {
+                writeln!(out, "No matching research alerts.")?;
+                return Ok(());
+            }
+
+            if output.compact {
+                let rows: Vec<Vec<String>> = alerts
+                    .into_iter()
+                    .map(|a| {
+                        let sym = a
+                            .asset_id
+                            .and_then(|id| asset_tickers.get(&id).cloned())
+                            .unwrap_or_else(|| "—".into());
+                        vec![
+                            a.triggered_at.date_naive().to_string(),
+                            if a.read_at.is_none() {
+                                "UNREAD".into()
+                            } else {
+                                "READ".into()
+                            },
+                            a.severity.as_str().to_string(),
+                            sym,
+                            a.kind.as_str().to_string(),
+                            a.title,
+                        ]
+                    })
+                    .collect();
+                write!(
+                    out,
+                    "{}",
+                    render_tsv(
+                        &["DATE", "STATE", "SEVERITY", "TICKER", "KIND", "TITLE"],
+                        &rows
+                    )
+                )?;
+                return Ok(());
+            }
+
+            writeln!(
+                out,
+                "{:<10} {:<6} {:<8} {:<8} {:<16} TITLE",
+                "DATE", "STATE", "SEV", "TICKER", "KIND"
+            )?;
+            writeln!(out, "{}", "-".repeat(96))?;
+            for a in alerts {
+                let sym = a
+                    .asset_id
+                    .and_then(|id| asset_tickers.get(&id).cloned())
+                    .unwrap_or_else(|| "—".into());
+                writeln!(
+                    out,
+                    "{:<10} {:<6} {:<8} {:<8} {:<16} {}",
+                    a.triggered_at.date_naive(),
+                    if a.read_at.is_none() {
+                        "UNREAD"
+                    } else {
+                        "READ"
+                    },
+                    a.severity.as_str(),
+                    sym,
+                    a.kind.as_str(),
+                    a.title
+                )?;
+            }
+            Ok(())
+        }
         AlertsCommand::Check {
             notify,
             sync,
+            limit,
+            summary,
             json: as_json,
         } => {
             let scoped_assets = load_scoped_assets_cli(store)?;
@@ -183,7 +313,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 }
             }
 
-            let report = AlertCheckReport {
+            let mut report = AlertCheckReport {
                 checked_assets: scoped_assets.len(),
                 prs_synced,
                 new_alerts: inserted.len(),
@@ -191,9 +321,48 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 push_errors,
                 alerts: inserted,
             };
+            if let Some(lim) = limit
+                && lim > 0
+                && report.alerts.len() > lim
+            {
+                report.alerts.truncate(lim);
+            }
 
             if as_json {
-                super::write_json(out, &report)?;
+                if summary {
+                    let slim = serde_json::json!({
+                        "checked_assets": report.checked_assets,
+                        "prs_synced": report.prs_synced,
+                        "new_alerts": report.new_alerts,
+                        "pushed_count": report.pushed_count,
+                        "push_errors": report.push_errors,
+                        "alerts": report.alerts.iter().map(|a| serde_json::json!({
+                            "severity": a.severity.as_str(),
+                            "kind": a.kind.as_str(),
+                            "delivery_mode": a.delivery_mode.as_str(),
+                            "title": a.title,
+                        })).collect::<Vec<_>>(),
+                    });
+                    output.write_json(out, &slim)?;
+                } else {
+                    output.write_json(out, &report)?;
+                }
+            } else if output.compact {
+                writeln!(
+                    out,
+                    "CHECK\tassets={}\tprs_synced={}\tnew_alerts={}\tpushed={}",
+                    report.checked_assets,
+                    report.prs_synced,
+                    report.new_alerts,
+                    report.pushed_count
+                )?;
+                for a in &report.alerts {
+                    writeln!(
+                        out,
+                        "ALERT\t{}\t{}\t{}",
+                        a.delivery_mode, a.severity, a.title
+                    )?;
+                }
             } else {
                 writeln!(
                     out,
@@ -218,6 +387,8 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
         AlertsCommand::Digest {
             days,
             notify,
+            limit,
+            summary,
             json: as_json,
         } => {
             if let Some(d) = days
@@ -263,7 +434,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
 
             let pending_alerts = store.list_pending_digest_alerts()?;
             let policies = policy_map(&store.list_alert_policies()?);
-            let digest = build_weekly_digest(
+            let mut digest = build_weekly_digest(
                 &inputs,
                 &pending_alerts,
                 &ticker_map,
@@ -272,6 +443,16 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 horizon_days,
                 now,
             );
+            if let Some(lim) = limit
+                && lim > 0
+            {
+                digest.held.catalysts.truncate(lim);
+                digest.held.low_runway.truncate(lim);
+                digest.held.alerts.truncate(lim);
+                digest.watchlist.catalysts.truncate(lim);
+                digest.watchlist.low_runway.truncate(lim);
+                digest.watchlist.alerts.truncate(lim);
+            }
             let markdown = render_digest_markdown(&digest);
 
             let mut dispatched_channels = 0usize;
@@ -308,7 +489,35 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             };
 
             if as_json {
-                super::write_json(out, &report)?;
+                if summary {
+                    let slim = serde_json::json!({
+                        "horizon_days": horizon_days,
+                        "dispatched_channels": report.dispatched_channels,
+                        "push_errors": report.push_errors,
+                        "held_catalysts": report.digest.held.catalysts.len(),
+                        "held_low_runway": report.digest.held.low_runway.len(),
+                        "held_queued_alerts": report.digest.held.alerts.len(),
+                        "watchlist_catalysts": report.digest.watchlist.catalysts.len(),
+                        "watchlist_low_runway": report.digest.watchlist.low_runway.len(),
+                        "watchlist_queued_alerts": report.digest.watchlist.alerts.len(),
+                    });
+                    output.write_json(out, &slim)?;
+                } else {
+                    output.write_json(out, &report)?;
+                }
+            } else if output.compact || summary {
+                writeln!(
+                    out,
+                    "DIGEST\thorizon={}d\theld_cats={}\theld_runway={}\theld_alerts={}\twatch_cats={}\twatch_runway={}\twatch_alerts={}\tdispatched={}",
+                    horizon_days,
+                    report.digest.held.catalysts.len(),
+                    report.digest.held.low_runway.len(),
+                    report.digest.held.alerts.len(),
+                    report.digest.watchlist.catalysts.len(),
+                    report.digest.watchlist.low_runway.len(),
+                    report.digest.watchlist.alerts.len(),
+                    report.dispatched_channels,
+                )?;
             } else {
                 write!(out, "{}", report.markdown)?;
                 if notify {

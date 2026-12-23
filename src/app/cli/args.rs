@@ -26,6 +26,14 @@ pub struct Cli {
     )]
     pub portfolio: String,
 
+    /// Emit single-line minified JSON (with `--json`) or tight TSV/compact text output.
+    #[arg(long, global = true)]
+    pub compact: bool,
+
+    /// Comma-separated JSON field names to project when `--json` is enabled.
+    #[arg(long, global = true, value_name = "KEYS")]
+    pub fields: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -199,9 +207,21 @@ pub enum Command {
         /// Include all dates and resolved/past catalysts (disables the default 90-day lookahead).
         #[arg(long)]
         all: bool,
+        /// Maximum catalysts to output.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit concise summary rows (omitting nested catalyst notes/metadata).
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON instead of an aligned table.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Manage watchlists (list, add, or remove tickers).
+    Watchlist {
+        #[command(subcommand)]
+        action: WatchlistCommand,
     },
 
     /// Track specialist hedge funds and sync quarterly SEC Form 13F-HR holdings.
@@ -368,6 +388,9 @@ pub enum ResearchCommand {
         /// Exchange disambiguator if multiple assets share the ticker.
         #[arg(long)]
         exchange: Option<String>,
+        /// Emit concise headline runway metrics only.
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -396,6 +419,9 @@ pub enum ResearchCommand {
         /// Exchange disambiguator if multiple assets share the ticker.
         #[arg(long)]
         exchange: Option<String>,
+        /// Emit headline risk metrics only (omit verbose trap/program details).
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -416,6 +442,9 @@ pub enum ResearchCommand {
         /// Exchange disambiguator if multiple assets share the ticker.
         #[arg(long)]
         exchange: Option<String>,
+        /// Emit distress level and cluster/item counts only.
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -498,6 +527,15 @@ pub enum ResearchCommand {
         /// Print extracted clinical signals (NCT IDs, p-values, HRs, PDUFA, cash guidance, draft).
         #[arg(long)]
         signals: bool,
+        /// Strip SEC 8-K/6-K cover-page headers, safe-harbor boilerplate, and signature blocks.
+        #[arg(long, conflicts_with = "highlights")]
+        body_only: bool,
+        /// Extract only high-signal clinical, regulatory, runway, and financing lines after stripping boilerplate.
+        #[arg(long, conflicts_with = "body_only")]
+        highlights: bool,
+        /// Omit full document text in JSON output (metadata, excerpt, and extracted signals only).
+        #[arg(long)]
+        summary: bool,
         /// Maximum plain-text characters to print when reading a document (0 = unlimited).
         #[arg(long, default_value_t = 4000)]
         max_chars: usize,
@@ -515,6 +553,29 @@ pub enum ResearchCommand {
         /// Exchange disambiguator if multiple assets share the ticker.
         #[arg(long)]
         exchange: Option<String>,
+        /// Omit verbose per-rule evidence strings (grade, counts, and flags only).
+        #[arg(long)]
+        summary: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Single-call consolidated research brief combining market, runway, scorecard, catalysts, 13F, forensics, and alerts.
+    Brief {
+        /// Ticker or Yahoo symbol.
+        ticker: String,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Run a full research sync (quote, fundamentals, filings, XBRL, trials, PRs) before building the brief.
+        #[arg(long)]
+        sync: bool,
+        /// Maximum items per list section (catalysts, 13F holders, 8-K items, alerts; default 5).
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        /// Emit headline metrics and top catalysts only (omits per-rule breakdown, 8-K item list, and alert bodies).
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -533,6 +594,9 @@ pub enum ResearchCommand {
         /// Maximum candidates to print (default 50).
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Emit concise candidate rows (omits nested evidence arrays and full scorecard rules).
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -551,6 +615,9 @@ pub enum ResearchCommand {
         /// Skip network sync and summarize currently cached data only (offline).
         #[arg(long)]
         offline: bool,
+        /// Emit compact summary JSON (omits per-rule scorecard arrays and verbose sync counts).
+        #[arg(long)]
+        summary: bool,
         /// Output screening summaries as JSON.
         #[arg(long)]
         json: bool,
@@ -558,7 +625,80 @@ pub enum ResearchCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum WatchlistCommand {
+    /// List members of the default or named watchlist (or all watchlists with `--all-lists`).
+    List {
+        /// Optional watchlist name (defaults to the primary Watchlist).
+        #[arg(long)]
+        watchlist: Option<String>,
+        /// List all watchlists and their member counts instead of members.
+        #[arg(long)]
+        all_lists: bool,
+        /// Maximum rows to output.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add one or more tickers to a watchlist (auto-registers unknown tickers via Yahoo unless `--no-lookup`).
+    Add {
+        /// One or more ticker symbols (e.g. VKTX ALMS GPCR).
+        #[arg(required = true, num_args = 1..)]
+        tickers: Vec<String>,
+        /// Target watchlist name (defaults to the primary Watchlist).
+        #[arg(long)]
+        watchlist: Option<String>,
+        /// Exchange disambiguator when resolving or registering tickers.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Do not query Yahoo Finance for unregistered symbols.
+        #[arg(long)]
+        no_lookup: bool,
+        /// Create the named `--watchlist` if it does not already exist.
+        #[arg(long)]
+        create: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one or more tickers from a watchlist.
+    Remove {
+        /// One or more ticker symbols to remove.
+        #[arg(required = true, num_args = 1..)]
+        tickers: Vec<String>,
+        /// Target watchlist name (defaults to the primary Watchlist).
+        #[arg(long)]
+        watchlist: Option<String>,
+        /// Exchange disambiguator if multiple assets share the ticker.
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum AlertsCommand {
+    /// List cached research alerts (offline).
+    List {
+        /// Show unread alerts only.
+        #[arg(long)]
+        unread: bool,
+        /// Optional ticker filter.
+        #[arg(long)]
+        ticker: Option<String>,
+        /// Maximum alerts to output (default 25).
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Emit concise rows (omits full alert bodies).
+        #[arg(long)]
+        summary: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Evaluate breaking alerts across held and watchlisted assets (cron-friendly).
     Check {
         /// Dispatch InstantPush alerts to enabled notification channels.
@@ -567,6 +707,12 @@ pub enum AlertsCommand {
         /// Sync press releases and live quotes before evaluating alerts.
         #[arg(long)]
         sync: bool,
+        /// Maximum newly created alerts to include in output.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit counts and headlines only (omits full alert bodies).
+        #[arg(long)]
+        summary: bool,
         /// Output check report as JSON.
         #[arg(long)]
         json: bool,
@@ -579,6 +725,12 @@ pub enum AlertsCommand {
         /// Dispatch the weekly digest to all enabled notification channels.
         #[arg(long)]
         notify: bool,
+        /// Maximum items per digest section when rendering summary/JSON.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Emit counts and top headlines only (omits full rendered markdown in JSON).
+        #[arg(long)]
+        summary: bool,
         /// Output structured digest as JSON.
         #[arg(long)]
         json: bool,
@@ -589,6 +741,9 @@ pub enum AlertsCommand {
 pub enum FundsCommand {
     /// List tracked specialist hedge funds and their latest cached 13F period.
     List {
+        /// Maximum tracked funds to output.
+        #[arg(long)]
+        limit: Option<usize>,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
@@ -628,6 +783,9 @@ pub enum FundsCommand {
         /// Include Put/Call option positions in addition to common equity.
         #[arg(long)]
         all_legs: bool,
+        /// Emit concise consensus rows (omits per-fund nested holding details in JSON).
+        #[arg(long)]
+        summary: bool,
         /// Output as JSON.
         #[arg(long)]
         json: bool,
