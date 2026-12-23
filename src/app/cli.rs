@@ -6,6 +6,7 @@ mod args;
 mod format;
 mod funds;
 mod manage;
+mod quick_screen;
 mod reports;
 mod research;
 #[cfg(test)]
@@ -429,7 +430,7 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
             .await
         }
         Command::Research { action } => {
-            research::handle_research(action, store, research_services, out).await
+            research::handle_research(action, store, provider, research_services, out).await
         }
         Command::Catalysts {
             held,

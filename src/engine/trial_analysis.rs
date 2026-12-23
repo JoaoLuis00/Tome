@@ -1,7 +1,7 @@
 //! Pure clinical trial design rigor scoring, protocol amendment diffing,
 //! and competitive landscape / graveyard analysis (zero I/O, exact `Decimal`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
@@ -992,6 +992,176 @@ pub fn compute_lead_trial_rigor(trials: &[ClinicalTrial]) -> Option<TrialRigorSc
     pick_best(false).or_else(|| pick_best(true))
 }
 
+const CORPORATE_LEGAL_SUFFIXES: &[&str] = &[
+    "incorporated",
+    "inc",
+    "corporation",
+    "corp",
+    "limited",
+    "ltd",
+    "llc",
+    "plc",
+    "nv",
+    "bv",
+    "sa",
+    "ag",
+    "se",
+    "lp",
+    "co",
+    "company",
+    "holdings",
+    "holding",
+];
+
+const GENERIC_SPONSOR_WORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "bio",
+    "biotech",
+    "biotechnology",
+    "biopharma",
+    "biopharmaceutical",
+    "biopharmaceuticals",
+    "bioscience",
+    "biosciences",
+    "pharma",
+    "pharmaceutical",
+    "pharmaceuticals",
+    "therapeutics",
+    "therapeutic",
+    "medicine",
+    "medicines",
+    "medical",
+    "science",
+    "sciences",
+    "health",
+    "healthcare",
+    "oncology",
+    "group",
+    "international",
+    "global",
+    "labs",
+    "laboratories",
+];
+
+fn normalize_word_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Strips trailing corporate entity suffixes (e.g. `, Inc.`, `Corp.`, `Ltd.`, `N.V.`) so
+/// ClinicalTrials.gov `query.spons` matches sponsor records reliably.
+pub fn clean_sponsor_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut words: Vec<&str> = trimmed
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | ';' | ':')))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    while words.len() > 1 {
+        let last_norm: String = words
+            .last()
+            .unwrap()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if CORPORATE_LEGAL_SUFFIXES.contains(&last_norm.as_str()) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+
+    let cleaned = words.join(" ");
+    if cleaned.is_empty() {
+        trimmed.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Returns true when a ClinicalTrials.gov hit is an active Phase 1–3 interventional study.
+pub fn is_active_phase1_to_3_trial(hit: &ClinicalTrialSearchHit) -> bool {
+    let status = hit.overall_status.trim().to_ascii_uppercase();
+    let is_active = matches!(
+        status.as_str(),
+        "RECRUITING" | "ACTIVE_NOT_RECRUITING" | "NOT_YET_RECRUITING" | "ENROLLING_BY_INVITATION"
+    );
+    is_active && matches!(phase_tier(&hit.phase), 1..=3)
+}
+
+/// Guards against unrelated collaborator hits when searching ClinicalTrials.gov by sponsor name.
+pub fn sponsor_matches_query(hit_sponsor: &str, cleaned_query: &str) -> bool {
+    let sponsor_clean = clean_sponsor_query(hit_sponsor);
+    let query_clean = clean_sponsor_query(cleaned_query);
+    if sponsor_clean.is_empty() || query_clean.is_empty() {
+        return true;
+    }
+
+    let s_lower = sponsor_clean.to_ascii_lowercase();
+    let q_lower = query_clean.to_ascii_lowercase();
+    if s_lower.contains(&q_lower) || q_lower.contains(&s_lower) {
+        return true;
+    }
+
+    let sponsor_tokens: HashSet<String> =
+        normalize_word_tokens(&sponsor_clean).into_iter().collect();
+    let query_tokens = normalize_word_tokens(&query_clean);
+    if query_tokens.is_empty() {
+        return true;
+    }
+
+    let distinctive: Vec<&String> = query_tokens
+        .iter()
+        .filter(|t| t.len() >= 3 && !GENERIC_SPONSOR_WORDS.contains(&t.as_str()))
+        .collect();
+    if !distinctive.is_empty() {
+        distinctive.iter().any(|t| sponsor_tokens.contains(*t))
+    } else {
+        query_tokens.iter().all(|t| sponsor_tokens.contains(t))
+    }
+}
+
+/// Filters, deduplicates, and prioritizes discovered active Phase 1–3 trials for a sponsor.
+pub fn select_discovered_active_trials(
+    hits: Vec<ClinicalTrialSearchHit>,
+    cleaned_query: &str,
+    max_trials: usize,
+) -> Vec<ClinicalTrialSearchHit> {
+    let mut seen = HashSet::new();
+    let mut selected: Vec<ClinicalTrialSearchHit> = hits
+        .into_iter()
+        .filter(|h| {
+            is_active_phase1_to_3_trial(h) && sponsor_matches_query(&h.sponsor, cleaned_query)
+        })
+        .filter(|h| seen.insert(h.nct_id.to_ascii_uppercase()))
+        .collect();
+
+    selected.sort_by(|a, b| {
+        phase_tier(&b.phase)
+            .cmp(&phase_tier(&a.phase))
+            .then_with(
+                || match (a.primary_completion_date, b.primary_completion_date) {
+                    (Some(da), Some(db)) => da.cmp(&db),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+            )
+            .then_with(|| a.nct_id.cmp(&b.nct_id))
+    });
+    selected.truncate(max_trials);
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,5 +1597,78 @@ mod tests {
         assert!(kinds.contains(&TrialAmendmentKind::SecondaryOutcomeChanged));
         assert!(kinds.contains(&TrialAmendmentKind::EligibilityChanged));
         assert!(kinds.contains(&TrialAmendmentKind::SiteFootprintShrunk));
+    }
+
+    #[test]
+    fn clean_sponsor_query_strips_corporate_legal_suffixes() {
+        assert_eq!(
+            clean_sponsor_query("VIKING THERAPEUTICS, INC."),
+            "VIKING THERAPEUTICS"
+        );
+        assert_eq!(clean_sponsor_query("Alumis Inc."), "Alumis");
+        assert_eq!(clean_sponsor_query("Abivax S.A."), "Abivax");
+        assert_eq!(
+            clean_sponsor_query("Structure Therapeutics Holdings Ltd."),
+            "Structure Therapeutics"
+        );
+        assert_eq!(clean_sponsor_query("Inc."), "Inc.");
+    }
+
+    #[test]
+    fn select_discovered_active_trials_filters_phase_status_and_sponsor() {
+        let mk = |nct: &str, sponsor: &str, phase: &str, status: &str, pcd: Option<NaiveDate>| {
+            ClinicalTrialSearchHit {
+                sponsor: sponsor.into(),
+                primary_completion_date: pcd,
+                ..trial_hit(nct, phase, status)
+            }
+        };
+        let hits = vec![
+            mk(
+                "NCT01000001",
+                "Viking Therapeutics, Inc.",
+                "PHASE1",
+                "RECRUITING",
+                Some(ymd(2027, 9, 1)),
+            ),
+            mk(
+                "NCT01000002",
+                "Viking Therapeutics, Inc.",
+                "PHASE3",
+                "ACTIVE_NOT_RECRUITING",
+                Some(ymd(2027, 6, 1)),
+            ),
+            mk(
+                "NCT01000002",
+                "Viking Therapeutics, Inc.",
+                "PHASE3",
+                "ACTIVE_NOT_RECRUITING",
+                Some(ymd(2027, 6, 1)),
+            ),
+            mk(
+                "NCT01000003",
+                "Viking Therapeutics, Inc.",
+                "PHASE2",
+                "COMPLETED",
+                Some(ymd(2026, 1, 1)),
+            ),
+            mk(
+                "NCT01000004",
+                "Viking Therapeutics, Inc.",
+                "PHASE4",
+                "RECRUITING",
+                Some(ymd(2027, 3, 1)),
+            ),
+            mk(
+                "NCT01000005",
+                "Big Pharma Corp.",
+                "PHASE3",
+                "RECRUITING",
+                Some(ymd(2027, 2, 1)),
+            ),
+        ];
+        let selected = select_discovered_active_trials(hits, "VIKING THERAPEUTICS", 10);
+        let ids: Vec<&str> = selected.iter().map(|h| h.nct_id.as_str()).collect();
+        assert_eq!(ids, vec!["NCT01000002", "NCT01000001"]);
     }
 }

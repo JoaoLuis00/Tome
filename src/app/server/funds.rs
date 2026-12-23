@@ -50,14 +50,14 @@ pub(crate) fn resolve_openfigi_api_key(store: &Store) -> Result<Option<String>, 
 
 // ---- Shared Cached-First Bulk Quarter Computation ----
 
-pub(super) struct ComputedFundLatest {
+pub(crate) struct ComputedFundLatest {
     pub fund: TrackedFund,
     pub summary: FundQuarterSummary,
 }
 
 /// Bulk-loads all enabled tracked funds' latest effective quarters (with QoQ diff against
 /// their prior synced quarter) in a handful of SQL queries — zero N+1 queries or network I/O.
-pub(super) fn load_latest_fund_quarters(
+pub(crate) fn load_latest_fund_quarters(
     store: &Store,
 ) -> Result<(Vec<TrackedFund>, Vec<ComputedFundLatest>), ApiError> {
     let funds = store.list_tracked_funds()?;
