@@ -24,7 +24,7 @@ use crate::engine::trial_analysis::is_active_phase1_to_3_trial;
 use crate::market_data::MarketDataProvider;
 
 use super::format::format_money;
-use super::output::OutputOptions;
+use super::output::{OutputOptions, sanitize_tsv_cell};
 use super::quick_screen::{
     QuickScreenCliSyncSummary, resolve_or_register_for_quick_screen, run_resilient_full_sync,
     truncate_text,
@@ -627,7 +627,10 @@ fn render_brief_text<W: Write>(
             writeln!(
                 out,
                 "CATALYST\t{}\t+{}d\t{}\t{}",
-                c.date_label, c.days_until, c.kind, c.title
+                sanitize_tsv_cell(&c.date_label),
+                c.days_until,
+                sanitize_tsv_cell(&c.kind),
+                sanitize_tsv_cell(&c.title)
             )?;
         }
         if !summary {
@@ -635,16 +638,24 @@ fn render_brief_text<W: Write>(
                 let flags = if r.flags.is_empty() {
                     String::new()
                 } else {
-                    format!("\t[{}]", r.flags.join(","))
+                    format!("\t[{}]", sanitize_tsv_cell(&r.flags.join(",")))
                 };
-                writeln!(out, "RULE\tR{}\t{}\t{}{flags}", r.rule, r.status, r.title)?;
+                writeln!(
+                    out,
+                    "RULE\tR{}\t{}\t{}{flags}",
+                    r.rule,
+                    sanitize_tsv_cell(&r.status),
+                    sanitize_tsv_cell(&r.title)
+                )?;
             }
         }
         for a in &b.alerts.recent {
             writeln!(
                 out,
                 "ALERT\t{}\t{}\t{}",
-                a.severity, a.triggered_at, a.title
+                a.severity,
+                sanitize_tsv_cell(&a.triggered_at),
+                sanitize_tsv_cell(&a.title)
             )?;
         }
         if let Some(f) = &b.latest_filing {
@@ -654,10 +665,15 @@ fn render_brief_text<W: Write>(
                 f.filing_date
                     .map(|d| d.to_string())
                     .unwrap_or_else(|| "?".into()),
-                f.form_type,
-                f.accession_number,
-                f.excerpt
+                sanitize_tsv_cell(&f.form_type),
+                sanitize_tsv_cell(&f.accession_number),
+                sanitize_tsv_cell(&f.excerpt)
             )?;
+        }
+        if let Some(s) = &b.sync_summary {
+            for w in &s.warnings {
+                writeln!(out, "WARN\t{}", sanitize_tsv_cell(w))?;
+            }
         }
         return Ok(());
     }

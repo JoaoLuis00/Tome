@@ -353,8 +353,10 @@ pub fn strip_filing_boilerplate(plain_text: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut kept_chars = 0usize;
     let mut skipping_tail_section = false;
+    let total_lines = raw_lines.len();
 
-    for &line in &raw_lines[start_idx..] {
+    for (offset, &line) in raw_lines[start_idx..].iter().enumerate() {
+        let abs_idx = start_idx + offset;
         if line.is_empty() {
             continue;
         }
@@ -374,12 +376,17 @@ pub fn strip_filing_boilerplate(plain_text: &str) -> String {
         }
 
         if is_forward_looking_start(&lower) {
-            skipping_tail_section = true;
+            // Only enter persistent tail-skipping once substantive body has been collected;
+            // early Safe Harbor notices (e.g. slide 2 of a 6-K deck) skip only that line.
+            if kept_chars >= 180 {
+                skipping_tail_section = true;
+            }
             continue;
         }
 
         if kept_chars >= 180
-            && (is_about_company_heading(line, &lower) || is_contact_section_heading(&lower))
+            && (is_about_company_heading(line, &lower, abs_idx, total_lines)
+                || is_contact_section_heading(&lower))
         {
             skipping_tail_section = true;
             continue;
@@ -554,12 +561,12 @@ fn is_forward_looking_start(lower: &str) -> bool {
         || lower.contains("private securities litigation reform act of 1995")
 }
 
-fn is_about_company_heading(line: &str, lower: &str) -> bool {
+fn is_about_company_heading(line: &str, lower: &str, line_idx: usize, total_lines: usize) -> bool {
     if line.len() > 75 || !lower.starts_with("about ") {
         return false;
     }
     // Avoid false positives on prose like "About 50% of patients..." or "About to initiate..."
-    let after = line[6..].trim();
+    let after = line.get(6..).unwrap_or("").trim();
     if after.is_empty()
         || after.chars().next().is_some_and(|c| c.is_ascii_digit())
         || lower.starts_with("about the ")
@@ -567,10 +574,38 @@ fn is_about_company_heading(line: &str, lower: &str) -> bool {
     {
         return false;
     }
-    !line.ends_with('.')
-        || line.ends_with("Inc.")
-        || line.ends_with("Ltd.")
-        || line.ends_with("Corp.")
+    if line.ends_with('.')
+        && !line.ends_with("Inc.")
+        && !line.ends_with("Ltd.")
+        && !line.ends_with("Corp.")
+    {
+        return false;
+    }
+    // Avoid skipping mid-PR product/disease subheadings like "About VK2735" or "About Obesity":
+    // require either a corporate entity token or being in the latter half of the document.
+    const CORP_TOKENS: &[&str] = &[
+        "inc",
+        "corp",
+        "ltd",
+        "llc",
+        "plc",
+        "n.v.",
+        "a/s",
+        "therapeutics",
+        "pharmaceuticals",
+        "biosciences",
+        "biopharma",
+        "bio",
+        "pharma",
+        "oncology",
+        "holdings",
+        "sciences",
+        "technologies",
+        "medicines",
+        "genetics",
+    ];
+    let has_corp_token = CORP_TOKENS.iter().any(|t| lower.contains(t));
+    has_corp_token || (total_lines > 0 && line_idx * 100 >= total_lines * 50)
 }
 
 fn is_contact_section_heading(lower: &str) -> bool {
@@ -1225,7 +1260,11 @@ fn scan_hr_matches(text: &str, max_count: usize) -> Vec<HrMatch> {
             && hr_val > Decimal::ZERO
             && hr_val < Decimal::from(20)
         {
-            let tail = &text[after_hr..text.len().min(after_hr + 64)];
+            let mut tail_end = text.len().min(after_hr + 64);
+            while tail_end > after_hr && !text.is_char_boundary(tail_end) {
+                tail_end -= 1;
+            }
+            let tail = &text[after_hr..tail_end];
             let ci = parse_ci_pair(tail);
             if seen.insert(if let Some((lo, hi)) = ci {
                 format!("HR {hr_str} (95% CI {lo}-{hi})")
@@ -1567,5 +1606,29 @@ Cash and cash equivalents | $510,000 | $420,000";
         assert!(highlights.contains("$510,000"));
         assert!(!highlights.contains("dedicated employees worldwide"));
         assert!(!highlights.contains("forward-looking statements"));
+    }
+
+    #[test]
+    fn hr_extraction_handles_multibyte_utf8_and_early_safe_harbor_preserves_deck_body() {
+        // Multi-byte em-dashes placed across the 64-byte tail boundary after HR value
+        let utf8_hr = "Treatment achieved HR = 0.62 (95% CI: 0.45-0.86) ———————————————————————————————— clinically meaningful.";
+        let sig = extract_filing_signals(utf8_hr);
+        assert!(sig.hazard_ratios.iter().any(|h| h.contains("0.62")));
+
+        // Presentation deck with Slide 2 Safe Harbor + mid-deck "About VK2735" subheading
+        let deck = "\
+Corporate Presentation — December 2026
+Forward-Looking Statements
+This presentation contains forward-looking statements under the Private Securities Litigation Reform Act of 1995.
+Phase 3 VANQUISH Trial Design (NCT06068946)
+Primary endpoint is percent weight loss at Week 52 across 420 randomized patients.
+About VK2735
+VK2735 is a dual GLP-1/GIP receptor agonist dosed once weekly subcutaneously.
+Cash balance of $903 million supports operations into 2028.";
+        let body = strip_filing_boilerplate(deck);
+        assert!(body.contains("Phase 3 VANQUISH Trial Design"));
+        assert!(body.contains("dual GLP-1/GIP receptor agonist"));
+        assert!(body.contains("$903 million"));
+        assert!(!body.contains("Private Securities Litigation Reform Act"));
     }
 }

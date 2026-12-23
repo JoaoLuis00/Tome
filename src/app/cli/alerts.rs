@@ -23,7 +23,7 @@ use crate::engine::research::compute_runway;
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 
-use super::output::{OutputOptions, render_tsv};
+use super::output::{OutputOptions, render_tsv, sanitize_tsv_cell};
 use super::{AlertsCommand, CliError, require_existing_asset};
 
 #[derive(Serialize)]
@@ -360,7 +360,9 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                     writeln!(
                         out,
                         "ALERT\t{}\t{}\t{}",
-                        a.delivery_mode, a.severity, a.title
+                        a.delivery_mode,
+                        a.severity,
+                        sanitize_tsv_cell(&a.title)
                     )?;
                 }
             } else {
@@ -443,6 +445,12 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 horizon_days,
                 now,
             );
+            let total_held_cats = digest.held.catalysts.len();
+            let total_held_runway = digest.held.low_runway.len();
+            let total_held_alerts = digest.held.alerts.len();
+            let total_watch_cats = digest.watchlist.catalysts.len();
+            let total_watch_runway = digest.watchlist.low_runway.len();
+            let total_watch_alerts = digest.watchlist.alerts.len();
             if let Some(lim) = limit
                 && lim > 0
             {
@@ -494,12 +502,12 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                         "horizon_days": horizon_days,
                         "dispatched_channels": report.dispatched_channels,
                         "push_errors": report.push_errors,
-                        "held_catalysts": report.digest.held.catalysts.len(),
-                        "held_low_runway": report.digest.held.low_runway.len(),
-                        "held_queued_alerts": report.digest.held.alerts.len(),
-                        "watchlist_catalysts": report.digest.watchlist.catalysts.len(),
-                        "watchlist_low_runway": report.digest.watchlist.low_runway.len(),
-                        "watchlist_queued_alerts": report.digest.watchlist.alerts.len(),
+                        "held_catalysts": total_held_cats,
+                        "held_low_runway": total_held_runway,
+                        "held_queued_alerts": total_held_alerts,
+                        "watchlist_catalysts": total_watch_cats,
+                        "watchlist_low_runway": total_watch_runway,
+                        "watchlist_queued_alerts": total_watch_alerts,
                     });
                     output.write_json(out, &slim)?;
                 } else {
@@ -510,12 +518,12 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                     out,
                     "DIGEST\thorizon={}d\theld_cats={}\theld_runway={}\theld_alerts={}\twatch_cats={}\twatch_runway={}\twatch_alerts={}\tdispatched={}",
                     horizon_days,
-                    report.digest.held.catalysts.len(),
-                    report.digest.held.low_runway.len(),
-                    report.digest.held.alerts.len(),
-                    report.digest.watchlist.catalysts.len(),
-                    report.digest.watchlist.low_runway.len(),
-                    report.digest.watchlist.alerts.len(),
+                    total_held_cats,
+                    total_held_runway,
+                    total_held_alerts,
+                    total_watch_cats,
+                    total_watch_runway,
+                    total_watch_alerts,
                     report.dispatched_channels,
                 )?;
             } else {

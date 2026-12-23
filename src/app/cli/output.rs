@@ -34,27 +34,30 @@ impl OutputOptions {
         }
     }
 
+    pub fn format_json<T: Serialize + ?Sized>(&self, value: &T) -> Result<String, CliError> {
+        if self.fields.is_empty() {
+            return Ok(if self.compact {
+                serde_json::to_string(value)?
+            } else {
+                serde_json::to_string_pretty(value)?
+            });
+        }
+
+        let raw = serde_json::to_value(value)?;
+        let projected = project_json_fields(raw, &self.fields);
+        Ok(if self.compact {
+            serde_json::to_string(&projected)?
+        } else {
+            serde_json::to_string_pretty(&projected)?
+        })
+    }
+
     pub fn write_json<W: Write, T: Serialize + ?Sized>(
         &self,
         out: &mut W,
         value: &T,
     ) -> Result<(), CliError> {
-        if self.fields.is_empty() {
-            if self.compact {
-                writeln!(out, "{}", serde_json::to_string(value)?)?;
-            } else {
-                writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
-            }
-            return Ok(());
-        }
-
-        let raw = serde_json::to_value(value)?;
-        let projected = project_json_fields(raw, &self.fields);
-        if self.compact {
-            writeln!(out, "{}", serde_json::to_string(&projected)?)?;
-        } else {
-            writeln!(out, "{}", serde_json::to_string_pretty(&projected)?)?;
-        }
+        writeln!(out, "{}", self.format_json(value)?)?;
         Ok(())
     }
 
@@ -94,7 +97,7 @@ pub(super) fn render_tsv(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-fn sanitize_tsv_cell(cell: &str) -> String {
+pub(super) fn sanitize_tsv_cell(cell: &str) -> String {
     cell.replace(['\t', '\r', '\n'], " ")
 }
 
@@ -131,23 +134,33 @@ fn project_json_fields(value: Value, fields: &[String]) -> Value {
             }
 
             // Otherwise, if this is a standard list envelope (e.g. `discover`, `alerts check`),
-            // project each item inside the matching array field.
+            // project each item inside the matching array field (preserving empty arrays too).
+            let mut empty_envelope_key: Option<&str> = None;
             for &key in ENVELOPE_ARRAY_KEYS {
-                if let Some(Value::Array(items)) = map.get(key)
-                    && items.iter().any(|it| {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    if items.is_empty() {
+                        empty_envelope_key.get_or_insert(key);
+                        continue;
+                    }
+                    if items.iter().any(|it| {
                         it.as_object()
                             .is_some_and(|obj| fields.iter().any(|f| obj.contains_key(f)))
-                    })
-                {
-                    let projected_items: Vec<Value> = items
-                        .iter()
-                        .cloned()
-                        .map(|it| project_object(it, fields))
-                        .collect();
-                    let mut out = Map::new();
-                    out.insert(key.to_string(), Value::Array(projected_items));
-                    return Value::Object(out);
+                    }) {
+                        let projected_items: Vec<Value> = items
+                            .iter()
+                            .cloned()
+                            .map(|it| project_object(it, fields))
+                            .collect();
+                        let mut out = Map::new();
+                        out.insert(key.to_string(), Value::Array(projected_items));
+                        return Value::Object(out);
+                    }
                 }
+            }
+            if let Some(key) = empty_envelope_key {
+                let mut out = Map::new();
+                out.insert(key.to_string(), Value::Array(Vec::new()));
+                return Value::Object(out);
             }
 
             // Fall back to empty object when none of the requested keys exist.
@@ -221,6 +234,15 @@ mod tests {
             parsed,
             json!({"candidates": [{"ticker": "VKTX", "headline": "Phase 3 readout"}]})
         );
+
+        let mut empty_buf = Vec::new();
+        opts.write_json(
+            &mut empty_buf,
+            &json!({"as_of": "2026-12-23", "candidates": []}),
+        )
+        .unwrap();
+        let empty_parsed: Value = serde_json::from_slice(&empty_buf).unwrap();
+        assert_eq!(empty_parsed, json!({"candidates": []}));
     }
 
     #[test]

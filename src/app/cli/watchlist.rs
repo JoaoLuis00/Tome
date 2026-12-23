@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::app::storage::Store;
 use crate::domain::research::Watchlist;
-use crate::ids::WatchlistId;
+use crate::ids::{AssetId, WatchlistId};
 use crate::market_data::MarketDataProvider;
 
 use super::format::{Align, format_money};
@@ -296,12 +296,16 @@ async fn handle_add<P: MarketDataProvider, W: Write>(
     let unique = dedupe_tickers(tickers)?;
     let wl = resolve_watchlist(store, watchlist_name, create)?;
     let mut entries = Vec::with_capacity(unique.len());
+    let mut seen_ids: HashSet<AssetId> = HashSet::new();
     let mut any_registered = false;
 
     for sym in unique {
         let (asset, registered_new) =
             resolve_or_register_asset(store, provider, &sym, exchange, no_lookup).await?;
         any_registered |= registered_new;
+        if !seen_ids.insert(asset.id()) {
+            continue;
+        }
         store.add_watchlist_member(wl.id, asset.id())?;
         entries.push(WatchlistMutationEntry {
             ticker: asset.ticker().as_str().to_string(),
@@ -362,9 +366,13 @@ fn handle_remove<W: Write>(
     let unique = dedupe_tickers(tickers)?;
     let wl = resolve_watchlist(store, watchlist_name, false)?;
     let mut entries = Vec::with_capacity(unique.len());
+    let mut seen_ids: HashSet<AssetId> = HashSet::new();
 
     for sym in unique {
         let asset = require_existing_asset(store, &sym, exchange)?;
+        if !seen_ids.insert(asset.id()) {
+            continue;
+        }
         let removed = store.remove_watchlist_member(wl.id, asset.id())?;
         entries.push(WatchlistMutationEntry {
             ticker: asset.ticker().as_str().to_string(),

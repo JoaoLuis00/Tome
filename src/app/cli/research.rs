@@ -706,11 +706,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 build_asset_dossier(store, asset.id())?.ok_or(CliError::AssetNotFound(ticker))?;
 
             let rendered = if as_json {
-                if output.compact {
-                    serde_json::to_string(&dossier)?
-                } else {
-                    serde_json::to_string_pretty(&dossier)?
-                }
+                output.format_json(&dossier)?
             } else {
                 render_dossier_markdown(&dossier)
             };
@@ -2186,7 +2182,15 @@ fn to_cli_doc_json(
 
     let mut doc_clone = doc.clone();
     if body_only || highlights {
-        let trimmed = transform_filing_text(&doc.plain_text, body_only, highlights, max_chars);
+        let mut trimmed = transform_filing_text(&doc.plain_text, body_only, highlights, max_chars);
+        if body_only && max_chars > 0 && trimmed.chars().count() > max_chars {
+            let cutoff = trimmed
+                .char_indices()
+                .nth(max_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(trimmed.len());
+            trimmed.truncate(cutoff);
+        }
         doc_clone.char_count = trimmed.chars().count();
         doc_clone.plain_text = trimmed;
     }
