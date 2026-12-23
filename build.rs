@@ -52,18 +52,25 @@ fn main() {
         files.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    let mut code = String::from(
-        "pub(crate) fn get_web_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n    match path {\n",
-    );
-    for (rel, abs) in &files {
-        println!("cargo:rerun-if-changed={}", abs.display());
-        let mime = mime_for_path(rel);
-        let abs_str = abs.to_string_lossy().replace('\\', "/");
-        code.push_str(&format!(
-            "        {rel:?} => Some(({mime:?}, include_bytes!({abs_str:?}))),\n"
-        ));
-    }
-    code.push_str("        _ => None,\n    }\n}\n");
+    let code = if files.is_empty() {
+        String::from(
+            "pub(crate) fn get_web_asset(_path: &str) -> Option<(&'static str, &'static [u8])> {\n    None\n}\n",
+        )
+    } else {
+        let mut code = String::from(
+            "pub(crate) fn get_web_asset(path: &str) -> Option<(&'static str, &'static [u8])> {\n    match path {\n",
+        );
+        for (rel, abs) in &files {
+            println!("cargo:rerun-if-changed={}", abs.display());
+            let mime = mime_for_path(rel);
+            let abs_str = abs.to_string_lossy().replace('\\', "/");
+            code.push_str(&format!(
+                "        {rel:?} => Some(({mime:?}, include_bytes!({abs_str:?}))),\n"
+            ));
+        }
+        code.push_str("        _ => None,\n    }\n}\n");
+        code
+    };
 
     let out_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("web_assets.rs");
     fs::write(out_path, code).unwrap();

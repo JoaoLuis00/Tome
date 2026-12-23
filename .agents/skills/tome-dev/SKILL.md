@@ -69,7 +69,7 @@ Stylesheet import order in `web/src/main.ts` (**later files override earlier one
 2. `web/src/styles.css` (~2.2k lines) — base layout, buttons, tables, modals, `OverviewView`, `TransactionsView`, `TickerView` (`grep -n "^/\*" web/src/styles.css`).
 3. `web/src/styles/research.css` (~2.0k lines) — ticker research tabs & hub views (`TickerResearchView`, `BiotechMatrix`, `CatalystCalendar`, `HedgeFundsView`, `AlertsInbox`, `DiscoveryRadar`).
 4. `web/src/styles/primitives.css` — shared feature UI primitives.
-5. `web/src/styles/trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `moa-alpha.css`, `forensics.css`, `phase9a.css`, `phase9b.css`, `phase9c.css` — feature-scoped styles.
+5. `web/src/styles/trial-intelligence.css`, `target-biology.css`, `clinical-evidence.css`, `moa-alpha.css`, `forensics.css`, `quant-forensics.css`, `translational-modality.css`, `asymmetric-alpha.css` — feature-scoped styles.
 6. `web/src/styles/workspace.css` — `TopBar`, `TabBar`, `WatchlistRail`, workspace shell grid.
 7. `web/src/styles/archival.css` (~1.9k lines) — Archival Desk theme overrides across workspace, ticker dock, filings/catalysts/pipeline controls, and hub views.
 8. `web/src/styles/command-palette.css` — `CommandPalette`.
@@ -81,7 +81,7 @@ Query `.agents/index/` first with `rg` instead of scanning the codebase (auto-re
 - `.agents/index/symbols.tsv` — `path:line`, kind, symbol name, and signature for Rust `pub`/`pub(crate)` items (excluding test modules), TS exports, and Svelte components/functions.
 - `.agents/index/routes.tsv` — all Axum REST routes (`method`, `path`, `handler`, `file:line`) across `src/app/server.rs` and every `src/app/server/*.rs` subrouter.
 - `.agents/index/tables.tsv` — all SQLite tables (v1–v23) with line numbers in `src/app/storage/migrations.rs` and column lists.
-- `.agents/index/slices.md` — vertical-slice file map by layer plus summaries of grouped modules (`phase9a`, `phase9b`, `phase9c`, `causal_synthesis`, etc.).
+- `.agents/index/slices.md` — vertical-slice file map by layer plus summaries of grouped modules (`quant_forensics`, `translational_modality`, `asymmetric_alpha`, `causal_synthesis`, etc.).
 
 Quick fallback landmarks for large files:
 - `web/src/styles.css`: `grep -n "^/\*" web/src/styles.css`

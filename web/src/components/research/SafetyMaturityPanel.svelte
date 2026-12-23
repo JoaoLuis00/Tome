@@ -2,10 +2,10 @@
   import { ApiClientError } from '../../lib/api';
   import { fmtDec } from '../../lib/format';
   import {
-    phase9aApi,
+    quantForensicsApi,
     type AeOriginTag,
     type TrialSafetyMaturityResponse,
-  } from '../../lib/phase9aApi';
+  } from '../../lib/quantForensicsApi';
 
   interface Props {
     nctId: string;
@@ -62,7 +62,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9aApi.getTrialSafetyMaturity(id, {
+      const res = await quantForensicsApi.getTrialSafetyMaturity(id, {
         drug_class: drugClass,
         target_gene: targetGene,
         median_follow_up_months: followUpMonths,

@@ -2,13 +2,13 @@
   import { ApiClientError } from '../../lib/api';
   import { fmtDec } from '../../lib/format';
   import {
-    phase9aApi,
+    quantForensicsApi,
     type CensoringTippingPoint,
     type EndpointHierarchy,
     type EndpointType,
     type StatForensicsReport,
     type StoredReadoutEndpoint,
-  } from '../../lib/phase9aApi';
+  } from '../../lib/quantForensicsApi';
 
   interface Props {
     nctId: string;
@@ -94,8 +94,8 @@
     error = null;
     try {
       const [epList, forensics] = await Promise.all([
-        phase9aApi.listTrialEndpoints(id),
-        phase9aApi.getTrialStatForensics(id),
+        quantForensicsApi.listTrialEndpoints(id),
+        quantForensicsApi.getTrialStatForensics(id),
       ]);
       if (seq !== loadSeq || id !== nctId) return;
       endpoints = epList;
@@ -153,7 +153,7 @@
     saving = true;
     error = null;
     try {
-      await phase9aApi.upsertTrialEndpoint(nctId, {
+      await quantForensicsApi.upsertTrialEndpoint(nctId, {
         program_id: programId ?? null,
         endpoint_name: endpointName.trim(),
         hierarchy,
@@ -191,7 +191,7 @@
   async function handleDeleteEndpoint(endpointId: string, name: string) {
     error = null;
     try {
-      await phase9aApi.deleteTrialEndpoint(nctId, endpointId);
+      await quantForensicsApi.deleteTrialEndpoint(nctId, endpointId);
       await loadAll(nctId);
       onToast?.(`Removed endpoint "${name}"`);
     } catch (e) {

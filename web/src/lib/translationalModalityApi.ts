@@ -776,7 +776,7 @@ export interface ProgramModalityAuditResponse {
 // Typed API Client
 // ============================================================================
 
-export const phase9bApi = {
+export const translationalModalityApi = {
   simulatePkPd: (spec: ModalityPkPdSpec) =>
     post<PkPdSimulationResult>('/api/research/pkpd/simulate', spec),
 

@@ -269,6 +269,8 @@ def build_symbols() -> list[tuple[str, str, str, str]]:
     for path in sorted(src_dir.rglob("*.rs")):
         if path.name in ("tests.rs", "test_support.rs", "test_fixtures.rs"):
             continue
+        if "tests" in path.relative_to(src_dir).parts:
+            continue
         rows.extend(scan_rust_file(path))
 
     web_src = ROOT / "web" / "src"
@@ -512,6 +514,7 @@ def build_slices_md() -> str:
         ("Providers (`src/app/research_providers/*.rs`)", ROOT / "src/app/research_providers", ".rs", set()),
         ("CLI (`src/app/cli/*.rs`)", ROOT / "src/app/cli", ".rs", {"tests.rs"}),
         ("Web Lib (`web/src/lib/*.ts`)", ROOT / "web/src/lib", ".ts", set()),
+        ("Web Research Types (`web/src/lib/researchTypes/*.ts`)", ROOT / "web/src/lib/researchTypes", ".ts", set()),
         ("Web Top Components (`web/src/components/*.svelte`)", ROOT / "web/src/components", ".svelte", set()),
         ("Web Hub (`web/src/components/hub/*.svelte`)", ROOT / "web/src/components/hub", ".svelte", set()),
         ("Web Research (`web/src/components/research/*.svelte`)", ROOT / "web/src/components/research", ".svelte", set()),
@@ -523,9 +526,9 @@ def build_slices_md() -> str:
 
     lines.extend(["", "## Grouped Server Module Contents", ""])
     grouped = [
-        ROOT / "src/app/server/phase9a.rs",
-        ROOT / "src/app/server/phase9b.rs",
-        ROOT / "src/app/server/phase9c.rs",
+        ROOT / "src/app/server/quant_forensics.rs",
+        ROOT / "src/app/server/translational_modality.rs",
+        ROOT / "src/app/server/asymmetric_alpha.rs",
         ROOT / "src/app/server/causal_synthesis.rs",
         ROOT / "src/app/server/protocol_forensics.rs",
         ROOT / "src/app/server/forensics.rs",

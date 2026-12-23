@@ -13,7 +13,7 @@
     MODALITY_FIT_VERDICT_LABELS,
     TARGET_FUNCTION_LABELS,
     TARGET_LOCALIZATION_LABELS,
-    phase9bApi,
+    translationalModalityApi,
     type AdcPayloadClass,
     type DeliveryTissueRoute,
     type DirectionalityConcordance,
@@ -27,7 +27,7 @@
     type ModalityFitVerdict,
     type TargetFunctionClass,
     type TargetLocalization,
-  } from '../../lib/phase9bApi';
+  } from '../../lib/translationalModalityApi';
   import {
     TARGET_ACTION_LABELS,
     THERAPEUTIC_AREA_LABELS,
@@ -295,7 +295,7 @@
     loading = true;
     error = null;
     try {
-      const res = await phase9bApi.getProgramModalityAudit(id);
+      const res = await translationalModalityApi.getProgramModalityAudit(id);
       if (seq !== loadSeq || id !== programId) return;
       updatedAt = res.updated_at;
       if (res.modality_fit) {
@@ -320,7 +320,7 @@
     evaluating = true;
     error = null;
     try {
-      const res = await phase9bApi.evaluateModalityFit(buildPayload());
+      const res = await translationalModalityApi.evaluateModalityFit(buildPayload());
       assessment = res.assessment;
       escapeResult = res.escape_stress_test;
     } catch (e) {
@@ -334,7 +334,7 @@
     saving = true;
     error = null;
     try {
-      const res = await phase9bApi.putProgramModalityAudit(programId, buildPayload());
+      const res = await translationalModalityApi.putProgramModalityAudit(programId, buildPayload());
       assessment = res.assessment;
       escapeResult = res.escape_stress_test;
       updatedAt = res.updated_at;

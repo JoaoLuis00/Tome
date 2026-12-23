@@ -1,4 +1,4 @@
-//! Phase 9A Quantitative & Clinical Forensics REST handlers:
+//! Quantitative & Clinical Forensics REST handlers:
 //! - Adversarial Stat & Multi-Endpoint Forensics:
 //!   `GET/POST /api/research/trials/{nct_id}/endpoints`,
 //!   `DELETE /api/research/trials/{nct_id}/endpoints/{endpoint_id}`,
@@ -651,7 +651,7 @@ mod tests {
     use crate::app::server::test_support::body_json;
 
     #[tokio::test]
-    async fn phase9a_stat_forensics_endpoints_and_audit_flow() {
+    async fn quant_forensics_stat_forensics_endpoints_and_audit_flow() {
         let store = Store::open_in_memory().unwrap();
         let state = AppState::new(store, MockProvider::new(), Duration::minutes(5));
         let app = router(state);
@@ -740,7 +740,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase9a_safety_maturity_and_organ_deconvolution() {
+    async fn quant_forensics_safety_maturity_and_organ_deconvolution() {
         let store = Store::open_in_memory().unwrap();
         let asset = Asset::new(
             Ticker::new("ADCX"),
@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase9a_competitive_matrix_crud_and_compare() {
+    async fn quant_forensics_competitive_matrix_crud_and_compare() {
         let store = Store::open_in_memory().unwrap();
         let state = AppState::new(store, MockProvider::new(), Duration::minutes(5));
         let app = router(state);
@@ -957,7 +957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase9a_commercial_ip_and_rnpv_regulatory() {
+    async fn quant_forensics_commercial_ip_and_rnpv_regulatory() {
         let store = Store::open_in_memory().unwrap();
         let state = AppState::new(store, MockProvider::new(), Duration::minutes(5));
         let app = router(state);
