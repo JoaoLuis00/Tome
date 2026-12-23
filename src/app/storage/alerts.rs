@@ -96,6 +96,15 @@ impl Store {
             .flatten();
         let was_first_sync = prev_synced.is_none();
 
+        let mut existing_titles: std::collections::HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT title FROM press_releases WHERE asset_id = ?1")?;
+            let rows =
+                stmt.query_map(params![asset_id.to_string()], |row| row.get::<_, String>(0))?;
+            rows.filter_map(Result::ok)
+                .map(|t| crate::app::research_providers::press_releases::normalize_title_key(&t))
+                .collect()
+        };
+
         let mut newly_inserted = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -104,6 +113,11 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for pr in prs {
+                let title_key =
+                    crate::app::research_providers::press_releases::normalize_title_key(&pr.title);
+                if !title_key.is_empty() && existing_titles.contains(&title_key) {
+                    continue;
+                }
                 let changed = stmt.execute(params![
                     asset_id.to_string(),
                     &pr.guid,
@@ -115,6 +129,9 @@ impl Store {
                     pr.fetched_at.to_rfc3339(),
                 ])?;
                 if changed > 0 {
+                    if !title_key.is_empty() {
+                        existing_titles.insert(title_key);
+                    }
                     newly_inserted.push(pr.clone());
                 }
             }
@@ -701,6 +718,24 @@ mod tests {
         let (second_sync, inserted2) = store.save_press_releases(asset.id(), &[pr]).unwrap();
         assert!(!second_sync);
         assert!(inserted2.is_empty());
+
+        // Cross-source duplicate: different GUID and punctuation, same normalized title -> skipped.
+        let cross_source_dup = PressRelease {
+            asset_id: asset.id(),
+            guid: "gnews-opaque-guid-999".into(),
+            source: "Company IR".into(),
+            title: "FDA Approves Drug!".into(),
+            url: Some("https://ir.crinetics.com/pr/1".into()),
+            published_at: now,
+            is_material_pr: true,
+            fetched_at: now,
+        };
+        let (third_sync, inserted3) = store
+            .save_press_releases(asset.id(), &[cross_source_dup])
+            .unwrap();
+        assert!(!third_sync);
+        assert!(inserted3.is_empty());
+        assert_eq!(store.list_press_releases(asset.id(), 10).unwrap().len(), 1);
 
         let ch = store
             .create_notification_channel(

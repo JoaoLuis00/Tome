@@ -170,6 +170,16 @@ struct BriefLatestFiling {
 }
 
 #[derive(Serialize)]
+struct BriefPressRelease {
+    date: NaiveDate,
+    source: String,
+    is_material_pr: bool,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+#[derive(Serialize)]
 struct ResearchBriefPayload {
     ticker: String,
     asset_name: String,
@@ -186,6 +196,8 @@ struct ResearchBriefPayload {
     specialist_13f: BriefFundsSummary,
     forensics: BriefForensicsSummary,
     alerts: BriefAlertsSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_press_releases: Vec<BriefPressRelease>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_filing: Option<BriefLatestFiling>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -485,7 +497,24 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
             .collect(),
     };
 
-    // 8. Latest Cached Filing
+    // 8. Recent Press Releases
+    let recent_press_releases: Vec<BriefPressRelease> = store
+        .list_press_releases(asset.id(), item_limit)?
+        .into_iter()
+        .map(|pr| BriefPressRelease {
+            date: pr.published_at.date_naive(),
+            source: pr.source,
+            is_material_pr: pr.is_material_pr,
+            title: truncate_text(&pr.title, 140),
+            url: if summary || output.compact {
+                None
+            } else {
+                pr.url
+            },
+        })
+        .collect();
+
+    // 9. Latest Cached Filing
     let latest_filing = store
         .list_sec_filing_documents_for_asset(asset.id(), Some(1))?
         .into_iter()
@@ -528,6 +557,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
         specialist_13f,
         forensics,
         alerts,
+        recent_press_releases,
         latest_filing,
         sync_summary,
     };
@@ -666,6 +696,21 @@ fn render_brief_text<W: Write>(
                 sanitize_tsv_cell(&a.title)
             )?;
         }
+        for pr in &b.recent_press_releases {
+            let tag = if pr.is_material_pr {
+                "MATERIAL"
+            } else {
+                "INFO"
+            };
+            writeln!(
+                out,
+                "PR\t{}\t{}\t{}\t{}",
+                pr.date,
+                tag,
+                sanitize_tsv_cell(&pr.source),
+                sanitize_tsv_cell(&pr.title)
+            )?;
+        }
         if let Some(f) = &b.latest_filing {
             writeln!(
                 out,
@@ -789,6 +834,23 @@ fn render_brief_text<W: Write>(
                 "  {tag}[{}] {} — {}",
                 a.severity, a.triggered_at, a.title
             )?;
+        }
+    }
+
+    if !b.recent_press_releases.is_empty() {
+        let material_count = b
+            .recent_press_releases
+            .iter()
+            .filter(|pr| pr.is_material_pr)
+            .count();
+        writeln!(
+            out,
+            "PRs      : {} recent ({material_count} material)",
+            b.recent_press_releases.len()
+        )?;
+        for pr in &b.recent_press_releases {
+            let tag = if pr.is_material_pr { "*" } else { " " };
+            writeln!(out, "  {tag}[{}] {} — {}", pr.date, pr.source, pr.title)?;
         }
     }
 
