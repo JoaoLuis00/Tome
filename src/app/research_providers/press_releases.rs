@@ -1208,16 +1208,11 @@ pub fn is_lawsuit_solicitation_spam(title: &str) -> bool {
     let has_law_firm = t.contains("law firm")
         || t.contains("law offices")
         || contains_word_bounded(&t, "llp", false);
-    if has_law_firm
+    has_law_firm
         && (t.contains("investigates")
             || t.contains("announces investigation")
             || t.contains("files lawsuit")
             || t.contains("alerts "))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Filter out unrelated-issuer corporate releases and market-research SEO reports
