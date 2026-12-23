@@ -681,3 +681,216 @@ async fn research_brief_sync_auto_registers_and_fetches_market_and_trials() {
     assert_eq!(parsed["sync_summary"]["trials_discovered"], 1);
     assert_eq!(parsed["top_catalysts"][0]["source"], "trial_pcd");
 }
+
+#[tokio::test]
+async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
+    use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall};
+    use crate::research_data::{Fetched13fFiling, Fetched13fHolding};
+
+    let store = Store::open_in_memory().unwrap();
+    let provider = MockProvider::new();
+    let now = Utc::now();
+    let today = now.date_naive();
+    let ipo_date = today - Duration::days(45);
+    let q_latest = today - Duration::days(20);
+    let q_prior1 = q_latest - Duration::days(92);
+    let q_prior2 = q_prior1 - Duration::days(92);
+
+    let asset = Asset::new(
+        Ticker::new("ADRX"),
+        "AdrenRx Bio, Inc.",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&asset).unwrap();
+
+    // SEC IPO filings (8-A12B + 424B4 within 365d, no older 10-K/10-Q)
+    store
+        .upsert_sec_filings_batch(&[
+            SecFiling {
+                asset_id: asset.id(),
+                accession_number: "0001999999-26-000001".into(),
+                form_type: "8-A12B".into(),
+                category: FilingCategory::Other,
+                filing_date: ipo_date,
+                report_date: None,
+                primary_document: Some("f8a.htm".into()),
+                description: Some("Exchange Registration".into()),
+                sec_url: "https://sec.test/f8a.htm".into(),
+                source: "sec_edgar".into(),
+                items: Vec::new(),
+            },
+            SecFiling {
+                asset_id: asset.id(),
+                accession_number: "0001999999-26-000002".into(),
+                form_type: "424B4".into(),
+                category: FilingCategory::Dilution,
+                filing_date: ipo_date + Duration::days(1),
+                report_date: None,
+                primary_document: Some("f424b4.htm".into()),
+                description: Some("Final IPO Prospectus".into()),
+                sec_url: "https://sec.test/f424b4.htm".into(),
+                source: "sec_edgar".into(),
+                items: Vec::new(),
+            },
+        ])
+        .unwrap();
+
+    // XBRL financials showing massive pre-IPO preferred-to-common share jump (+20,000%)
+    let mut fin = BiotechFinancials::empty(asset.id(), "USD");
+    fin.cash_and_equivalents = Some(dec!(350_000_000));
+    fin.quarterly_operating_burn = Some(dec!(25_000_000));
+    fin.shares_outstanding = Some(dec!(40_200_000));
+    fin.shares_1y_ago = Some(dec!(200_000));
+    fin.period_end_date = Some(q_latest);
+    store.upsert_biotech_financials(&fin).unwrap();
+
+    // Map CUSIP -> ADRX and seed 2 specialist funds appearing as NEW in debut quarter
+    let cusip = "007999104";
+    let mut cusip_map = std::collections::HashMap::new();
+    let mapping = CusipTickerMapping {
+        cusip: cusip.into(),
+        ticker: Some("ADRX".into()),
+        exchange: Some("NASDAQ".into()),
+        figi: None,
+        name: Some("AdrenRx Bio, Inc.".into()),
+        source: "manual".into(),
+        updated_at: now,
+    };
+    store
+        .upsert_cusip_mappings(std::slice::from_ref(&mapping), false)
+        .unwrap();
+    cusip_map.insert(cusip.to_string(), mapping);
+
+    let spec_funds: Vec<_> = store
+        .list_tracked_funds()
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
+        .take(2)
+        .collect();
+    assert_eq!(spec_funds.len(), 2);
+
+    for (idx, fund) in spec_funds.iter().enumerate() {
+        let fetched = vec![
+            // 2 prior quarters holding an unrelated mature security
+            Fetched13fFiling {
+                accession_number: format!("0001-{idx}-q0"),
+                period_of_report: q_prior2,
+                filing_date: q_prior2 + Duration::days(40),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![Fetched13fHolding {
+                    cusip: "999999101".into(),
+                    issuer_name: "Mature Bio".into(),
+                    title_of_class: "COM".into(),
+                    put_call: PutCall::Equity,
+                    shares: dec!(1_000_000),
+                    value_usd: dec!(100_000_000),
+                }],
+            },
+            Fetched13fFiling {
+                accession_number: format!("0001-{idx}-q1"),
+                period_of_report: q_prior1,
+                filing_date: q_prior1 + Duration::days(40),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![Fetched13fHolding {
+                    cusip: "999999101".into(),
+                    issuer_name: "Mature Bio".into(),
+                    title_of_class: "COM".into(),
+                    put_call: PutCall::Equity,
+                    shares: dec!(1_000_000),
+                    value_usd: dec!(100_000_000),
+                }],
+            },
+            // Latest debut quarter: ADRX appears as NEW at 3% weight (~$3.1M of $103.1M)
+            Fetched13fFiling {
+                accession_number: format!("0001-{idx}-q2"),
+                period_of_report: q_latest,
+                filing_date: q_latest + Duration::days(10),
+                is_amendment: false,
+                amendment_type: None,
+                holdings: vec![
+                    Fetched13fHolding {
+                        cusip: "999999101".into(),
+                        issuer_name: "Mature Bio".into(),
+                        title_of_class: "COM".into(),
+                        put_call: PutCall::Equity,
+                        shares: dec!(1_000_000),
+                        value_usd: dec!(100_000_000),
+                    },
+                    Fetched13fHolding {
+                        cusip: cusip.into(),
+                        issuer_name: "AdrenRx Bio, Inc.".into(),
+                        title_of_class: "COM".into(),
+                        put_call: PutCall::Equity,
+                        shares: dec!(250_000),
+                        value_usd: dec!(3_100_000),
+                    },
+                ],
+            },
+        ];
+        let mut ticker_map = std::collections::HashMap::new();
+        ticker_map.insert("ADRX".to_string(), asset.id());
+        store
+            .save_fund_13f_filings(fund.id, &fetched, &cusip_map, &ticker_map)
+            .unwrap();
+    }
+    store.relink_fund_holding_assets().unwrap();
+
+    // 1. 13F Consensus tags ADRX as confirmed Recent IPO + debut quarter
+    let consensus = run_cli_json(&store, &["tome", "funds", "consensus", "--json"]).await;
+    let adrx_row = consensus
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["ticker"] == "ADRX")
+        .expect("ADRX in consensus");
+    assert_eq!(adrx_row["ipo_status"]["is_recent_ipo"], true);
+    assert_eq!(adrx_row["ipo_status"]["is_ipo_debut_quarter"], true);
+    assert_eq!(adrx_row["ipo_status"]["source"], "sec_ipo_filing");
+
+    // 2. Discovery Radar qualifies debut NEW rows (new_or_big_add_count == 0, IPO debut headline)
+    let radar = run_cli_json(&store, &["tome", "research", "discover", "--json"]).await;
+    let adrx_cand = radar["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["ticker"] == "ADRX")
+        .expect("ADRX surfaces via >=2% weight with IPO debut qualification");
+    assert_eq!(adrx_cand["ipo_status"]["is_ipo_debut_quarter"], true);
+    assert_eq!(adrx_cand["conviction_cluster"]["new_or_big_add_count"], 0);
+    assert!(
+        adrx_cand["headline"]
+            .as_str()
+            .unwrap()
+            .contains("IPO debut")
+    );
+
+    // 3. Scorecard qualifies Rule 3 (RECENT_IPO_13F_DEBUT, no SPECIALIST_CLUSTER_ADD)
+    //    and Rule 4 (IPO_SHARE_CONVERSION, no HIGH_DILUTION_1Y)
+    let sc = run_cli_json(&store, &["tome", "research", "scorecard", "ADRX", "--json"]).await;
+    assert_eq!(sc["ipo_status"]["is_recent_ipo"], true);
+    let r3_flags: Vec<&str> = sc["rules"][2]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(r3_flags.contains(&"RECENT_IPO_13F_DEBUT"));
+    assert!(!r3_flags.contains(&"SPECIALIST_CLUSTER_ADD"));
+    let r4_flags: Vec<&str> = sc["rules"][3]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(r4_flags.contains(&"IPO_SHARE_CONVERSION"));
+    assert!(!r4_flags.contains(&"HIGH_DILUTION_1Y"));
+
+    // 4. Research Brief surfaces ipo_status in text & JSON
+    let brief_txt = run_cli_text(&store, &provider, &["tome", "research", "brief", "ADRX"]).await;
+    assert!(brief_txt.contains("Recent IPO"));
+}

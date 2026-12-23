@@ -8,6 +8,8 @@ export type ResearchSubTab = 'thesis' | 'scorecard' | 'pipeline' | 'catalysts' |
 
 export type RuleStatus = 'pass' | 'watch' | 'fail' | 'needs_data';
 export type RuleAutomation = 'auto' | 'semi_auto' | 'qualitative';
+import type { IpoStatus } from './core';
+
 export type ScorecardRuleKey =
   | 'rule_1_dominance'
   | 'rule_2_acquirer_value'
@@ -55,6 +57,7 @@ export interface InvestmentScorecard {
   overall_score_pct?: string | null;
   overall_grade: string;
   summary_verdict: string;
+  ipo_status?: IpoStatus | null;
 }
 
 export interface ScorecardCompactSummary {

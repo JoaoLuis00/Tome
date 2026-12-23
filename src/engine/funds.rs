@@ -425,6 +425,7 @@ pub fn compute_ticker_fund_ownership(
         total_tracked_shares,
         total_tracked_value_usd,
         total_pct_of_shares_outstanding,
+        ipo_status: None,
         rows,
     }
 }
@@ -592,6 +593,7 @@ pub fn compute_smart_money_consensus(
                 total_shares: acc.total_shares,
                 total_value_usd: acc.total_value_usd,
                 net_value_delta_usd: acc.net_value_delta_usd,
+                ipo_status: None,
                 funds,
             }
         })

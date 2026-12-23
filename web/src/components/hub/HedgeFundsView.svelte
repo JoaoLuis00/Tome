@@ -1131,6 +1131,17 @@
                       {#if inTome}
                         <span class="scope-pill watch">IN TOME</span>
                       {/if}
+                      {#if row.ipo_status?.is_recent_ipo}
+                        <span
+                          class="ipo-pill"
+                          class:heuristic={row.ipo_status.confidence === 'heuristic'}
+                          title={row.ipo_status.is_ipo_debut_quarter
+                            ? `${row.ipo_status.label} — debut 13F quarter (pre-IPO investors appearing on Form 13F for the first time)`
+                            : row.ipo_status.label}
+                        >
+                          {row.ipo_status.confidence === 'heuristic' ? 'FIRST 13F QTR' : 'RECENT IPO'}
+                        </span>
+                      {/if}
                     </div>
                     <div
                       class="muted"
@@ -1144,7 +1155,16 @@
                   <td style="white-space:nowrap">
                     <div style="display:flex;gap:4px;flex-wrap:wrap">
                       {#if row.new_count > 0}
-                        <span class="fund-action-pill new mono">+{row.new_count} NEW</span>
+                        {#if row.ipo_status?.is_ipo_debut_quarter}
+                          <span
+                            class="fund-action-pill ipo-debut mono"
+                            title="First 13F quarter post-IPO — includes pre-IPO / IPO allocation holders, not open-market adds"
+                          >
+                            {row.new_count} IPO DEBUT
+                          </span>
+                        {:else}
+                          <span class="fund-action-pill new mono">+{row.new_count} NEW</span>
+                        {/if}
                       {/if}
                       {#if row.added_count > 0}
                         <span class="fund-action-pill added mono">+{row.added_count} ADD</span>

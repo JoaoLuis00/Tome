@@ -1950,6 +1950,7 @@ mod tests {
             volume: None,
             fifty_two_week_high: None,
             fifty_two_week_low: None,
+            first_trade_date: None,
             as_of: now - Duration::hours(36),
         };
         store

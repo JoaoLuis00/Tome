@@ -170,6 +170,10 @@
         return 'Put Red Flag';
       case 'SPECIALIST_CLUSTER_ADD':
         return 'Specialist Cluster +';
+      case 'RECENT_IPO_13F_DEBUT':
+        return 'IPO Debut 13F';
+      case 'IPO_SHARE_CONVERSION':
+        return 'IPO Share Conv.';
       case 'SHELF_ACTIVE':
         return 'Active S-3/424B5';
       case 'FUNDING_CLIFF':
@@ -200,6 +204,17 @@
         <span class="sc-grade-badge grade-{scorecard.overall_grade.toLowerCase()} mono">
           Grade {scorecard.overall_grade}
         </span>
+        {#if scorecard.ipo_status?.is_recent_ipo}
+          <span
+            class="ipo-pill"
+            class:heuristic={scorecard.ipo_status.confidence === 'heuristic'}
+            title={scorecard.ipo_status.is_ipo_debut_quarter
+              ? `${scorecard.ipo_status.label} — debut 13F quarter & IPO share conversion context applied`
+              : scorecard.ipo_status.label}
+          >
+            {scorecard.ipo_status.label}
+          </span>
+        {/if}
         {#if scorecard.overall_score_pct}
           <span class="mono" style="font-size:13px;font-weight:600;color:var(--fg)">
             {scorecard.overall_score_pct}%

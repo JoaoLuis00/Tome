@@ -30,7 +30,7 @@ use crate::domain::funds::FundCategory;
 use crate::domain::research::ClinicalTrial;
 use crate::domain::scorecard::InvestmentScorecard;
 use crate::engine::discovery::{
-    DiscoveryRadarInputs, DislocationCandidate, build_discovery_radar, detect_conviction_clusters,
+    DiscoveryRadarInputs, DislocationCandidate, build_discovery_radar,
     evaluate_specialist_dislocation, trial_hit_to_inflection,
 };
 use crate::engine::funds::FundLatestQuarter;
@@ -276,7 +276,7 @@ pub(crate) fn build_discovery_radar_from_store(
     }
 
     let lookup = NameTickerLookup::from_store(store)?;
-    let (_funds, latest_quarters) = load_latest_fund_quarters(store)?;
+    let (funds, latest_quarters) = load_latest_fund_quarters(store)?;
     let quarter_refs: Vec<FundLatestQuarter<'_>> = latest_quarters
         .iter()
         .map(|item| FundLatestQuarter {
@@ -285,8 +285,43 @@ pub(crate) fn build_discovery_radar_from_store(
         })
         .collect();
 
-    // Feed 1: 13F Fresh Conviction Clusters (unheld only)
-    let mut clusters = detect_conviction_clusters(&quarter_refs, &held_ids, &held_tickers);
+    // Precompute IPO status map across specialist consensus rows so Feed 1 qualifies debut quarters.
+    let ipo_ctx = super::ipo::IpoContext::load(store)?;
+    let spec_fund_ids: HashSet<TrackedFundId> = funds
+        .iter()
+        .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
+        .map(|f| f.id)
+        .collect();
+    let specialist_refs: Vec<FundLatestQuarter<'_>> = quarter_refs
+        .iter()
+        .filter(|fq| fq.fund.enabled && fq.fund.category == FundCategory::BiotechSpecialist)
+        .map(|fq| FundLatestQuarter {
+            fund: fq.fund,
+            summary: fq.summary,
+        })
+        .collect();
+    let mut consensus_for_ipo =
+        crate::engine::funds::compute_smart_money_consensus(&specialist_refs, false);
+    for row in &mut consensus_for_ipo {
+        if row.ticker.is_none()
+            && let Some(resolved) = lookup.resolve(Some(&row.cusip), &row.issuer_name)
+        {
+            row.ticker = Some(resolved.clone());
+            if row.asset_id.is_none() {
+                row.asset_id = asset_ids_by_ticker.get(&resolved).copied();
+            }
+        }
+    }
+    let mut ipo_status_by_key =
+        ipo_ctx.build_lookup_for_consensus(store, &consensus_for_ipo, &spec_fund_ids, today)?;
+
+    // Feed 1: 13F Fresh Conviction Clusters (unheld only, qualifying IPO debut quarters)
+    let mut clusters = crate::engine::discovery::detect_conviction_clusters_with_ipo(
+        &quarter_refs,
+        &held_ids,
+        &held_tickers,
+        &ipo_status_by_key,
+    );
     for c in &mut clusters {
         if c.ticker.is_none()
             && let Some(resolved) = lookup.resolve(Some(&c.detail.cusip), &c.name)
@@ -389,9 +424,47 @@ pub(crate) fn build_discovery_radar_from_store(
     for d in &dislocations {
         candidate_asset_ids.insert(d.asset_id);
     }
-    for asset_id in candidate_asset_ids {
-        if let Ok(sc) = build_asset_scorecard(store, asset_id, today, None) {
-            scorecards_by_asset.insert(asset_id, sc.compact());
+    for asset_id in &candidate_asset_ids {
+        if let Ok(sc) = build_asset_scorecard(store, *asset_id, today, None) {
+            if let Some(ref ipo) = sc.ipo_status
+                && let Some(asset) = asset_by_id.get(asset_id)
+            {
+                ipo_status_by_key.insert(asset.ticker().as_str().to_ascii_uppercase(), ipo.clone());
+            }
+            scorecards_by_asset.insert(*asset_id, sc.compact());
+        }
+    }
+    // Also resolve cached/market IPO status for Feed 2/3 tickers not yet in ipo_status_by_key.
+    for f in &filings_13dg {
+        let key_opt = f
+            .ticker
+            .as_deref()
+            .map(|t| t.trim().to_ascii_uppercase())
+            .filter(|t| !t.is_empty());
+        if let Some(ref k) = key_opt
+            && !ipo_status_by_key.contains_key(k)
+        {
+            let aid = asset_ids_by_ticker.get(k).copied();
+            if let Ok(Some(status)) =
+                ipo_ctx.resolve_by_keys(store, Some(k), f.cusip.as_deref(), aid, today)
+            {
+                ipo_status_by_key.insert(k.clone(), status);
+            }
+        }
+    }
+    for t in &trial_inflections {
+        let key_opt = t
+            .ticker
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref k) = key_opt
+            && !ipo_status_by_key.contains_key(k)
+        {
+            let aid = asset_ids_by_ticker.get(k).copied();
+            if let Ok(Some(status)) = ipo_ctx.resolve_by_keys(store, Some(k), None, aid, today) {
+                ipo_status_by_key.insert(k.clone(), status);
+            }
         }
     }
 
@@ -413,6 +486,7 @@ pub(crate) fn build_discovery_radar_from_store(
         asset_names_by_ticker: &asset_names_by_ticker,
         states_by_key: &states_by_key,
         scorecards_by_asset: &scorecards_by_asset,
+        ipo_status_by_key: &ipo_status_by_key,
     }))
 }
 
@@ -531,8 +605,48 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
         Err(err) => warnings.push(format!("ClinicalTrials.gov inflections: {err}")),
     }
 
+    // Enrich listing dates from Yahoo metadata for newly appearing multi-fund NEW tickers
+    // not yet cached in `issuer_ipo_cache` (without holding the SQLite lock across `.await`).
+    let (ipo_enrich_candidates, existing_ipo_cache) = {
+        let store = state.lock_store()?;
+        let lookup = NameTickerLookup::from_store(&store)?;
+        let (_funds, latest) = load_latest_fund_quarters(&store)?;
+        let refs: Vec<FundLatestQuarter<'_>> = latest
+            .iter()
+            .filter(|item| {
+                item.fund.enabled && item.fund.category == FundCategory::BiotechSpecialist
+            })
+            .map(|item| FundLatestQuarter {
+                fund: &item.fund,
+                summary: &item.summary,
+            })
+            .collect();
+        let consensus = crate::engine::funds::compute_smart_money_consensus(&refs, false);
+        let cands: Vec<(String, Option<String>)> = consensus
+            .into_iter()
+            .filter(|r| r.new_count >= 2)
+            .filter_map(|r| {
+                let ticker = r
+                    .ticker
+                    .or_else(|| lookup.resolve(Some(&r.cusip), &r.issuer_name))?;
+                Some((ticker, Some(r.cusip)))
+            })
+            .collect();
+        let existing = store.list_issuer_ipo_cache()?;
+        (cands, existing)
+    };
+    let enriched_ipo = super::ipo::enrich_unverified_ipo_dates_from_market(
+        ipo_enrich_candidates,
+        &existing_ipo_cache,
+        state.provider.as_ref(),
+    )
+    .await;
+
     let (synced_13dg_count, synced_trials_count, radar) = {
         let store = state.lock_store()?;
+        for entry in &enriched_ipo {
+            let _ = store.upsert_issuer_ipo_cache(entry);
+        }
         let c_13dg = if fetched_13dg.is_empty() {
             0
         } else {

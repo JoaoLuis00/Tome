@@ -273,6 +273,8 @@ pub struct QuoteSummary {
     #[serde(with = "rust_decimal::serde::str_option")]
     pub fifty_two_week_low: Option<Decimal>,
     pub volume: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_trade_date: Option<NaiveDate>,
     pub as_of: DateTime<Utc>,
 }
 
@@ -289,6 +291,7 @@ impl QuoteSummary {
             fifty_two_week_high: None,
             fifty_two_week_low: None,
             volume: None,
+            first_trade_date: None,
             as_of,
         }
     }

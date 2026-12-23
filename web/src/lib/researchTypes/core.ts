@@ -1,5 +1,22 @@
 import type { Asset, AssetFundamentals, QuoteSummary } from '../types';
 
+export type IpoConfidence = 'confirmed' | 'heuristic';
+export type IpoSignalSource =
+  | 'sec_ipo_filing'
+  | 'sec_reverse_merger'
+  | 'market_first_trade'
+  | 'first_13f_syndicate';
+
+export interface IpoStatus {
+  ipo_date?: string | null;
+  days_since_ipo?: number | null;
+  is_recent_ipo: boolean;
+  is_ipo_debut_quarter: boolean;
+  confidence: IpoConfidence;
+  source: IpoSignalSource;
+  label: string;
+}
+
 export interface WatchlistSummary {
   id: string;
   name: string;

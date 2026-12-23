@@ -7,6 +7,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::funds::ConsensusFundBrief;
+use crate::domain::research::IpoStatus;
 use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::ids::{AssetId, TrackedFundId};
 
@@ -139,6 +140,8 @@ pub struct ConvictionClusterDetail {
     pub max_fund_weight_pct: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_specialist_value_usd: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_status: Option<IpoStatus>,
     pub funds: Vec<ConsensusFundBrief>,
 }
 
@@ -212,6 +215,8 @@ pub struct DiscoveryCandidate {
     pub hidden_state: Option<DiscoveryCandidateState>,
     #[serde(default)]
     pub scorecard: Option<ScorecardCompactSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipo_status: Option<IpoStatus>,
 }
 
 /// Visible candidate counts broken down by feed + total hidden count.

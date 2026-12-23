@@ -858,7 +858,23 @@ pub(super) async fn get_funds_consensus<P: MarketDataProvider>(
             summary: &item.summary,
         })
         .collect();
-    let rows = compute_smart_money_consensus(&refs, equity_only);
+    let mut rows = compute_smart_money_consensus(&refs, equity_only);
+
+    let today = Utc::now().date_naive();
+    let ipo_ctx = super::ipo::IpoContext::load(&store)?;
+    let spec_fund_ids: std::collections::HashSet<TrackedFundId> = funds
+        .iter()
+        .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
+        .map(|f| f.id)
+        .collect();
+    let ipo_map = ipo_ctx.build_lookup_for_consensus(&store, &rows, &spec_fund_ids, today)?;
+    for row in &mut rows {
+        row.ipo_status = row
+            .ticker
+            .as_deref()
+            .and_then(|t| ipo_map.get(&t.trim().to_ascii_uppercase()).cloned())
+            .or_else(|| ipo_map.get(&row.cusip.to_ascii_uppercase()).cloned());
+    }
 
     Ok(Json(SmartMoneyConsensusResponse {
         synced_funds_count,
@@ -932,11 +948,15 @@ pub(super) async fn get_asset_fund_ownership<P: MarketDataProvider>(
             summary: &item.summary,
         })
         .collect();
-    let summary = compute_ticker_fund_ownership(
+    let mut summary = compute_ticker_fund_ownership(
         asset.id(),
         asset.ticker().as_str(),
         shares_outstanding,
         &refs,
     );
+    let today = Utc::now().date_naive();
+    let ipo_ctx = super::ipo::IpoContext::load(&store)?;
+    summary.ipo_status =
+        ipo_ctx.resolve_for_asset(&store, &asset, None, Some(&summary), None, today)?;
     Ok(Json(summary))
 }

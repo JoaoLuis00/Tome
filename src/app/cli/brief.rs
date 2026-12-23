@@ -16,7 +16,7 @@ use crate::app::storage::{AlertFilter, Store};
 use crate::domain::alerts::{AlertSeverity, ResearchAlert};
 use crate::domain::funds::FundCategory;
 use crate::domain::operational_forensics::DistressLevel;
-use crate::domain::research::{CatalystOutcome, RunwayStatus, RunwayTier};
+use crate::domain::research::{CatalystOutcome, IpoStatus, RunwayStatus, RunwayTier};
 use crate::engine::filing_extract::extract_filing_signals;
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
 use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
@@ -177,6 +177,8 @@ struct ResearchBriefPayload {
     as_of: NaiveDate,
     held: bool,
     in_watchlist: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipo_status: Option<IpoStatus>,
     market: BriefMarketSnapshot,
     runway: BriefRunwaySnapshot,
     scorecard: BriefScorecard,
@@ -518,6 +520,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
         as_of: today,
         held,
         in_watchlist,
+        ipo_status: sc.ipo_status,
         market,
         runway,
         scorecard,
@@ -605,9 +608,14 @@ fn render_brief_text<W: Write>(
     };
 
     if compact {
+        let ipo_col = b
+            .ipo_status
+            .as_ref()
+            .map(|s| format!("\tipo={}", sanitize_tsv_cell(&s.label)))
+            .unwrap_or_default();
         writeln!(
             out,
-            "{}\t{}\t{}\tprice={}\tmcap={}\tev={}\tpt={}\tcash={}\trunway={}\tsc={}\t13f={}spec/{}tot\tforensics={}\tunread_alerts={}",
+            "{}\t{}\t{}\tprice={}\tmcap={}\tev={}\tpt={}\tcash={}\trunway={}\tsc={}\t13f={}spec/{}tot\tforensics={}\tunread_alerts={}{ipo_col}",
             b.ticker,
             b.exchange,
             scope,
@@ -678,9 +686,14 @@ fn render_brief_text<W: Write>(
         return Ok(());
     }
 
+    let ipo_header = b
+        .ipo_status
+        .as_ref()
+        .map(|s| format!(" [{}]", s.label))
+        .unwrap_or_default();
     writeln!(
         out,
-        "{} — {} ({}) [{}] | As of {}",
+        "{} — {} ({}) [{}]{ipo_header} | As of {}",
         b.ticker, b.asset_name, b.exchange, scope, b.as_of
     )?;
     writeln!(

@@ -161,6 +161,15 @@ pub(crate) fn build_asset_scorecard(
     }
 
     let overrides = store.list_scorecard_overrides(asset_id)?;
+    let ipo_ctx = super::ipo::IpoContext::load(store)?;
+    let ipo_status = ipo_ctx.resolve_for_asset(
+        store,
+        &asset,
+        Some(&filings),
+        fund_ownership.as_ref(),
+        runway.as_ref().and_then(|r| r.dilution_1y_pct),
+        today,
+    )?;
 
     Ok(evaluate_investment_scorecard(&ScorecardInputs {
         asset: &asset,
@@ -184,6 +193,7 @@ pub(crate) fn build_asset_scorecard(
         financing_flags: &financing_flags,
         landscape_p23_competitor_count: live_landscape_p23,
         overrides: &overrides,
+        ipo_status: ipo_status.as_ref(),
     }))
 }
 

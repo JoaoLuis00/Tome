@@ -542,6 +542,8 @@ struct ConsensusSummaryRow {
     trimmed_count: usize,
     #[serde(with = "rust_decimal::serde::str")]
     total_value_usd: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipo_status: Option<crate::domain::research::IpoStatus>,
     funds: Vec<String>,
 }
 
@@ -649,6 +651,23 @@ fn handle_consensus<W: Write>(
         .map(|(fund, summary)| FundLatestQuarter { fund, summary })
         .collect();
     let mut rows = compute_smart_money_consensus(&refs, equity_only);
+    if let Ok(ipo_ctx) = crate::app::server::IpoContext::load(store) {
+        let today = Utc::now().date_naive();
+        let spec_ids: HashSet<TrackedFundId> = funds
+            .iter()
+            .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
+            .map(|f| f.id)
+            .collect();
+        if let Ok(ipo_map) = ipo_ctx.build_lookup_for_consensus(store, &rows, &spec_ids, today) {
+            for r in &mut rows {
+                r.ipo_status = r
+                    .ticker
+                    .as_deref()
+                    .and_then(|t| ipo_map.get(&t.trim().to_ascii_uppercase()).cloned())
+                    .or_else(|| ipo_map.get(&r.cusip.to_ascii_uppercase()).cloned());
+            }
+        }
+    }
     if limit > 0 && rows.len() > limit {
         rows.truncate(limit);
     }
@@ -666,6 +685,7 @@ fn handle_consensus<W: Write>(
                     added_count: r.added_count,
                     trimmed_count: r.trimmed_count,
                     total_value_usd: r.total_value_usd,
+                    ipo_status: r.ipo_status,
                     funds: r.funds.into_iter().map(|f| f.short_name).collect(),
                 })
                 .collect();
@@ -688,14 +708,29 @@ fn handle_consensus<W: Write>(
             .map(|r| {
                 let sym = r.ticker.unwrap_or(r.cusip);
                 let fund_list: Vec<String> = r.funds.into_iter().map(|f| f.short_name).collect();
+                let ipo_tag = r
+                    .ipo_status
+                    .as_ref()
+                    .map(|s| s.label.clone())
+                    .unwrap_or_default();
+                let new_cell = if r
+                    .ipo_status
+                    .as_ref()
+                    .is_some_and(|s| s.is_ipo_debut_quarter)
+                {
+                    format!("{}*", r.new_count)
+                } else {
+                    r.new_count.to_string()
+                };
                 vec![
                     sym,
                     r.holders_count.to_string(),
-                    r.new_count.to_string(),
+                    new_cell,
                     r.added_count.to_string(),
                     r.trimmed_count.to_string(),
                     format_compact_usd(r.total_value_usd),
                     truncate(&r.issuer_name, 26),
+                    ipo_tag,
                     fund_list.join(","),
                 ]
             })
@@ -712,6 +747,7 @@ fn handle_consensus<W: Write>(
                     "TRIM",
                     "VALUE_USD",
                     "ISSUER",
+                    "IPO",
                     "FUND_NAMES"
                 ],
                 &tsv_rows
@@ -730,17 +766,38 @@ fn handle_consensus<W: Write>(
         let sym = r.ticker.as_deref().unwrap_or(&r.cusip);
         let issuer = truncate(&r.issuer_name, 26);
         let fund_list: Vec<&str> = r.funds.iter().map(|f| f.short_name.as_str()).collect();
+        let ipo_suffix = r
+            .ipo_status
+            .as_ref()
+            .map(|s| {
+                if s.is_ipo_debut_quarter {
+                    format!(" [{} · IPO debut]", s.label)
+                } else {
+                    format!(" [{}]", s.label)
+                }
+            })
+            .unwrap_or_default();
+        let new_str = if r
+            .ipo_status
+            .as_ref()
+            .is_some_and(|s| s.is_ipo_debut_quarter)
+        {
+            format!("{}*", r.new_count)
+        } else {
+            r.new_count.to_string()
+        };
         writeln!(
             out,
-            "{:<10} {:>5} {:>4} {:>4} {:>4} {:>12} {:<28} {}",
+            "{:<10} {:>5} {:>4} {:>4} {:>4} {:>12} {:<28} {}{}",
             sym,
             r.holders_count,
-            r.new_count,
+            new_str,
             r.added_count,
             r.trimmed_count,
             format_compact_usd(r.total_value_usd),
             issuer,
-            fund_list.join(", ")
+            fund_list.join(", "),
+            ipo_suffix,
         )?;
     }
     Ok(())

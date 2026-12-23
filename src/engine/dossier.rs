@@ -925,6 +925,7 @@ mod tests {
                 total_tracked_shares: dec!(150000),
                 total_tracked_value_usd: dec!(75_000_000),
                 total_pct_of_shares_outstanding: None,
+                ipo_status: None,
                 rows: vec![
                     row(
                         "Baker | Bros",

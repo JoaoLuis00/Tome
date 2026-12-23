@@ -388,6 +388,17 @@
                       {:else if cand.in_watchlist}
                         <span class="dr-tag watch">WATCHLIST</span>
                       {/if}
+                      {#if cand.ipo_status?.is_recent_ipo}
+                        <span
+                          class="ipo-pill"
+                          class:heuristic={cand.ipo_status.confidence === 'heuristic'}
+                          title={cand.ipo_status.is_ipo_debut_quarter
+                            ? `${cand.ipo_status.label} — debut 13F quarter (pre-IPO specialist positions qualified)`
+                            : cand.ipo_status.label}
+                        >
+                          {cand.ipo_status.confidence === 'heuristic' ? 'FIRST 13F QTR' : 'RECENT IPO'}
+                        </span>
+                      {/if}
                       {#if cand.hidden_state}
                         <span class="dr-tag hidden">{cand.hidden_state.state.toUpperCase()}</span>
                       {/if}

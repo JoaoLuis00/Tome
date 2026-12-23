@@ -772,6 +772,24 @@
   color: var(--fg-muted);
 }
 
+.ipo-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: color-mix(in srgb, var(--chart-amber, #e09f5a) 18%, transparent);
+  color: var(--chart-amber, #e09f5a);
+  white-space: nowrap;
+}
+
+.ipo-pill.heuristic {
+  background: color-mix(in srgb, var(--chart-amber, #e09f5a) 11%, transparent);
+  color: var(--fg-muted);
+}
+
 th.sortable {
   cursor: pointer;
   user-select: none;
@@ -1354,6 +1372,11 @@ textarea.input {
 .fund-action-pill.new {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+}
+
+.fund-action-pill.ipo-debut {
+  background: color-mix(in srgb, var(--chart-amber, #e09f5a) 16%, transparent);
+  color: var(--chart-amber, #e09f5a);
 }
 
 .fund-action-pill.added {
