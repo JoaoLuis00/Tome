@@ -10,6 +10,7 @@ use super::{Cli, CliError, execute_with, execute_with_research};
 mod alerts;
 mod funds;
 mod manage_and_reports;
+mod quick_screen;
 mod research;
 mod research_analysis;
 

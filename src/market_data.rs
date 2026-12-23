@@ -634,7 +634,9 @@ pub trait MarketDataProvider: Sync {
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
     summaries: HashMap<AssetId, QuoteSummary>,
+    summaries_by_symbol: HashMap<String, QuoteSummary>,
     fundamentals: HashMap<AssetId, AssetFundamentals>,
+    fundamentals_by_symbol: HashMap<String, AssetFundamentals>,
     histories: HashMap<(AssetId, ChartRange), Vec<Candle>>,
     daily_prices: HashMap<AssetId, BTreeMap<NaiveDate, Decimal>>,
     daily_fx: HashMap<(Currency, Currency), BTreeMap<NaiveDate, Decimal>>,
@@ -668,6 +670,16 @@ impl MockProvider {
         self
     }
 
+    pub fn with_quote_summary_for_symbol(
+        mut self,
+        symbol: impl Into<String>,
+        summary: QuoteSummary,
+    ) -> Self {
+        self.summaries_by_symbol
+            .insert(symbol.into().trim().to_ascii_uppercase(), summary);
+        self
+    }
+
     pub fn with_history(
         mut self,
         asset_id: AssetId,
@@ -680,6 +692,16 @@ impl MockProvider {
 
     pub fn with_fundamentals(mut self, asset_id: AssetId, fundamentals: AssetFundamentals) -> Self {
         self.fundamentals.insert(asset_id, fundamentals);
+        self
+    }
+
+    pub fn with_fundamentals_for_symbol(
+        mut self,
+        symbol: impl Into<String>,
+        fundamentals: AssetFundamentals,
+    ) -> Self {
+        self.fundamentals_by_symbol
+            .insert(symbol.into().trim().to_ascii_uppercase(), fundamentals);
         self
     }
 
@@ -753,6 +775,14 @@ impl MarketDataProvider for MockProvider {
         if let Some(summary) = self.summaries.get(&asset.id()) {
             return Ok(summary.clone());
         }
+        let sym = asset.market_symbol().trim().to_ascii_uppercase();
+        if let Some(summary) = self
+            .summaries_by_symbol
+            .get(&sym)
+            .or_else(|| self.summaries_by_symbol.get(asset.ticker().as_str()))
+        {
+            return Ok(summary.clone());
+        }
         let md = self.price(asset).await?;
         Ok(QuoteSummary::from_price(
             asset.market_symbol(),
@@ -773,10 +803,18 @@ impl MarketDataProvider for MockProvider {
     }
 
     async fn fundamentals(&self, asset: &Asset) -> Result<AssetFundamentals, MarketDataError> {
-        self.fundamentals
-            .get(&asset.id())
-            .cloned()
-            .ok_or(MarketDataError::NotFound(asset.id()))
+        if let Some(fund) = self.fundamentals.get(&asset.id()) {
+            return Ok(fund.clone());
+        }
+        let sym = asset.market_symbol().trim().to_ascii_uppercase();
+        if let Some(fund) = self
+            .fundamentals_by_symbol
+            .get(&sym)
+            .or_else(|| self.fundamentals_by_symbol.get(asset.ticker().as_str()))
+        {
+            return Ok(fund.clone());
+        }
+        Err(MarketDataError::NotFound(asset.id()))
     }
 
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {

@@ -40,8 +40,13 @@ use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
+use crate::market_data::MarketDataProvider;
 use crate::research_data::ResearchDataError;
 
+use super::format::format_money;
+use super::quick_screen::{
+    discover_active_trials_for_asset, handle_quick_screen, sync_market_data_for_asset,
+};
 use super::{CliError, ResearchCommand, require_existing_asset, resolve_portfolio};
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
@@ -52,11 +57,35 @@ struct SyncJsonOutput {
     ticker: String,
     cik: Option<String>,
     entity_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote_synced: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fundamentals_synced: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    quote_price: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    market_cap: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    analyst_target_mean: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quote_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fundamentals_error: Option<String>,
     filings_total: Option<usize>,
     filings_new: Option<usize>,
     filings_docs_cached: Option<usize>,
     runway: Option<RunwaySummary>,
     trials_synced: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trials_discovered: Option<usize>,
     trials_changed: Option<usize>,
     trial_diffs: Vec<TrialDiff>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -86,9 +115,10 @@ struct RunwayJsonOutput {
     summary: Option<RunwaySummary>,
 }
 
-pub(super) async fn handle_research<W: Write>(
+pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
     action: ResearchCommand,
     store: &Store,
+    provider: &P,
     services: &ResearchServices,
     out: &mut W,
 ) -> Result<(), CliError> {
@@ -97,6 +127,7 @@ pub(super) async fn handle_research<W: Write>(
             ticker,
             exchange,
             cik,
+            market_only,
             filings_only,
             runway_only,
             trials_only,
@@ -104,10 +135,11 @@ pub(super) async fn handle_research<W: Write>(
             json: as_json,
         } => {
             let asset = require_existing_asset(store, &ticker, exchange.as_deref())?;
-            let sync_filings = !runway_only && !trials_only && !prs_only;
-            let sync_runway = !filings_only && !trials_only && !prs_only;
-            let sync_trials = !filings_only && !runway_only && !prs_only;
-            let sync_prs = !filings_only && !runway_only && !trials_only;
+            let sync_market = !filings_only && !runway_only && !trials_only && !prs_only;
+            let sync_filings = !market_only && !runway_only && !trials_only && !prs_only;
+            let sync_runway = !market_only && !filings_only && !trials_only && !prs_only;
+            let sync_trials = !market_only && !filings_only && !runway_only && !prs_only;
+            let sync_prs = !market_only && !filings_only && !runway_only && !trials_only;
 
             let user_agent = if sync_filings || sync_runway {
                 Some(resolve_sec_user_agent_cli(store)?)
@@ -128,11 +160,19 @@ pub(super) async fn handle_research<W: Write>(
             let mut stored_meta = existing_ext.and_then(|e| e.metadata_json);
             let mut active_cik = normalized_cik.or_else(|| stored_cik.clone());
             let mut entity_name: Option<String> = None;
+            let mut quote_synced: Option<bool> = None;
+            let mut fundamentals_synced: Option<bool> = None;
+            let mut quote_price: Option<Decimal> = None;
+            let mut market_cap: Option<u64> = None;
+            let mut analyst_target_mean: Option<Decimal> = None;
+            let mut quote_error: Option<String> = None;
+            let mut fundamentals_error: Option<String> = None;
             let mut filings_total: Option<usize> = None;
             let mut filings_new: Option<usize> = None;
             let mut filings_docs_cached: Option<usize> = None;
             let mut runway_summary: Option<RunwaySummary> = None;
             let mut trials_synced: Option<usize> = None;
+            let mut trials_discovered: Option<usize> = None;
             let mut trials_changed: Option<usize> = None;
             let mut trial_diffs: Vec<TrialDiff> = Vec::new();
             let mut prs_fetched: Option<usize> = None;
@@ -144,6 +184,17 @@ pub(super) async fn handle_research<W: Write>(
             let alert_policies = policy_map(&store.list_alert_policies()?);
             let alert_settings = ResolvedAlertSettings::from_db(&store.list_settings()?);
             let eval_cfg = alert_settings.eval_config();
+
+            if sync_market {
+                let mkt = sync_market_data_for_asset(store, provider, &asset, market_only).await?;
+                quote_synced = Some(mkt.quote_synced);
+                fundamentals_synced = Some(mkt.fundamentals_synced);
+                quote_price = mkt.quote_price;
+                market_cap = mkt.market_cap;
+                analyst_target_mean = mkt.analyst_target_mean;
+                quote_error = mkt.quote_error;
+                fundamentals_error = mkt.fundamentals_error;
+            }
 
             if sync_filings {
                 let ua = user_agent.as_deref().unwrap_or("");
@@ -317,7 +368,24 @@ pub(super) async fn handle_research<W: Write>(
             let mut trial_errors = Vec::new();
             if sync_trials {
                 let existing = store.list_clinical_trials(asset.id())?;
-                if !existing.is_empty() || trials_only {
+                if existing.is_empty() {
+                    let disc = discover_active_trials_for_asset(
+                        store,
+                        &asset,
+                        entity_name.as_deref(),
+                        services,
+                        now,
+                    )
+                    .await?;
+                    if let Some(err) = disc.error {
+                        trial_errors.push(err);
+                    }
+                    if disc.discovered > 0 || trials_only {
+                        trials_discovered = Some(disc.discovered);
+                        trials_synced = Some(0);
+                        trials_changed = Some(0);
+                    }
+                } else {
                     let mut updated = Vec::with_capacity(existing.len());
                     let mut revisions = Vec::new();
                     for trial in existing {
@@ -417,11 +485,19 @@ pub(super) async fn handle_research<W: Write>(
                     ticker: asset.ticker().as_str().to_string(),
                     cik: active_cik,
                     entity_name,
+                    quote_synced,
+                    fundamentals_synced,
+                    quote_price,
+                    market_cap,
+                    analyst_target_mean,
+                    quote_error,
+                    fundamentals_error,
                     filings_total,
                     filings_new,
                     filings_docs_cached,
                     runway: runway_summary,
                     trials_synced,
+                    trials_discovered,
                     trials_changed,
                     trial_diffs,
                     trial_errors,
@@ -444,6 +520,18 @@ pub(super) async fn handle_research<W: Write>(
                     .map(|n| format!(" — {n}"))
                     .unwrap_or_default()
             )?;
+            if quote_synced == Some(true) || fundamentals_synced == Some(true) {
+                let price_str = quote_price
+                    .map(|p| format!("{} {}", format_money(p), asset.currency()))
+                    .unwrap_or_else(|| "—".to_string());
+                let mcap_str = market_cap
+                    .map(|m| format!("Mkt Cap {}", format_compact(Decimal::from(m))))
+                    .unwrap_or_else(|| "Mkt Cap —".to_string());
+                let pt_str = analyst_target_mean
+                    .map(|pt| format!(", Mean PT {}", format_money(pt)))
+                    .unwrap_or_default();
+                writeln!(out, "  Market Data : {price_str} ({mcap_str}{pt_str})")?;
+            }
             if let (Some(total), Some(new_c)) = (filings_total, filings_new) {
                 let docs_note = filings_docs_cached
                     .filter(|n| *n > 0)
@@ -458,7 +546,14 @@ pub(super) async fn handle_research<W: Write>(
                 write_runway_lines(out, summary)?;
             }
             if let (Some(synced), Some(changed)) = (trials_synced, trials_changed) {
-                writeln!(out, "  NCT Trials  : {synced} synced ({changed} changed)")?;
+                let disc_note = trials_discovered
+                    .filter(|n| *n > 0)
+                    .map(|n| format!(", {n} discovered active Ph1–3"))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "  NCT Trials  : {synced} synced ({changed} changed{disc_note})"
+                )?;
                 for d in &trial_diffs {
                     if d.status_changed {
                         writeln!(
@@ -1122,6 +1217,26 @@ pub(super) async fn handle_research<W: Write>(
             )
             .await
         }
+        ResearchCommand::QuickScreen {
+            tickers,
+            exchange,
+            watchlist,
+            offline,
+            json: as_json,
+        } => {
+            handle_quick_screen(
+                store,
+                provider,
+                services,
+                tickers,
+                exchange.as_deref(),
+                watchlist,
+                offline,
+                as_json,
+                out,
+            )
+            .await
+        }
     }
 }
 
@@ -1770,7 +1885,7 @@ fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<
     Ok(())
 }
 
-fn format_compact(v: Decimal) -> String {
+pub(super) fn format_compact(v: Decimal) -> String {
     let abs = v.abs();
     let sign = if v.is_sign_negative() { "-" } else { "" };
     if abs >= dec!(1_000_000_000) {
@@ -1784,7 +1899,7 @@ fn format_compact(v: Decimal) -> String {
     }
 }
 
-fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliError> {
+pub(super) fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliError> {
     if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
         let trimmed = env_val.trim();
         if !trimmed.is_empty() {

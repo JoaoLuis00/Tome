@@ -332,7 +332,7 @@ pub enum TxCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ResearchCommand {
-    /// Refresh SEC EDGAR filings, XBRL cash runway, ClinicalTrials.gov studies, and press releases.
+    /// Refresh Yahoo quote/fundamentals, SEC EDGAR filings, XBRL cash runway, ClinicalTrials.gov studies, and press releases.
     Sync {
         /// Ticker or Yahoo symbol (must already be registered in Tome).
         ticker: String,
@@ -340,19 +340,22 @@ pub enum ResearchCommand {
         #[arg(long)]
         exchange: Option<String>,
         /// Optional 10-digit SEC CIK override (saved for future syncs).
-        #[arg(long, conflicts_with_all = ["trials_only", "prs_only"])]
+        #[arg(long, conflicts_with_all = ["trials_only", "prs_only", "market_only"])]
         cik: Option<String>,
+        /// Sync Yahoo quote and fundamentals only.
+        #[arg(long, conflicts_with_all = ["filings_only", "runway_only", "trials_only", "prs_only"])]
+        market_only: bool,
         /// Sync SEC filings only.
-        #[arg(long, conflicts_with_all = ["runway_only", "trials_only", "prs_only"])]
+        #[arg(long, conflicts_with_all = ["market_only", "runway_only", "trials_only", "prs_only"])]
         filings_only: bool,
         /// Sync XBRL cash runway only.
-        #[arg(long, conflicts_with_all = ["filings_only", "trials_only", "prs_only"])]
+        #[arg(long, conflicts_with_all = ["market_only", "filings_only", "trials_only", "prs_only"])]
         runway_only: bool,
-        /// Sync tracked ClinicalTrials.gov NCT studies only.
-        #[arg(long, conflicts_with_all = ["filings_only", "runway_only", "prs_only"])]
+        /// Sync tracked ClinicalTrials.gov NCT studies (or auto-discover active Phase 1–3 trials by sponsor) only.
+        #[arg(long, conflicts_with_all = ["market_only", "filings_only", "runway_only", "prs_only"])]
         trials_only: bool,
         /// Sync RSS / Company IR press releases only.
-        #[arg(long, conflicts_with_all = ["filings_only", "runway_only", "trials_only"])]
+        #[arg(long, conflicts_with_all = ["market_only", "filings_only", "runway_only", "trials_only"])]
         prs_only: bool,
         /// Output sync result as JSON.
         #[arg(long)]
@@ -531,6 +534,24 @@ pub enum ResearchCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register unknown tickers if needed, run full sync, and print a compact screening summary.
+    QuickScreen {
+        /// One or more ticker symbols (e.g. VKTX ALMS GPCR).
+        #[arg(required = true, num_args = 1..)]
+        tickers: Vec<String>,
+        /// Exchange disambiguator (used when registering or resolving a ticker).
+        #[arg(long)]
+        exchange: Option<String>,
+        /// Stage screened tickers into the default Watchlist.
+        #[arg(long)]
+        watchlist: bool,
+        /// Skip network sync and summarize currently cached data only (offline).
+        #[arg(long)]
+        offline: bool,
+        /// Output screening summaries as JSON.
         #[arg(long)]
         json: bool,
     },

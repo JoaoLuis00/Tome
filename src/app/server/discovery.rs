@@ -35,7 +35,9 @@ use crate::engine::discovery::{
 };
 use crate::engine::funds::FundLatestQuarter;
 use crate::engine::research::compute_runway;
-use crate::engine::trial_analysis::apply_trial_hit;
+use crate::engine::trial_analysis::{
+    apply_trial_hit, clean_sponsor_query, select_discovered_active_trials,
+};
 use crate::ids::{AssetId, ClinicalTrialId, TrackedFundId, WatchlistId};
 use crate::market_data::MarketDataProvider;
 use crate::research_data::ResearchDataError;
@@ -803,23 +805,25 @@ async fn quick_screen_candidate<P: MarketDataProvider>(
             }
         }
     } else if existing_trials.is_empty() {
-        let sponsor_query = req
+        let raw_sponsor = req
             .sponsor_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| asset.name());
+        let sponsor_query = clean_sponsor_query(raw_sponsor);
         match state
             .research
             .clinical_trials
-            .search_studies("", Some(sponsor_query), 8)
+            .search_studies("", Some(&sponsor_query), 25)
             .await
         {
             Ok(hits) => {
                 let now = Utc::now();
                 let provider_key = state.research.clinical_trials.provider_key().to_string();
+                let filtered = select_discovered_active_trials(hits, &sponsor_query, 10);
                 let store = state.lock_store()?;
-                for hit in hits.into_iter().take(5) {
+                for hit in filtered {
                     if store
                         .get_clinical_trial_by_nct(asset.id(), &hit.nct_id)?
                         .is_some()

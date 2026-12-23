@@ -745,8 +745,10 @@ impl OpenFdaProvider for NoopOpenFdaProvider {
 #[derive(Debug, Default, Clone)]
 pub struct MockResearchProvider {
     filings: HashMap<AssetId, FilingsSyncResult>,
+    filings_by_ticker: HashMap<String, FilingsSyncResult>,
     filing_documents: HashMap<AssetId, Vec<SecFilingDocument>>,
     xbrl: HashMap<AssetId, XbrlFinancialsSnapshot>,
+    xbrl_by_ticker: HashMap<String, XbrlFinancialsSnapshot>,
     trials: HashMap<String, ClinicalTrialSearchHit>,
     trial_results: HashMap<String, Vec<CtGovResultReadout>>,
     trial_safety_profiles: HashMap<String, TrialSafetyProfile>,
@@ -783,6 +785,16 @@ impl MockResearchProvider {
         self
     }
 
+    pub fn with_filings_by_ticker(
+        mut self,
+        ticker: impl Into<String>,
+        result: FilingsSyncResult,
+    ) -> Self {
+        self.filings_by_ticker
+            .insert(ticker.into().trim().to_ascii_uppercase(), result);
+        self
+    }
+
     pub fn with_filing_documents(
         mut self,
         asset_id: AssetId,
@@ -794,6 +806,16 @@ impl MockResearchProvider {
 
     pub fn with_xbrl(mut self, asset_id: AssetId, snapshot: XbrlFinancialsSnapshot) -> Self {
         self.xbrl.insert(asset_id, snapshot);
+        self
+    }
+
+    pub fn with_xbrl_by_ticker(
+        mut self,
+        ticker: impl Into<String>,
+        snapshot: XbrlFinancialsSnapshot,
+    ) -> Self {
+        self.xbrl_by_ticker
+            .insert(ticker.into().trim().to_ascii_uppercase(), snapshot);
         self
     }
 
@@ -955,8 +977,18 @@ impl FilingsProvider for MockResearchProvider {
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<FilingsSyncResult, ResearchDataError>> {
         let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
-        let res = self.filings.get(&asset.id()).cloned();
         let ticker = asset.ticker().as_str().to_string();
+        let res = self.filings.get(&asset.id()).cloned().or_else(|| {
+            self.filings_by_ticker
+                .get(&ticker.to_ascii_uppercase())
+                .cloned()
+                .map(|mut r| {
+                    for f in &mut r.filings {
+                        f.asset_id = asset.id();
+                    }
+                    r
+                })
+        });
         Box::pin(async move {
             if missing_ua {
                 return Err(ResearchDataError::NotConfigured(
@@ -1012,8 +1044,12 @@ impl XbrlFinancialsProvider for MockResearchProvider {
         user_agent: &'a str,
     ) -> BoxFuture<'a, Result<XbrlFinancialsSnapshot, ResearchDataError>> {
         let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
-        let res = self.xbrl.get(&asset.id()).cloned();
         let ticker = asset.ticker().as_str().to_string();
+        let res = self.xbrl.get(&asset.id()).cloned().or_else(|| {
+            self.xbrl_by_ticker
+                .get(&ticker.to_ascii_uppercase())
+                .cloned()
+        });
         Box::pin(async move {
             if missing_ua {
                 return Err(ResearchDataError::NotConfigured(
