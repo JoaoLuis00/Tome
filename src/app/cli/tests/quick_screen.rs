@@ -1,71 +1,37 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{Duration, NaiveDate, Utc};
-use clap::Parser;
+use chrono::{Duration, Utc};
 use rust_decimal::dec;
 
+use super::{
+    cusip_mapping, eq_holding, exec_res_json, exec_res_ok, filing_13f, make_sec_filing,
+    make_trial_hit, mock_services, seed_us_stock,
+};
 use crate::app::server::ResearchServices;
 use crate::app::storage::Store;
-use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
-use crate::domain::funds::{CusipTickerMapping, PutCall};
-use crate::domain::research::{ClinicalTrialSearchHit, DatePrecision, FilingCategory, SecFiling};
+use crate::domain::asset::{AssetType, Currency};
+use crate::domain::research::FilingCategory;
 use crate::market_data::{AssetFundamentals, AssetMetadata, MockProvider, QuoteSummary};
 use crate::research_data::{
-    ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
-    FilingsSyncResult, InstitutionalHoldingsProvider, MockResearchProvider,
-    NoopAnalystRatingsProvider, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
+    ClinicalTrialsProvider, FilingsSyncResult, MockResearchProvider, XbrlFinancialsSnapshot,
 };
-
-use super::{Cli, execute_with_research};
-
-fn make_trial_hit(
-    nct_id: &str,
-    sponsor: &str,
-    phase: &str,
-    status: &str,
-    pcd: Option<NaiveDate>,
-) -> ClinicalTrialSearchHit {
-    ClinicalTrialSearchHit {
-        nct_id: nct_id.into(),
-        brief_title: format!("{phase} {nct_id} Study"),
-        sponsor: sponsor.into(),
-        phase: phase.into(),
-        overall_status: status.into(),
-        conditions: vec!["Obesity".into()],
-        interventions: vec!["VK2735".into()],
-        enrollment: Some(320),
-        primary_completion_date: pcd,
-        primary_completion_precision: pcd.map(|_| DatePrecision::Month),
-        completion_date: None,
-        protocol: None,
-    }
-}
 
 #[tokio::test]
 async fn research_sync_refreshes_market_data_enables_rule7_and_discovers_active_trials() {
     let store = Store::open_in_memory().unwrap();
-    let vktx = Asset::new(
-        Ticker::new("VKTX"),
-        "Viking Therapeutics, Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&vktx).unwrap();
+    let vktx = seed_us_stock(&store, "VKTX", "Viking Therapeutics, Inc.");
     store
         .set_setting("sec_user_agent", "TomeCLI test@example.com")
         .unwrap();
 
     let now = Utc::now();
     let today = now.date_naive();
-    let pcd_ph3 = today + Duration::days(180);
-    let pcd_ph2 = today + Duration::days(90);
+    let (pcd_ph3, pcd_ph2) = (today + Duration::days(180), today + Duration::days(90));
 
     let mut quote = QuoteSummary::from_price("VKTX", dec!(48.50), now);
     quote.fifty_two_week_low = Some(dec!(24.00));
     quote.fifty_two_week_high = Some(dec!(82.00));
-
     let mut fundamentals = AssetFundamentals::empty("VKTX", now);
     fundamentals.market_cap = Some(5_400_000_000);
     fundamentals.target_mean = Some(dec!(95.00));
@@ -82,19 +48,14 @@ async fn research_sync_refreshes_market_data_enables_rule7_and_discovers_active_
                 FilingsSyncResult {
                     cik: "0001607678".into(),
                     entity_name: Some("VIKING THERAPEUTICS, INC.".into()),
-                    filings: vec![SecFiling {
-                        asset_id: vktx.id(),
-                        accession_number: "0001607678-26-000011".into(),
-                        form_type: "10-Q".into(),
-                        category: FilingCategory::Financial,
-                        filing_date: today - Duration::days(10),
-                        report_date: Some(today - Duration::days(30)),
-                        primary_document: Some("q3.htm".into()),
-                        description: Some("Form 10-Q".into()),
-                        sec_url: "https://example.test/q3.htm".into(),
-                        source: "mock_sec".into(),
-                        items: Vec::new(),
-                    }],
+                    filings: vec![make_sec_filing(
+                        vktx.id(),
+                        "0001607678-26-000011",
+                        "10-Q",
+                        FilingCategory::Financial,
+                        today - Duration::days(10),
+                        vec![],
+                    )],
                 },
             )
             .with_xbrl(
@@ -155,24 +116,15 @@ async fn research_sync_refreshes_market_data_enables_rule7_and_discovers_active_
                 ],
             ),
     );
+    let services = mock_services(mock_research);
 
-    let services = ResearchServices {
-        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
-        filings: Arc::clone(&mock_research) as Arc<dyn FilingsProvider>,
-        xbrl: Arc::clone(&mock_research) as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: Arc::clone(&mock_research) as Arc<dyn ClinicalTrialsProvider>,
-        institutional_holdings: Arc::clone(&mock_research)
-            as Arc<dyn InstitutionalHoldingsProvider>,
-        ..ResearchServices::default()
-    };
-
-    // Full sync refreshes Yahoo quote + fundamentals and discovers active Phase 1–3 trials
-    let cli = Cli::try_parse_from(["tome", "research", "sync", "VKTX", "--json"]).unwrap();
-    let mut buf = Vec::new();
-    execute_with_research(cli, &store, &market_provider, &services, &mut buf)
-        .await
-        .unwrap();
-    let sync_json: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    let sync_json = exec_res_json(
+        &store,
+        &market_provider,
+        &services,
+        &["tome", "research", "sync", "VKTX", "--json"],
+    )
+    .await;
     assert_eq!(sync_json["quote_synced"], true);
     assert_eq!(sync_json["fundamentals_synced"], true);
     assert_eq!(sync_json["quote_price"], "48.50");
@@ -180,19 +132,22 @@ async fn research_sync_refreshes_market_data_enables_rule7_and_discovers_active_
     assert_eq!(sync_json["analyst_target_mean"], "95.00");
     assert_eq!(sync_json["trials_discovered"], 2);
 
-    let stored_trials = store.list_clinical_trials(vktx.id()).unwrap();
-    let ncts: Vec<&str> = stored_trials.iter().map(|t| t.nct_id.as_str()).collect();
+    let ncts: Vec<String> = store
+        .list_clinical_trials(vktx.id())
+        .unwrap()
+        .into_iter()
+        .map(|t| t.nct_id)
+        .collect();
     assert_eq!(ncts.len(), 2);
-    assert!(ncts.contains(&"NCT06000001"));
-    assert!(ncts.contains(&"NCT06000002"));
+    assert!(ncts.iter().any(|n| n == "NCT06000001") && ncts.iter().any(|n| n == "NCT06000002"));
 
-    // Scorecard Rule 7 (valuation_asymmetry) is immediately populated instead of NeedsData
-    let sc_cli = Cli::try_parse_from(["tome", "research", "scorecard", "VKTX", "--json"]).unwrap();
-    let mut sc_buf = Vec::new();
-    execute_with_research(sc_cli, &store, &market_provider, &services, &mut sc_buf)
-        .await
-        .unwrap();
-    let sc_json: serde_json::Value = serde_json::from_slice(&sc_buf).unwrap();
+    let sc_json = exec_res_json(
+        &store,
+        &market_provider,
+        &services,
+        &["tome", "research", "scorecard", "VKTX", "--json"],
+    )
+    .await;
     let rule7 = sc_json["rules"]
         .as_array()
         .unwrap()
@@ -204,49 +159,34 @@ async fn research_sync_refreshes_market_data_enables_rule7_and_discovers_active_
         "Rule 7 should evaluate immediately after sync: {rule7}"
     );
 
-    // Also verify `--trials-only` auto-discovers active trials for a fresh ticker
-    let alms = Asset::new(
-        Ticker::new("ALMS"),
-        "Alumis Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&alms).unwrap();
-    let alms_mock = Arc::new(MockResearchProvider::new().with_trial_search(
-        "Alumis",
-        vec![make_trial_hit(
-            "NCT07000001",
-            "Alumis Inc.",
-            "PHASE3",
-            "RECRUITING",
-            Some(pcd_ph3),
-        )],
-    ));
+    let alms = seed_us_stock(&store, "ALMS", "Alumis Inc.");
     let alms_services = ResearchServices {
-        clinical_trials: alms_mock as Arc<dyn ClinicalTrialsProvider>,
+        clinical_trials: Arc::new(MockResearchProvider::new().with_trial_search(
+            "Alumis",
+            vec![make_trial_hit(
+                "NCT07000001",
+                "Alumis Inc.",
+                "PHASE3",
+                "RECRUITING",
+                Some(pcd_ph3),
+            )],
+        )) as Arc<dyn ClinicalTrialsProvider>,
         ..ResearchServices::default()
     };
-    let trials_cli = Cli::try_parse_from([
-        "tome",
-        "research",
-        "sync",
-        "ALMS",
-        "--trials-only",
-        "--json",
-    ])
-    .unwrap();
-    let mut tbuf = Vec::new();
-    execute_with_research(
-        trials_cli,
+    let tjson = exec_res_json(
         &store,
         &MockProvider::new(),
         &alms_services,
-        &mut tbuf,
+        &[
+            "tome",
+            "research",
+            "sync",
+            "ALMS",
+            "--trials-only",
+            "--json",
+        ],
     )
-    .await
-    .unwrap();
-    let tjson: serde_json::Value = serde_json::from_slice(&tbuf).unwrap();
+    .await;
     assert_eq!(tjson["trials_discovered"], 1);
     assert_eq!(store.list_clinical_trials(alms.id()).unwrap().len(), 1);
 }
@@ -262,57 +202,34 @@ async fn research_quick_screen_multi_ticker_registers_syncs_and_summarizes() {
     let today = now.date_naive();
     let pcd = today + Duration::days(150);
 
-    // Use the preset Baker Bros specialist 13F fund seeded by migrations
     let baker = store
         .get_tracked_fund_by_cik("0001263508")
         .unwrap()
         .expect("preset Baker Bros fund should be seeded");
-    let cusip_mapping = CusipTickerMapping {
-        cusip: "92686J106".into(),
-        ticker: Some("VKTX".into()),
-        exchange: Some("NASDAQ".into()),
-        figi: None,
-        name: Some("Viking Therapeutics, Inc.".into()),
-        source: "test".into(),
-        updated_at: now,
-    };
+    let mapping = cusip_mapping("92686J106", "VKTX", "Viking Therapeutics, Inc.", "test");
     store
-        .upsert_cusip_mappings(std::slice::from_ref(&cusip_mapping), false)
+        .upsert_cusip_mappings(std::slice::from_ref(&mapping), false)
         .unwrap();
-    let mut cusip_map = HashMap::new();
-    cusip_map.insert("92686J106".to_string(), cusip_mapping);
+    let cusip_map = HashMap::from([("92686J106".to_string(), mapping)]);
     store
         .save_fund_13f_filings(
             baker.id,
-            &[Fetched13fFiling {
-                accession_number: "0001263508-26-000001".into(),
-                period_of_report: today - Duration::days(45),
-                filing_date: today - Duration::days(15),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![Fetched13fHolding {
-                    cusip: "92686J106".into(),
-                    issuer_name: "VIKING THERAPEUTICS INC".into(),
-                    title_of_class: "COM".into(),
-                    put_call: PutCall::Equity,
-                    shares: dec!(9_000_000),
-                    value_usd: dec!(450_000_000),
-                }],
-            }],
+            &[filing_13f(
+                "0001263508-26-000001",
+                today - Duration::days(45),
+                today - Duration::days(15),
+                vec![eq_holding(
+                    "92686J106",
+                    "VIKING THERAPEUTICS INC",
+                    dec!(9_000_000),
+                    dec!(450_000_000),
+                )],
+            )],
             &cusip_map,
             &HashMap::new(),
         )
         .unwrap();
 
-    // Note: neither VKTX nor UNKNOWNX is registered in `store` yet.
-    // MockProvider knows VKTX metadata/quote/fundamentals by symbol, while UNKNOWNX exercises fallback registration.
-    let vktx_meta = AssetMetadata {
-        symbol: "VKTX".into(),
-        name: "Viking Therapeutics, Inc.".into(),
-        exchange: "NASDAQ".into(),
-        currency: Currency::Usd,
-        asset_type: AssetType::Stock,
-    };
     let mut vktx_quote = QuoteSummary::from_price("VKTX", dec!(50.00), now);
     vktx_quote.fifty_two_week_low = Some(dec!(25.00));
     vktx_quote.fifty_two_week_high = Some(dec!(80.00));
@@ -321,7 +238,13 @@ async fn research_quick_screen_multi_ticker_registers_syncs_and_summarizes() {
     vktx_fund.target_mean = Some(dec!(92.00));
 
     let market_provider = MockProvider::new()
-        .with_metadata(vktx_meta)
+        .with_metadata(AssetMetadata {
+            symbol: "VKTX".into(),
+            name: "Viking Therapeutics, Inc.".into(),
+            exchange: "NASDAQ".into(),
+            currency: Currency::Usd,
+            asset_type: AssetType::Stock,
+        })
         .with_quote_summary_for_symbol("VKTX", vktx_quote)
         .with_fundamentals_for_symbol("VKTX", vktx_fund);
 
@@ -333,19 +256,14 @@ async fn research_quick_screen_multi_ticker_registers_syncs_and_summarizes() {
                 FilingsSyncResult {
                     cik: "0001607678".into(),
                     entity_name: Some("VIKING THERAPEUTICS, INC.".into()),
-                    filings: vec![SecFiling {
-                        asset_id: crate::ids::AssetId::new(),
-                        accession_number: "0001607678-26-000099".into(),
-                        form_type: "8-K".into(),
-                        category: FilingCategory::Material,
-                        filing_date: today - Duration::days(5),
-                        report_date: None,
-                        primary_document: Some("k8.htm".into()),
-                        description: Some("Form 8-K".into()),
-                        sec_url: "https://example.test/k8.htm".into(),
-                        source: "mock_sec".into(),
-                        items: vec!["5.02".into()],
-                    }],
+                    filings: vec![make_sec_filing(
+                        crate::ids::AssetId::new(),
+                        "0001607678-26-000099",
+                        "8-K",
+                        FilingCategory::Material,
+                        today - Duration::days(5),
+                        vec!["5.02"],
+                    )],
                 },
             )
             .with_xbrl_by_ticker(
@@ -376,33 +294,24 @@ async fn research_quick_screen_multi_ticker_registers_syncs_and_summarizes() {
                 )],
             ),
     );
+    let services = mock_services(mock_research);
 
-    let services = ResearchServices {
-        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
-        filings: Arc::clone(&mock_research) as Arc<dyn FilingsProvider>,
-        xbrl: Arc::clone(&mock_research) as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: Arc::clone(&mock_research) as Arc<dyn ClinicalTrialsProvider>,
-        institutional_holdings: Arc::clone(&mock_research)
-            as Arc<dyn InstitutionalHoldingsProvider>,
-        ..ResearchServices::default()
-    };
-
-    let cli = Cli::try_parse_from([
-        "tome",
-        "research",
-        "quick-screen",
-        "VKTX",
-        "UNKNOWNX",
-        "--watchlist",
-        "--json",
-    ])
-    .unwrap();
-    let mut buf = Vec::new();
-    execute_with_research(cli, &store, &market_provider, &services, &mut buf)
-        .await
-        .unwrap();
-
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&buf).unwrap();
+    let rows = exec_res_json(
+        &store,
+        &market_provider,
+        &services,
+        &[
+            "tome",
+            "research",
+            "quick-screen",
+            "VKTX",
+            "UNKNOWNX",
+            "--watchlist",
+            "--json",
+        ],
+    )
+    .await;
+    let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 2);
 
     let v = &rows[0];
@@ -431,37 +340,37 @@ async fn research_quick_screen_multi_ticker_registers_syncs_and_summarizes() {
         .unwrap();
     assert_ne!(v_rule7["effective_status"], "needs_data");
 
-    // UNKNOWNX registered via fallback and surfaced warnings without aborting the batch
     let u = &rows[1];
     assert_eq!(u["ticker"], "UNKNOWNX");
     assert_eq!(u["registered_new"], true);
     assert!(!u["sync_summary"]["warnings"].as_array().unwrap().is_empty());
 
-    // Both assets were staged into the default Watchlist
     let wl = store.get_or_create_default_watchlist().unwrap();
-    let members = store.list_watchlist_members(wl.id).unwrap();
-    assert_eq!(members.len(), 2);
+    assert_eq!(store.list_watchlist_members(wl.id).unwrap().len(), 2);
 
-    // Compact table rendering (offline) includes headers and both tickers
-    let tbl_cli = Cli::try_parse_from([
-        "tome",
-        "research",
-        "quick-screen",
+    let table = exec_res_ok(
+        &store,
+        &market_provider,
+        &services,
+        &[
+            "tome",
+            "research",
+            "quick-screen",
+            "VKTX",
+            "UNKNOWNX",
+            "--offline",
+        ],
+    )
+    .await;
+    for needle in [
+        "TICKER",
+        "EST EV",
+        "SCORECARD",
+        "FORENSICS",
         "VKTX",
         "UNKNOWNX",
-        "--offline",
-    ])
-    .unwrap();
-    let mut tbuf = Vec::new();
-    execute_with_research(tbl_cli, &store, &market_provider, &services, &mut tbuf)
-        .await
-        .unwrap();
-    let table = String::from_utf8(tbuf).unwrap();
-    assert!(table.contains("TICKER"));
-    assert!(table.contains("EST EV"));
-    assert!(table.contains("SCORECARD"));
-    assert!(table.contains("FORENSICS"));
-    assert!(table.contains("VKTX"));
-    assert!(table.contains("UNKNOWNX"));
-    assert!(table.contains("4.00B"));
+        "4.00B",
+    ] {
+        assert!(table.contains(needle));
+    }
 }

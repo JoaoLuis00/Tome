@@ -45,7 +45,7 @@ pub(super) fn handle_portfolio<W: Write>(
                 render_table(
                     &["Portfolio", "Base", "ID"],
                     &[Align::Left, Align::Left, Align::Left],
-                    &rows,
+                    &rows
                 )
             )?;
             Ok(())
@@ -61,7 +61,7 @@ pub(super) fn handle_portfolio<W: Write>(
                 "Created portfolio '{}' (base: {}, id: {})",
                 portfolio.name(),
                 portfolio.base_currency(),
-                portfolio.id(),
+                portfolio.id()
             )?;
             Ok(())
         }
@@ -99,7 +99,7 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
                 render_table(
                     &["Symbol", "Exchange", "Type", "Name"],
                     &[Align::Left, Align::Left, Align::Left, Align::Left],
-                    &rows,
+                    &rows
                 )
             )?;
             Ok(())
@@ -114,37 +114,26 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
             isin,
             no_lookup,
         } => {
-            let asset = if no_lookup {
-                let mut missing = Vec::new();
-                if name.is_none() {
-                    missing.push("--name");
-                }
-                if exchange.is_none() {
-                    missing.push("--exchange");
-                }
-                if currency.is_none() {
-                    missing.push("--currency");
-                }
-                if asset_type.is_none() {
-                    missing.push("--type");
-                }
+            let mut asset = if no_lookup {
+                let missing: Vec<&str> = [
+                    name.is_none().then_some("--name"),
+                    exchange.is_none().then_some("--exchange"),
+                    currency.is_none().then_some("--currency"),
+                    asset_type.is_none().then_some("--type"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 if !missing.is_empty() {
                     return Err(CliError::MissingAssetFields(missing.join(", ")));
                 }
-                let mut a = Asset::new(
+                Asset::new(
                     Ticker::new(&symbol),
                     name.unwrap(),
                     exchange.unwrap(),
                     currency.unwrap(),
                     asset_type.unwrap(),
-                );
-                if let Some(ys) = yahoo_symbol {
-                    a = a.with_yahoo_symbol(ys);
-                }
-                if let Some(code) = isin {
-                    a = a.with_isin(code);
-                }
-                a
+                )
             } else {
                 let mut meta = provider.lookup_asset(&symbol).await?;
                 if let Some(n) = name {
@@ -159,16 +148,14 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
                 if let Some(at) = asset_type {
                     meta.asset_type = at;
                 }
-                let mut a = meta.into_asset();
-                if let Some(ys) = yahoo_symbol {
-                    a = a.with_yahoo_symbol(ys);
-                }
-                if let Some(code) = isin {
-                    a = a.with_isin(code);
-                }
-                a
+                meta.into_asset()
             };
-
+            if let Some(ys) = yahoo_symbol {
+                asset = asset.with_yahoo_symbol(ys);
+            }
+            if let Some(code) = isin {
+                asset = asset.with_isin(code);
+            }
             if store
                 .find_asset_by_ticker_exchange(asset.ticker().as_str(), asset.exchange())?
                 .is_some()
@@ -178,7 +165,6 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
                     exchange: asset.exchange().to_string(),
                 });
             }
-
             store.upsert_asset(&asset)?;
             writeln!(
                 out,
@@ -186,7 +172,7 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
                 asset,
                 asset.asset_type(),
                 asset.currency(),
-                asset.market_symbol(),
+                asset.market_symbol()
             )?;
             Ok(())
         }
@@ -217,15 +203,8 @@ pub(super) async fn handle_asset<P: MarketDataProvider, W: Write>(
                 "{}",
                 render_table(
                     &["Ticker", "Exchange", "Ccy", "Type", "Yahoo", "Name"],
-                    &[
-                        Align::Left,
-                        Align::Left,
-                        Align::Left,
-                        Align::Left,
-                        Align::Left,
-                        Align::Left,
-                    ],
-                    &rows,
+                    &[Align::Left; 6],
+                    &rows
                 )
             )?;
             Ok(())
@@ -246,10 +225,10 @@ pub(super) fn handle_tx<W: Write>(
             exchange,
             limit,
         } => {
-            let asset_filter = match ticker.as_deref() {
-                Some(t) => Some(require_existing_asset(store, t, exchange.as_deref())?.id()),
-                None => None,
-            };
+            let asset_filter = ticker
+                .as_deref()
+                .map(|t| require_existing_asset(store, t, exchange.as_deref()).map(|a| a.id()))
+                .transpose()?;
             let mut txs = store.list_transactions(Some(portfolio.id()), asset_filter)?;
             if txs.is_empty() {
                 writeln!(out, "No transactions in portfolio '{}'.", portfolio.name())?;
@@ -260,13 +239,18 @@ pub(super) fn handle_tx<W: Write>(
             {
                 txs = txs.split_off(txs.len() - n);
             }
-
             let assets: HashMap<AssetId, Asset> = store
                 .list_assets()?
                 .into_iter()
                 .map(|a| (a.id(), a))
                 .collect();
-
+            let fmt_charge = |label: &str, amt: Decimal, ccy: &str| {
+                if amt > Decimal::ZERO {
+                    format!("{label} {} {ccy}", format_money(amt))
+                } else {
+                    String::new()
+                }
+            };
             let rows: Vec<Vec<String>> = txs
                 .iter()
                 .map(|tx| {
@@ -275,7 +259,6 @@ pub(super) fn handle_tx<W: Write>(
                         .map(|a| a.ticker().to_string())
                         .unwrap_or_else(|| tx.asset_id().to_string());
                     let ccy = asset.map(|a| a.currency().code()).unwrap_or("");
-
                     let (kind, details, extra) = match *tx.transaction_type() {
                         TransactionType::Buy {
                             quantity,
@@ -283,12 +266,8 @@ pub(super) fn handle_tx<W: Write>(
                             fee,
                         } => (
                             "BUY",
-                            format!("{} @ {} {}", format_qty(quantity), format_money(price), ccy),
-                            if fee > Decimal::ZERO {
-                                format!("fee {} {}", format_money(fee), ccy)
-                            } else {
-                                String::new()
-                            },
+                            format!("{} @ {} {ccy}", format_qty(quantity), format_money(price)),
+                            fmt_charge("fee", fee, ccy),
                         ),
                         TransactionType::Sell {
                             quantity,
@@ -296,30 +275,18 @@ pub(super) fn handle_tx<W: Write>(
                             fee,
                         } => (
                             "SELL",
-                            format!("{} @ {} {}", format_qty(quantity), format_money(price), ccy),
-                            if fee > Decimal::ZERO {
-                                format!("fee {} {}", format_money(fee), ccy)
-                            } else {
-                                String::new()
-                            },
+                            format!("{} @ {} {ccy}", format_qty(quantity), format_money(price)),
+                            fmt_charge("fee", fee, ccy),
                         ),
                         TransactionType::Dividend { amount, tax } => (
                             "DIV",
-                            format!("{} {}", format_money(amount), ccy),
-                            if tax > Decimal::ZERO {
-                                format!("tax {} {}", format_money(tax), ccy)
-                            } else {
-                                String::new()
-                            },
+                            format!("{} {ccy}", format_money(amount)),
+                            fmt_charge("tax", tax, ccy),
                         ),
                         TransactionType::Split { ratio } => {
                             ("SPLIT", format!("{}x", format_qty(ratio)), String::new())
                         }
                     };
-
-                    let fx = tx.fx_rate().map(format_qty).unwrap_or_default();
-                    let notes = tx.notes().unwrap_or("").to_string();
-
                     vec![
                         short_id(tx.id()),
                         tx.date().to_string(),
@@ -327,12 +294,11 @@ pub(super) fn handle_tx<W: Write>(
                         ticker,
                         details,
                         extra,
-                        fx,
-                        notes,
+                        tx.fx_rate().map(format_qty).unwrap_or_default(),
+                        tx.notes().unwrap_or("").to_string(),
                     ]
                 })
                 .collect();
-
             write!(
                 out,
                 "{}",
@@ -348,9 +314,9 @@ pub(super) fn handle_tx<W: Write>(
                         Align::Right,
                         Align::Right,
                         Align::Right,
-                        Align::Left,
+                        Align::Left
                     ],
-                    &rows,
+                    &rows
                 )
             )?;
             Ok(())

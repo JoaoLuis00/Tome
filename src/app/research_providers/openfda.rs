@@ -1,9 +1,13 @@
-//! openFDA Drug Labeling API adapter (`https://api.fda.gov/drug/label.json`)
-//! for class boxed warnings and approved Standard of Care (SoC) label lookups.
+//! openFDA Drug Labeling & FAERS API adapter.
+
+use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::http::{ThrottledClient, encode_openfda_phrase};
+use super::http::{
+    ThrottledClient, clean_excerpt, collect_unique_strings, encode_openfda_phrase, json_str,
+    non_empty_str, push_unique_ci,
+};
 use crate::domain::clinical_evidence::OpenFdaSearchHit;
 use crate::domain::safety_forensics::FaersReactionCount;
 use crate::research_data::{BoxFuture, OpenFdaProvider, ResearchDataError};
@@ -36,11 +40,9 @@ impl OpenFdaApiProvider {
 }
 
 pub(crate) fn build_openfda_search_expr(query: &str) -> Option<String> {
-    // Always quote and URL-encode so hyphens (PD-1, GLP-1), spaces, and Lucene
-    // keywords (OR/AND/NOT) are treated as literal search terms.
-    let encoded_term = encode_openfda_phrase(query, 120)?;
+    let t = encode_openfda_phrase(query, 120)?;
     Some(format!(
-        "openfda.brand_name:{encoded_term}+OR+openfda.generic_name:{encoded_term}+OR+openfda.pharm_class_epc:{encoded_term}+OR+openfda.pharm_class_moa:{encoded_term}+OR+indications_and_usage:{encoded_term}"
+        "openfda.brand_name:{t}+OR+openfda.generic_name:{t}+OR+openfda.pharm_class_epc:{t}+OR+openfda.pharm_class_moa:{t}+OR+indications_and_usage:{t}"
     ))
 }
 
@@ -54,17 +56,18 @@ impl OpenFdaProvider for OpenFdaApiProvider {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<OpenFdaSearchHit>, ResearchDataError>> {
-        let q = query.to_string();
-        let lim = limit.clamp(1, 25);
+        let (q, lim) = (query.to_string(), limit.clamp(1, 25));
         Box::pin(async move {
             let Some(expr) = build_openfda_search_expr(&q) else {
                 return Ok(Vec::new());
             };
-            let url = format!("{}?search={}&limit={}", self.endpoint, expr, lim);
-            let Some(val) = self.http.get_json_allow_404(&url).await? else {
-                return Ok(Vec::new());
-            };
-            Ok(parse_openfda_labels_json(&val))
+            let url = format!("{}?search={expr}&limit={lim}", self.endpoint);
+            Ok(self
+                .http
+                .get_json_allow_404(&url)
+                .await?
+                .map(|v| parse_openfda_labels_json(&v))
+                .unwrap_or_default())
         })
     }
 
@@ -73,8 +76,7 @@ impl OpenFdaProvider for OpenFdaApiProvider {
         generic_name: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<FaersReactionCount>, ResearchDataError>> {
-        let name = generic_name.to_string();
-        let lim = limit.clamp(1, 25);
+        let (name, lim) = (generic_name.to_string(), limit.clamp(1, 25));
         Box::pin(async move {
             let Some(expr) = build_faers_drug_search_expr(&name) else {
                 return Ok(Vec::new());
@@ -82,197 +84,126 @@ impl OpenFdaProvider for OpenFdaApiProvider {
             let url = format!(
                 "{OPENFDA_FAERS_ENDPOINT}?search={expr}&count=patient.reaction.reactionmeddrapt.exact&limit={lim}"
             );
-            let Some(val) = self
+            Ok(self
                 .http
                 .get_json_with("openfda_faers", &url, &[], true, false)
                 .await?
-            else {
-                return Ok(Vec::new());
-            };
-            Ok(parse_openfda_faers_counts_json(&val, lim))
+                .map(|v| parse_openfda_faers_counts_json(&v, lim))
+                .unwrap_or_default())
         })
     }
 }
 
 pub(crate) fn build_faers_drug_search_expr(generic_name: &str) -> Option<String> {
-    let encoded = encode_openfda_phrase(generic_name, usize::MAX)?;
-    Some(format!("patient.drug.medicinalproduct:{encoded}"))
+    encode_openfda_phrase(generic_name, usize::MAX)
+        .map(|e| format!("patient.drug.medicinalproduct:{e}"))
 }
 
 pub(crate) fn parse_openfda_faers_counts_json(
     root: &Value,
     limit: usize,
 ) -> Vec<FaersReactionCount> {
-    let Some(results) = root.get("results").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    results
-        .iter()
-        .filter_map(|item| {
-            let term = item
-                .get("term")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let count = item.get("count").and_then(Value::as_u64)?;
-            Some(FaersReactionCount { term, count })
+    root.get("results")
+        .and_then(Value::as_array)
+        .map(|results| {
+            results
+                .iter()
+                .filter_map(|item| {
+                    Some(FaersReactionCount {
+                        term: json_str(item, "term")?,
+                        count: item.get("count").and_then(Value::as_u64)?,
+                    })
+                })
+                .take(limit)
+                .collect()
         })
-        .take(limit)
-        .collect()
+        .unwrap_or_default()
 }
 
-fn clean_excerpt(raw: Option<&str>, max_chars: usize) -> Option<String> {
-    let text = raw?.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.chars().count() <= max_chars {
-        return Some(trimmed.to_string());
-    }
-    let truncated: String = trimmed.chars().take(max_chars).collect();
-    Some(format!("{}…", truncated.trim_end()))
+fn first_arr_str(val: Option<&Value>) -> Option<String> {
+    val?.as_array()?.iter().find_map(|v| non_empty_str(Some(v)))
 }
 
-fn first_string_in_array(val: Option<&Value>) -> Option<String> {
-    val?.as_array()?
-        .iter()
-        .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-        .map(String::from)
-}
-
-fn join_strings_in_array(val: Option<&Value>) -> Option<String> {
+fn join_arr_excerpt(val: Option<&Value>, max_chars: usize) -> Option<String> {
     let joined = val?
         .as_array()?
         .iter()
-        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .filter_map(|v| non_empty_str(Some(v)))
         .collect::<Vec<_>>()
         .join(" ");
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
-}
-
-fn all_strings_in_array(val: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return out;
-    };
-    for item in arr {
-        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-            && !out
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(s))
-        {
-            out.push(s.to_string());
-        }
-    }
-    out
+    (!joined.is_empty())
+        .then_some(joined)
+        .and_then(|s| clean_excerpt(Some(&s), max_chars))
 }
 
 pub(crate) fn parse_openfda_labels_json(root: &Value) -> Vec<OpenFdaSearchHit> {
-    let Some(results) = root.get("results").and_then(|v| v.as_array()) else {
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let mut seen_sets = std::collections::HashSet::new();
+    let mut seen_sets = HashSet::new();
     let mut hits = Vec::new();
 
     for entry in results {
-        let openfda = entry.get("openfda");
-        let set_id = entry
-            .get("set_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                entry
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            });
-        let Some(set_id) = set_id else {
+        let Some(set_id) = json_str(entry, "set_id").or_else(|| json_str(entry, "id")) else {
             continue;
         };
         if !seen_sets.insert(set_id.to_ascii_lowercase()) {
             continue;
         }
-
-        let brand_name = first_string_in_array(openfda.and_then(|o| o.get("brand_name")))
-            .or_else(|| first_string_in_array(openfda.and_then(|o| o.get("generic_name"))))
+        let openfda = entry.get("openfda");
+        let fda_first = |k| first_arr_str(openfda.and_then(|o| o.get(k)));
+        let generic_name = fda_first("generic_name").unwrap_or_default();
+        let brand_name = fda_first("brand_name")
+            .or_else(|| (!generic_name.is_empty()).then(|| generic_name.clone()))
             .unwrap_or_else(|| "Unknown Drug".to_string());
-        let generic_name =
-            first_string_in_array(openfda.and_then(|o| o.get("generic_name"))).unwrap_or_default();
-        let manufacturer = first_string_in_array(openfda.and_then(|o| o.get("manufacturer_name")));
-        let application_number =
-            first_string_in_array(openfda.and_then(|o| o.get("application_number")));
 
-        let mut pharm_class = all_strings_in_array(openfda.and_then(|o| o.get("pharm_class_epc")));
-        for moa in all_strings_in_array(openfda.and_then(|o| o.get("pharm_class_moa"))) {
-            if !pharm_class
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&moa))
-            {
-                pharm_class.push(moa);
-            }
+        let mut pharm_class =
+            collect_unique_strings(openfda.and_then(|o| o.get("pharm_class_epc")));
+        for moa in collect_unique_strings(openfda.and_then(|o| o.get("pharm_class_moa"))) {
+            push_unique_ci(&mut pharm_class, &moa);
         }
-        let route = all_strings_in_array(openfda.and_then(|o| o.get("route")));
 
-        let boxed_raw = join_strings_in_array(entry.get("boxed_warning"));
-        let boxed_warning = clean_excerpt(boxed_raw.as_deref(), MAX_EXCERPT_CHARS);
+        let boxed_warning = join_arr_excerpt(entry.get("boxed_warning"), MAX_EXCERPT_CHARS);
         let has_boxed_warning = boxed_warning.is_some();
 
-        let indications_raw = join_strings_in_array(entry.get("indications_and_usage"));
-        let indications_and_usage = clean_excerpt(indications_raw.as_deref(), MAX_EXCERPT_CHARS);
-
-        let warnings_raw = join_strings_in_array(entry.get("warnings_and_cautions"))
-            .or_else(|| join_strings_in_array(entry.get("warnings")));
-        let warnings_and_cautions = clean_excerpt(warnings_raw.as_deref(), MAX_EXCERPT_CHARS);
-
-        let ae_raw = join_strings_in_array(entry.get("adverse_reactions"));
-        let adverse_reactions_summary = clean_excerpt(ae_raw.as_deref(), MAX_EXCERPT_CHARS);
-
-        let clinpharm_raw = join_strings_in_array(entry.get("clinical_pharmacology"));
-        let clinical_pharmacology =
-            clean_excerpt(clinpharm_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
-
-        let studies_raw = join_strings_in_array(entry.get("clinical_studies"));
-        let clinical_studies = clean_excerpt(studies_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
-
-        let dosage_raw = join_strings_in_array(entry.get("dosage_and_administration"));
-        let dosage_and_administration =
-            clean_excerpt(dosage_raw.as_deref(), MAX_CLINPHARM_EXCERPT_CHARS);
-
-        let effective_time = entry
-            .get("effective_time")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
         hits.push(OpenFdaSearchHit {
-            set_id: set_id.to_string(),
+            set_id,
             brand_name,
             generic_name,
-            manufacturer,
-            application_number,
+            manufacturer: fda_first("manufacturer_name"),
+            application_number: fda_first("application_number"),
             pharm_class,
-            route,
-            indications_and_usage,
+            route: collect_unique_strings(openfda.and_then(|o| o.get("route"))),
+            indications_and_usage: join_arr_excerpt(
+                entry.get("indications_and_usage"),
+                MAX_EXCERPT_CHARS,
+            ),
             boxed_warning,
             has_boxed_warning,
-            warnings_and_cautions,
-            adverse_reactions_summary,
-            clinical_pharmacology,
-            clinical_studies,
-            dosage_and_administration,
-            effective_time,
+            warnings_and_cautions: join_arr_excerpt(
+                entry.get("warnings_and_cautions"),
+                MAX_EXCERPT_CHARS,
+            )
+            .or_else(|| join_arr_excerpt(entry.get("warnings"), MAX_EXCERPT_CHARS)),
+            adverse_reactions_summary: join_arr_excerpt(
+                entry.get("adverse_reactions"),
+                MAX_EXCERPT_CHARS,
+            ),
+            clinical_pharmacology: join_arr_excerpt(
+                entry.get("clinical_pharmacology"),
+                MAX_CLINPHARM_EXCERPT_CHARS,
+            ),
+            clinical_studies: join_arr_excerpt(
+                entry.get("clinical_studies"),
+                MAX_CLINPHARM_EXCERPT_CHARS,
+            ),
+            dosage_and_administration: join_arr_excerpt(
+                entry.get("dosage_and_administration"),
+                MAX_CLINPHARM_EXCERPT_CHARS,
+            ),
+            effective_time: json_str(entry, "effective_time"),
         });
     }
-
     hits
 }
 
@@ -302,19 +233,20 @@ mod tests {
                         "route": ["ORAL"]
                     }
                 },
-                {
-                    "set_id": "abc-123",
-                    "openfda": { "brand_name": ["RINVOQ DUPLICATE"] }
-                }
+                { "set_id": "abc-123", "openfda": { "brand_name": ["RINVOQ DUPLICATE"] } }
             ]
         });
-
         let hits = parse_openfda_labels_json(&payload);
         assert_eq!(hits.len(), 1);
         let h = &hits[0];
-        assert_eq!(h.set_id, "abc-123");
-        assert_eq!(h.brand_name, "RINVOQ");
-        assert_eq!(h.generic_name, "UPADACITINIB");
+        assert_eq!(
+            (
+                h.set_id.as_str(),
+                h.brand_name.as_str(),
+                h.generic_name.as_str()
+            ),
+            ("abc-123", "RINVOQ", "UPADACITINIB")
+        );
         assert_eq!(h.application_number.as_deref(), Some("NDA211675"));
         assert!(h.has_boxed_warning);
         assert!(
@@ -330,12 +262,21 @@ mod tests {
     fn builds_clean_lucene_query_expression() {
         assert_eq!(build_openfda_search_expr("   "), None);
         assert_eq!(build_openfda_search_expr("---"), None);
-        let single = build_openfda_search_expr("upadacitinib").unwrap();
-        assert!(single.contains("openfda.generic_name:%22upadacitinib%22"));
-        let hyphenated = build_openfda_search_expr("PD-1").unwrap();
-        assert!(hyphenated.contains("openfda.brand_name:%22PD-1%22"));
-        let multi = build_openfda_search_expr("GLP-1 agonist").unwrap();
-        assert!(multi.contains("%22GLP-1+agonist%22"));
+        assert!(
+            build_openfda_search_expr("upadacitinib")
+                .unwrap()
+                .contains("openfda.generic_name:%22upadacitinib%22")
+        );
+        assert!(
+            build_openfda_search_expr("PD-1")
+                .unwrap()
+                .contains("openfda.brand_name:%22PD-1%22")
+        );
+        assert!(
+            build_openfda_search_expr("GLP-1 agonist")
+                .unwrap()
+                .contains("%22GLP-1+agonist%22")
+        );
     }
 
     #[test]
@@ -349,8 +290,10 @@ mod tests {
         });
         let rows = parse_openfda_faers_counts_json(&payload, 25);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].term, "HEPATOTOXICITY");
-        assert_eq!(rows[0].count, 312);
+        assert_eq!(
+            (rows[0].term.as_str(), rows[0].count),
+            ("HEPATOTOXICITY", 312)
+        );
         assert_eq!(
             build_faers_drug_search_expr("upadacitinib").as_deref(),
             Some("patient.drug.medicinalproduct:%22upadacitinib%22")
@@ -362,10 +305,7 @@ mod tests {
         let payload = json!({
             "results": [{
                 "set_id": "set-pk-01",
-                "openfda": {
-                    "brand_name": ["SOTYKTU"],
-                    "generic_name": ["DEUCRAVACITINIB"]
-                },
+                "openfda": { "brand_name": ["SOTYKTU"], "generic_name": ["DEUCRAVACITINIB"] },
                 "clinical_pharmacology": ["Mean steady-state Cmin was 45 ng/mL with 82% plasma protein binding."],
                 "clinical_studies": ["In POETYK PSO-1 (N=666), PASI 75 at Week 16 was 58.4% vs 12.7% placebo."],
                 "dosage_and_administration": ["Recommended dosage is 6 mg taken orally once daily."]

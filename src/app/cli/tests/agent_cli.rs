@@ -1,44 +1,26 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{Duration, NaiveDate, Utc};
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use rust_decimal::dec;
 
-use crate::app::server::ResearchServices;
+use super::{
+    Cli, cusip_mapping, eq_holding, exec_res_json, filing_13f, make_catalyst, make_sec_filing,
+    make_trial_hit, mock_services, run_cli_json, run_cli_text, seed_us_stock,
+};
 use crate::app::storage::Store;
 use crate::domain::alerts::{
     AlertDeliveryMode, AlertKind, AlertScope, AlertSeverity, NewResearchAlert,
 };
-use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+use crate::domain::asset::{AssetType, Currency};
+use crate::domain::funds::FundCategory;
 use crate::domain::research::{
-    BiotechFinancials, Catalyst, CatalystImpact, CatalystOutcome, CatalystType,
-    ClinicalTrialSearchHit, DatePrecision, FilingCategory, SecFiling, SecFilingDocument,
+    BiotechFinancials, CatalystImpact, CatalystType, FilingCategory, SecFilingDocument,
 };
 use crate::engine::filing_extract::build_document_excerpt;
-use crate::ids::CatalystId;
 use crate::market_data::{AssetFundamentals, AssetMetadata, MockProvider, QuoteSummary};
-use crate::research_data::{
-    ClinicalTrialsProvider, FilingsProvider, InstitutionalHoldingsProvider, MockResearchProvider,
-    NoopAnalystRatingsProvider, XbrlFinancialsProvider,
-};
-
-use super::super::{Cli, execute_with_research};
-use super::run_cli_json;
-
-async fn run_cli_text(store: &Store, provider: &MockProvider, argv: &[&str]) -> String {
-    let mut buf = Vec::new();
-    execute_with_research(
-        Cli::try_parse_from(argv).expect("CLI args should parse"),
-        store,
-        provider,
-        &ResearchServices::default(),
-        &mut buf,
-    )
-    .await
-    .expect("CLI command should succeed");
-    String::from_utf8(buf).unwrap()
-}
+use crate::research_data::MockResearchProvider;
 
 fn biotech_provider() -> MockProvider {
     MockProvider::new()
@@ -63,7 +45,6 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
     let store = Store::open_in_memory().unwrap();
     let provider = biotech_provider();
 
-    // Batch add auto-registers unknown symbols and adds them to default watchlist
     let add_out = run_cli_text(
         &store,
         &provider,
@@ -75,7 +56,6 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
     assert_eq!(add_json["items"][0]["ticker"], "VKTX");
     assert_eq!(add_json["items"][0]["registered_new"], true);
 
-    // Compact TSV list
     let tsv = run_cli_text(
         &store,
         &provider,
@@ -84,11 +64,12 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
     .await;
     let lines: Vec<&str> = tsv.lines().collect();
     assert_eq!(lines.len(), 3);
-    assert!(lines[0].starts_with("TICKER\tEXCHANGE\t"));
-    assert!(lines[1].starts_with("VKTX\tNASDAQ\t"));
-    assert!(lines[2].starts_with("ALMS\tNASDAQ\t"));
+    assert!(
+        lines[0].starts_with("TICKER\tEXCHANGE\t")
+            && lines[1].starts_with("VKTX\tNASDAQ\t")
+            && lines[2].starts_with("ALMS\tNASDAQ\t")
+    );
 
-    // Compact + --fields JSON projection
     let projected = run_cli_text(
         &store,
         &provider,
@@ -117,7 +98,6 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
         serde_json::json!({"ticker": "VKTX", "held": false})
     );
 
-    // Named watchlist with --create
     let _ = run_cli_text(
         &store,
         &provider,
@@ -133,7 +113,6 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
         ],
     )
     .await;
-
     let all_lists = run_cli_json(
         &store,
         &["tome", "watchlist", "list", "--all-lists", "--json"],
@@ -147,7 +126,6 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
             .any(|w| w["name"] == "Q4 Catalysts" && w["member_count"] == 1)
     );
 
-    // Remove ALMS from default watchlist
     let rm_out = run_cli_text(
         &store,
         &provider,
@@ -167,70 +145,39 @@ async fn watchlist_cli_add_list_remove_and_named_watchlist() {
 async fn filings_cli_body_only_highlights_and_summary() {
     let store = Store::open_in_memory().unwrap();
     let provider = MockProvider::new();
-    let asset = Asset::new(
-        Ticker::new("VKTX"),
-        "Viking Therapeutics, Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&asset).unwrap();
+    let asset = seed_us_stock(&store, "VKTX", "Viking Therapeutics, Inc.");
 
-    let raw_text = "\
-UNITED STATES
-SECURITIES AND EXCHANGE COMMISSION
-Washington, D.C. 20549
-FORM 8-K
-CURRENT REPORT
-Check the appropriate box below if the Form 8-K filing is intended to simultaneously satisfy the filing obligation:
-[ ] Written communications pursuant to Rule 425 under the Securities Act
-Item 8.01 Other Events.
-Viking Therapeutics Announces Positive Phase 2b Topline Results from NCT06068946.
-Treatment met its primary endpoint with 14.7% weight loss (p < 0.0001) vs placebo.
-We thank all patients and clinical trial investigators for their continued participation.
-Cash and marketable securities of $903 million are expected to fund operations into 2028.
-About Viking Therapeutics, Inc.
-Viking Therapeutics is a clinical-stage biopharmaceutical company focused on metabolic disorders.
-Forward-Looking Statements
-This press release contains forward-looking statements within the meaning of the Private Securities Litigation Reform Act of 1995.
-SIGNATURES
-Pursuant to the requirements of the Securities Exchange Act of 1934, the registrant has duly caused this report to be signed.";
+    let raw_text = "UNITED STATES\nSECURITIES AND EXCHANGE COMMISSION\nWashington, D.C. 20549\nFORM 8-K\nCURRENT REPORT\nCheck the appropriate box below if the Form 8-K filing is intended to simultaneously satisfy the filing obligation:\n[ ] Written communications pursuant to Rule 425 under the Securities Act\nItem 8.01 Other Events.\nViking Therapeutics Announces Positive Phase 2b Topline Results from NCT06068946.\nTreatment met its primary endpoint with 14.7% weight loss (p < 0.0001) vs placebo.\nWe thank all patients and clinical trial investigators for their continued participation.\nCash and marketable securities of $903 million are expected to fund operations into 2028.\nAbout Viking Therapeutics, Inc.\nViking Therapeutics is a clinical-stage biopharmaceutical company focused on metabolic disorders.\nForward-Looking Statements\nThis press release contains forward-looking statements within the meaning of the Private Securities Litigation Reform Act of 1995.\nSIGNATURES\nPursuant to the requirements of the Securities Exchange Act of 1934, the registrant has duly caused this report to be signed.";
 
     let today = Utc::now().date_naive();
+    let acc = "0001564590-26-009999";
     store
-        .upsert_sec_filings_batch(&[SecFiling {
+        .upsert_sec_filings_batch(&[make_sec_filing(
+            asset.id(),
+            acc,
+            "8-K",
+            FilingCategory::Material,
+            today,
+            vec!["8.01"],
+        )])
+        .unwrap();
+    store
+        .upsert_sec_filing_documents_batch(&[SecFilingDocument {
             asset_id: asset.id(),
-            accession_number: "0001564590-26-009999".into(),
-            form_type: "8-K".into(),
-            category: FilingCategory::Material,
-            filing_date: today,
-            report_date: Some(today),
-            primary_document: Some("f8k.htm".into()),
+            accession_number: acc.into(),
+            doc_role: "primary".into(),
+            doc_type: "8-K".into(),
+            filename: "f8k.htm".into(),
             description: Some("Current Report".into()),
             sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026009999/f8k.htm"
                 .into(),
-            source: "mock_sec".into(),
-            items: vec!["8.01".into()],
+            plain_text: raw_text.to_string(),
+            char_count: raw_text.chars().count(),
+            excerpt: build_document_excerpt(raw_text, 220),
+            fetched_at: Utc::now(),
         }])
         .unwrap();
 
-    let doc = SecFilingDocument {
-        asset_id: asset.id(),
-        accession_number: "0001564590-26-009999".into(),
-        doc_role: "primary".into(),
-        doc_type: "8-K".into(),
-        filename: "f8k.htm".into(),
-        description: Some("Current Report".into()),
-        sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026009999/f8k.htm"
-            .into(),
-        plain_text: raw_text.to_string(),
-        char_count: raw_text.chars().count(),
-        excerpt: build_document_excerpt(raw_text, 220),
-        fetched_at: Utc::now(),
-    };
-    store.upsert_sec_filing_documents_batch(&[doc]).unwrap();
-
-    // --body-only strips SEC cover page, About, Forward-Looking, and SIGNATURES
     let body_out = run_cli_text(
         &store,
         &provider,
@@ -244,14 +191,17 @@ Pursuant to the requirements of the Securities Exchange Act of 1934, the registr
         ],
     )
     .await;
-    assert!(body_out.contains("[body-only]"));
-    assert!(body_out.contains("Item 8.01 Other Events."));
-    assert!(body_out.contains("NCT06068946"));
-    assert!(!body_out.contains("SECURITIES AND EXCHANGE COMMISSION"));
-    assert!(!body_out.contains("Private Securities Litigation Reform Act"));
-    assert!(!body_out.contains("SIGNATURES"));
+    assert!(
+        body_out.contains("[body-only]")
+            && body_out.contains("Item 8.01 Other Events.")
+            && body_out.contains("NCT06068946")
+    );
+    assert!(
+        !body_out.contains("SECURITIES AND EXCHANGE COMMISSION")
+            && !body_out.contains("Private Securities Litigation Reform Act")
+            && !body_out.contains("SIGNATURES")
+    );
 
-    // --highlights drops fluff filler and retains clinical + cash signals
     let hi_out = run_cli_text(
         &store,
         &provider,
@@ -265,13 +215,16 @@ Pursuant to the requirements of the Securities Exchange Act of 1934, the registr
         ],
     )
     .await;
-    assert!(hi_out.contains("[highlights]"));
-    assert!(hi_out.contains("p < 0.0001"));
-    assert!(hi_out.contains("$903 million"));
-    assert!(!hi_out.contains("continued participation"));
-    assert!(!hi_out.contains("Private Securities Litigation Reform Act"));
+    assert!(
+        hi_out.contains("[highlights]")
+            && hi_out.contains("p < 0.0001")
+            && hi_out.contains("$903 million")
+    );
+    assert!(
+        !hi_out.contains("continued participation")
+            && !hi_out.contains("Private Securities Litigation Reform Act")
+    );
 
-    // --summary --json --compact omits full plain_text and emits single-line JSON
     let summary_json = run_cli_text(
         &store,
         &provider,
@@ -288,9 +241,8 @@ Pursuant to the requirements of the Securities Exchange Act of 1934, the registr
     .await;
     assert_eq!(summary_json.lines().count(), 1);
     let parsed: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
-    assert!(parsed[0].get("plain_text").is_none());
-    assert!(parsed[0].get("document").is_none());
-    assert_eq!(parsed[0]["accession_number"], "0001564590-26-009999");
+    assert!(parsed[0].get("plain_text").is_none() && parsed[0].get("document").is_none());
+    assert_eq!(parsed[0]["accession_number"], acc);
     assert_eq!(parsed[0]["signals"]["nct_ids"][0], "NCT06068946");
 }
 
@@ -298,14 +250,7 @@ Pursuant to the requirements of the Securities Exchange Act of 1934, the registr
 async fn research_brief_single_call_offline_compact_fields_and_summary() {
     let store = Store::open_in_memory().unwrap();
     let provider = MockProvider::new();
-    let asset = Asset::new(
-        Ticker::new("VKTX"),
-        "Viking Therapeutics, Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&asset).unwrap();
+    let asset = seed_us_stock(&store, "VKTX", "Viking Therapeutics, Inc.");
     let wl = store.get_or_create_default_watchlist().unwrap();
     store.add_watchlist_member(wl.id, asset.id()).unwrap();
 
@@ -332,29 +277,16 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
     fin.period_end_date = Some(today);
     store.upsert_biotech_financials(&fin).unwrap();
 
-    let cat_date = today + Duration::days(30);
     store
-        .create_catalyst(&Catalyst {
-            id: CatalystId::new(),
-            asset_id: asset.id(),
-            program_id: None,
-            trial_id: None,
-            title: "Phase 3 VANQUISH topline readout".into(),
-            catalyst_type: CatalystType::Phase3Readout,
-            target_date: cat_date,
-            date_precision: DatePrecision::Exact,
-            date_label: cat_date.to_string(),
-            impact: CatalystImpact::High,
-            outcome: CatalystOutcome::Upcoming,
-            notes: "Primary weight-loss endpoint".into(),
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            created_at: now,
-            updated_at: now,
-        })
+        .create_catalyst(&make_catalyst(
+            asset.id(),
+            "Phase 3 VANQUISH topline readout",
+            CatalystType::Phase3Readout,
+            today + Duration::days(30),
+            CatalystImpact::High,
+            now,
+        ))
         .unwrap();
-
     store
         .insert_alerts_deduped(&[NewResearchAlert {
             asset_id: Some(asset.id()),
@@ -370,7 +302,6 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
             triggered_at: now,
         }])
         .unwrap();
-
     store
         .save_press_releases(
             asset.id(),
@@ -387,33 +318,38 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
         )
         .unwrap();
 
-    // Human-readable brief
     let text = run_cli_text(&store, &provider, &["tome", "research", "brief", "VKTX"]).await;
-    assert!(text.contains("VKTX — Viking Therapeutics, Inc."));
-    assert!(text.contains("Price 42.50 USD"));
-    assert!(text.contains("Phase 3 VANQUISH topline readout"));
-    assert!(text.contains("1 unread / 1 recent"));
-    assert!(text.contains("PRs      : 1 recent (1 material)"));
-    assert!(text.contains("ASCO GI Oral Presentation"));
+    for needle in [
+        "VKTX — Viking Therapeutics, Inc.",
+        "Price 42.50 USD",
+        "Phase 3 VANQUISH topline readout",
+        "1 unread / 1 recent",
+        "PRs      : 1 recent (1 material)",
+        "ASCO GI Oral Presentation",
+    ] {
+        assert!(text.contains(needle));
+    }
 
-    // Compact text brief
     let compact_txt = run_cli_text(
         &store,
         &provider,
         &["tome", "--compact", "research", "brief", "VKTX"],
     )
     .await;
-    assert!(compact_txt.contains("VKTX\tNASDAQ\tWATCH\tprice=42.50 USD"));
-    assert!(compact_txt.contains("CATALYST\t"));
-    assert!(compact_txt.contains("ALERT\t"));
-    assert!(compact_txt.contains("PR\t"));
-    assert!(compact_txt.contains("\tMATERIAL\tGlobeNewswire\t"));
+    for needle in [
+        "VKTX\tNASDAQ\tWATCH\tprice=42.50 USD",
+        "CATALYST\t",
+        "ALERT\t",
+        "PR\t",
+        "\tMATERIAL\tGlobeNewswire\t",
+    ] {
+        assert!(compact_txt.contains(needle));
+    }
     assert!(
         !compact_txt.contains("PRs      :"),
         "compact TSV output must not leak human-readable PR header"
     );
 
-    // Global --compact + --fields JSON projection
     let projected = run_cli_text(
         &store,
         &provider,
@@ -446,7 +382,6 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
         "--summary/--compact should omit PR URL"
     );
 
-    // Alerts list + Catalysts + Funds list compact/limit/summary
     let alerts_json = run_cli_text(
         &store,
         &provider,
@@ -495,9 +430,7 @@ async fn research_brief_single_call_offline_compact_fields_and_summary() {
         &["tome", "--compact", "funds", "list", "--limit", "2"],
     )
     .await;
-    // Header + at most 2 rows
-    assert!(funds_tsv.lines().count() <= 3);
-    assert!(funds_tsv.starts_with("SHORT_NAME\tCIK\t"));
+    assert!(funds_tsv.lines().count() <= 3 && funds_tsv.starts_with("SHORT_NAME\tCIK\t"));
 }
 
 #[test]
@@ -518,7 +451,6 @@ fn tome_research_skill_matches_clap_command_tree() {
 
     let mut documented_commands: HashSet<String> = HashSet::new();
     let mut in_command_reference = false;
-
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("## Command Reference") {
@@ -534,19 +466,15 @@ fn tome_research_skill_matches_clap_command_tree() {
             }
             continue;
         }
-
         if !in_command_reference {
             continue;
         }
-
         let Some(after_bullet) = trimmed.strip_prefix("- `tome ") else {
             continue;
         };
         let Some((cmd_spec, flags_part)) = after_bullet.split_once('`') else {
             continue;
         };
-
-        // Walk subcommand path tokens (stop at positional placeholders like `<TICKER>`).
         let path_tokens: Vec<&str> = cmd_spec
             .split_whitespace()
             .take_while(|tok| !tok.starts_with('<'))
@@ -575,7 +503,6 @@ fn tome_research_skill_matches_clap_command_tree() {
             .get_arguments()
             .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
             .collect();
-
         for flag in extract_backtick_tokens(flags_part) {
             if flag.starts_with("--") {
                 assert!(
@@ -587,8 +514,6 @@ fn tome_research_skill_matches_clap_command_tree() {
         }
     }
 
-    // Reverse check: every non-hidden subcommand under research/watchlist/funds/alerts + catalysts
-    // must be documented in SKILL.md so new commands don't drift undocumented.
     assert!(
         documented_commands.contains("catalysts"),
         "SKILL.md must document `tome catalysts`"
@@ -598,10 +523,7 @@ fn tome_research_skill_matches_clap_command_tree() {
             .get_subcommands()
             .find(|sc| sc.get_name() == group)
             .unwrap_or_else(|| panic!("expected top-level group `{group}`"));
-        for sub in group_cmd.get_subcommands() {
-            if sub.is_hide_set() {
-                continue;
-            }
+        for sub in group_cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
             let full = format!("{group} {}", sub.get_name());
             assert!(
                 documented_commands.contains(&full),
@@ -616,9 +538,7 @@ fn extract_backtick_tokens(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(start) = rest.find('`') {
         rest = &rest[start + 1..];
-        let Some(end) = rest.find('`') else {
-            break;
-        };
+        let Some(end) = rest.find('`') else { break };
         out.push(rest[..end].trim().to_string());
         rest = &rest[end + 1..];
     }
@@ -638,7 +558,6 @@ async fn research_brief_sync_auto_registers_and_fetches_market_and_trials() {
     quote.day_change_pct = Some(dec!(1.50));
     quote.fifty_two_week_low = Some(dec!(20.00));
     quote.fifty_two_week_high = Some(dec!(80.00));
-
     let mut fundamentals = AssetFundamentals::empty("VKTX", now);
     fundamentals.market_cap = Some(4_200_000_000);
     fundamentals.target_mean = Some(dec!(90.00));
@@ -656,34 +575,21 @@ async fn research_brief_sync_auto_registers_and_fetches_market_and_trials() {
 
     let mock_research = Arc::new(MockResearchProvider::new().with_trial_search(
         "Viking Therapeutics",
-        vec![ClinicalTrialSearchHit {
-            nct_id: "NCT06068946".into(),
-            brief_title: "Phase 3 VANQUISH Obesity Trial".into(),
-            sponsor: "Viking Therapeutics, Inc.".into(),
-            phase: "PHASE3".into(),
-            overall_status: "RECRUITING".into(),
-            conditions: vec!["Obesity".into()],
-            interventions: vec!["VK2735".into()],
-            enrollment: Some(400),
-            primary_completion_date: Some(pcd),
-            primary_completion_precision: Some(DatePrecision::Month),
-            completion_date: None,
-            protocol: None,
-        }],
+        vec![make_trial_hit(
+            "NCT06068946",
+            "Viking Therapeutics, Inc.",
+            "PHASE3",
+            "RECRUITING",
+            Some(pcd),
+        )],
     ));
-    let services = ResearchServices {
-        filings: mock_research.clone() as Arc<dyn FilingsProvider>,
-        xbrl: mock_research.clone() as Arc<dyn XbrlFinancialsProvider>,
-        clinical_trials: mock_research.clone() as Arc<dyn ClinicalTrialsProvider>,
-        press_releases: mock_research.clone(),
-        institutional_holdings: mock_research as Arc<dyn InstitutionalHoldingsProvider>,
-        analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
-        ..ResearchServices::default()
-    };
+    let services = mock_services(mock_research);
 
-    let mut buf = Vec::new();
-    execute_with_research(
-        Cli::try_parse_from([
+    let parsed = exec_res_json(
+        &store,
+        &provider,
+        &services,
+        &[
             "tome",
             "--compact",
             "research",
@@ -691,19 +597,9 @@ async fn research_brief_sync_auto_registers_and_fetches_market_and_trials() {
             "VKTX",
             "--sync",
             "--json",
-        ])
-        .unwrap(),
-        &store,
-        &provider,
-        &services,
-        &mut buf,
+        ],
     )
-    .await
-    .unwrap();
-
-    let text = String::from_utf8(buf).unwrap();
-    assert_eq!(text.lines().count(), 1);
-    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    .await;
     assert_eq!(parsed["ticker"], "VKTX");
     assert_eq!(parsed["market"]["price"], "38.25");
     assert_eq!(parsed["sync_summary"]["quote_synced"], true);
@@ -713,60 +609,36 @@ async fn research_brief_sync_auto_registers_and_fetches_market_and_trials() {
 
 #[tokio::test]
 async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
-    use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall};
-    use crate::research_data::{Fetched13fFiling, Fetched13fHolding};
-
     let store = Store::open_in_memory().unwrap();
     let provider = MockProvider::new();
     let now = Utc::now();
     let today = now.date_naive();
-    let ipo_date = today - Duration::days(45);
-    let q_latest = today - Duration::days(20);
+    let (ipo_date, q_latest) = (today - Duration::days(45), today - Duration::days(20));
     let q_prior1 = q_latest - Duration::days(92);
     let q_prior2 = q_prior1 - Duration::days(92);
 
-    let asset = Asset::new(
-        Ticker::new("ADRX"),
-        "AdrenRx Bio, Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&asset).unwrap();
-
-    // SEC IPO filings (8-A12B + 424B4 within 365d, no older 10-K/10-Q)
+    let asset = seed_us_stock(&store, "ADRX", "AdrenRx Bio, Inc.");
     store
         .upsert_sec_filings_batch(&[
-            SecFiling {
-                asset_id: asset.id(),
-                accession_number: "0001999999-26-000001".into(),
-                form_type: "8-A12B".into(),
-                category: FilingCategory::Other,
-                filing_date: ipo_date,
-                report_date: None,
-                primary_document: Some("f8a.htm".into()),
-                description: Some("Exchange Registration".into()),
-                sec_url: "https://sec.test/f8a.htm".into(),
-                source: "sec_edgar".into(),
-                items: Vec::new(),
-            },
-            SecFiling {
-                asset_id: asset.id(),
-                accession_number: "0001999999-26-000002".into(),
-                form_type: "424B4".into(),
-                category: FilingCategory::Dilution,
-                filing_date: ipo_date + Duration::days(1),
-                report_date: None,
-                primary_document: Some("f424b4.htm".into()),
-                description: Some("Final IPO Prospectus".into()),
-                sec_url: "https://sec.test/f424b4.htm".into(),
-                source: "sec_edgar".into(),
-                items: Vec::new(),
-            },
+            make_sec_filing(
+                asset.id(),
+                "0001999999-26-000001",
+                "8-A12B",
+                FilingCategory::Other,
+                ipo_date,
+                vec![],
+            ),
+            make_sec_filing(
+                asset.id(),
+                "0001999999-26-000002",
+                "424B4",
+                FilingCategory::Dilution,
+                ipo_date + Duration::days(1),
+                vec![],
+            ),
         ])
         .unwrap();
 
-    // XBRL financials showing massive pre-IPO preferred-to-common share jump (+20,000%)
     let mut fin = BiotechFinancials::empty(asset.id(), "USD");
     fin.cash_and_equivalents = Some(dec!(350_000_000));
     fin.quarterly_operating_burn = Some(dec!(25_000_000));
@@ -775,23 +647,12 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
     fin.period_end_date = Some(q_latest);
     store.upsert_biotech_financials(&fin).unwrap();
 
-    // Map CUSIP -> ADRX and seed 2 specialist funds appearing as NEW in debut quarter
     let cusip = "007999104";
-    let mut cusip_map = std::collections::HashMap::new();
-    let mapping = CusipTickerMapping {
-        cusip: cusip.into(),
-        ticker: Some("ADRX".into()),
-        exchange: Some("NASDAQ".into()),
-        figi: None,
-        name: Some("AdrenRx Bio, Inc.".into()),
-        source: "manual".into(),
-        updated_at: now,
-    };
+    let mapping = cusip_mapping(cusip, "ADRX", "AdrenRx Bio, Inc.", "manual");
     store
         .upsert_cusip_mappings(std::slice::from_ref(&mapping), false)
         .unwrap();
-    cusip_map.insert(cusip.to_string(), mapping);
-
+    let cusip_map = HashMap::from([(cusip.to_string(), mapping)]);
     let spec_funds: Vec<_> = store
         .list_tracked_funds()
         .unwrap()
@@ -801,75 +662,43 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
         .collect();
     assert_eq!(spec_funds.len(), 2);
 
+    let mature = eq_holding(
+        "999999101",
+        "Mature Bio",
+        dec!(1_000_000),
+        dec!(100_000_000),
+    );
+    let ticker_map = HashMap::from([("ADRX".to_string(), asset.id())]);
     for (idx, fund) in spec_funds.iter().enumerate() {
         let fetched = vec![
-            // 2 prior quarters holding an unrelated mature security
-            Fetched13fFiling {
-                accession_number: format!("0001-{idx}-q0"),
-                period_of_report: q_prior2,
-                filing_date: q_prior2 + Duration::days(40),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![Fetched13fHolding {
-                    cusip: "999999101".into(),
-                    issuer_name: "Mature Bio".into(),
-                    title_of_class: "COM".into(),
-                    put_call: PutCall::Equity,
-                    shares: dec!(1_000_000),
-                    value_usd: dec!(100_000_000),
-                }],
-            },
-            Fetched13fFiling {
-                accession_number: format!("0001-{idx}-q1"),
-                period_of_report: q_prior1,
-                filing_date: q_prior1 + Duration::days(40),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![Fetched13fHolding {
-                    cusip: "999999101".into(),
-                    issuer_name: "Mature Bio".into(),
-                    title_of_class: "COM".into(),
-                    put_call: PutCall::Equity,
-                    shares: dec!(1_000_000),
-                    value_usd: dec!(100_000_000),
-                }],
-            },
-            // Latest debut quarter: ADRX appears as NEW at 3% weight (~$3.1M of $103.1M)
-            Fetched13fFiling {
-                accession_number: format!("0001-{idx}-q2"),
-                period_of_report: q_latest,
-                filing_date: q_latest + Duration::days(10),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![
-                    Fetched13fHolding {
-                        cusip: "999999101".into(),
-                        issuer_name: "Mature Bio".into(),
-                        title_of_class: "COM".into(),
-                        put_call: PutCall::Equity,
-                        shares: dec!(1_000_000),
-                        value_usd: dec!(100_000_000),
-                    },
-                    Fetched13fHolding {
-                        cusip: cusip.into(),
-                        issuer_name: "AdrenRx Bio, Inc.".into(),
-                        title_of_class: "COM".into(),
-                        put_call: PutCall::Equity,
-                        shares: dec!(250_000),
-                        value_usd: dec!(3_100_000),
-                    },
+            filing_13f(
+                &format!("0001-{idx}-q0"),
+                q_prior2,
+                q_prior2 + Duration::days(40),
+                vec![mature.clone()],
+            ),
+            filing_13f(
+                &format!("0001-{idx}-q1"),
+                q_prior1,
+                q_prior1 + Duration::days(40),
+                vec![mature.clone()],
+            ),
+            filing_13f(
+                &format!("0001-{idx}-q2"),
+                q_latest,
+                q_latest + Duration::days(10),
+                vec![
+                    mature.clone(),
+                    eq_holding(cusip, "AdrenRx Bio, Inc.", dec!(250_000), dec!(3_100_000)),
                 ],
-            },
+            ),
         ];
-        let mut ticker_map = std::collections::HashMap::new();
-        ticker_map.insert("ADRX".to_string(), asset.id());
         store
             .save_fund_13f_filings(fund.id, &fetched, &cusip_map, &ticker_map)
             .unwrap();
     }
     store.relink_fund_holding_assets().unwrap();
 
-    // 1. 13F Consensus tags ADRX as confirmed Recent IPO + debut quarter
     let consensus = run_cli_json(&store, &["tome", "funds", "consensus", "--json"]).await;
     let adrx_row = consensus
         .as_array()
@@ -881,7 +710,6 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
     assert_eq!(adrx_row["ipo_status"]["is_ipo_debut_quarter"], true);
     assert_eq!(adrx_row["ipo_status"]["source"], "sec_ipo_filing");
 
-    // 2. Discovery Radar qualifies debut NEW rows (new_or_big_add_count == 0, IPO debut headline)
     let radar = run_cli_json(&store, &["tome", "research", "discover", "--json"]).await;
     let adrx_cand = radar["candidates"]
         .as_array()
@@ -898,28 +726,25 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
             .contains("IPO debut")
     );
 
-    // 3. Scorecard qualifies Rule 3 (RECENT_IPO_13F_DEBUT, no SPECIALIST_CLUSTER_ADD)
-    //    and Rule 4 (IPO_SHARE_CONVERSION, no HIGH_DILUTION_1Y)
     let sc = run_cli_json(&store, &["tome", "research", "scorecard", "ADRX", "--json"]).await;
     assert_eq!(sc["ipo_status"]["is_recent_ipo"], true);
-    let r3_flags: Vec<&str> = sc["rules"][2]["flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert!(r3_flags.contains(&"RECENT_IPO_13F_DEBUT"));
-    assert!(!r3_flags.contains(&"SPECIALIST_CLUSTER_ADD"));
-    let r4_flags: Vec<&str> = sc["rules"][3]["flags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert!(r4_flags.contains(&"IPO_SHARE_CONVERSION"));
-    assert!(!r4_flags.contains(&"HIGH_DILUTION_1Y"));
+    let flags_for = |idx: usize| {
+        sc["rules"][idx]["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        flags_for(2).contains(&"RECENT_IPO_13F_DEBUT")
+            && !flags_for(2).contains(&"SPECIALIST_CLUSTER_ADD")
+    );
+    assert!(
+        flags_for(3).contains(&"IPO_SHARE_CONVERSION")
+            && !flags_for(3).contains(&"HIGH_DILUTION_1Y")
+    );
 
-    // 4. Research Brief surfaces ipo_status in text & JSON
     let brief_txt = run_cli_text(&store, &provider, &["tome", "research", "brief", "ADRX"]).await;
     assert!(brief_txt.contains("Recent IPO"));
 }
@@ -928,21 +753,14 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
 async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_end() {
     let store = Store::open_in_memory().unwrap();
     let provider = MockProvider::default();
+    let asset = seed_us_stock(&store, "YARW", "Yarrow Therapeutics");
 
-    let asset = Asset::new(
-        Ticker::new("YARW"),
-        "Yarrow Therapeutics",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&asset).unwrap();
-
-    // Basic market data: $10/sh * 11.5M basic common shares = $115M reported Yahoo Market Cap
     let now = Utc::now();
-    let quote = QuoteSummary::from_price("YARW", dec!(10.00), now);
     store
-        .upsert_cached_quote(asset.market_symbol(), &quote)
+        .upsert_cached_quote(
+            asset.market_symbol(),
+            &QuoteSummary::from_price("YARW", dec!(10.00), now),
+        )
         .unwrap();
     let mut fundamentals = AssetFundamentals::empty("YARW", now);
     fundamentals.market_cap = Some(115_000_000);
@@ -951,7 +769,6 @@ async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_
         .upsert_cached_fundamentals(asset.market_symbol(), &fundamentals)
         .unwrap();
 
-    // Quarter-end XBRL financials: $100M cash, $10M debt, $25M/Q burn, 11.5M common shares as of 2026-09-30
     let mut fin = BiotechFinancials::empty(asset.id(), "USD");
     fin.cash_and_equivalents = Some(dec!(100_000_000));
     fin.total_debt = Some(dec!(10_000_000));
@@ -960,113 +777,70 @@ async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_
     fin.period_end_date = Some(NaiveDate::from_ymd_opt(2026, 9, 30).unwrap());
     store.upsert_biotech_financials(&fin).unwrap();
 
-    // Seed SEC filings:
-    //  (a) 10-K with Business & Collaboration/License Agreements + 23.7M Pre-Funded Warrants
-    //  (b) Post-quarter 8-K (Item 1.01) for $125M public offering
-    //  (c) Post-quarter 8-K (Item 2.03) for $65M Hercules Capital debt draw
     let filings = vec![
-        SecFiling {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000010".into(),
-            form_type: "10-K".into(),
-            category: FilingCategory::Financial,
-            filing_date: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
-            report_date: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
-            primary_document: Some("yarw-10k.htm".into()),
-            description: Some("Annual Report".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/10/yarw-10k.htm".into(),
-            source: "sec_edgar".into(),
-            items: vec![],
-        },
-        SecFiling {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000020".into(),
-            form_type: "8-K".into(),
-            category: FilingCategory::Material,
-            filing_date: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
-            report_date: None,
-            primary_document: Some("yarw-8k-offering.htm".into()),
-            description: Some("Public Offering".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/20/yarw-8k.htm".into(),
-            source: "sec_edgar".into(),
-            items: vec!["1.01".into(), "8.01".into()],
-        },
-        SecFiling {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000030".into(),
-            form_type: "8-K".into(),
-            category: FilingCategory::Material,
-            filing_date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
-            report_date: None,
-            primary_document: Some("yarw-8k-debt.htm".into()),
-            description: Some("Hercules Credit Facility".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/30/yarw-8k-debt.htm".into(),
-            source: "sec_edgar".into(),
-            items: vec!["2.03".into()],
-        },
+        make_sec_filing(
+            asset.id(),
+            "0001-26-000010",
+            "10-K",
+            FilingCategory::Financial,
+            NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            vec![],
+        ),
+        make_sec_filing(
+            asset.id(),
+            "0001-26-000020",
+            "8-K",
+            FilingCategory::Material,
+            NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            vec!["1.01", "8.01"],
+        ),
+        make_sec_filing(
+            asset.id(),
+            "0001-26-000030",
+            "8-K",
+            FilingCategory::Material,
+            NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            vec!["2.03"],
+        ),
     ];
     store.upsert_sec_filings_batch(&filings).unwrap();
 
-    // Verify select_material_uncached_filings picks BOTH post-quarter 8-Ks (incl. Item 2.03) AND the latest 10-K.
     let selected = crate::app::server::select_material_uncached_filings(
         &filings,
         &HashSet::new(),
         NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
     );
-    let selected_accs: std::collections::HashSet<&str> = selected
+    let selected_accs: HashSet<&str> = selected
         .iter()
         .map(|f| f.accession_number.as_str())
         .collect();
-    assert!(selected_accs.contains("0001-26-000010"));
-    assert!(selected_accs.contains("0001-26-000020"));
-    assert!(selected_accs.contains("0001-26-000030"));
+    assert!(
+        selected_accs.contains("0001-26-000010")
+            && selected_accs.contains("0001-26-000020")
+            && selected_accs.contains("0001-26-000030")
+    );
 
-    // Cache the extracted documents in SQLite.
-    let docs = vec![
-        SecFilingDocument {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000010".into(),
-            doc_role: "business_summary".into(),
-            doc_type: "10-K".into(),
-            filename: "yarw-10k.htm".into(),
-            description: Some("10-K Business & Deals Summary".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/10/yarw-10k.htm".into(),
-            plain_text: "=== ITEM 1: BUSINESS & PIPELINE OVERVIEW (10-K) ===\nYarrow Therapeutics develops precision therapies.\n=== COLLABORATION, LICENSE & DEAL ECONOMICS ===\nUnder our license agreement with PharmaCo, we received a $30M upfront payment and tiered double-digit royalties on net sales.\n=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===\nAs of year end, there were 11.5 million shares of common stock outstanding and pre-funded warrants to purchase up to 23.7 million shares of common stock at $0.0001 per share.".into(),
-            char_count: 420,
-            excerpt: "Yarrow Therapeutics develops precision therapies.".into(),
-            fetched_at: Utc::now(),
-        },
-        SecFilingDocument {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000020".into(),
-            doc_role: "ex99_1".into(),
-            doc_type: "EX-99.1".into(),
-            filename: "ex99-1.htm".into(),
-            description: Some("Offering Press Release".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/20/ex99-1.htm".into(),
-            plain_text: "Yarrow Therapeutics closed its underwritten public offering for net proceeds of approximately $125.0 million.".into(),
-            char_count: 109,
-            excerpt: "Yarrow closed its underwritten public offering for $125M.".into(),
-            fetched_at: Utc::now(),
-        },
-        SecFilingDocument {
-            asset_id: asset.id(),
-            accession_number: "0001-26-000030".into(),
-            doc_role: "primary".into(),
-            doc_type: "8-K".into(),
-            filename: "yarw-8k-debt.htm".into(),
-            description: Some("Hercules Term Loan".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1/30/yarw-8k-debt.htm".into(),
-            plain_text: "The company entered into a Loan and Security Agreement with Hercules Capital for a term loan facility of up to $150 million, with $65.0 million funded at closing.".into(),
-            char_count: 162,
-            excerpt: "Hercules Capital term loan facility with $65M funded at closing.".into(),
-            fetched_at: Utc::now(),
-        },
-    ];
-    store.upsert_sec_filing_documents_batch(&docs).unwrap();
+    let doc = |acc: &str, role: &str, ty: &str, text: &str, excerpt: &str| SecFilingDocument {
+        asset_id: asset.id(),
+        accession_number: acc.into(),
+        doc_role: role.into(),
+        doc_type: ty.into(),
+        filename: format!("{acc}.htm"),
+        description: None,
+        sec_url: format!("https://www.sec.gov/{acc}"),
+        plain_text: text.into(),
+        char_count: text.len(),
+        excerpt: excerpt.into(),
+        fetched_at: Utc::now(),
+    };
+    store
+        .upsert_sec_filing_documents_batch(&[
+            doc("0001-26-000010", "business_summary", "10-K", "=== ITEM 1: BUSINESS & PIPELINE OVERVIEW (10-K) ===\nYarrow Therapeutics develops precision therapies.\n=== COLLABORATION, LICENSE & DEAL ECONOMICS ===\nUnder our license agreement with PharmaCo, we received a $30M upfront payment and tiered double-digit royalties on net sales.\n=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===\nAs of year end, there were 11.5 million shares of common stock outstanding and pre-funded warrants to purchase up to 23.7 million shares of common stock at $0.0001 per share.", "Yarrow Therapeutics develops precision therapies."),
+            doc("0001-26-000020", "ex99_1", "EX-99.1", "Yarrow Therapeutics closed its underwritten public offering for net proceeds of approximately $125.0 million.", "Yarrow closed its underwritten public offering for $125M."),
+            doc("0001-26-000030", "primary", "8-K", "The company entered into a Loan and Security Agreement with Hercules Capital for a term loan facility of up to $150 million, with $65.0 million funded at closing.", "Hercules Capital term loan facility with $65M funded at closing."),
+        ])
+        .unwrap();
 
-    // 1. Runway JSON reflects Pro-Forma Cash ($100M + $125M + $65M = $290M), Pro-Forma Debt ($10M + $65M = $75M),
-    //    Net Cash ($215M), Pre-Funded Warrants (23.7M), and Fully Diluted Shares (35.2M).
     let runway = run_cli_json(&store, &["tome", "research", "runway", "YARW", "--json"]).await;
     assert_eq!(runway["summary"]["cash_is_pro_forma"], true);
     assert_eq!(runway["summary"]["debt_is_pro_forma"], true);
@@ -1083,7 +857,6 @@ async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_
         2
     );
 
-    // 2. Research Brief JSON reflects Pro-Forma Market Cap ($10 * 35.2M = $352M) and Pro-Forma EV ($352M - $290M + $75M = $137M)!
     let brief = run_cli_json(&store, &["tome", "research", "brief", "YARW", "--json"]).await;
     assert_eq!(brief["market"]["market_cap_is_pro_forma"], true);
     assert_eq!(brief["market"]["pro_forma_market_cap"], "352000000.00");
@@ -1091,14 +864,16 @@ async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_
     assert_eq!(brief["runway"]["cash_is_pro_forma"], true);
     assert_eq!(brief["runway"]["pre_funded_warrant_shares"], "23700000");
 
-    // 3. Research Brief human text surfaces Pro-Forma events and Pre-Funded Warrants cleanly.
     let brief_txt = run_cli_text(&store, &provider, &["tome", "research", "brief", "YARW"]).await;
-    assert!(brief_txt.contains("Pro-Forma:"));
-    assert!(brief_txt.contains("Hercules Capital Draw"));
-    assert!(brief_txt.contains("Warrants :"));
-    assert!(brief_txt.contains("pre-funded warrants"));
+    for needle in [
+        "Pro-Forma:",
+        "Hercules Capital Draw",
+        "Warrants :",
+        "pre-funded warrants",
+    ] {
+        assert!(brief_txt.contains(needle));
+    }
 
-    // 4. `tome research filings YARW --accession 0001-26-000010 --signals` surfaces deal economics & PFWs.
     let filings_txt = run_cli_text(
         &store,
         &provider,
@@ -1114,7 +889,11 @@ async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_
         ],
     )
     .await;
-    assert!(filings_txt.contains("Signals — Deals"));
-    assert!(filings_txt.contains("tiered double-digit royalties"));
-    assert!(filings_txt.contains("Signals — Warrants"));
+    for needle in [
+        "Signals — Deals",
+        "tiered double-digit royalties",
+        "Signals — Warrants",
+    ] {
+        assert!(filings_txt.contains(needle));
+    }
 }

@@ -1,32 +1,41 @@
-use super::{AppState, router, sample_provider, send_json};
-use crate::app::storage::Store;
-use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
-use crate::domain::transaction::{Transaction, TransactionType};
-use crate::market_data::{AssetFundamentals, QuoteSummary};
-use axum::http::{Method, StatusCode};
-use chrono::{Duration, Utc};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use chrono::{Duration, NaiveDate, Utc};
 use rust_decimal::dec;
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+
+use crate::app::server::ResearchServices;
+use crate::app::storage::Store;
+use crate::domain::discovery::Discovery13dgFiling;
+use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall, TrackedFund};
+use crate::domain::research::{
+    BiotechFinancials, ClinicalTrialSearchHit, DrugModality, DrugProgram, FilingCategory,
+    ProgramStage, SecFiling, SecFilingDocument, TrialProtocolDetails,
+};
+use crate::domain::transaction::{Transaction, TransactionType};
+use crate::ids::{DrugProgramId, TrackedFundId};
+use crate::market_data::{AssetFundamentals, QuoteSummary};
+use crate::research_data::{
+    ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, FilingsProvider,
+    FilingsSyncResult, InstitutionalHoldingsProvider, MockResearchProvider,
+    NoopAnalystRatingsProvider, XbrlFinancialsProvider, XbrlFinancialsSnapshot,
+};
+
+use super::{
+    AppState, delete_json, get_json, post_empty, post_json, put_json, router, sample_provider,
+    stock,
+};
 
 #[tokio::test]
 async fn scorecard_rest_endpoints_and_matrix_summary() {
-    use crate::domain::research::{DrugModality, DrugProgram, ProgramStage};
-    use crate::ids::DrugProgramId;
-
     let store = Store::open_in_memory().unwrap();
-    let vktx = Asset::new(
-        Ticker::new("VKTX"),
-        "Viking Therapeutics",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
+    let vktx = stock("VKTX", "Viking Therapeutics");
     store.upsert_asset(&vktx).unwrap();
     let aid = vktx.id();
-
     let now = Utc::now();
+
     store
         .create_drug_program(&DrugProgram {
             id: DrugProgramId::new(),
@@ -52,39 +61,28 @@ async fn scorecard_rest_endpoints_and_matrix_summary() {
         })
         .unwrap();
 
-    let state = AppState::new(store, sample_provider(), Duration::minutes(15));
-    let app = router(state);
+    let app = router(AppState::new(
+        store,
+        sample_provider(),
+        Duration::minutes(15),
+    ));
 
-    // 1. GET scorecard evaluates all 7 rules
-    let (status, sc) = send_json(
-        &app,
-        Method::GET,
-        &format!("/api/assets/{aid}/scorecard"),
-        None,
-    )
-    .await;
+    let (status, sc) = get_json(&app, &format!("/api/assets/{aid}/scorecard")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sc["rules"].as_array().unwrap().len(), 7);
-    assert_eq!(sc["rules"][4]["effective_status"], "pass"); // Rule 5 >= $1B
+    assert_eq!(sc["rules"][4]["effective_status"], "pass");
 
-    // 2. PUT override updates Rule 2
-    let (status, updated) = send_json(
+    let (status, updated) = put_json(
         &app,
-        Method::PUT,
         &format!("/api/assets/{aid}/scorecard/rule_2_acquirer_value"),
-        Some(json!({
-            "status_override": "pass",
-            "rationale": "Strong bolt-on",
-            "acquirer_fit_note": "PFE / LLY"
-        })),
+        json!({ "status_override": "pass", "rationale": "Strong bolt-on", "acquirer_fit_note": "PFE / LLY" }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["rules"][1]["effective_status"], "pass");
     assert_eq!(updated["rules"][1]["is_overridden"], true);
 
-    // 3. Matrix row includes compact scorecard summary
-    let (status, matrix) = send_json(&app, Method::GET, "/api/research/matrix", None).await;
+    let (status, matrix) = get_json(&app, "/api/research/matrix").await;
     assert_eq!(status, StatusCode::OK);
     let rows = matrix.as_array().unwrap();
     assert_eq!(rows.len(), 1);
@@ -97,12 +95,9 @@ async fn scorecard_rest_endpoints_and_matrix_summary() {
     );
     assert_eq!(rows[0]["scorecard"]["rule_statuses"][1], "pass");
 
-    // 4. DELETE override resets Rule 2 back to needs_data
-    let (status, reset) = send_json(
+    let (status, reset) = delete_json(
         &app,
-        Method::DELETE,
         &format!("/api/assets/{aid}/scorecard/rule_2_acquirer_value"),
-        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -112,37 +107,21 @@ async fn scorecard_rest_endpoints_and_matrix_summary() {
 
 #[tokio::test]
 async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
-    use crate::app::server::ResearchServices;
-    use crate::domain::discovery::Discovery13dgFiling;
-    use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall, TrackedFund};
-    use crate::domain::research::{
-        BiotechFinancials, ClinicalTrialSearchHit, FilingCategory, SecFiling, SecFilingDocument,
-        TrialProtocolDetails,
-    };
-    use crate::ids::TrackedFundId;
-    use crate::research_data::{
-        Fetched13fFiling, Fetched13fHolding, FilingsSyncResult, MockResearchProvider,
-        NoopAnalystRatingsProvider, XbrlFinancialsSnapshot,
-    };
-
     let store = Store::open_in_memory().unwrap();
     store
         .set_setting("sec_user_agent", "TomeTest dev@example.com")
         .unwrap();
+    let (now, today) = (Utc::now(), Utc::now().date_naive());
 
-    let now = Utc::now();
-    let today = now.date_naive();
-
-    // Portfolio holding VKTX so Feed 1 must exclude VKTX
     let pf = store.get_or_create_default_portfolio().unwrap();
-    let vktx = Asset::new(
-        Ticker::new("VKTX"),
-        "Viking Therapeutics",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
+    let (vktx, cytk, gpcr) = (
+        stock("VKTX", "Viking Therapeutics"),
+        stock("CYTK", "Cytokinetics"),
+        stock("GPCR", "Structure Therapeutics Inc."),
     );
-    store.upsert_asset(&vktx).unwrap();
+    for a in [&vktx, &cytk, &gpcr] {
+        store.upsert_asset(a).unwrap();
+    }
     let tx = Transaction::new(
         pf.id(),
         vktx.id(),
@@ -153,19 +132,11 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
     .unwrap();
     store.upsert_transaction(&tx).unwrap();
 
-    // Unheld dislocation candidate CYTK down 34% over 90d with 28m runway & zero distress
-    let cytk = Asset::new(
-        Ticker::new("CYTK"),
-        "Cytokinetics",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&cytk).unwrap();
-    let mut cytk_prices = BTreeMap::new();
-    cytk_prices.insert(today - Duration::days(90), dec!(60));
-    cytk_prices.insert(today - Duration::days(45), dec!(62));
-    cytk_prices.insert(today, dec!(39.6));
+    let cytk_prices = BTreeMap::from([
+        (today - Duration::days(90), dec!(60)),
+        (today - Duration::days(45), dec!(62)),
+        (today, dec!(39.6)),
+    ]);
     store
         .upsert_daily_prices(
             cytk.market_symbol(),
@@ -184,42 +155,30 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
         .unwrap();
     let mut cytk_fin = BiotechFinancials::empty(cytk.id(), "USD");
     cytk_fin.override_cash = Some(dec!(840_000_000));
-    cytk_fin.override_quarterly_burn = Some(dec!(90_000_000)); // 28.0m runway
+    cytk_fin.override_quarterly_burn = Some(dec!(90_000_000));
     cytk_fin.override_updated_at = Some(now);
     store.upsert_biotech_financials(&cytk_fin).unwrap();
 
-    let f1 = match store.get_tracked_fund_by_cik("0001263508").unwrap() {
-        Some(existing) => existing,
-        None => {
-            let f = TrackedFund {
-                id: TrackedFundId::new(),
-                cik: "0001263508".into(),
-                name: "Baker Bros Advisors LP".into(),
-                short_name: "Baker Bros".into(),
-                category: FundCategory::BiotechSpecialist,
-                enabled: true,
-                created_at: now,
-            };
-            store.create_tracked_fund(&f).unwrap();
-            f
-        }
-    };
-    let f2 = match store.get_tracked_fund_by_cik("0001346824").unwrap() {
-        Some(existing) => existing,
-        None => {
-            let f = TrackedFund {
-                id: TrackedFundId::new(),
-                cik: "0001346824".into(),
-                name: "RA Capital Management LP".into(),
-                short_name: "RA Capital".into(),
-                category: FundCategory::BiotechSpecialist,
-                enabled: true,
-                created_at: now,
-            };
-            store.create_tracked_fund(&f).unwrap();
-            f
-        }
-    };
+    let get_or_create_fund =
+        |cik: &str, name: &str, short_name: &str| match store.get_tracked_fund_by_cik(cik).unwrap()
+        {
+            Some(existing) => existing,
+            None => {
+                let f = TrackedFund {
+                    id: TrackedFundId::new(),
+                    cik: cik.into(),
+                    name: name.into(),
+                    short_name: short_name.into(),
+                    category: FundCategory::BiotechSpecialist,
+                    enabled: true,
+                    created_at: now,
+                };
+                store.create_tracked_fund(&f).unwrap();
+                f
+            }
+        };
+    let f1 = get_or_create_fund("0001263508", "Baker Bros Advisors LP", "Baker Bros");
+    let f2 = get_or_create_fund("0001346824", "RA Capital Management LP", "RA Capital");
 
     let cusip_mappings: Vec<CusipTickerMapping> = [
         ("92686J106", "VKTX", "Viking Therapeutics Inc."),
@@ -239,45 +198,46 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
     })
     .collect();
     store.upsert_cusip_mappings(&cusip_mappings, true).unwrap();
-    let cusip_lookup: std::collections::HashMap<String, CusipTickerMapping> = cusip_mappings
+    let cusip_lookup: HashMap<String, CusipTickerMapping> = cusip_mappings
         .into_iter()
         .map(|m| (m.cusip.clone(), m))
         .collect();
-    let ticker_to_asset = std::collections::HashMap::from([
-        ("VKTX".to_string(), vktx.id()),
-        ("CYTK".to_string(), cytk.id()),
-    ]);
+    let ticker_to_asset = HashMap::from([("VKTX".into(), vktx.id()), ("CYTK".into(), cytk.id())]);
 
-    let q_prev = chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap();
-    let q_cur = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+    let h = |cusip: &str, issuer_name: &str, shares, value_usd| Fetched13fHolding {
+        cusip: cusip.into(),
+        put_call: PutCall::Equity,
+        issuer_name: issuer_name.into(),
+        title_of_class: "COM".into(),
+        shares,
+        value_usd,
+    };
+    let (q_prev, q_cur) = (
+        NaiveDate::from_ymd_opt(2026, 6, 30).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 9, 30).unwrap(),
+    );
     for fund in [&f1, &f2] {
         let mut h_cur = vec![
-            Fetched13fHolding {
-                cusip: "92686J106".into(),
-                put_call: PutCall::Equity,
-                issuer_name: "Viking Therapeutics Inc.".into(),
-                title_of_class: "COM".into(),
-                shares: dec!(1_200_000),
-                value_usd: dec!(60_000_000),
-            },
-            Fetched13fHolding {
-                cusip: "92337R101".into(),
-                put_call: PutCall::Equity,
-                issuer_name: "Vera Therapeutics Inc.".into(),
-                title_of_class: "COM".into(),
-                shares: dec!(800_000),
-                value_usd: dec!(30_000_000),
-            },
+            h(
+                "92686J106",
+                "Viking Therapeutics Inc.",
+                dec!(1_200_000),
+                dec!(60_000_000),
+            ),
+            h(
+                "92337R101",
+                "Vera Therapeutics Inc.",
+                dec!(800_000),
+                dec!(30_000_000),
+            ),
         ];
         if fund.short_name == "Baker Bros" {
-            h_cur.push(Fetched13fHolding {
-                cusip: "23282W605".into(),
-                put_call: PutCall::Equity,
-                issuer_name: "Cytokinetics Inc.".into(),
-                title_of_class: "COM".into(),
-                shares: dec!(900_000),
-                value_usd: dec!(35_000_000),
-            });
+            h_cur.push(h(
+                "23282W605",
+                "Cytokinetics Inc.",
+                dec!(900_000),
+                dec!(35_000_000),
+            ));
         }
         store
             .save_fund_13f_filings(
@@ -289,14 +249,12 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
                         filing_date: q_prev + Duration::days(45),
                         is_amendment: false,
                         amendment_type: None,
-                        holdings: vec![Fetched13fHolding {
-                            cusip: "92686J106".into(),
-                            put_call: PutCall::Equity,
-                            issuer_name: "Viking Therapeutics Inc.".into(),
-                            title_of_class: "COM".into(),
-                            shares: dec!(1_000_000),
-                            value_usd: dec!(50_000_000),
-                        }],
+                        holdings: vec![h(
+                            "92686J106",
+                            "Viking Therapeutics Inc.",
+                            dec!(1_000_000),
+                            dec!(50_000_000),
+                        )],
                     },
                     Fetched13fFiling {
                         accession_number: format!("{}-cur", fund.short_name),
@@ -312,16 +270,6 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
             )
             .unwrap();
     }
-
-    // Seed GPCR asset so Quick Screen on GPCR hits MockResearchProvider + MockProvider cleanly
-    let gpcr = Asset::new(
-        Ticker::new("GPCR"),
-        "Structure Therapeutics Inc.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    store.upsert_asset(&gpcr).unwrap();
 
     let mut gpcr_fund = AssetFundamentals::empty("GPCR", now);
     gpcr_fund.market_cap = Some(1_400_000_000);
@@ -438,12 +386,10 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
 
     let services = ResearchServices {
         analyst_ratings: Arc::new(NoopAnalystRatingsProvider),
-        filings: Arc::clone(&mock_research) as Arc<dyn crate::research_data::FilingsProvider>,
-        xbrl: Arc::clone(&mock_research) as Arc<dyn crate::research_data::XbrlFinancialsProvider>,
-        clinical_trials: Arc::clone(&mock_research)
-            as Arc<dyn crate::research_data::ClinicalTrialsProvider>,
-        institutional_holdings: mock_research
-            as Arc<dyn crate::research_data::InstitutionalHoldingsProvider>,
+        filings: Arc::clone(&mock_research) as Arc<dyn FilingsProvider>,
+        xbrl: Arc::clone(&mock_research) as Arc<dyn XbrlFinancialsProvider>,
+        clinical_trials: Arc::clone(&mock_research) as Arc<dyn ClinicalTrialsProvider>,
+        institutional_holdings: mock_research as Arc<dyn InstitutionalHoldingsProvider>,
         ..ResearchServices::default()
     };
 
@@ -452,8 +398,7 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
             .with_research_services(services),
     );
 
-    // 1. Offline radar initially has VERA (13F cluster) + CYTK (Dislocation), excluding held VKTX
-    let (status, radar0) = send_json(&app, Method::GET, "/api/research/discover", None).await;
+    let (status, radar0) = get_json(&app, "/api/research/discover").await;
     assert_eq!(status, StatusCode::OK);
     let tickers0: Vec<&str> = radar0["candidates"]
         .as_array()
@@ -465,8 +410,7 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
     assert!(tickers0.contains(&"CYTK"));
     assert!(!tickers0.contains(&"VKTX"));
 
-    // 2. Sync live feeds (13D/13G + CT.gov) surfaces GPCR across both feeds
-    let (status, synced) = send_json(&app, Method::POST, "/api/research/discover/sync", None).await;
+    let (status, synced) = post_empty(&app, "/api/research/discover/sync").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(synced["synced_13dg_count"], 1);
     assert_eq!(synced["synced_trials_count"], 1);
@@ -478,15 +422,10 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
         .expect("GPCR candidate should be present");
     assert_eq!(gpcr_row["feeds"].as_array().unwrap().len(), 2);
 
-    // 3. Quick Screen GPCR -> adds to Watchlist, caches Ex.99.1 + XBRL + Trial, returns 7-Rule Scorecard
-    let (status, qs) = send_json(
+    let (status, qs) = post_json(
         &app,
-        Method::POST,
         "/api/research/discover/quick-screen",
-        Some(json!({
-            "ticker": "GPCR",
-            "nct_id": "NCT06598765"
-        })),
+        json!({ "ticker": "GPCR", "nct_id": "NCT06598765" }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -496,24 +435,20 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
     assert_eq!(qs["sync_summary"]["xbrl_synced"], true);
     assert_eq!(qs["sync_summary"]["trials_tracked"], 1);
     assert_eq!(qs["scorecard"]["rules"].as_array().unwrap().len(), 7);
-    assert_eq!(qs["scorecard"]["rules"][3]["effective_status"], "pass"); // 48m runway, no binary catalyst dilution
+    assert_eq!(qs["scorecard"]["rules"][3]["effective_status"], "pass");
 
-    // 4. Snooze GPCR -> hidden by default, shown with ?include_hidden=true, restored on DELETE
-    let (status, _) = send_json(
-        &app,
-        Method::PUT,
-        "/api/research/discover/state/ticker:GPCR",
-        Some(json!({
-            "state": "snoozed",
-            "snooze_days": 14,
-            "ticker": "GPCR",
-            "reason": "Review next fortnight"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        put_json(
+            &app,
+            "/api/research/discover/state/ticker:GPCR",
+            json!({ "state": "snoozed", "snooze_days": 14, "ticker": "GPCR", "reason": "Review next fortnight" }),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
 
-    let (status, filtered) = send_json(&app, Method::GET, "/api/research/discover", None).await;
+    let (status, filtered) = get_json(&app, "/api/research/discover").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(filtered["counts"]["hidden_count"], 1);
     assert!(
@@ -524,17 +459,14 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
             .all(|c| c["ticker"] != "GPCR")
     );
 
-    let (status, _) = send_json(
-        &app,
-        Method::DELETE,
-        "/api/research/discover/state/ticker:GPCR",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        delete_json(&app, "/api/research/discover/state/ticker:GPCR")
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
 
-    let (status, visible_again) =
-        send_json(&app, Method::GET, "/api/research/discover", None).await;
+    let (status, visible_again) = get_json(&app, "/api/research/discover").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         visible_again["candidates"]

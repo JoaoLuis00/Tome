@@ -11,7 +11,6 @@ use crate::domain::target_biology::GeneticDirectionality;
 use crate::ids::BiologicalTargetId;
 
 string_enum! {
-    /// Strategic MoA archetype positioned in Causal Biology × Industry Crowding × Modality Unlock space.
     pub enum MoaArchetype {
         ValidatedWhiteSpace => ("validated_white_space", "Validated White Space") | "white_space",
         ModalityUnlockInflection => ("modality_unlock_inflection", "Modality Unlock Inflection") | "modality_unlock",
@@ -22,7 +21,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Source used to measure active industry competitive crowding for a target.
     pub enum CrowdingSource {
         CtgovIndustryLive => "ctgov_industry_live",
         OpenTargetsFallback => "open_targets_fallback",
@@ -30,7 +28,6 @@ string_enum! {
     }
 }
 
-/// Scored radar coordinate for a single [`crate::domain::target_biology::BiologicalTarget`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetRadarPoint {
     pub target_id: BiologicalTargetId,
@@ -76,7 +73,6 @@ pub struct TargetRadarPoint {
     pub rationale: Vec<String>,
 }
 
-/// Response envelope for `GET /api/targets/radar`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetRadarResponse {
     pub computed_at: DateTime<Utc>,

@@ -1,7 +1,6 @@
 //! Multi-ticker `tome research quick-screen <TICKER...>` CLI handler and shared
 //! quote/fundamentals + ClinicalTrials.gov sponsor discovery helpers.
 
-use std::collections::HashSet;
 use std::io::Write;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -21,6 +20,7 @@ use crate::domain::funds::FundCategory;
 use crate::domain::operational_forensics::DistressLevel;
 use crate::domain::research::{
     AssetExternalId, CatalystOutcome, ClinicalTrial, PROVIDER_SEC_CIK, RunwayStatus, RunwayTier,
+    TrialDiff,
 };
 use crate::domain::scorecard::ScorecardRuleResult;
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
@@ -29,13 +29,12 @@ use crate::engine::trial_analysis::{
     apply_trial_hit, clean_sponsor_query, is_active_phase1_to_3_trial,
     select_discovered_active_trials,
 };
-use crate::ids::ClinicalTrialId;
+use crate::ids::{AssetId, ClinicalTrialId};
 use crate::market_data::MarketDataProvider;
 
-use super::format::{Align, format_money};
+use super::format::{Align, format_compact, format_money, truncate_trimmed};
 use super::output::OutputOptions;
-use super::research::{format_compact, resolve_sec_user_agent_cli};
-use super::{CliError, resolve_existing_asset};
+use super::{CliError, dedupe_tickers, resolve_existing_asset, resolve_sec_user_agent_cli};
 
 const MAX_DISCOVERED_TRIALS: usize = 15;
 const TRIAL_SEARCH_PAGE_SIZE: usize = 30;
@@ -188,6 +187,72 @@ pub(super) async fn discover_active_trials_for_asset(
     Ok(TrialDiscoveryOutcome {
         discovered,
         error: last_error,
+    })
+}
+
+pub(super) struct TrialRefreshOutcome {
+    pub discovered: Option<usize>,
+    pub synced: usize,
+    pub diffs: Vec<TrialDiff>,
+    pub errors: Vec<String>,
+}
+
+pub(super) async fn sync_asset_trials(
+    store: &Store,
+    asset: &Asset,
+    entity_name: Option<&str>,
+    services: &ResearchServices,
+    now: DateTime<Utc>,
+) -> Result<TrialRefreshOutcome, CliError> {
+    let existing = store.list_clinical_trials(asset.id())?;
+    if existing.is_empty() {
+        let disc =
+            discover_active_trials_for_asset(store, asset, entity_name, services, now).await?;
+        return Ok(TrialRefreshOutcome {
+            discovered: Some(disc.discovered),
+            synced: 0,
+            diffs: Vec::new(),
+            errors: disc.error.into_iter().collect(),
+        });
+    }
+
+    let mut updated = Vec::with_capacity(existing.len());
+    let mut diffs = Vec::new();
+    let mut revisions = Vec::new();
+    let mut errors = Vec::new();
+    for trial in existing {
+        match services.clinical_trials.fetch_study(&trial.nct_id).await {
+            Ok(hit) => {
+                let (next, diff, rev) = apply_trial_hit(&trial, &hit, now);
+                if diff.has_changes() {
+                    diffs.push(diff);
+                }
+                if let Some(r) = rev {
+                    revisions.push(r);
+                }
+                updated.push(next);
+            }
+            Err(e) => errors.push(format!("{}: {e}", trial.nct_id)),
+        }
+    }
+    let updated_ids = if updated.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        store.update_clinical_trials_batch(&updated)?
+    };
+    let persisted_revs: Vec<_> = revisions
+        .into_iter()
+        .filter(|r| updated_ids.contains(&r.trial_id))
+        .collect();
+    if !persisted_revs.is_empty() {
+        store.insert_trial_revisions(&persisted_revs)?;
+    }
+    diffs.retain(|d| updated_ids.contains(&d.trial_id));
+    Ok(TrialRefreshOutcome {
+        discovered: None,
+        synced: updated_ids.len(),
+        diffs,
+        errors,
     })
 }
 
@@ -494,40 +559,16 @@ pub(super) async fn run_resilient_full_sync<P: MarketDataProvider>(
     }
 
     // 3. ClinicalTrials.gov: auto-discover active Phase 1–3 by sponsor or refresh existing NCTs
-    let existing_trials = store.list_clinical_trials(asset.id())?;
-    if existing_trials.is_empty() {
-        let disc =
-            discover_active_trials_for_asset(store, asset, entity_name.as_deref(), services, now)
-                .await?;
-        summary.trials_discovered = disc.discovered;
-        if let Some(e) = disc.error {
+    let trials_res = sync_asset_trials(store, asset, entity_name.as_deref(), services, now).await?;
+    if let Some(disc) = trials_res.discovered {
+        summary.trials_discovered = disc;
+        for e in trials_res.errors {
             warnings.push(format!("Trials discovery: {e}"));
         }
     } else {
-        let mut updated = Vec::with_capacity(existing_trials.len());
-        let mut revisions = Vec::new();
-        for trial in existing_trials {
-            match services.clinical_trials.fetch_study(&trial.nct_id).await {
-                Ok(hit) => {
-                    let (next, _, rev) = apply_trial_hit(&trial, &hit, now);
-                    if let Some(r) = rev {
-                        revisions.push(r);
-                    }
-                    updated.push(next);
-                }
-                Err(e) => warnings.push(format!("Trial {}: {e}", trial.nct_id)),
-            }
-        }
-        if !updated.is_empty() {
-            let updated_ids = store.update_clinical_trials_batch(&updated)?;
-            let persisted_revs: Vec<_> = revisions
-                .into_iter()
-                .filter(|r| updated_ids.contains(&r.trial_id))
-                .collect();
-            if !persisted_revs.is_empty() {
-                store.insert_trial_revisions(&persisted_revs)?;
-            }
-            summary.trials_synced = updated_ids.len();
+        summary.trials_synced = trials_res.synced;
+        for e in trials_res.errors {
+            warnings.push(format!("Trial {e}"));
         }
     }
 
@@ -550,6 +591,65 @@ pub(super) async fn run_resilient_full_sync<P: MarketDataProvider>(
     Ok(summary)
 }
 
+pub(super) struct TrialPcdCatalyst {
+    pub date: NaiveDate,
+    pub date_label: String,
+    pub days_until: i64,
+    pub kind: String,
+    pub title: String,
+}
+
+pub(super) fn collect_trial_pcd_catalysts(
+    store: &Store,
+    asset_id: AssetId,
+    today: NaiveDate,
+    limit: usize,
+    title_max_chars: usize,
+) -> Result<Vec<TrialPcdCatalyst>, CliError> {
+    let mut trial_cats: Vec<TrialPcdCatalyst> = store
+        .list_clinical_trials(asset_id)?
+        .into_iter()
+        .filter_map(|t| {
+            let pcd = t.primary_completion_date.filter(|&d| d >= today)?;
+            let probe = crate::domain::research::ClinicalTrialSearchHit {
+                nct_id: t.nct_id.clone(),
+                brief_title: t.brief_title.clone(),
+                sponsor: String::new(),
+                phase: t.phase.clone(),
+                overall_status: t.overall_status.clone(),
+                conditions: t.conditions.clone(),
+                interventions: t.interventions.clone(),
+                enrollment: t.enrollment,
+                primary_completion_date: t.primary_completion_date,
+                primary_completion_precision: t.primary_completion_precision,
+                completion_date: t.completion_date,
+                protocol: t.protocol.clone(),
+            };
+            if !is_active_phase1_to_3_trial(&probe) {
+                return None;
+            }
+            Some(TrialPcdCatalyst {
+                days_until: (pcd - today).num_days(),
+                date: pcd,
+                date_label: pcd.to_string(),
+                kind: if t.phase.is_empty() {
+                    "trial_pcd".to_string()
+                } else {
+                    t.phase
+                },
+                title: format!(
+                    "{} {}",
+                    t.nct_id,
+                    truncate_trimmed(&t.brief_title, title_max_chars)
+                ),
+            })
+        })
+        .collect();
+    trial_cats.sort_by_key(|c| c.date);
+    trial_cats.truncate(limit);
+    Ok(trial_cats)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     store: &Store,
@@ -564,18 +664,7 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     output: &OutputOptions,
     out: &mut W,
 ) -> Result<(), CliError> {
-    let mut seen = HashSet::new();
-    let unique_tickers: Vec<String> = tickers
-        .into_iter()
-        .map(|t| t.trim().to_ascii_uppercase())
-        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-        .collect();
-
-    if unique_tickers.is_empty() {
-        return Err(CliError::InvalidInput(
-            "provide at least one ticker symbol".into(),
-        ));
-    }
+    let unique_tickers = dedupe_tickers(tickers)?;
 
     let today = Utc::now().date_naive();
     let default_wl_id = if stage_watchlist {
@@ -733,49 +822,18 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
 
         // If no manual/extracted catalysts exist yet, surface upcoming active trial PCDs.
         if top_catalysts.is_empty() {
-            let mut trial_cats: Vec<QuickScreenCatalyst> = store
-                .list_clinical_trials(asset.id())?
-                .into_iter()
-                .filter_map(|t| {
-                    let pcd = t.primary_completion_date?;
-                    if pcd < today {
-                        return None;
-                    }
-                    let probe = crate::domain::research::ClinicalTrialSearchHit {
-                        nct_id: t.nct_id.clone(),
-                        brief_title: t.brief_title.clone(),
-                        sponsor: String::new(),
-                        phase: t.phase.clone(),
-                        overall_status: t.overall_status.clone(),
-                        conditions: t.conditions.clone(),
-                        interventions: t.interventions.clone(),
-                        enrollment: t.enrollment,
-                        primary_completion_date: t.primary_completion_date,
-                        primary_completion_precision: t.primary_completion_precision,
-                        completion_date: t.completion_date,
-                        protocol: t.protocol.clone(),
-                    };
-                    if !is_active_phase1_to_3_trial(&probe) {
-                        return None;
-                    }
-                    let phase_tag = if t.phase.is_empty() {
-                        "trial_pcd".to_string()
-                    } else {
-                        t.phase.clone()
-                    };
-                    Some(QuickScreenCatalyst {
-                        days_until: (pcd - today).num_days(),
-                        date: pcd,
-                        date_label: pcd.to_string(),
-                        kind: phase_tag,
-                        title: format!("{} {}", t.nct_id, truncate_text(&t.brief_title, 48)),
+            top_catalysts =
+                collect_trial_pcd_catalysts(store, asset.id(), today, TOP_CATALYSTS_LIMIT, 48)?
+                    .into_iter()
+                    .map(|c| QuickScreenCatalyst {
+                        days_until: c.days_until,
+                        date: c.date,
+                        date_label: c.date_label,
+                        kind: c.kind,
+                        title: c.title,
                         source: "trial_pcd",
                     })
-                })
-                .collect();
-            trial_cats.sort_by_key(|c| c.date);
-            trial_cats.truncate(TOP_CATALYSTS_LIMIT);
-            top_catalysts = trial_cats;
+                    .collect();
         }
 
         let foren = build_asset_forensics(store, asset.id(), today)
@@ -896,7 +954,7 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
                         "{} (+{}d) {}",
                         c.date_label,
                         c.days_until,
-                        truncate_text(&c.title, 34)
+                        truncate_trimmed(&c.title, 34)
                     )
                 })
                 .unwrap_or_else(|| "—".to_string());
@@ -964,13 +1022,4 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
     }
 
     Ok(())
-}
-
-pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{prefix}…")
 }

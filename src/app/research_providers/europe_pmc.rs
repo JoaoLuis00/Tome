@@ -1,13 +1,14 @@
-//! Free Europe PMC REST API provider
-//! (`https://www.ebi.ac.uk/europepmc/webservices/rest/search`) for searching
-//! and syncing PubMed, PMC, bioRxiv, and medRxiv papers by drug, target, or NCT ID.
+//! Free Europe PMC REST API provider for PubMed, PMC, bioRxiv, and medRxiv papers.
+
+use std::collections::HashSet;
 
 use chrono::NaiveDate;
 use reqwest::header::{ACCEPT, HeaderValue};
 use serde_json::Value;
 
 use super::http::{
-    DEFAULT_USER_AGENT, ThrottledClient, truncate_ellipsis as truncate, url_with_params,
+    DEFAULT_USER_AGENT, ThrottledClient, non_empty_str, strip_inline_html,
+    truncate_ellipsis as truncate, url_with_params,
 };
 use crate::domain::target_biology::{LiteratureSearchHit, PublicationSource};
 use crate::domain::translational_forensics::MethodsHint;
@@ -17,7 +18,6 @@ const EUROPE_PMC_SEARCH_URL: &str = "https://www.ebi.ac.uk/europepmc/webservices
 const EUROPE_PMC_REST_BASE: &str = "https://www.ebi.ac.uk/europepmc/webservices/rest";
 const MAX_ABSTRACT_CHARS: usize = 3_000;
 
-/// Rate-limited Europe PMC REST client implementing [`LiteratureProvider`].
 pub struct EuropePmcProvider {
     http: ThrottledClient,
     endpoint: String,
@@ -49,25 +49,23 @@ impl LiteratureProvider for EuropePmcProvider {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<LiteratureSearchHit>, ResearchDataError>> {
         let q = query.trim().to_string();
-        let page_size = limit.clamp(1, 50);
+        let page_str = limit.clamp(1, 50).to_string();
         Box::pin(async move {
             if q.is_empty() {
                 return Ok(Vec::new());
             }
-            let page_str = page_size.to_string();
             let url = url_with_params(
                 "europe_pmc",
                 &self.endpoint,
                 &[
-                    ("query", q.as_str()),
+                    ("query", &q),
                     ("resultType", "core"),
                     ("format", "json"),
-                    ("pageSize", page_str.as_str()),
+                    ("pageSize", &page_str),
                     ("sort", "P_PDATE_D desc"),
                 ],
             )?;
-            let body = self.http.get_json(&url).await?;
-            parse_europe_pmc_response(&body)
+            parse_europe_pmc_response(&self.http.get_json(&url).await?)
         })
     }
 
@@ -104,36 +102,28 @@ impl LiteratureProvider for EuropePmcProvider {
                 {
                     let hints = extract_methods_hints_from_xml(&xml);
                     if !hints.is_empty() {
-                        return Ok(("full_text_xml".to_string(), hints));
+                        return Ok(("full_text_xml".into(), hints));
                     }
                 }
             }
-
             if let Some(ref abs) = abstract_opt {
                 let hints = extract_methods_hints_from_text(abs);
                 if !hints.is_empty() {
-                    return Ok(("abstract_fallback".to_string(), hints));
+                    return Ok(("abstract_fallback".into(), hints));
                 }
             }
-
-            Ok(("unavailable".to_string(), Vec::new()))
+            Ok(("unavailable".into(), Vec::new()))
         })
     }
 }
 
-/// Extract randomization, blinding, sample-size, and PK/PD method sentences from
-/// a Europe PMC open-access `fullTextXML` payload.
 pub fn extract_methods_hints_from_xml(xml: &str) -> Vec<MethodsHint> {
-    let lower = xml.to_ascii_lowercase();
-    // Prefer the <sec ...methods...> slice when present, otherwise fall back to entire body.
-    let slice = if let Some(idx) = lower.find("methods") {
-        let start = idx.saturating_sub(80);
-        let end = (idx + 24_000).min(xml.len());
-        let mut s = start;
+    let slice = if let Some(idx) = xml.to_ascii_lowercase().find("methods") {
+        let mut s = idx.saturating_sub(80);
         while s < xml.len() && !xml.is_char_boundary(s) {
             s += 1;
         }
-        let mut e = end;
+        let mut e = (idx + 24_000).min(xml.len());
         while e > s && !xml.is_char_boundary(e) {
             e -= 1;
         }
@@ -141,18 +131,14 @@ pub fn extract_methods_hints_from_xml(xml: &str) -> Vec<MethodsHint> {
     } else {
         xml
     };
-
-    let plain = strip_inline_html(slice);
-    extract_methods_hints_from_text(&plain)
+    extract_methods_hints_from_text(&strip_inline_html(slice))
 }
 
-/// Pure sentence-level extractor for randomization, blinding, sample-size, and PK methods hints.
 pub fn extract_methods_hints_from_text(text: &str) -> Vec<MethodsHint> {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return Vec::new();
     }
-
     let rules: [(&str, &[&str]); 4] = [
         (
             "randomization",
@@ -197,24 +183,18 @@ pub fn extract_methods_hints_from_text(text: &str) -> Vec<MethodsHint> {
             ],
         ),
     ];
-
-    let mut out: Vec<MethodsHint> = Vec::new();
-    let mut seen_categories = std::collections::HashSet::new();
-
-    for sentence in normalized.split(['.', ';']) {
-        let s = sentence.trim();
-        if s.len() < 20 {
-            continue;
-        }
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for s in normalized
+        .split(['.', ';'])
+        .map(str::trim)
+        .filter(|s| s.len() >= 20)
+    {
         let lower = s.to_ascii_lowercase();
-        for (cat, keywords) in &rules {
-            if seen_categories.contains(*cat) {
-                continue;
-            }
-            if keywords.iter().any(|kw| lower.contains(kw)) {
-                seen_categories.insert(*cat);
+        for (cat, kws) in rules {
+            if !seen.contains(cat) && kws.iter().any(|kw| lower.contains(kw)) {
+                seen.insert(cat);
                 out.push(MethodsHint {
-                    category: (*cat).to_string(),
+                    category: cat.into(),
                     excerpt: truncate(s, 260),
                 });
                 break;
@@ -224,13 +204,8 @@ pub fn extract_methods_hints_from_text(text: &str) -> Vec<MethodsHint> {
             break;
         }
     }
-
     out
 }
-
-// ---------------------------------------------------------------------------
-// Pure JSON Parser (unit-tested offline)
-// ---------------------------------------------------------------------------
 
 pub(crate) fn parse_europe_pmc_response(
     body: &Value,
@@ -238,32 +213,30 @@ pub(crate) fn parse_europe_pmc_response(
     let Some(results) = body.pointer("/resultList/result").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
-
     let mut out = Vec::new();
     for item in results {
-        let raw_title = item
+        let title = item
             .get("title")
             .and_then(Value::as_str)
             .map(strip_inline_html)
             .unwrap_or_default();
-        if raw_title.is_empty() {
+        if title.is_empty() {
             continue;
         }
-
         let raw_source = item
             .get("source")
             .and_then(Value::as_str)
             .unwrap_or_default();
         let raw_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
-        let pmid = non_empty_str(item.get("pmid"));
-        let pmcid = non_empty_str(item.get("pmcid"));
-        let doi = non_empty_str(item.get("doi"));
-
-        let publisher = non_empty_str(item.pointer("/bookOrReportDetails/publisher"))
+        let (pmid, pmcid, doi) = (
+            non_empty_str(item.get("pmid")),
+            non_empty_str(item.get("pmcid")),
+            non_empty_str(item.get("doi")),
+        );
+        let journal = non_empty_str(item.pointer("/bookOrReportDetails/publisher"))
             .or_else(|| non_empty_str(item.pointer("/journalInfo/journal/title")))
             .or_else(|| non_empty_str(item.pointer("/journalInfo/journal/medlineAbbreviation")));
-
-        let source = classify_source(item, raw_source, publisher.as_deref(), doi.as_deref());
+        let source = classify_source(item, raw_source, journal.as_deref());
         let is_preprint = source.is_preprint();
 
         let external_key = if let Some(ref p) = pmid {
@@ -282,105 +255,81 @@ pub(crate) fn parse_europe_pmc_response(
             continue;
         };
 
-        let authors = item
-            .get("authorString")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_string();
-
-        let pub_year = item.get("pubYear").and_then(|v| {
-            v.as_str()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .or_else(|| v.as_i64().and_then(|n| i32::try_from(n).ok()))
-        });
-
-        let published_date = parse_epmc_date(item.get("firstPublicationDate"))
-            .or_else(|| parse_epmc_date(item.get("electronicPublicationDate")));
-
-        let abstract_text = item
-            .get("abstractText")
-            .and_then(Value::as_str)
-            .map(strip_inline_html)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate(&s, MAX_ABSTRACT_CHARS));
-
-        let cited_by_count = item
-            .get("citedByCount")
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0);
-
-        let is_open_access = item
-            .get("isOpenAccess")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("Y"));
-
-        let url = pick_paper_url(
-            item,
-            pmid.as_deref(),
-            pmcid.as_deref(),
-            doi.as_deref(),
-            raw_source,
-            raw_id,
-        );
-
         out.push(LiteratureSearchHit {
             external_key,
+            url: pick_paper_url(
+                item,
+                pmid.as_deref(),
+                pmcid.as_deref(),
+                doi.as_deref(),
+                raw_source,
+                raw_id,
+            ),
             pmid,
             pmcid,
             doi,
             source,
-            title: raw_title,
-            authors,
-            journal: publisher,
-            pub_year,
-            published_date,
-            abstract_text,
-            cited_by_count,
-            is_open_access,
+            title,
+            authors: item
+                .get("authorString")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
+            journal,
+            pub_year: item.get("pubYear").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.trim().parse().ok())
+                    .or_else(|| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+            }),
+            published_date: parse_epmc_date(item.get("firstPublicationDate"))
+                .or_else(|| parse_epmc_date(item.get("electronicPublicationDate"))),
+            abstract_text: item
+                .get("abstractText")
+                .and_then(Value::as_str)
+                .map(strip_inline_html)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate(&s, MAX_ABSTRACT_CHARS)),
+            cited_by_count: item
+                .get("citedByCount")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+            is_open_access: item
+                .get("isOpenAccess")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Y")),
             is_preprint,
-            url,
         });
     }
-
     Ok(out)
 }
 
 fn parse_epmc_date(val: Option<&Value>) -> Option<NaiveDate> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+    non_empty_str(val).and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
 }
 
-fn classify_source(
-    item: &Value,
-    raw_source: &str,
-    publisher: Option<&str>,
-    _doi: Option<&str>,
-) -> PublicationSource {
+fn classify_source(item: &Value, raw_source: &str, publisher: Option<&str>) -> PublicationSource {
     let pub_lower = publisher.unwrap_or_default().to_ascii_lowercase();
-
     if pub_lower.contains("biorxiv") {
         return PublicationSource::BioRxiv;
     }
     if pub_lower.contains("medrxiv") {
         return PublicationSource::MedRxiv;
     }
-    if let Some(urls) = item
+    for u in item
         .pointer("/fullTextUrlList/fullTextUrl")
         .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
     {
-        for u in urls {
-            if let Some(url) = u.get("url").and_then(Value::as_str) {
-                let lower = url.to_ascii_lowercase();
-                if lower.contains("biorxiv.org") {
-                    return PublicationSource::BioRxiv;
-                }
-                if lower.contains("medrxiv.org") {
-                    return PublicationSource::MedRxiv;
-                }
+        if let Some(url) = u.get("url").and_then(Value::as_str) {
+            let lower = url.to_ascii_lowercase();
+            if lower.contains("biorxiv.org") {
+                return PublicationSource::BioRxiv;
+            }
+            if lower.contains("medrxiv.org") {
+                return PublicationSource::MedRxiv;
             }
         }
     }
@@ -402,122 +351,29 @@ fn pick_paper_url(
     raw_source: &str,
     raw_id: &str,
 ) -> Option<String> {
-    if let Some(urls) = item
+    let urls = item
         .pointer("/fullTextUrlList/fullTextUrl")
-        .and_then(Value::as_array)
-    {
-        if let Some(open_url) = urls.iter().find_map(|u| {
-            let code = u
-                .get("availabilityCode")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if code.eq_ignore_ascii_case("OA") || code.eq_ignore_ascii_case("F") {
-                non_empty_str(u.get("url"))
-            } else {
-                None
-            }
-        }) {
-            return Some(open_url);
-        }
-        if let Some(first_url) = urls.iter().find_map(|u| non_empty_str(u.get("url"))) {
-            return Some(first_url);
-        }
-    }
-    if let Some(d) = doi {
-        return Some(format!("https://doi.org/{d}"));
-    }
-    if let Some(p) = pmid {
-        return Some(format!("https://pubmed.ncbi.nlm.nih.gov/{p}/"));
-    }
-    if let Some(c) = pmcid {
-        return Some(format!("https://europepmc.org/article/PMC/{c}"));
-    }
-    if !raw_source.is_empty() && !raw_id.is_empty() {
-        return Some(format!(
-            "https://europepmc.org/article/{raw_source}/{raw_id}"
-        ));
-    }
-    None
-}
-
-fn non_empty_str(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// Strip inline HTML tags Europe PMC occasionally returns in titles/abstracts
-/// (e.g. `<i>`, `<sub>`, `<h4>`) while preserving scientific `<` / `>` inequalities
-/// such as `p < 0.001` or `IC50 < 10 nM and > 90%`.
-fn strip_inline_html(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let after_lt = i + 1;
-            let starts_tag = if after_lt < bytes.len() {
-                if bytes[after_lt] == b'/' {
-                    after_lt + 1 < bytes.len() && bytes[after_lt + 1].is_ascii_alphabetic()
-                } else {
-                    bytes[after_lt].is_ascii_alphabetic()
-                }
-            } else {
-                false
-            };
-
-            if starts_tag && let Some(rel_end) = raw[after_lt..].find('>') {
-                let tag_body = &raw[after_lt..after_lt + rel_end];
-                // Make sure this looks like a real tag (no nested '<' before '>')
-                if !tag_body.contains('<') {
-                    let tag_name = tag_body
-                        .trim_start_matches('/')
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .next()
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if matches!(
-                        tag_name.as_str(),
-                        "h1" | "h2"
-                            | "h3"
-                            | "h4"
-                            | "h5"
-                            | "h6"
-                            | "p"
-                            | "br"
-                            | "div"
-                            | "li"
-                            | "tr"
-                            | "td"
-                            | "th"
-                            | "sec"
-                            | "title"
-                    ) {
-                        out.push(' ');
-                    }
-                    i = after_lt + rel_end + 1;
-                    continue;
-                }
-            }
-        }
-
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    let decoded = out
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
-
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+        .and_then(Value::as_array);
+    urls.and_then(|arr| {
+        arr.iter()
+            .find_map(|u| {
+                let code = u
+                    .get("availabilityCode")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                (code.eq_ignore_ascii_case("OA") || code.eq_ignore_ascii_case("F"))
+                    .then(|| non_empty_str(u.get("url")))
+                    .flatten()
+            })
+            .or_else(|| arr.iter().find_map(|u| non_empty_str(u.get("url"))))
+    })
+    .or_else(|| doi.map(|d| format!("https://doi.org/{d}")))
+    .or_else(|| pmid.map(|p| format!("https://pubmed.ncbi.nlm.nih.gov/{p}/")))
+    .or_else(|| pmcid.map(|c| format!("https://europepmc.org/article/PMC/{c}")))
+    .or_else(|| {
+        (!raw_source.is_empty() && !raw_id.is_empty())
+            .then(|| format!("https://europepmc.org/article/{raw_source}/{raw_id}"))
+    })
 }
 
 #[cfg(test)]
@@ -538,21 +394,13 @@ mod tests {
                         "doi": "10.1038/s41571-026-01233-z",
                         "title": "Divarasib outperforms first-generation <i>KRAS</i>-G12C inhibitors.",
                         "authorString": "Romero D.",
-                        "journalInfo": {
-                            "journal": {
-                                "title": "Nature Reviews Clinical Oncology"
-                            }
-                        },
+                        "journalInfo": { "journal": { "title": "Nature Reviews Clinical Oncology" } },
                         "pubYear": "2026",
                         "firstPublicationDate": "2026-11-09",
                         "abstractText": "<h4>Background</h4> Strong ORR in NSCLC.",
                         "citedByCount": 14,
                         "isOpenAccess": "N",
-                        "fullTextUrlList": {
-                            "fullTextUrl": [
-                                {"availabilityCode": "S", "url": "https://doi.org/10.1038/s41571-026-01233-z"}
-                            ]
-                        }
+                        "fullTextUrlList": { "fullTextUrl": [{ "availabilityCode": "S", "url": "https://doi.org/10.1038/s41571-026-01233-z" }] }
                     },
                     {
                         "id": "PPR900123",
@@ -560,7 +408,7 @@ mod tests {
                         "doi": "10.1101/2026.04.01.123456",
                         "title": "Preclinical characterization of novel KRAS degrader",
                         "authorString": "Lee K, Patel R.",
-                        "bookOrReportDetails": {"publisher": "bioRxiv"},
+                        "bookOrReportDetails": { "publisher": "bioRxiv" },
                         "pubYear": "2026",
                         "citedByCount": 2,
                         "isOpenAccess": "Y"
@@ -568,27 +416,42 @@ mod tests {
                 ]
             }
         });
-
         let hits = parse_europe_pmc_response(&payload).unwrap();
         assert_eq!(hits.len(), 2);
-
-        assert_eq!(hits[0].external_key, "pmid:43003982");
-        assert_eq!(hits[0].source, PublicationSource::PubMed);
-        assert!(!hits[0].is_preprint);
         assert_eq!(
-            hits[0].title,
-            "Divarasib outperforms first-generation KRAS-G12C inhibitors."
+            (
+                hits[0].external_key.as_str(),
+                hits[0].source,
+                hits[0].is_preprint
+            ),
+            ("pmid:43003982", PublicationSource::PubMed, false)
         );
         assert_eq!(
-            hits[0].abstract_text.as_deref(),
-            Some("Background Strong ORR in NSCLC.")
+            (
+                hits[0].title.as_str(),
+                hits[0].abstract_text.as_deref(),
+                hits[0].cited_by_count
+            ),
+            (
+                "Divarasib outperforms first-generation KRAS-G12C inhibitors.",
+                Some("Background Strong ORR in NSCLC."),
+                14
+            )
         );
-        assert_eq!(hits[0].cited_by_count, 14);
-
-        assert_eq!(hits[1].external_key, "doi:10.1101/2026.04.01.123456");
-        assert_eq!(hits[1].source, PublicationSource::BioRxiv);
-        assert!(hits[1].is_preprint);
-        assert!(hits[1].is_open_access);
+        assert_eq!(
+            (
+                hits[1].external_key.as_str(),
+                hits[1].source,
+                hits[1].is_preprint,
+                hits[1].is_open_access
+            ),
+            (
+                "doi:10.1101/2026.04.01.123456",
+                PublicationSource::BioRxiv,
+                true,
+                true
+            )
+        );
         assert_eq!(
             hits[1].url.as_deref(),
             Some("https://doi.org/10.1101/2026.04.01.123456")
@@ -615,30 +478,33 @@ mod tests {
     fn parses_date_and_publisher_fallbacks_when_primary_blank() {
         let payload = json!({
             "resultList": {
-                "result": [
-                    {
-                        "id": "PPR999",
-                        "source": "PPR",
-                        "doi": "10.1101/2026.05.05.000001",
-                        "title": "Fallback test",
-                        "bookOrReportDetails": {"publisher": "  "},
-                        "journalInfo": {"journal": {"title": "Journal of Testing"}},
-                        "firstPublicationDate": "",
-                        "electronicPublicationDate": "2026-05-06",
-                        "fullTextUrlList": {
-                            "fullTextUrl": [
-                                {"availabilityCode": "OA", "url": "https://www.medrxiv.org/content/10.1101/2026.05.05.000001"}
-                            ]
-                        }
-                    }
-                ]
+                "result": [{
+                    "id": "PPR999",
+                    "source": "PPR",
+                    "doi": "10.1101/2026.05.05.000001",
+                    "title": "Fallback test",
+                    "bookOrReportDetails": { "publisher": "  " },
+                    "journalInfo": { "journal": { "title": "Journal of Testing" } },
+                    "firstPublicationDate": "",
+                    "electronicPublicationDate": "2026-05-06",
+                    "fullTextUrlList": { "fullTextUrl": [{ "availabilityCode": "OA", "url": "https://www.medrxiv.org/content/10.1101/2026.05.05.000001" }] }
+                }]
             }
         });
         let hits = parse_europe_pmc_response(&payload).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].journal.as_deref(), Some("Journal of Testing"));
-        assert_eq!(hits[0].published_date, NaiveDate::from_ymd_opt(2026, 5, 6));
-        assert_eq!(hits[0].source, PublicationSource::MedRxiv);
+        assert_eq!(
+            (
+                hits[0].journal.as_deref(),
+                hits[0].published_date,
+                hits[0].source
+            ),
+            (
+                Some("Journal of Testing"),
+                NaiveDate::from_ymd_opt(2026, 5, 6),
+                PublicationSource::MedRxiv
+            )
+        );
     }
 
     #[test]
@@ -648,22 +514,25 @@ mod tests {
             Sample size of n = 120 provided 90% power for the primary endpoint.
             Unbound trough Cmin exceeded cellular IC90 across the dosing interval.</p>
             </sec></body></article>"#;
-        let hints = extract_methods_hints_from_xml(xml);
-        let cats: Vec<&str> = hints.iter().map(|h| h.category.as_str()).collect();
-        assert!(cats.contains(&"randomization"));
-        assert!(cats.contains(&"sample_size"));
-        assert!(cats.contains(&"pk_pd"));
-
-        let empty = extract_methods_hints_from_text("Short text.");
-        assert!(empty.is_empty());
+        let cats: Vec<_> = extract_methods_hints_from_xml(xml)
+            .into_iter()
+            .map(|h| h.category)
+            .collect();
+        assert!(
+            ["randomization", "sample_size", "pk_pd"]
+                .iter()
+                .all(|c| cats.iter().any(|x| x == c))
+        );
+        assert!(extract_methods_hints_from_text("Short text.").is_empty());
     }
 
     #[tokio::test]
     #[ignore = "live network test against ebi.ac.uk Europe PMC REST API"]
     async fn live_europe_pmc_kras_search() {
-        let provider = EuropePmcProvider::new();
-        let hits = provider.search_papers("KRAS G12C", 5).await.unwrap();
-        assert!(!hits.is_empty());
-        assert!(!hits[0].title.is_empty());
+        let hits = EuropePmcProvider::new()
+            .search_papers("KRAS G12C", 5)
+            .await
+            .unwrap();
+        assert!(!hits.is_empty() && !hits[0].title.is_empty());
     }
 }

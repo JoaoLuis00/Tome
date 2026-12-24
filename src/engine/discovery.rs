@@ -1,29 +1,18 @@
-//! Pure, zero-I/O `Decimal` algorithms for the Opportunity Discovery Radar.
-//!
-//! Combines four high-signal feeds:
-//! 1. 13F Fresh Conviction Clusters (specialist funds NEW or >=25% ADD, or >=2% weight; unheld only)
-//! 2. Real-Time SEC Schedule 13G/13D (>5% stake) filings from tracked specialist funds
-//! 3. Public-sponsor ClinicalTrials.gov Phase 2b/3 inflections
-//! 4. Specialist-backed 90-day dislocations (-25% to -50%) with healthy runway & zero distress
+//! Opportunity Discovery Radar: 13F clusters, 13D/G stakes, CT.gov inflections, PDUFA dates, and dislocations.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rust_decimal::{Decimal, dec};
 
-use crate::domain::discovery::{
-    ConvictionClusterDetail, Discovery13dgFiling, DiscoveryCandidate, DiscoveryCandidateState,
-    DiscoveryFeedCounts, DiscoveryFeedKind, DiscoveryPdufaEvent, DiscoveryRadarResponse,
-    DiscoveryTrialInflection, DislocationDetail, FdaPdufaDetail, Schedule13dgDetail,
-    TrialInflectionDetail, TrialInflectionKind, canonical_candidate_key,
-};
-use crate::domain::funds::{FundCategory, FundPositionAction};
+use crate::domain::discovery::{DiscoveryFeedKind::*, TrialInflectionKind::*, *};
+use crate::domain::funds::{FundCategory, FundPositionAction as FPA};
 use crate::domain::research::{ClinicalTrialSearchHit, IpoStatus, RunwayStatus, RunwaySummary};
 use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::engine::funds::{FundLatestQuarter, compute_smart_money_consensus};
+use crate::engine::math::{has_pipe, pick};
 use crate::ids::AssetId;
 
-/// Feed 1 cluster candidate paired with optional resolved ticker/name/asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvictionClusterCandidate {
     pub ticker: Option<String>,
@@ -32,7 +21,6 @@ pub struct ConvictionClusterCandidate {
     pub detail: ConvictionClusterDetail,
 }
 
-/// Feed 4 dislocation candidate for a tracked/cached asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DislocationCandidate {
     pub asset_id: AssetId,
@@ -41,31 +29,21 @@ pub struct DislocationCandidate {
     pub detail: DislocationDetail,
 }
 
-/// Feed 1: Identify unheld biotech securities where `>= 2` enabled specialist biotech funds
-/// opened `NEW` or `>= 25% ADD` positions in the latest quarter, or where at least 1 specialist
-/// holds `>= 2%` portfolio weight.
 pub fn detect_conviction_clusters(
     latest_quarters: &[FundLatestQuarter<'_>],
-    held_asset_ids: &HashSet<AssetId>,
-    held_tickers: &HashSet<String>,
+    held_ids: &HashSet<AssetId>,
+    held_tk: &HashSet<String>,
 ) -> Vec<ConvictionClusterCandidate> {
-    detect_conviction_clusters_with_ipo(
-        latest_quarters,
-        held_asset_ids,
-        held_tickers,
-        &HashMap::new(),
-    )
+    detect_conviction_clusters_with_ipo(latest_quarters, held_ids, held_tk, &HashMap::new())
 }
 
-/// Feed 1 detector that qualifies/discounts IPO debut-quarter 13F `NEW` appearances
-/// so pre-IPO VC conversions do not fire false open-market `NEW/ADD` clusters.
 pub fn detect_conviction_clusters_with_ipo(
     latest_quarters: &[FundLatestQuarter<'_>],
-    held_asset_ids: &HashSet<AssetId>,
-    held_tickers: &HashSet<String>,
+    held_ids: &HashSet<AssetId>,
+    held_tk: &HashSet<String>,
     ipo_by_key: &HashMap<String, IpoStatus>,
 ) -> Vec<ConvictionClusterCandidate> {
-    let specialist_quarters: Vec<FundLatestQuarter<'_>> = latest_quarters
+    let spec: Vec<_> = latest_quarters
         .iter()
         .filter(|fq| fq.fund.enabled && fq.fund.category == FundCategory::BiotechSpecialist)
         .map(|fq| FundLatestQuarter {
@@ -73,181 +51,125 @@ pub fn detect_conviction_clusters_with_ipo(
             summary: fq.summary,
         })
         .collect();
-
-    if specialist_quarters.is_empty() {
+    if spec.is_empty() {
         return Vec::new();
     }
 
-    let consensus = compute_smart_money_consensus(&specialist_quarters, false);
-    let mut out = Vec::new();
-
-    for row in consensus {
-        if row.asset_id.is_some_and(|id| held_asset_ids.contains(&id)) {
-            continue;
-        }
-        let norm_ticker = row
-            .ticker
-            .as_deref()
-            .map(|t| t.trim().to_ascii_uppercase())
-            .filter(|t| !t.is_empty());
-        if let Some(ref ticker) = norm_ticker
-            && held_tickers.contains(ticker)
-        {
-            continue;
-        }
-        if row.holders_count == 0 {
-            continue;
-        }
-
-        let ipo_status = norm_ticker
-            .as_deref()
-            .and_then(|t| ipo_by_key.get(t))
-            .or_else(|| ipo_by_key.get(&row.cusip.to_ascii_uppercase()))
-            .cloned();
-        let is_debut_quarter = ipo_status.as_ref().is_some_and(|s| s.is_ipo_debut_quarter);
-
-        let mut new_or_big_add_count = 0_usize;
-        let mut high_conviction_count = 0_usize;
-        let mut max_fund_weight_pct = Decimal::ZERO;
-
-        for fb in &row.funds {
-            if fb.action == FundPositionAction::Exited {
-                continue;
+    compute_smart_money_consensus(&spec, false)
+        .into_iter()
+        .filter_map(|row| {
+            if row.holders_count == 0 || row.asset_id.is_some_and(|id| held_ids.contains(&id)) {
+                return None;
             }
-            if fb.portfolio_weight_pct > max_fund_weight_pct {
-                max_fund_weight_pct = fb.portfolio_weight_pct;
+            let norm_t = row
+                .ticker
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_ascii_uppercase);
+            if norm_t.as_ref().is_some_and(|t| held_tk.contains(t)) {
+                return None;
             }
-            let is_new_or_big_add = (!is_debut_quarter && fb.action == FundPositionAction::New)
-                || (fb.action == FundPositionAction::Added
-                    && fb.share_delta_pct.is_some_and(|pct| pct >= dec!(25)));
-            if is_new_or_big_add {
-                new_or_big_add_count += 1;
+            let ipo_status = norm_t
+                .as_deref()
+                .and_then(|t| ipo_by_key.get(t))
+                .or_else(|| ipo_by_key.get(&row.cusip.to_ascii_uppercase()))
+                .cloned();
+            let debut = ipo_status.as_ref().is_some_and(|s| s.is_ipo_debut_quarter);
+            let (mut new_add, mut hi_conv, mut max_wt) = (0usize, 0usize, Decimal::ZERO);
+            for fb in row.funds.iter().filter(|f| f.action != FPA::Exited) {
+                max_wt = max_wt.max(fb.portfolio_weight_pct);
+                if (!debut && fb.action == FPA::New)
+                    || (fb.action == FPA::Added
+                        && fb.share_delta_pct.is_some_and(|p| p >= dec!(25)))
+                {
+                    new_add += 1;
+                }
+                if fb.portfolio_weight_pct >= dec!(2) {
+                    hi_conv += 1;
+                }
             }
-            if fb.portfolio_weight_pct >= dec!(2) {
-                high_conviction_count += 1;
-            }
-        }
-
-        if new_or_big_add_count >= 2 || high_conviction_count >= 1 {
-            out.push(ConvictionClusterCandidate {
-                ticker: row.ticker.clone(),
-                name: row.issuer_name.clone(),
+            (new_add >= 2 || hi_conv >= 1).then_some(ConvictionClusterCandidate {
+                ticker: row.ticker,
+                name: row.issuer_name,
                 asset_id: row.asset_id,
                 detail: ConvictionClusterDetail {
                     cusip: row.cusip,
                     specialist_holders_count: row.holders_count,
-                    new_or_big_add_count,
-                    high_conviction_count,
-                    max_fund_weight_pct,
+                    new_or_big_add_count: new_add,
+                    high_conviction_count: hi_conv,
+                    max_fund_weight_pct: max_wt,
                     total_specialist_value_usd: row.total_value_usd,
                     ipo_status,
                     funds: row.funds,
                 },
-            });
-        }
-    }
-
-    out
+            })
+        })
+        .collect()
 }
 
-/// Feed 2: Filter cached SEC Schedule 13G/13D (>5% stake) filings within the trailing 90 days,
-/// excluding explicit sub-5% exit amendments.
 pub fn filter_recent_13dg_filings(
     filings: &[Discovery13dgFiling],
     today: NaiveDate,
 ) -> Vec<Discovery13dgFiling> {
     let cutoff = today - Duration::days(90);
-    let min_stake = Decimal::from(5);
-    let mut recent: Vec<Discovery13dgFiling> = filings
+    let mut rec: Vec<_> = filings
         .iter()
-        .filter(|f| f.filing_date >= cutoff && f.ownership_pct.is_none_or(|p| p >= min_stake))
+        .filter(|f| f.filing_date >= cutoff && f.ownership_pct.is_none_or(|p| p >= dec!(5)))
         .cloned()
         .collect();
-    recent.sort_by(|a, b| {
+    rec.sort_by(|a, b| {
         b.filing_date
             .cmp(&a.filing_date)
             .then_with(|| a.accession_number.cmp(&b.accession_number))
     });
-    recent
+    rec
 }
 
-/// Feed 3: Classify whether a ClinicalTrials.gov hit represents an actionable Phase 2b/3
-/// inflection: either a newly started randomized Phase 2b/3 trial (`[today-180d, today+30d]`)
-/// or an active Phase 2/3 trial entering a `primary_completion_date` window 3-12 months out.
 pub fn classify_trial_inflection(
     hit: &ClinicalTrialSearchHit,
     today: NaiveDate,
 ) -> Option<TrialInflectionKind> {
-    let status = hit.overall_status.trim().to_ascii_uppercase();
     if !matches!(
-        status.as_str(),
+        hit.overall_status.trim().to_ascii_uppercase().as_str(),
         "RECRUITING" | "ACTIVE_NOT_RECRUITING" | "NOT_YET_RECRUITING"
     ) {
         return None;
     }
-
-    let phase_upper = hit.phase.trim().to_ascii_uppercase();
-    let is_p2_or_p3 = phase_upper.contains("PHASE2")
-        || phase_upper.contains("PHASE3")
-        || phase_upper.contains("PHASE 2")
-        || phase_upper.contains("PHASE 3");
-    if !is_p2_or_p3 {
+    let pu = hit.phase.trim().to_ascii_uppercase();
+    if !has_pipe(&pu, "PHASE2|PHASE3|PHASE 2|PHASE 3") {
         return None;
     }
-
-    let imminent_end = today + Duration::days(90);
-    let win_end = today + Duration::days(365);
-    if let Some(pcd) = hit.primary_completion_date
-        && pcd >= today
-        && pcd <= win_end
+    if let Some(pcd) = hit
+        .primary_completion_date
+        .filter(|&d| d >= today && d <= today + Duration::days(365))
     {
-        return Some(if pcd <= imminent_end {
-            TrialInflectionKind::ImminentReadout0To90d
-        } else {
-            TrialInflectionKind::PivotalWindow3To12m
-        });
+        return Some(pick(
+            pcd <= today + Duration::days(90),
+            ImminentReadout0To90d,
+            PivotalWindow3To12m,
+        ));
     }
-
-    let is_randomized = hit
-        .protocol
-        .as_ref()
-        .and_then(|p| p.allocation.as_deref())
-        .is_some_and(|alloc| {
-            let up = alloc.to_ascii_uppercase();
-            up.contains("RANDOMIZED")
-                && !up.contains("NON_RANDOMIZED")
-                && !up.contains("NON-RANDOMIZED")
-        });
-
-    if is_randomized {
-        let recent_start = today - Duration::days(180);
-        let future_grace = today + Duration::days(30);
-        let started_recently = hit
-            .protocol
-            .as_ref()
-            .and_then(|p| p.start_date)
-            .is_some_and(|sd| sd >= recent_start && sd <= future_grace);
-        let p2b_or_p3 = phase_upper.contains("PHASE3")
-            || phase_upper.contains("PHASE 3")
-            || hit.brief_title.to_ascii_lowercase().contains("phase 2b")
-            || hit.enrollment.unwrap_or(0) >= 60;
-        if started_recently && p2b_or_p3 {
-            return Some(TrialInflectionKind::NewRandomizedP2b3);
-        }
-    }
-
-    None
+    let proto = hit.protocol.as_ref()?;
+    let rand = proto.allocation.as_deref().is_some_and(|a| {
+        let up = a.to_ascii_uppercase();
+        up.contains("RANDOMIZED") && !has_pipe(&up, "NON_RANDOMIZED|NON-RANDOMIZED")
+    });
+    let recent = proto
+        .start_date
+        .is_some_and(|sd| sd >= today - Duration::days(180) && sd <= today + Duration::days(30));
+    let p2b_3 = has_pipe(&pu, "PHASE3|PHASE 3")
+        || hit.brief_title.to_ascii_lowercase().contains("phase 2b")
+        || hit.enrollment.unwrap_or(0) >= 60;
+    (rand && recent && p2b_3).then_some(NewRandomizedP2b3)
 }
 
-/// Feed 3: Convert a `ClinicalTrialSearchHit` into a cached `DiscoveryTrialInflection`
-/// if it passes `classify_trial_inflection`.
 pub fn trial_hit_to_inflection(
     hit: &ClinicalTrialSearchHit,
     ticker: Option<String>,
     today: NaiveDate,
     fetched_at: DateTime<Utc>,
 ) -> Option<DiscoveryTrialInflection> {
-    let inflection_kind = classify_trial_inflection(hit, today)?;
     Some(DiscoveryTrialInflection {
         nct_id: hit.nct_id.clone(),
         brief_title: hit.brief_title.clone(),
@@ -255,7 +177,7 @@ pub fn trial_hit_to_inflection(
         ticker,
         phase: hit.phase.clone(),
         overall_status: hit.overall_status.clone(),
-        inflection_kind,
+        inflection_kind: classify_trial_inflection(hit, today)?,
         conditions: hit.conditions.clone(),
         interventions: hit.interventions.clone(),
         enrollment: hit.enrollment,
@@ -266,126 +188,93 @@ pub fn trial_hit_to_inflection(
     })
 }
 
-/// Keep only cached trial inflections still relevant relative to `today`,
-/// dynamically promoting `PivotalWindow3To12m` rows into `ImminentReadout0To90d`
-/// as their primary completion date enters the 0–90d window.
 pub fn filter_trial_inflections(
     rows: &[DiscoveryTrialInflection],
     today: NaiveDate,
 ) -> Vec<DiscoveryTrialInflection> {
-    let recent_start = today - Duration::days(210);
-    let imminent_grace = today - Duration::days(7);
-    let imminent_end = today + Duration::days(90);
-    let win_end = today + Duration::days(370);
+    let (r_start, imm_grace) = (today - Duration::days(210), today - Duration::days(7));
+    let (imm_end, win_end) = (today + Duration::days(90), today + Duration::days(370));
     rows.iter()
         .filter_map(|row| {
             let keep = match row.inflection_kind {
-                TrialInflectionKind::ImminentReadout0To90d => row
+                ImminentReadout0To90d => row
                     .primary_completion_date
-                    .is_some_and(|pcd| pcd >= imminent_grace && pcd <= win_end),
-                TrialInflectionKind::PivotalWindow3To12m => row
+                    .is_some_and(|d| d >= imm_grace && d <= win_end),
+                PivotalWindow3To12m => row
                     .primary_completion_date
-                    .is_some_and(|pcd| pcd >= today && pcd <= win_end),
-                TrialInflectionKind::NewRandomizedP2b3 => {
-                    row.start_date.is_none_or(|sd| sd >= recent_start)
-                }
+                    .is_some_and(|d| d >= today && d <= win_end),
+                NewRandomizedP2b3 => row.start_date.is_none_or(|d| d >= r_start),
             };
             if !keep {
                 return None;
             }
-            let mut cloned = row.clone();
-            if cloned.inflection_kind == TrialInflectionKind::PivotalWindow3To12m
-                && cloned
-                    .primary_completion_date
-                    .is_some_and(|pcd| pcd >= today && pcd <= imminent_end)
+            let mut c = row.clone();
+            if c.inflection_kind == PivotalWindow3To12m
+                && c.primary_completion_date
+                    .is_some_and(|d| d >= today && d <= imm_end)
             {
-                cloned.inflection_kind = TrialInflectionKind::ImminentReadout0To90d;
+                c.inflection_kind = ImminentReadout0To90d;
             }
-            Some(cloned)
+            Some(c)
         })
         .collect()
 }
 
-/// Feed 4: Evaluate whether a specialist-backed ticker qualifies as a healthy 25-50%
-/// 90-day dislocation with healthy cash runway (>= 12m or CF+) and zero operational distress.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_specialist_dislocation(
     daily_prices: &BTreeMap<NaiveDate, Decimal>,
-    latest_quote_price: Option<Decimal>,
+    latest_px: Option<Decimal>,
     runway: Option<&RunwaySummary>,
-    forensics_distress_is_none: bool,
-    specialist_holders_count: usize,
-    max_fund_weight_pct: Decimal,
+    distress_none: bool,
+    holders: usize,
+    max_wt: Decimal,
     today: NaiveDate,
 ) -> Option<DislocationDetail> {
-    if specialist_holders_count == 0 || !forensics_distress_is_none {
+    if holders == 0 || !distress_none {
         return None;
     }
-
-    let runway = runway?;
-    let is_cf_pos = runway.status == RunwayStatus::CashFlowPositive;
-    let healthy_runway = is_cf_pos || runway.runway_months.is_some_and(|m| m >= dec!(12));
-    if !healthy_runway {
+    let r = runway?;
+    let cf_pos = r.status == RunwayStatus::CashFlowPositive;
+    if !cf_pos && r.runway_months.is_none_or(|m| m < dec!(12)) {
         return None;
     }
-
-    // Reference price near today - 90d within [today - 110d, today - 70d].
-    let target_90d = today - Duration::days(90);
-    let min_90d = today - Duration::days(110);
-    let max_90d = today - Duration::days(70);
-    let price_90d_ago = daily_prices
-        .range(min_90d..=max_90d)
+    let tgt90 = today - Duration::days(90);
+    let p90 = daily_prices
+        .range(today - Duration::days(110)..=today - Duration::days(70))
         .filter(|&(_, p)| *p > Decimal::ZERO)
-        .min_by_key(|(d, _)| (**d - target_90d).num_days().abs())
+        .min_by_key(|(d, _)| (**d - tgt90).num_days().abs())
         .map(|(_, p)| *p)?;
-
-    let latest_cutoff = today - Duration::days(14);
-    let latest_price = latest_quote_price
-        .filter(|&p| p > Decimal::ZERO)
-        .or_else(|| {
-            daily_prices
-                .range(latest_cutoff..=today)
-                .rev()
-                .map(|(_, p)| *p)
-                .find(|&p| p > Decimal::ZERO)
-        })?;
-
-    let hundred = dec!(100);
-    let return_90d_pct = ((latest_price - price_90d_ago) / price_90d_ago * hundred).round_dp(2);
-    // Qualifies when down 25% to 50% over 90 days.
-    if return_90d_pct > dec!(-25) || return_90d_pct < dec!(-50) {
+    let latest = latest_px.filter(|&p| p > Decimal::ZERO).or_else(|| {
+        daily_prices
+            .range(today - Duration::days(14)..=today)
+            .rev()
+            .map(|(_, p)| *p)
+            .find(|&p| p > Decimal::ZERO)
+    })?;
+    let ret90 = ((latest - p90) / p90 * dec!(100)).round_dp(2);
+    if !(-dec!(50)..=-dec!(25)).contains(&ret90) {
         return None;
     }
-
-    let peak_cutoff = today - Duration::days(95);
-    let peak_90d = daily_prices
-        .range(peak_cutoff..=today)
+    let dd90 = daily_prices
+        .range(today - Duration::days(95)..=today)
         .map(|(_, p)| *p)
-        .chain(std::iter::once(latest_price))
+        .chain(std::iter::once(latest))
         .filter(|&p| p > Decimal::ZERO)
-        .max();
-    let drawdown_from_90d_high_pct = peak_90d.and_then(|pk| {
-        if pk > Decimal::ZERO {
-            Some(((latest_price - pk) / pk * hundred).round_dp(2))
-        } else {
-            None
-        }
-    });
-
+        .max()
+        .map(|pk| ((latest - pk) / pk * dec!(100)).round_dp(2));
     Some(DislocationDetail {
-        return_90d_pct,
-        drawdown_from_90d_high_pct,
-        latest_price,
-        price_90d_ago,
-        runway_months: runway.runway_months,
-        is_cash_flow_positive: is_cf_pos,
-        specialist_holders_count,
-        max_fund_weight_pct,
-        forensics_distress: "none".to_string(),
+        return_90d_pct: ret90,
+        drawdown_from_90d_high_pct: dd90,
+        latest_price: latest,
+        price_90d_ago: p90,
+        runway_months: r.runway_months,
+        is_cash_flow_positive: cf_pos,
+        specialist_holders_count: holders,
+        max_fund_weight_pct: max_wt,
+        forensics_distress: "none".into(),
     })
 }
 
-/// Inputs required to assemble the unified `DiscoveryRadarResponse`.
 pub struct DiscoveryRadarInputs<'a> {
     pub today: NaiveDate,
     pub last_13dg_sync_at: Option<DateTime<Utc>>,
@@ -411,257 +300,277 @@ pub struct DiscoveryRadarInputs<'a> {
     pub ipo_status_by_key: &'a HashMap<String, IpoStatus>,
 }
 
-struct CandidateAccumulator {
-    candidate_key: String,
+struct CandAcc {
+    key: String,
     ticker: Option<String>,
     cusip: Option<String>,
     name: String,
     asset_id: Option<AssetId>,
     feeds: BTreeSet<DiscoveryFeedKind>,
-    conviction_cluster: Option<ConvictionClusterDetail>,
-    schedule_13dg: Option<Schedule13dgDetail>,
-    trial_inflection: Option<TrialInflectionDetail>,
-    fda_pdufa: Option<FdaPdufaDetail>,
-    dislocation: Option<DislocationDetail>,
+    cluster: Option<ConvictionClusterDetail>,
+    s13dg: Option<Schedule13dgDetail>,
+    trial: Option<TrialInflectionDetail>,
+    pdufa: Option<FdaPdufaDetail>,
+    disloc: Option<DislocationDetail>,
 }
 
-impl CandidateAccumulator {
-    fn new(candidate_key: String, ticker: Option<String>, name: String) -> Self {
-        Self {
-            candidate_key,
-            ticker,
-            cusip: None,
-            name,
-            asset_id: None,
-            feeds: BTreeSet::new(),
-            conviction_cluster: None,
-            schedule_13dg: None,
-            trial_inflection: None,
-            fda_pdufa: None,
-            dislocation: None,
-        }
+fn entry_acc<'a>(
+    map: &'a mut HashMap<String, CandAcc>,
+    key: String,
+    ticker: Option<String>,
+    cusip: Option<String>,
+    fb_name: String,
+    names: &HashMap<String, String>,
+    feed: DiscoveryFeedKind,
+) -> &'a mut CandAcc {
+    let acc = map.entry(key.clone()).or_insert_with(|| CandAcc {
+        key,
+        ticker: ticker.clone(),
+        cusip: cusip.clone(),
+        name: ticker
+            .as_ref()
+            .and_then(|t| names.get(t))
+            .cloned()
+            .unwrap_or(fb_name),
+        asset_id: None,
+        feeds: BTreeSet::new(),
+        cluster: None,
+        s13dg: None,
+        trial: None,
+        pdufa: None,
+        disloc: None,
+    });
+    if acc.ticker.is_none() {
+        acc.ticker = ticker;
     }
+    if acc.cusip.is_none() {
+        acc.cusip = cusip;
+    }
+    acc.feeds.insert(feed);
+    acc
 }
 
-/// Merge all four high-signal feeds, deduplicate by canonical candidate key, apply
-/// persistent dismiss/snooze filtering, and rank by signal confluence and strength.
 pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadarResponse {
-    let mut map: HashMap<String, CandidateAccumulator> = HashMap::new();
-
-    let norm_ticker = |t: Option<&str>| -> Option<String> {
+    let mut map: HashMap<String, CandAcc> = HashMap::new();
+    let nt = |t: Option<&str>| {
         t.map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_uppercase())
+            .map(str::to_ascii_uppercase)
     };
+    let win_cut = inputs
+        .window_days
+        .map(|d| inputs.today + Duration::days(d.clamp(1, 730)));
 
-    // 1. Conviction Clusters (unheld only, already filtered by detect_conviction_clusters)
     for c in inputs.clusters {
-        let ticker = norm_ticker(c.ticker.as_deref());
-        let cusip = Some(c.detail.cusip.clone());
-        let key = canonical_candidate_key(ticker.as_deref(), cusip.as_deref(), None);
-        let acc = map.entry(key.clone()).or_insert_with(|| {
-            let name = ticker
-                .as_ref()
-                .and_then(|t| inputs.asset_names_by_ticker.get(t))
-                .cloned()
-                .unwrap_or_else(|| c.name.clone());
-            CandidateAccumulator::new(key, ticker.clone(), name)
-        });
-        if acc.ticker.is_none() {
-            acc.ticker = ticker;
-        }
-        if acc.cusip.is_none() {
-            acc.cusip = cusip;
-        }
+        let (t, cu) = (nt(c.ticker.as_deref()), Some(c.detail.cusip.clone()));
+        let key = canonical_candidate_key(t.as_deref(), cu.as_deref(), None);
+        let acc = entry_acc(
+            &mut map,
+            key,
+            t,
+            cu,
+            c.name,
+            inputs.asset_names_by_ticker,
+            ConvictionCluster,
+        );
         if acc.asset_id.is_none() {
             acc.asset_id = c.asset_id;
         }
-        acc.feeds.insert(DiscoveryFeedKind::ConvictionCluster);
-        acc.conviction_cluster = Some(c.detail);
+        acc.cluster = Some(c.detail);
     }
 
-    // 2. Real-Time Schedule 13D/13G (>5% stakes) grouped by canonical candidate
-    let recent_13dg = filter_recent_13dg_filings(&inputs.filings_13dg, inputs.today);
-    let mut grouped_13dg: HashMap<String, Vec<Discovery13dgFiling>> = HashMap::new();
-    for f in recent_13dg {
-        let ticker = norm_ticker(f.ticker.as_deref());
-        let key = canonical_candidate_key(ticker.as_deref(), f.cusip.as_deref(), None);
-        grouped_13dg.entry(key).or_default().push(f);
+    let mut grp13: HashMap<String, Vec<Discovery13dgFiling>> = HashMap::new();
+    for f in filter_recent_13dg_filings(&inputs.filings_13dg, inputs.today) {
+        grp13
+            .entry(canonical_candidate_key(
+                nt(f.ticker.as_deref()).as_deref(),
+                f.cusip.as_deref(),
+                None,
+            ))
+            .or_default()
+            .push(f);
     }
-    for (key, mut filings) in grouped_13dg {
-        filings.sort_by(|a, b| {
+    for (key, mut fs) in grp13 {
+        fs.sort_by(|a, b| {
             b.filing_date
                 .cmp(&a.filing_date)
                 .then_with(|| a.accession_number.cmp(&b.accession_number))
         });
-        let latest_filing_date = filings[0].filing_date;
-        let days_since_latest = (inputs.today - latest_filing_date).num_days().max(0);
-        let max_ownership_pct = filings.iter().filter_map(|f| f.ownership_pct).max();
-        let has_activist_13d = filings.iter().any(|f| f.is_activist);
-        let ticker = filings
-            .iter()
-            .find_map(|f| norm_ticker(f.ticker.as_deref()));
-        let cusip = filings.iter().find_map(|f| f.cusip.clone());
-        let company = filings[0].subject_company.clone();
-
-        let acc = map.entry(key.clone()).or_insert_with(|| {
-            let name = ticker
-                .as_ref()
-                .and_then(|t| inputs.asset_names_by_ticker.get(t))
-                .cloned()
-                .unwrap_or(company);
-            CandidateAccumulator::new(key, ticker.clone(), name)
-        });
-        if acc.ticker.is_none() {
-            acc.ticker = ticker;
-        }
-        if acc.cusip.is_none() {
-            acc.cusip = cusip;
-        }
-        acc.feeds.insert(DiscoveryFeedKind::Schedule13dg);
-        acc.schedule_13dg = Some(Schedule13dgDetail {
-            filings,
-            latest_filing_date,
-            max_ownership_pct,
-            has_activist_13d,
-            days_since_latest,
+        let (lfd, mp, act) = (
+            fs[0].filing_date,
+            fs.iter().filter_map(|f| f.ownership_pct).max(),
+            fs.iter().any(|f| f.is_activist),
+        );
+        let (t, cu, cp) = (
+            fs.iter().find_map(|f| nt(f.ticker.as_deref())),
+            fs.iter().find_map(|f| f.cusip.clone()),
+            fs[0].subject_company.clone(),
+        );
+        let acc = entry_acc(
+            &mut map,
+            key,
+            t,
+            cu,
+            cp,
+            inputs.asset_names_by_ticker,
+            Schedule13dg,
+        );
+        acc.s13dg = Some(Schedule13dgDetail {
+            filings: fs,
+            latest_filing_date: lfd,
+            max_ownership_pct: mp,
+            has_activist_13d: act,
+            days_since_latest: (inputs.today - lfd).num_days().max(0),
         });
     }
 
-    // 3. Public-Sponsor Clinical Trial Inflections grouped by ticker or NCT
-    let window_cutoff = inputs
-        .window_days
-        .map(|d| inputs.today + Duration::days(d.clamp(1, 730)));
-    let active_trials: Vec<DiscoveryTrialInflection> =
-        filter_trial_inflections(&inputs.trial_inflections, inputs.today)
-            .into_iter()
-            .filter(|tr| match window_cutoff {
-                Some(cutoff) => tr
-                    .primary_completion_date
-                    .is_some_and(|pcd| pcd >= inputs.today && pcd <= cutoff),
-                None => true,
+    let mut grp_tr: HashMap<String, Vec<DiscoveryTrialInflection>> = HashMap::new();
+    for tr in filter_trial_inflections(&inputs.trial_inflections, inputs.today)
+        .into_iter()
+        .filter(|tr| {
+            win_cut.is_none_or(|c| {
+                tr.primary_completion_date
+                    .is_some_and(|d| d >= inputs.today && d <= c)
             })
-            .collect();
-    let mut grouped_trials: HashMap<String, Vec<DiscoveryTrialInflection>> = HashMap::new();
-    for tr in active_trials {
-        let ticker = norm_ticker(tr.ticker.as_deref());
-        let key = canonical_candidate_key(ticker.as_deref(), None, Some(&tr.nct_id));
-        grouped_trials.entry(key).or_default().push(tr);
+        })
+    {
+        grp_tr
+            .entry(canonical_candidate_key(
+                nt(tr.ticker.as_deref()).as_deref(),
+                None,
+                Some(&tr.nct_id),
+            ))
+            .or_default()
+            .push(tr);
     }
-    for (key, mut trials) in grouped_trials {
-        trials.sort_by(|a, b| {
+    for (key, mut ts) in grp_tr {
+        ts.sort_by(|a, b| {
             a.primary_completion_date
                 .cmp(&b.primary_completion_date)
                 .then_with(|| a.nct_id.cmp(&b.nct_id))
         });
-        let nearest_primary_completion = trials
-            .iter()
-            .filter_map(|t| t.primary_completion_date)
-            .min();
-        let has_new_randomized_p2b3 = trials
-            .iter()
-            .any(|t| t.inflection_kind == TrialInflectionKind::NewRandomizedP2b3);
-        let has_imminent_readout = trials
-            .iter()
-            .any(|t| t.inflection_kind == TrialInflectionKind::ImminentReadout0To90d);
-        let has_pivotal_window = trials
-            .iter()
-            .any(|t| t.inflection_kind == TrialInflectionKind::PivotalWindow3To12m);
-        let ticker = trials.iter().find_map(|t| norm_ticker(t.ticker.as_deref()));
-        let sponsor_name = trials[0].sponsor_name.clone();
-
-        let acc = map.entry(key.clone()).or_insert_with(|| {
-            let name = ticker
-                .as_ref()
-                .and_then(|t| inputs.asset_names_by_ticker.get(t))
-                .cloned()
-                .unwrap_or(sponsor_name);
-            CandidateAccumulator::new(key, ticker.clone(), name)
-        });
-        if acc.ticker.is_none() {
-            acc.ticker = ticker;
-        }
-        acc.feeds.insert(DiscoveryFeedKind::TrialInflection);
-        acc.trial_inflection = Some(TrialInflectionDetail {
-            trials,
-            nearest_primary_completion,
-            has_new_randomized_p2b3,
-            has_imminent_readout,
-            has_pivotal_window,
+        let t = ts.iter().find_map(|x| nt(x.ticker.as_deref()));
+        let acc = entry_acc(
+            &mut map,
+            key,
+            t,
+            None,
+            ts[0].sponsor_name.clone(),
+            inputs.asset_names_by_ticker,
+            TrialInflection,
+        );
+        acc.trial = Some(TrialInflectionDetail {
+            nearest_primary_completion: ts.iter().filter_map(|x| x.primary_completion_date).min(),
+            has_new_randomized_p2b3: ts.iter().any(|x| x.inflection_kind == NewRandomizedP2b3),
+            has_imminent_readout: ts
+                .iter()
+                .any(|x| x.inflection_kind == ImminentReadout0To90d),
+            has_pivotal_window: ts.iter().any(|x| x.inflection_kind == PivotalWindow3To12m),
+            trials: ts,
         });
     }
 
-    // 4. Upcoming FDA PDUFA Target Action Dates (untracked wire disclosures + watchlisted catalysts)
-    let mut grouped_pdufa: HashMap<String, Vec<DiscoveryPdufaEvent>> = HashMap::new();
-    for ev in inputs.pdufa_events {
-        if ev.pdufa_date < inputs.today {
-            continue;
-        }
-        if let Some(cutoff) = window_cutoff
-            && ev.pdufa_date > cutoff
-        {
-            continue;
-        }
-        let ticker = norm_ticker(ev.ticker.as_deref());
-        let key = if let Some(ref t) = ticker {
-            canonical_candidate_key(Some(t), None, None)
-        } else {
-            ev.event_key.clone()
-        };
-        grouped_pdufa.entry(key).or_default().push(ev);
+    let mut grp_pd: HashMap<String, Vec<DiscoveryPdufaEvent>> = HashMap::new();
+    for ev in inputs
+        .pdufa_events
+        .into_iter()
+        .filter(|e| e.pdufa_date >= inputs.today && win_cut.is_none_or(|c| e.pdufa_date <= c))
+    {
+        let key = nt(ev.ticker.as_deref()).map_or_else(
+            || ev.event_key.clone(),
+            |t| canonical_candidate_key(Some(&t), None, None),
+        );
+        grp_pd.entry(key).or_default().push(ev);
     }
-    for (key, mut events) in grouped_pdufa {
-        events.sort_by(|a, b| {
+    for (key, mut evs) in grp_pd {
+        evs.sort_by(|a, b| {
             a.pdufa_date
                 .cmp(&b.pdufa_date)
                 .then_with(|| a.event_key.cmp(&b.event_key))
         });
-        let nearest_pdufa_date = events[0].pdufa_date;
-        let days_until_nearest = (nearest_pdufa_date - inputs.today).num_days().max(0);
-        let ticker = events.iter().find_map(|e| norm_ticker(e.ticker.as_deref()));
-        let company_name = events[0].company_name.clone();
-
-        let acc = map.entry(key.clone()).or_insert_with(|| {
-            let name = ticker
-                .as_ref()
-                .and_then(|t| inputs.asset_names_by_ticker.get(t))
-                .cloned()
-                .unwrap_or(company_name);
-            CandidateAccumulator::new(key, ticker.clone(), name)
-        });
-        if acc.ticker.is_none() {
-            acc.ticker = ticker;
-        }
-        acc.feeds.insert(DiscoveryFeedKind::FdaPdufa);
-        acc.fda_pdufa = Some(FdaPdufaDetail {
-            events,
-            nearest_pdufa_date,
-            days_until_nearest,
+        let (nd, t, cp) = (
+            evs[0].pdufa_date,
+            evs.iter().find_map(|e| nt(e.ticker.as_deref())),
+            evs[0].company_name.clone(),
+        );
+        let acc = entry_acc(
+            &mut map,
+            key,
+            t,
+            None,
+            cp,
+            inputs.asset_names_by_ticker,
+            FdaPdufa,
+        );
+        acc.pdufa = Some(FdaPdufaDetail {
+            events: evs,
+            nearest_pdufa_date: nd,
+            days_until_nearest: (nd - inputs.today).num_days().max(0),
         });
     }
 
-    // 5. Specialist-Backed Dislocations
     for d in inputs.dislocations {
-        let ticker = d.ticker.trim().to_ascii_uppercase();
-        let key = canonical_candidate_key(Some(&ticker), None, None);
-        let acc = map.entry(key.clone()).or_insert_with(|| {
-            CandidateAccumulator::new(key, Some(ticker.clone()), d.name.clone())
-        });
+        let t = d.ticker.trim().to_ascii_uppercase();
+        let acc = entry_acc(
+            &mut map,
+            canonical_candidate_key(Some(&t), None, None),
+            Some(t),
+            None,
+            d.name,
+            inputs.asset_names_by_ticker,
+            SpecialistDislocation,
+        );
         if acc.asset_id.is_none() {
             acc.asset_id = Some(d.asset_id);
         }
-        acc.feeds.insert(DiscoveryFeedKind::SpecialistDislocation);
-        acc.dislocation = Some(d.detail);
+        acc.disloc = Some(d.detail);
     }
 
-    let mut counts = DiscoveryFeedCounts::default();
-    let mut visible = Vec::new();
-
+    let (mut counts, mut visible) = (DiscoveryFeedCounts::default(), Vec::new());
     for mut acc in map.into_values() {
-        if acc.asset_id.is_none()
-            && let Some(ref t) = acc.ticker
+        acc.asset_id = acc.asset_id.or_else(|| {
+            acc.ticker
+                .as_ref()
+                .and_then(|t| inputs.asset_ids_by_ticker.get(t).copied())
+        });
+        let hidden_state = inputs.states_by_key.get(&acc.key).cloned();
+        if hidden_state
+            .as_ref()
+            .is_some_and(|s| s.is_active_hidden(inputs.today))
         {
-            acc.asset_id = inputs.asset_ids_by_ticker.get(t).copied();
+            counts.hidden_count += 1;
+            if !inputs.include_hidden {
+                continue;
+            }
+        }
+        let near_cat = match (
+            acc.trial
+                .as_ref()
+                .and_then(|t| t.nearest_primary_completion),
+            acc.pdufa.as_ref().map(|p| p.nearest_pdufa_date),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if (inputs.public_only && acc.ticker.is_none())
+            || win_cut.is_some_and(|c| !near_cat.is_some_and(|d| d >= inputs.today && d <= c))
+        {
+            continue;
+        }
+        let feeds: Vec<_> = acc.feeds.iter().copied().collect();
+        let (primary_feed, signal_score, headline) = score_and_headline(&acc);
+        counts.total += 1;
+        for fk in &feeds {
+            match fk {
+                ConvictionCluster => counts.conviction_cluster += 1,
+                Schedule13dg => counts.schedule_13dg += 1,
+                TrialInflection => counts.trial_inflection += 1,
+                FdaPdufa => counts.fda_pdufa += 1,
+                SpecialistDislocation => counts.specialist_dislocation += 1,
+            }
+        }
+        if inputs.feed_filter.is_some_and(|f| !feeds.contains(&f)) {
+            continue;
         }
         let is_held = acc
             .asset_id
@@ -670,71 +579,18 @@ pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadar
                 .ticker
                 .as_ref()
                 .is_some_and(|t| inputs.held_tickers.contains(t));
-        let in_watchlist = acc
+        let in_watch = acc
             .asset_id
             .is_some_and(|id| inputs.watchlist_asset_ids.contains(&id))
             || acc
                 .ticker
                 .as_ref()
                 .is_some_and(|t| inputs.watchlist_tickers.contains(t));
-
-        let hidden_state = inputs.states_by_key.get(&acc.candidate_key).cloned();
-        let is_hidden = hidden_state
-            .as_ref()
-            .is_some_and(|s| s.is_active_hidden(inputs.today));
-        if is_hidden {
-            counts.hidden_count += 1;
-            if !inputs.include_hidden {
-                continue;
-            }
-        }
-
-        let nearest_catalyst_date = match (
-            acc.trial_inflection
-                .as_ref()
-                .and_then(|t| t.nearest_primary_completion),
-            acc.fda_pdufa.as_ref().map(|p| p.nearest_pdufa_date),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-
-        if inputs.public_only && acc.ticker.is_none() {
-            continue;
-        }
-        if let Some(cutoff) = window_cutoff
-            && !nearest_catalyst_date.is_some_and(|d| d >= inputs.today && d <= cutoff)
-        {
-            continue;
-        }
-
-        let feeds: Vec<DiscoveryFeedKind> = acc.feeds.iter().copied().collect();
-        let (primary_feed, signal_score, headline) = score_and_headline(&acc);
-
-        counts.total += 1;
-        for fk in &feeds {
-            match fk {
-                DiscoveryFeedKind::ConvictionCluster => counts.conviction_cluster += 1,
-                DiscoveryFeedKind::Schedule13dg => counts.schedule_13dg += 1,
-                DiscoveryFeedKind::TrialInflection => counts.trial_inflection += 1,
-                DiscoveryFeedKind::FdaPdufa => counts.fda_pdufa += 1,
-                DiscoveryFeedKind::SpecialistDislocation => counts.specialist_dislocation += 1,
-            }
-        }
-
-        if let Some(filter) = inputs.feed_filter
-            && !feeds.contains(&filter)
-        {
-            continue;
-        }
-
         let scorecard = acc
             .asset_id
             .and_then(|id| inputs.scorecards_by_asset.get(&id).cloned());
         let ipo_status = acc
-            .conviction_cluster
+            .cluster
             .as_ref()
             .and_then(|c| c.ipo_status.clone())
             .or_else(|| {
@@ -755,36 +611,34 @@ pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadar
             });
 
         visible.push(DiscoveryCandidate {
-            candidate_key: acc.candidate_key,
+            candidate_key: acc.key,
             ticker: acc.ticker,
             cusip: acc.cusip,
             name: acc.name,
             asset_id: acc.asset_id,
             is_held,
-            in_watchlist,
+            in_watchlist: in_watch,
             primary_feed,
             feeds,
             signal_score,
             headline,
-            conviction_cluster: acc.conviction_cluster,
-            schedule_13dg: acc.schedule_13dg,
-            trial_inflection: acc.trial_inflection,
-            fda_pdufa: acc.fda_pdufa,
-            dislocation: acc.dislocation,
-            nearest_catalyst_date,
+            conviction_cluster: acc.cluster,
+            schedule_13dg: acc.s13dg,
+            trial_inflection: acc.trial,
+            fda_pdufa: acc.pdufa,
+            dislocation: acc.disloc,
+            nearest_catalyst_date: near_cat,
             hidden_state,
             scorecard,
             ipo_status,
         });
     }
-
     visible.sort_by(|a, b| {
         b.signal_score
             .cmp(&a.signal_score)
             .then_with(|| a.ticker.cmp(&b.ticker))
             .then_with(|| a.name.cmp(&b.name))
     });
-
     DiscoveryRadarResponse {
         as_of: inputs.today,
         last_13dg_sync_at: inputs.last_13dg_sync_at,
@@ -795,143 +649,97 @@ pub fn build_discovery_radar(inputs: DiscoveryRadarInputs<'_>) -> DiscoveryRadar
     }
 }
 
-fn score_and_headline(acc: &CandidateAccumulator) -> (DiscoveryFeedKind, i32, String) {
-    let mut best_feed = DiscoveryFeedKind::TrialInflection;
-    let mut best_part = i32::MIN;
-    let mut total = 0_i32;
-    let mut headlines: Vec<String> = Vec::new();
-
-    if let Some(ref s) = acc.schedule_13dg {
-        let mut pts = if s.days_since_latest <= 14 { 45 } else { 32 };
-        if s.has_activist_13d {
-            pts += 10;
+fn score_and_headline(acc: &CandAcc) -> (DiscoveryFeedKind, i32, String) {
+    let (mut bf, mut bp, mut tot, mut hs) = (TrialInflection, i32::MIN, 0i32, Vec::new());
+    let mut rec = |pts: i32, fk, h: String| {
+        tot += pts;
+        if pts > bp {
+            (bp, bf) = (pts, fk);
         }
-        total += pts;
-        if pts > best_part {
-            best_part = pts;
-            best_feed = DiscoveryFeedKind::Schedule13dg;
-        }
-        let first = &s.filings[0];
-        let pct_str = s
-            .max_ownership_pct
-            .map(|p| format!("{p:.1}%"))
-            .unwrap_or_else(|| {
-                if first.form_type.to_ascii_uppercase().contains("/A") {
-                    "amended stake".to_string()
-                } else {
-                    ">5%".to_string()
-                }
-            });
-        headlines.push(format!(
-            "{} {} {} ({}d ago)",
-            first.fund_short_name, first.form_type, pct_str, s.days_since_latest
-        ));
+        hs.push(h);
+    };
+    if let Some(ref s) = acc.s13dg {
+        let pts = pick(s.days_since_latest <= 14, 45, 32) + pick(s.has_activist_13d, 10, 0);
+        let f = &s.filings[0];
+        let pct = s.max_ownership_pct.map_or_else(
+            || {
+                pick(
+                    f.form_type.to_ascii_uppercase().contains("/A"),
+                    "amended stake",
+                    ">5%",
+                )
+                .into()
+            },
+            |p| format!("{p:.1}%"),
+        );
+        let (fnm, ft, d) = (&f.fund_short_name, &f.form_type, s.days_since_latest);
+        rec(pts, Schedule13dg, format!("{fnm} {ft} {pct} ({d}d ago)"));
     }
-
-    if let Some(ref c) = acc.conviction_cluster {
-        let is_debut = c
+    if let Some(ref c) = acc.cluster {
+        let deb = c
             .ipo_status
             .as_ref()
-            .is_some_and(|s| s.is_ipo_debut_quarter);
-        let base_pts = if is_debut && c.new_or_big_add_count == 0 {
-            22
+            .is_some_and(|s| s.is_ipo_debut_quarter)
+            && c.new_or_big_add_count == 0;
+        let pts = pick(deb, 22, 35)
+            + (c.new_or_big_add_count as i32) * 8
+            + (c.high_conviction_count as i32) * 5;
+        let (shc, nac, mw) = (
+            c.specialist_holders_count,
+            c.new_or_big_add_count,
+            c.max_fund_weight_pct,
+        );
+        let h = if deb {
+            format!("IPO debut · {shc} specialist funds (pre-IPO/IPO positions, max {mw:.1}% wt)")
         } else {
-            35
+            format!("{shc} specialist funds ({nac} NEW/ADD>=25%, max {mw:.1}% wt)")
         };
-        let pts =
-            base_pts + (c.new_or_big_add_count as i32) * 8 + (c.high_conviction_count as i32) * 5;
-        total += pts;
-        if pts > best_part {
-            best_part = pts;
-            best_feed = DiscoveryFeedKind::ConvictionCluster;
-        }
-        if is_debut && c.new_or_big_add_count == 0 {
-            headlines.push(format!(
-                "IPO debut · {} specialist funds (pre-IPO/IPO positions, max {:.1}% wt)",
-                c.specialist_holders_count, c.max_fund_weight_pct
-            ));
-        } else {
-            headlines.push(format!(
-                "{} specialist funds ({} NEW/ADD>=25%, max {:.1}% wt)",
-                c.specialist_holders_count, c.new_or_big_add_count, c.max_fund_weight_pct
-            ));
-        }
+        rec(pts, ConvictionCluster, h);
     }
-
-    if let Some(ref d) = acc.dislocation {
-        let pts = 35
-            + if d.max_fund_weight_pct >= dec!(2) {
-                6
-            } else {
-                0
-            };
-        total += pts;
-        if pts > best_part {
-            best_part = pts;
-            best_feed = DiscoveryFeedKind::SpecialistDislocation;
-        }
-        let runway_txt = if d.is_cash_flow_positive {
-            "CF+".to_string()
+    if let Some(ref d) = acc.disloc {
+        let pts = 35 + pick(d.max_fund_weight_pct >= dec!(2), 6, 0);
+        let rw = if d.is_cash_flow_positive {
+            "CF+".into()
         } else {
             d.runway_months
-                .map(|m| format!("{:.0}m runway", m))
-                .unwrap_or_else(|| "healthy cash".into())
+                .map_or_else(|| "healthy cash".into(), |m| format!("{m:.0}m runway"))
         };
-        headlines.push(format!(
-            "{:.1}% 90d, {}, {} specialist holders, 0 distress",
-            d.return_90d_pct, runway_txt, d.specialist_holders_count
-        ));
+        let (ret, hc) = (d.return_90d_pct, d.specialist_holders_count);
+        rec(
+            pts,
+            SpecialistDislocation,
+            format!("{ret:.1}% 90d, {rw}, {hc} specialist holders, 0 distress"),
+        );
     }
-
-    if let Some(ref p) = acc.fda_pdufa {
-        let pts = if p.days_until_nearest <= 90 { 44 } else { 34 };
-        total += pts;
-        if pts > best_part {
-            best_part = pts;
-            best_feed = DiscoveryFeedKind::FdaPdufa;
-        }
-        let first = &p.events[0];
-        let app = first.application_type.as_deref().unwrap_or("FDA");
-        headlines.push(format!(
-            "PDUFA {} ({app}, {}d) — {}",
-            p.nearest_pdufa_date, p.days_until_nearest, first.source
-        ));
+    if let Some(ref p) = acc.pdufa {
+        let pts = pick(p.days_until_nearest <= 90, 44, 34);
+        let (f, npd, du) = (&p.events[0], p.nearest_pdufa_date, p.days_until_nearest);
+        let (at, src) = (f.application_type.as_deref().unwrap_or("FDA"), &f.source);
+        rec(pts, FdaPdufa, format!("PDUFA {npd} ({at}, {du}d) — {src}"));
     }
-
-    if let Some(ref t) = acc.trial_inflection {
-        let mut pts = if acc.ticker.is_some() { 30 } else { 18 };
-        if t.has_imminent_readout {
-            pts += 10;
-        } else if t.has_pivotal_window {
-            pts += 5;
-        }
-        total += pts;
-        if pts > best_part {
-            best_feed = DiscoveryFeedKind::TrialInflection;
-        }
-        let first = &t.trials[0];
-        let timing = first
+    if let Some(ref t) = acc.trial {
+        let pts = pick(acc.ticker.is_some(), 30, 18)
+            + if t.has_imminent_readout {
+                10
+            } else {
+                pick(t.has_pivotal_window, 5, 0)
+            };
+        let f = &t.trials[0];
+        let tm = f
             .primary_completion_date
             .map(|d| format!("PCD {d}"))
-            .or_else(|| first.start_date.map(|d| format!("started {d}")))
-            .unwrap_or_else(|| first.overall_status.clone());
-        headlines.push(format!(
-            "{} {} ({}, {})",
-            first.nct_id,
-            first.phase,
-            first.inflection_kind.label(),
-            timing
-        ));
+            .or_else(|| f.start_date.map(|d| format!("started {d}")))
+            .unwrap_or_else(|| f.overall_status.clone());
+        let (nid, ph, il) = (&f.nct_id, &f.phase, f.inflection_kind.label());
+        rec(pts, TrialInflection, format!("{nid} {ph} ({il}, {tm})"));
     }
-
     if acc.feeds.len() > 1 {
-        total += ((acc.feeds.len() - 1) as i32) * 25;
+        tot += ((acc.feeds.len() - 1) as i32) * 25;
     }
     if acc.ticker.is_some() {
-        total += 5;
+        tot += 5;
     }
-
-    (best_feed, total, headlines.join(" · "))
+    (bf, tot, hs.join(" · "))
 }
 
 #[cfg(test)]
@@ -939,44 +747,41 @@ mod tests {
     use super::*;
     use crate::domain::discovery::DiscoveryStateKind;
     use crate::domain::funds::{FundHoldingDiff, FundQuarterSummary, PutCall};
-    use crate::domain::research::TrialProtocolDetails;
+    use crate::domain::research::{BiotechFinancials, TrialProtocolDetails};
+    use crate::engine::research::compute_runway;
     use crate::engine::test_fixtures::{tracked_fund as make_fund, trial_hit, ymd as d};
     use crate::ids::TrackedFundId;
 
-    fn make_holding_diff(
-        cusip: &str,
-        ticker: &str,
-        issuer: &str,
-        asset_id: Option<AssetId>,
-        action: FundPositionAction,
-        share_delta_pct: Option<Decimal>,
-        weight_pct: Decimal,
+    fn hdiff(
+        cu: &str,
+        tk: &str,
+        iss: &str,
+        aid: Option<AssetId>,
+        act: FPA,
+        sdp: Option<Decimal>,
+        wt: Decimal,
     ) -> FundHoldingDiff {
         FundHoldingDiff {
-            cusip: cusip.into(),
+            cusip: cu.into(),
             put_call: PutCall::Equity,
-            issuer_name: issuer.into(),
+            issuer_name: iss.into(),
             title_of_class: "COM".into(),
-            ticker: Some(ticker.into()),
+            ticker: Some(tk.into()),
             exchange: Some("NMS".into()),
-            asset_id,
+            asset_id: aid,
             shares: dec!(100000),
             prior_shares: dec!(70000),
             share_delta: dec!(30000),
-            share_delta_pct,
+            share_delta_pct: sdp,
             value_usd: dec!(5000000),
             prior_value_usd: dec!(3500000),
             value_delta_usd: dec!(1500000),
-            portfolio_weight_pct: weight_pct,
-            action,
+            portfolio_weight_pct: wt,
+            action: act,
         }
     }
 
-    fn q_summary(
-        new_count: usize,
-        added_count: usize,
-        holdings: Vec<FundHoldingDiff>,
-    ) -> FundQuarterSummary {
+    fn qsum(new_c: usize, add_c: usize, holdings: Vec<FundHoldingDiff>) -> FundQuarterSummary {
         FundQuarterSummary {
             period_of_report: d(2026, 9, 30),
             filing_date: d(2026, 11, 14),
@@ -984,8 +789,8 @@ mod tests {
             total_value_usd: dec!(100000000),
             prior_total_value_usd: Some(dec!(90000000)),
             total_positions: holdings.len(),
-            new_count,
-            added_count,
+            new_count: new_c,
+            added_count: add_c,
             unchanged_count: 0,
             trimmed_count: 0,
             exited_count: 0,
@@ -995,53 +800,55 @@ mod tests {
 
     #[test]
     fn conviction_clusters_require_two_new_adds_or_high_weight_and_exclude_held() {
-        let f1 = make_fund("Baker Bros", FundCategory::BiotechSpecialist);
-        let f2 = make_fund("RA Capital", FundCategory::BiotechSpecialist);
-        let f3 = make_fund("Generalist", FundCategory::Generalist);
-        let held_id = AssetId::new();
-        let s1 = q_summary(
+        let (f1, f2, f3, held_id) = (
+            make_fund("Baker Bros", FundCategory::BiotechSpecialist),
+            make_fund("RA Capital", FundCategory::BiotechSpecialist),
+            make_fund("Generalist", FundCategory::Generalist),
+            AssetId::new(),
+        );
+        let s1 = qsum(
             1,
             1,
             vec![
-                make_holding_diff(
+                hdiff(
                     "92337R101",
                     "VERA",
                     "Vera Therapeutics",
                     None,
-                    FundPositionAction::New,
+                    FPA::New,
                     None,
                     dec!(1.4),
                 ),
-                make_holding_diff(
+                hdiff(
                     "92686J106",
                     "VKTX",
                     "Viking Therapeutics",
                     Some(held_id),
-                    FundPositionAction::New,
+                    FPA::New,
                     None,
                     dec!(3.0),
                 ),
             ],
         );
-        let s2 = q_summary(
+        let s2 = qsum(
             0,
             2,
             vec![
-                make_holding_diff(
+                hdiff(
                     "92337R101",
                     "VERA",
                     "Vera Therapeutics",
                     None,
-                    FundPositionAction::Added,
+                    FPA::Added,
                     Some(dec!(40)),
                     dec!(1.2),
                 ),
-                make_holding_diff(
+                hdiff(
                     "000000999",
                     "NOPE",
                     "Ignored Biotech",
                     None,
-                    FundPositionAction::Added,
+                    FPA::Added,
                     Some(dec!(10)),
                     dec!(0.5),
                 ),
@@ -1049,21 +856,21 @@ mod tests {
         );
         let s3 = FundQuarterSummary {
             prior_total_value_usd: None,
-            ..q_summary(
+            ..qsum(
                 1,
                 0,
-                vec![make_holding_diff(
+                vec![hdiff(
                     "000000999",
                     "NOPE",
                     "Ignored Biotech",
                     None,
-                    FundPositionAction::New,
+                    FPA::New,
                     None,
                     dec!(5.0),
                 )],
             )
         };
-        let quarters = vec![
+        let lq = [
             FundLatestQuarter {
                 fund: &f1,
                 summary: &s1,
@@ -1077,20 +884,22 @@ mod tests {
                 summary: &s3,
             },
         ];
-        let clusters = detect_conviction_clusters(
-            &quarters,
+        let cs = detect_conviction_clusters(
+            &lq,
             &HashSet::from([held_id]),
-            &HashSet::from(["VKTX".to_string()]),
+            &HashSet::from(["VKTX".into()]),
         );
-        assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].ticker.as_deref(), Some("VERA"));
-        assert_eq!(clusters[0].detail.new_or_big_add_count, 2);
+        assert!(
+            cs.len() == 1
+                && cs[0].ticker.as_deref() == Some("VERA")
+                && cs[0].detail.new_or_big_add_count == 2
+        );
     }
 
     #[test]
     fn trial_inflections_classify_randomized_start_and_pivotal_window() {
         let today = d(2026, 12, 17);
-        let pivotal = ClinicalTrialSearchHit {
+        let piv = ClinicalTrialSearchHit {
             brief_title: "Phase 3 Study of X".into(),
             sponsor: "Vera Therapeutics".into(),
             conditions: vec!["IgAN".into()],
@@ -1100,11 +909,10 @@ mod tests {
             ..trial_hit("NCT06000001", "PHASE3", "ACTIVE_NOT_RECRUITING")
         };
         assert_eq!(
-            classify_trial_inflection(&pivotal, today),
-            Some(TrialInflectionKind::PivotalWindow3To12m)
+            classify_trial_inflection(&piv, today),
+            Some(PivotalWindow3To12m)
         );
-
-        let new_rand = ClinicalTrialSearchHit {
+        let nr = ClinicalTrialSearchHit {
             brief_title: "Phase 2b Randomized Study".into(),
             sponsor: "Structure Therapeutics".into(),
             conditions: vec!["Obesity".into()],
@@ -1119,79 +927,92 @@ mod tests {
             ..trial_hit("NCT06000002", "PHASE2", "RECRUITING")
         };
         assert_eq!(
-            classify_trial_inflection(&new_rand, today),
-            Some(TrialInflectionKind::NewRandomizedP2b3)
+            classify_trial_inflection(&nr, today),
+            Some(NewRandomizedP2b3)
         );
     }
 
     #[test]
     fn specialist_dislocation_enforces_drawdown_runway_and_zero_distress() {
-        use crate::domain::research::BiotechFinancials;
-        use crate::engine::research::compute_runway;
-
         let today = d(2026, 12, 17);
-        let mut prices = BTreeMap::new();
-        prices.insert(today - Duration::days(90), dec!(60));
-        prices.insert(today - Duration::days(60), dec!(65));
-        prices.insert(today, dec!(39.6)); // -34%
-
+        let mut pxs = BTreeMap::from([
+            (today - Duration::days(90), dec!(60)),
+            (today - Duration::days(60), dec!(65)),
+            (today, dec!(39.6)),
+        ]);
         let mut fin = BiotechFinancials::empty(AssetId::new(), "USD");
-        fin.override_cash = Some(dec!(500000000));
-        fin.override_quarterly_burn = Some(dec!(50000000));
-        fin.override_updated_at = Some(Utc::now());
-        let healthy = compute_runway(&fin, today);
+        (
+            fin.override_cash,
+            fin.override_quarterly_burn,
+            fin.override_updated_at,
+        ) = (
+            Some(dec!(500000000)),
+            Some(dec!(50000000)),
+            Some(Utc::now()),
+        );
+        let hl = compute_runway(&fin, today);
+        let ev = |px, ok, p: &_| {
+            evaluate_specialist_dislocation(p, Some(px), Some(&hl), ok, 2, dec!(3.1), today)
+        };
+        assert!(
+            ev(dec!(39.6), true, &pxs).unwrap().return_90d_pct == dec!(-34.00)
+                && ev(dec!(39.6), false, &pxs).is_none()
+        );
+        pxs.insert(today, dec!(51));
+        assert!(ev(dec!(51), true, &pxs).is_none());
+    }
 
-        let hit = evaluate_specialist_dislocation(
-            &prices,
-            Some(dec!(39.6)),
-            Some(&healthy),
-            true,
-            2,
-            dec!(3.1),
+    #[allow(clippy::too_many_arguments)]
+    fn run_radar(
+        today: NaiveDate,
+        win: Option<i64>,
+        pub_o: bool,
+        inc_h: bool,
+        f13: Vec<Discovery13dgFiling>,
+        tri: Vec<DiscoveryTrialInflection>,
+        pdufa: Vec<DiscoveryPdufaEvent>,
+        ids: &HashMap<String, AssetId>,
+        states: &HashMap<String, DiscoveryCandidateState>,
+    ) -> DiscoveryRadarResponse {
+        let (es, ei, en, esc, eipo) = (
+            HashSet::new(),
+            HashSet::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        build_discovery_radar(DiscoveryRadarInputs {
             today,
-        )
-        .expect("should qualify");
-        assert_eq!(hit.return_90d_pct, dec!(-34.00));
-
-        // Distress present -> disqualified
-        assert!(
-            evaluate_specialist_dislocation(
-                &prices,
-                Some(dec!(39.6)),
-                Some(&healthy),
-                false,
-                2,
-                dec!(3.1),
-                today,
-            )
-            .is_none()
-        );
-
-        // Shallow -15% -> disqualified
-        prices.insert(today, dec!(51));
-        assert!(
-            evaluate_specialist_dislocation(
-                &prices,
-                Some(dec!(51)),
-                Some(&healthy),
-                true,
-                2,
-                dec!(3.1),
-                today,
-            )
-            .is_none()
-        );
+            last_13dg_sync_at: None,
+            last_trials_sync_at: None,
+            last_pdufa_sync_at: None,
+            feed_filter: None,
+            window_days: win,
+            public_only: pub_o,
+            include_hidden: inc_h,
+            held_asset_ids: &ei,
+            held_tickers: &es,
+            watchlist_asset_ids: &ei,
+            watchlist_tickers: &es,
+            clusters: Vec::new(),
+            filings_13dg: f13,
+            trial_inflections: tri,
+            pdufa_events: pdufa,
+            dislocations: Vec::new(),
+            asset_ids_by_ticker: ids,
+            asset_names_by_ticker: &en,
+            states_by_key: states,
+            scorecards_by_asset: &esc,
+            ipo_status_by_key: &eipo,
+        })
     }
 
     #[test]
     fn radar_merges_feeds_and_respects_dismiss_snooze_state() {
-        let today = d(2026, 12, 17);
-        let fund_id = TrackedFundId::new();
-        let asset_id = AssetId::new();
-
-        let filings_13dg = vec![Discovery13dgFiling {
+        let (today, aid) = (d(2026, 12, 17), AssetId::new());
+        let f13 = vec![Discovery13dgFiling {
             accession_number: "0001-26-0001".into(),
-            fund_id,
+            fund_id: TrackedFundId::new(),
             fund_short_name: "RA Capital".into(),
             form_type: "SC 13G".into(),
             filing_date: today - Duration::days(3),
@@ -1204,14 +1025,14 @@ mod tests {
             sec_url: "https://sec.gov/1".into(),
             fetched_at: Utc::now(),
         }];
-        let trial_inflections = vec![DiscoveryTrialInflection {
+        let tri = vec![DiscoveryTrialInflection {
             nct_id: "NCT06598765".into(),
             brief_title: "ACCESS-2".into(),
             sponsor_name: "Structure Therapeutics".into(),
             ticker: Some("GPCR".into()),
             phase: "PHASE2".into(),
             overall_status: "RECRUITING".into(),
-            inflection_kind: TrialInflectionKind::NewRandomizedP2b3,
+            inflection_kind: NewRandomizedP2b3,
             conditions: vec!["Obesity".into()],
             interventions: vec!["GSBR-1290".into()],
             enrollment: Some(180),
@@ -1220,9 +1041,7 @@ mod tests {
             allocation: Some("RANDOMIZED".into()),
             fetched_at: Utc::now(),
         }];
-
-        let mut states = HashMap::new();
-        states.insert(
+        let st = HashMap::from([(
             "ticker:GPCR".into(),
             DiscoveryCandidateState {
                 candidate_key: "ticker:GPCR".into(),
@@ -1232,75 +1051,32 @@ mod tests {
                 reason: "Wait for readout".into(),
                 updated_at: Utc::now(),
             },
+        )]);
+        let ids = HashMap::from([("GPCR".into(), aid)]);
+        let hid = run_radar(
+            today,
+            None,
+            false,
+            false,
+            f13.clone(),
+            tri.clone(),
+            Vec::new(),
+            &ids,
+            &st,
         );
-
-        let asset_ids_by_ticker = HashMap::from([("GPCR".to_string(), asset_id)]);
-        let asset_names_by_ticker = HashMap::new();
-        let empty_set = HashSet::new();
-        let empty_ids = HashSet::new();
-        let scorecards = HashMap::new();
-        let empty_ipo = HashMap::new();
-
-        let hidden_resp = build_discovery_radar(DiscoveryRadarInputs {
-            today,
-            last_13dg_sync_at: None,
-            last_trials_sync_at: None,
-            last_pdufa_sync_at: None,
-            feed_filter: None,
-            window_days: None,
-            public_only: false,
-            include_hidden: false,
-            held_asset_ids: &empty_ids,
-            held_tickers: &empty_set,
-            watchlist_asset_ids: &empty_ids,
-            watchlist_tickers: &empty_set,
-            clusters: Vec::new(),
-            filings_13dg: filings_13dg.clone(),
-            trial_inflections: trial_inflections.clone(),
-            pdufa_events: Vec::new(),
-            dislocations: Vec::new(),
-            asset_ids_by_ticker: &asset_ids_by_ticker,
-            asset_names_by_ticker: &asset_names_by_ticker,
-            states_by_key: &states,
-            scorecards_by_asset: &scorecards,
-            ipo_status_by_key: &empty_ipo,
-        });
-        assert_eq!(hidden_resp.counts.hidden_count, 1);
-        assert!(hidden_resp.candidates.is_empty());
-
-        let shown_resp = build_discovery_radar(DiscoveryRadarInputs {
-            today,
-            last_13dg_sync_at: None,
-            last_trials_sync_at: None,
-            last_pdufa_sync_at: None,
-            feed_filter: None,
-            window_days: None,
-            public_only: false,
-            include_hidden: true,
-            held_asset_ids: &empty_ids,
-            held_tickers: &empty_set,
-            watchlist_asset_ids: &empty_ids,
-            watchlist_tickers: &empty_set,
-            clusters: Vec::new(),
-            filings_13dg,
-            trial_inflections,
-            pdufa_events: Vec::new(),
-            dislocations: Vec::new(),
-            asset_ids_by_ticker: &asset_ids_by_ticker,
-            asset_names_by_ticker: &asset_names_by_ticker,
-            states_by_key: &states,
-            scorecards_by_asset: &scorecards,
-            ipo_status_by_key: &empty_ipo,
-        });
-        assert_eq!(shown_resp.candidates.len(), 1);
-        assert_eq!(shown_resp.candidates[0].feeds.len(), 2);
-        assert_eq!(shown_resp.candidates[0].asset_id, Some(asset_id));
+        assert!(hid.counts.hidden_count == 1 && hid.candidates.is_empty());
+        let shown = run_radar(today, None, false, true, f13, tri, Vec::new(), &ids, &st);
+        assert!(
+            shown.candidates.len() == 1
+                && shown.candidates[0].feeds.len() == 2
+                && shown.candidates[0].asset_id == Some(aid)
+        );
     }
 
     #[test]
     fn filter_13dg_excludes_sub_5pct_exit_amendments() {
         let today = d(2026, 12, 15);
-        let mk = |acc: &str, form: &str, pct: Option<Decimal>| Discovery13dgFiling {
+        let mk = |acc: &str, form: &str, pct| Discovery13dgFiling {
             accession_number: acc.into(),
             fund_id: TrackedFundId::new(),
             fund_short_name: "RA Capital".into(),
@@ -1315,47 +1091,45 @@ mod tests {
             sec_url: "https://www.sec.gov/13g.htm".into(),
             fetched_at: Utc::now(),
         };
-        let filtered = filter_recent_13dg_filings(
+        let accs: Vec<_> = filter_recent_13dg_filings(
             &[
                 mk("acc-exit", "SC 13G/A", Some(dec!(3.2))),
                 mk("acc-active", "SC 13G", Some(dec!(7.4))),
                 mk("acc-unknown", "SC 13G/A", None),
             ],
             today,
-        );
-        let accs: Vec<&str> = filtered
-            .iter()
-            .map(|f| f.accession_number.as_str())
-            .collect();
+        )
+        .into_iter()
+        .map(|f| f.accession_number)
+        .collect();
         assert_eq!(accs, vec!["acc-active", "acc-unknown"]);
     }
 
     #[test]
     fn radar_supports_imminent_0_to_90d_window_public_only_and_pdufa_feed() {
         let today = d(2026, 12, 23);
-        let mut imminent_hit = trial_hit("NCT07000001", "PHASE3", "ACTIVE_NOT_RECRUITING");
-        imminent_hit.primary_completion_date = Some(d(2027, 2, 15));
+        let mut hit = trial_hit("NCT07000001", "PHASE3", "ACTIVE_NOT_RECRUITING");
+        hit.primary_completion_date = Some(d(2027, 2, 15));
         assert_eq!(
-            classify_trial_inflection(&imminent_hit, today),
-            Some(TrialInflectionKind::ImminentReadout0To90d)
+            classify_trial_inflection(&hit, today),
+            Some(ImminentReadout0To90d)
         );
-        let inf_public =
-            trial_hit_to_inflection(&imminent_hit, Some("VERA".into()), today, Utc::now()).unwrap();
-        let inf_private = DiscoveryTrialInflection {
+        let ip = trial_hit_to_inflection(&hit, Some("VERA".into()), today, Utc::now()).unwrap();
+        let ipr = DiscoveryTrialInflection {
             nct_id: "NCT07000002".into(),
             sponsor_name: "Stealth Private Bio".into(),
             ticker: None,
-            ..inf_public.clone()
+            ..ip.clone()
         };
-        let inf_far = DiscoveryTrialInflection {
+        let ifar = DiscoveryTrialInflection {
             nct_id: "NCT07000003".into(),
             sponsor_name: "Far Biotech".into(),
             ticker: Some("FARB".into()),
-            inflection_kind: TrialInflectionKind::PivotalWindow3To12m,
+            inflection_kind: PivotalWindow3To12m,
             primary_completion_date: Some(d(2027, 9, 15)),
-            ..inf_public.clone()
+            ..ip.clone()
         };
-        let pdufa = crate::domain::discovery::DiscoveryPdufaEvent {
+        let pd = DiscoveryPdufaEvent {
             event_key: "pdufa:agios:2027-02-01".into(),
             company_name: "Agios Pharmaceuticals".into(),
             ticker: Some("AGIO".into()),
@@ -1368,50 +1142,24 @@ mod tests {
             published_at: Utc::now(),
             fetched_at: Utc::now(),
         };
-
-        let empty_set = HashSet::new();
-        let empty_ids = HashSet::new();
-        let empty_map_a = HashMap::new();
-        let empty_map_n = HashMap::new();
-        let empty_states = HashMap::new();
-        let empty_sc = HashMap::new();
-        let empty_ipo = HashMap::new();
-
-        let resp = build_discovery_radar(DiscoveryRadarInputs {
+        let r = run_radar(
             today,
-            last_13dg_sync_at: None,
-            last_trials_sync_at: None,
-            last_pdufa_sync_at: None,
-            feed_filter: None,
-            window_days: Some(90),
-            public_only: true,
-            include_hidden: false,
-            held_asset_ids: &empty_ids,
-            held_tickers: &empty_set,
-            watchlist_asset_ids: &empty_ids,
-            watchlist_tickers: &empty_set,
-            clusters: Vec::new(),
-            filings_13dg: Vec::new(),
-            trial_inflections: vec![inf_public, inf_private, inf_far],
-            pdufa_events: vec![pdufa],
-            dislocations: Vec::new(),
-            asset_ids_by_ticker: &empty_map_a,
-            asset_names_by_ticker: &empty_map_n,
-            states_by_key: &empty_states,
-            scorecards_by_asset: &empty_sc,
-            ipo_status_by_key: &empty_ipo,
-        });
-
-        let tickers: Vec<Option<&str>> = resp
-            .candidates
-            .iter()
-            .map(|c| c.ticker.as_deref())
-            .collect();
-        // Public-only excludes Stealth Private Bio; 90d window excludes Far Biotech (2027-09-15).
-        assert_eq!(tickers.len(), 2);
-        assert!(tickers.contains(&Some("VERA")));
-        assert!(tickers.contains(&Some("AGIO")));
-        assert_eq!(resp.counts.trial_inflection, 1);
-        assert_eq!(resp.counts.fda_pdufa, 1);
+            Some(90),
+            true,
+            false,
+            Vec::new(),
+            vec![ip, ipr, ifar],
+            vec![pd],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let ts: Vec<_> = r.candidates.iter().map(|c| c.ticker.as_deref()).collect();
+        assert!(
+            ts.len() == 2
+                && ts.contains(&Some("VERA"))
+                && ts.contains(&Some("AGIO"))
+                && r.counts.trial_inflection == 1
+                && r.counts.fda_pdufa == 1
+        );
     }
 }

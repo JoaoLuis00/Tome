@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::asset::Currency;
 use crate::domain::position::PositionValuation;
 
-/// Point-in-time valuation of a portfolio in `base_currency`, regenerated on
-/// demand from transaction history, market quotes, and FX rates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortfolioSnapshot {
     generated_at: DateTime<Utc>,
@@ -72,7 +70,6 @@ impl PortfolioSnapshot {
         self.total_market_value
     }
 
-    /// Derived from the full transaction history, including fully closed assets.
     pub fn total_realized_pnl(&self) -> Decimal {
         self.total_realized_pnl
     }
@@ -93,12 +90,10 @@ impl PortfolioSnapshot {
         self.total_gross_dividends - self.total_dividend_tax
     }
 
-    /// Realized + unrealized capital P&L (excluding dividends).
     pub fn total_pnl(&self) -> Decimal {
         self.total_realized_pnl + self.total_unrealized_pnl
     }
 
-    /// Full portfolio return: realized P&L + unrealized P&L + net dividends.
     pub fn total_return(&self) -> Decimal {
         self.total_realized_pnl + self.total_unrealized_pnl + self.total_net_dividends()
     }

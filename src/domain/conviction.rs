@@ -13,7 +13,6 @@ use crate::domain::target_biology::TargetActionType;
 use crate::ids::{BiologicalTargetId, DrugProgramId, HypothesisUpdateId, MoaHypothesisId};
 
 string_enum! {
-    /// One of the four multiplicative causal factors in Tome's PoS decomposition.
     #[derive(PartialOrd, Ord)]
     pub enum CausalFactorKey {
         HBio => ("h_bio", "Target Biology (H_bio)") | "bio" | "biology",
@@ -25,8 +24,6 @@ string_enum! {
     from_str: "unknown causal factor key";
 }
 
-/// Persisted 4-factor causal hypothesis for a program (with `H_bio` keyed by
-/// `(target_id, action_type, disease_cluster)` for cross-program sharing).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoaHypothesis {
     pub id: MoaHypothesisId,
@@ -49,7 +46,6 @@ pub struct MoaHypothesis {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Append-only audit record for a bounded log-odds update applied to one causal factor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HypothesisUpdateRecord {
     pub id: HypothesisUpdateId,
@@ -67,7 +63,6 @@ pub struct HypothesisUpdateRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Evaluated causal factor node in a program's 4-factor conviction tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausalFactorNode {
     pub factor_key: CausalFactorKey,
@@ -86,7 +81,6 @@ pub struct CausalFactorNode {
     pub evidence_notes: Vec<String>,
 }
 
-/// API response for `GET /api/programs/{id}/conviction-tree`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvictionTreeResponse {
     pub program_id: DrugProgramId,
@@ -104,7 +98,6 @@ pub struct ConvictionTreeResponse {
     pub recent_updates: Vec<HypothesisUpdateRecord>,
 }
 
-/// API response for `POST /api/hypotheses/{id}/what-if`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhatIfSimulationResponse {
     pub hypothesis_id: MoaHypothesisId,
@@ -120,7 +113,6 @@ pub struct WhatIfSimulationResponse {
 }
 
 string_enum! {
-    /// Coarse calibration scorecard bucket key.
     pub enum CalibrationBucketKey {
         Global => ("global", "Global"),
         Early => ("early", "Early (Preclin / Ph1–2)"),
@@ -132,7 +124,6 @@ string_enum! {
     no_display;
 }
 
-/// One coarse bucket in the Brier Calibration Scorecard (`N >= 10` gated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationBucket {
     pub bucket: CalibrationBucketKey,
@@ -149,7 +140,6 @@ pub struct CalibrationBucket {
     pub hit_rate_pct: Option<Decimal>,
 }
 
-/// API response for `GET /api/research/calibration-scorecard`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationScorecardResponse {
     pub min_required_n: usize,

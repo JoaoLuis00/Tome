@@ -12,7 +12,6 @@ use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::ids::{AssetId, TrackedFundId};
 
 string_enum! {
-    /// High-signal discovery feed category.
     #[derive(PartialOrd, Ord)]
     pub enum DiscoveryFeedKind {
         ConvictionCluster => ("conviction_cluster", "13F Conviction") | "13f" | "conviction",
@@ -25,7 +24,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Persistent triage state for a candidate in SQLite.
     pub enum DiscoveryStateKind {
         Dismissed => "dismissed" | "dismiss",
         Snoozed => "snoozed" | "snooze",
@@ -34,7 +32,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Classification for public-sponsor clinical trial inflections.
     pub enum TrialInflectionKind {
         NewRandomizedP2b3 => ("new_randomized_p2b3", "New Randomized P2b/3"),
         ImminentReadout0To90d => ("imminent_readout_0_to_90d", "Imminent Readout (0-90d)"),
@@ -43,7 +40,6 @@ string_enum! {
     from_str_quoted: "unknown trial inflection kind";
 }
 
-/// Canonical candidate deduplication key across feeds and persistent dismiss/snooze state.
 pub fn canonical_candidate_key(
     ticker: Option<&str>,
     cusip: Option<&str>,
@@ -61,7 +57,6 @@ pub fn canonical_candidate_key(
     "unknown:unkeyed".to_string()
 }
 
-/// Persisted dismiss/snooze triage state for a discovery candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryCandidateState {
     pub candidate_key: String,
@@ -76,7 +71,6 @@ pub struct DiscoveryCandidateState {
 }
 
 impl DiscoveryCandidateState {
-    /// Returns `true` while this candidate should be hidden from the default radar view.
     pub fn is_active_hidden(&self, today: NaiveDate) -> bool {
         match self.state {
             DiscoveryStateKind::Dismissed => true,
@@ -85,7 +79,6 @@ impl DiscoveryCandidateState {
     }
 }
 
-/// Cached SEC Schedule 13D/13G (>5% beneficial ownership) filing filed by a tracked fund.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery13dgFiling {
     pub accession_number: String,
@@ -107,7 +100,6 @@ pub struct Discovery13dgFiling {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Cached industry/public-sponsor ClinicalTrials.gov Phase 2/3 inflection record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryTrialInflection {
     pub nct_id: String,
@@ -133,7 +125,6 @@ pub struct DiscoveryTrialInflection {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Feed 1 detail: 13F specialist fresh conviction cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConvictionClusterDetail {
     pub cusip: String,
@@ -149,7 +140,6 @@ pub struct ConvictionClusterDetail {
     pub funds: Vec<ConsensusFundBrief>,
 }
 
-/// Feed 2 detail: real-time SEC Schedule 13G/13D (>5% stake) filings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule13dgDetail {
     pub filings: Vec<Discovery13dgFiling>,
@@ -160,8 +150,6 @@ pub struct Schedule13dgDetail {
     pub days_since_latest: i64,
 }
 
-/// Cached upcoming FDA PDUFA target action date discovered from wire press releases
-/// or watchlisted biotech catalysts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryPdufaEvent {
     pub event_key: String,
@@ -181,7 +169,6 @@ pub struct DiscoveryPdufaEvent {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Feed 5 detail: upcoming FDA PDUFA target action date(s) for a biotech issuer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FdaPdufaDetail {
     pub events: Vec<DiscoveryPdufaEvent>,
@@ -189,7 +176,6 @@ pub struct FdaPdufaDetail {
     pub days_until_nearest: i64,
 }
 
-/// Feed 3 detail: public-sponsor Phase 2/3 clinical trial inflection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialInflectionDetail {
     pub trials: Vec<DiscoveryTrialInflection>,
@@ -201,7 +187,6 @@ pub struct TrialInflectionDetail {
     pub has_pivotal_window: bool,
 }
 
-/// Feed 4 detail: specialist-backed 90-day dislocation with healthy runway & zero distress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DislocationDetail {
     #[serde(with = "rust_decimal::serde::str")]
@@ -221,7 +206,6 @@ pub struct DislocationDetail {
     pub forensics_distress: String,
 }
 
-/// Unified discovery radar candidate merging one or more high-signal feeds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryCandidate {
     pub candidate_key: String,
@@ -258,7 +242,6 @@ pub struct DiscoveryCandidate {
     pub ipo_status: Option<IpoStatus>,
 }
 
-/// Visible candidate counts broken down by feed + total hidden count.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiscoveryFeedCounts {
     pub total: usize,
@@ -271,7 +254,6 @@ pub struct DiscoveryFeedCounts {
     pub hidden_count: usize,
 }
 
-/// Top-level Opportunity Discovery Radar response payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryRadarResponse {
     pub as_of: NaiveDate,

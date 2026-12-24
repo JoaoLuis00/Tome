@@ -1,9 +1,3 @@
-//! Market-wide biotech catalyst calendar REST endpoints & store assembly.
-//!
-//! Combines locally tracked catalysts with market-wide FDA PDUFA wire events,
-//! ClinicalTrials.gov Phase 2/3 readouts, and major medical conference
-//! presentations, enriched with biotech specialist fund (13F + 13D/13G) backing.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 
@@ -15,12 +9,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::app::storage::{CatalystFilter, Store};
-use crate::domain::asset::Asset;
-use crate::domain::discovery::{DiscoveryPdufaEvent, DiscoveryTrialInflection};
 use crate::domain::funds::FundCategory;
 use crate::domain::market_calendar::{
-    DiscoveryConferenceEvent, MarketCatalystCalendarResponse, MarketCatalystFreshness,
-    MarketCatalystStage, SpecialistBackingSummary,
+    MarketCatalystCalendarResponse, MarketCatalystFreshness, MarketCatalystStage,
+    SpecialistBackingSummary,
 };
 use crate::domain::research::CatalystType;
 use crate::engine::discovery::trial_hit_to_inflection;
@@ -28,18 +20,15 @@ use crate::engine::market_calendar::{
     MarketCalendarFilter, MarketCalendarInputs, MarketCalendarScopeFilter,
     TrackedMarketCatalystInput, build_market_catalyst_calendar, normalize_issuer_key,
 };
-use crate::ids::{AssetId, DrugProgramId};
+use crate::ids::DrugProgramId;
 use crate::market_data::MarketDataProvider;
 
 use super::filings::resolve_sec_user_agent;
 use super::funds::load_latest_fund_quarters;
 use super::ticker_resolution::{NameTickerLookup, ensure_sec_company_directory_fresh};
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, opt_trimmed};
 
-pub(super) fn routes<P>() -> Router<AppState<P>>
-where
-    P: MarketDataProvider + Send + Sync + 'static,
-{
+pub(super) fn routes<P: MarketDataProvider + Send + Sync + 'static>() -> Router<AppState<P>> {
     Router::new()
         .route(
             "/api/catalysts/market",
@@ -88,14 +77,9 @@ impl SpecialistAccumulator {
     fn add_holding(&mut self, fund_name: &str, weight_pct: Option<Decimal>, is_activist: bool) {
         self.funds.insert(fund_name.to_string());
         if let Some(wt) = weight_pct {
-            self.max_weight_pct = Some(match self.max_weight_pct {
-                Some(prev) => prev.max(wt),
-                None => wt,
-            });
+            self.max_weight_pct = Some(self.max_weight_pct.map_or(wt, |p| p.max(wt)));
         }
-        if is_activist {
-            self.has_activist_13d = true;
-        }
+        self.has_activist_13d |= is_activist;
     }
 
     fn finish(self) -> SpecialistBackingSummary {
@@ -108,87 +92,83 @@ impl SpecialistAccumulator {
     }
 }
 
-/// Build the market-wide biotech catalyst calendar from SQLite state.
-/// Shared by both `GET /api/catalysts/market` and `tome catalysts --market`.
 pub(crate) fn build_market_catalyst_calendar_from_store(
     store: &Store,
     today: NaiveDate,
     filter: &MarketCalendarFilter,
 ) -> Result<MarketCatalystCalendarResponse, ApiError> {
-    let held_ids: HashSet<AssetId> = store.list_held_asset_ids()?;
-    let watchlisted_ids: HashSet<AssetId> = store.list_all_watchlisted_asset_ids()?;
-    let assets: Vec<Asset> = store.list_assets()?;
-    let asset_by_id: HashMap<AssetId, &Asset> = assets.iter().map(|a| (a.id(), a)).collect();
-    let asset_id_by_ticker: HashMap<String, AssetId> = assets
+    let held_ids = store.list_held_asset_ids()?;
+    let watchlisted_ids = store.list_all_watchlisted_asset_ids()?;
+    let assets = store.list_assets()?;
+    let asset_by_id: HashMap<_, _> = assets.iter().map(|a| (a.id(), a)).collect();
+    let asset_id_by_ticker: HashMap<_, _> = assets
         .iter()
         .map(|a| (a.ticker().as_str().trim().to_ascii_uppercase(), a.id()))
         .collect();
-
     let lookup = NameTickerLookup::from_store(store)?;
-
-    let programs_grouped = store.list_all_drug_programs_grouped()?;
-    let mut program_names: HashMap<DrugProgramId, String> = HashMap::new();
-    for list in programs_grouped.values() {
-        for p in list {
-            program_names.insert(p.id, p.name.clone());
-        }
-    }
+    let program_names: HashMap<DrugProgramId, String> = store
+        .list_all_drug_programs_grouped()?
+        .into_values()
+        .flatten()
+        .map(|p| (p.id, p.name))
+        .collect();
     let trial_ncts = store.list_all_trial_ncts()?;
 
-    let raw_catalysts = store.list_catalysts(&CatalystFilter::default())?;
-    let mut tracked_catalysts = Vec::with_capacity(raw_catalysts.len());
-    for cat in raw_catalysts {
-        let Some(asset) = asset_by_id.get(&cat.asset_id) else {
-            continue;
-        };
-        let is_held = held_ids.contains(&cat.asset_id);
-        let is_watchlisted = watchlisted_ids.contains(&cat.asset_id);
-        let program_name = cat
-            .program_id
-            .and_then(|id| program_names.get(&id).cloned());
-        let trial_nct_id = cat.trial_id.and_then(|id| trial_ncts.get(&id).cloned());
-        tracked_catalysts.push(TrackedMarketCatalystInput {
-            catalyst: cat,
-            ticker: asset.ticker().as_str().to_string(),
-            company_name: asset.name().to_string(),
-            is_held,
-            is_watchlisted,
-            program_name,
-            trial_nct_id,
-        });
-    }
+    let tracked_catalysts: Vec<_> = store
+        .list_catalysts(&CatalystFilter::default())?
+        .into_iter()
+        .filter_map(|cat| {
+            let asset = asset_by_id.get(&cat.asset_id)?;
+            let is_held = held_ids.contains(&cat.asset_id);
+            let is_watchlisted = watchlisted_ids.contains(&cat.asset_id);
+            let program_name = cat
+                .program_id
+                .and_then(|id| program_names.get(&id).cloned());
+            let trial_nct_id = cat.trial_id.and_then(|id| trial_ncts.get(&id).cloned());
+            Some(TrackedMarketCatalystInput {
+                catalyst: cat,
+                ticker: asset.ticker().as_str().into(),
+                company_name: asset.name().into(),
+                is_held,
+                is_watchlisted,
+                program_name,
+                trial_nct_id,
+            })
+        })
+        .collect();
 
     let min_date = (!filter.include_resolved).then_some(today);
-
     let mut pdufa_events = store.list_discovery_pdufa_events(min_date)?;
     let last_pdufa_sync_at: Option<DateTime<Utc>> = pdufa_events.iter().map(|e| e.fetched_at).max();
     for ev in &mut pdufa_events {
-        if ev.ticker.is_none() {
-            ev.ticker = lookup.resolve(None, &ev.company_name);
-        }
+        ev.ticker = ev
+            .ticker
+            .take()
+            .or_else(|| lookup.resolve(None, &ev.company_name));
     }
 
     let mut trial_inflections = store.list_discovery_trial_inflections()?;
     let last_trials_sync_at: Option<DateTime<Utc>> =
         trial_inflections.iter().map(|t| t.fetched_at).max();
     for t in &mut trial_inflections {
-        if t.ticker.is_none() {
-            t.ticker = lookup.resolve(None, &t.sponsor_name);
-        }
+        t.ticker = t
+            .ticker
+            .take()
+            .or_else(|| lookup.resolve(None, &t.sponsor_name));
     }
 
     let mut conference_events = store.list_discovery_conference_events(min_date)?;
     let last_conferences_sync_at: Option<DateTime<Utc>> =
         conference_events.iter().map(|e| e.fetched_at).max();
     for ev in &mut conference_events {
-        if ev.ticker.is_none() {
-            ev.ticker = lookup.resolve(None, &ev.company_name);
-        }
+        ev.ticker = ev
+            .ticker
+            .take()
+            .or_else(|| lookup.resolve(None, &ev.company_name));
     }
 
-    // Build specialist biotech fund backing lookups from latest 13F quarters + recent 13D/13G.
     let (all_funds, latest_quarters) = load_latest_fund_quarters(store)?;
-    let specialist_fund_ids: HashSet<_> = all_funds
+    let spec_ids: HashSet<_> = all_funds
         .iter()
         .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
         .map(|f| f.id)
@@ -196,12 +176,31 @@ pub(crate) fn build_market_catalyst_calendar_from_store(
     let last_13f_sync_at: Option<DateTime<Utc>> = store
         .list_all_fund_13f_filings()?
         .into_iter()
-        .filter(|f| specialist_fund_ids.contains(&f.fund_id))
+        .filter(|f| spec_ids.contains(&f.fund_id))
         .map(|f| f.synced_at)
         .max();
 
     let mut by_ticker_acc: HashMap<String, SpecialistAccumulator> = HashMap::new();
     let mut by_name_acc: HashMap<String, SpecialistAccumulator> = HashMap::new();
+    let mut record = |ticker: Option<String>,
+                      issuer: &str,
+                      fund_name: &str,
+                      wt: Option<Decimal>,
+                      activist: bool| {
+        if let Some(sym) = ticker {
+            by_ticker_acc
+                .entry(sym)
+                .or_default()
+                .add_holding(fund_name, wt, activist);
+        }
+        let norm = normalize_issuer_key(issuer);
+        if !norm.is_empty() {
+            by_name_acc
+                .entry(norm)
+                .or_default()
+                .add_holding(fund_name, wt, activist);
+        }
+    };
 
     for q in &latest_quarters {
         if !q.fund.enabled || q.fund.category != FundCategory::BiotechSpecialist {
@@ -211,40 +210,24 @@ pub(crate) fn build_market_catalyst_calendar_from_store(
             if h.shares <= Decimal::ZERO || h.put_call.is_option() {
                 continue;
             }
-            let ticker = h
-                .ticker
-                .as_deref()
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| !s.is_empty())
+            let ticker = opt_trimmed(h.ticker.as_deref())
+                .map(|s| s.to_ascii_uppercase())
                 .or_else(|| lookup.resolve(Some(&h.cusip), &h.issuer_name));
-            if let Some(ref sym) = ticker {
-                by_ticker_acc.entry(sym.clone()).or_default().add_holding(
-                    &q.fund.short_name,
-                    Some(h.portfolio_weight_pct),
-                    false,
-                );
-            }
-            let norm = normalize_issuer_key(&h.issuer_name);
-            if !norm.is_empty() {
-                by_name_acc.entry(norm).or_default().add_holding(
-                    &q.fund.short_name,
-                    Some(h.portfolio_weight_pct),
-                    false,
-                );
-            }
+            record(
+                ticker,
+                &h.issuer_name,
+                &q.fund.short_name,
+                Some(h.portfolio_weight_pct),
+                false,
+            );
         }
     }
-
-    let since_13dg = today - Duration::days(180);
-    for f in store.list_discovery_13dg_filings(Some(since_13dg))? {
-        if !specialist_fund_ids.contains(&f.fund_id) {
+    for f in store.list_discovery_13dg_filings(Some(today - Duration::days(180)))? {
+        if !spec_ids.contains(&f.fund_id) {
             continue;
         }
-        let ticker = f
-            .ticker
-            .as_deref()
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
+        let ticker = opt_trimmed(f.ticker.as_deref())
+            .map(|s| s.to_ascii_uppercase())
             .or_else(|| {
                 lookup.resolve_full(
                     f.subject_cik.as_deref(),
@@ -252,31 +235,21 @@ pub(crate) fn build_market_catalyst_calendar_from_store(
                     &f.subject_company,
                 )
             });
-        if let Some(ref sym) = ticker {
-            by_ticker_acc.entry(sym.clone()).or_default().add_holding(
-                &f.fund_short_name,
-                None,
-                f.is_activist,
-            );
-        }
-        let norm = normalize_issuer_key(&f.subject_company);
-        if !norm.is_empty() {
-            by_name_acc.entry(norm).or_default().add_holding(
-                &f.fund_short_name,
-                None,
-                f.is_activist,
-            );
-        }
+        record(
+            ticker,
+            &f.subject_company,
+            &f.fund_short_name,
+            None,
+            f.is_activist,
+        );
     }
 
-    let specialist_by_ticker: HashMap<String, SpecialistBackingSummary> = by_ticker_acc
-        .into_iter()
-        .map(|(k, v)| (k, v.finish()))
-        .collect();
-    let specialist_by_name: HashMap<String, SpecialistBackingSummary> = by_name_acc
-        .into_iter()
-        .map(|(k, v)| (k, v.finish()))
-        .collect();
+    let finish_map =
+        |m: HashMap<String, SpecialistAccumulator>| -> HashMap<String, SpecialistBackingSummary> {
+            m.into_iter().map(|(k, v)| (k, v.finish())).collect()
+        };
+    let specialist_by_ticker = finish_map(by_ticker_acc);
+    let specialist_by_name = finish_map(by_name_acc);
 
     Ok(build_market_catalyst_calendar(
         MarketCalendarInputs {
@@ -310,59 +283,51 @@ async fn get_market_catalyst_calendar<P: MarketDataProvider>(
         Some(raw) => MarketCalendarScopeFilter::parse(raw).map_err(ApiError::BadRequest)?,
         None => MarketCalendarScopeFilter::Market,
     };
-    let stage = q
-        .stage
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(MarketCatalystStage::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-    let catalyst_type = q
-        .catalyst_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(CatalystType::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-
+    let stage = match opt_trimmed(q.stage.as_deref()) {
+        Some(s) if !s.eq_ignore_ascii_case("all") => {
+            Some(MarketCatalystStage::from_str(&s).map_err(ApiError::BadRequest)?)
+        }
+        _ => None,
+    };
+    let catalyst_type = match opt_trimmed(q.catalyst_type.as_deref()) {
+        Some(s) if !s.eq_ignore_ascii_case("all") => {
+            Some(CatalystType::from_str(&s).map_err(ApiError::BadRequest)?)
+        }
+        _ => None,
+    };
     let (from_date, to_date) = match q.days {
-        Some(days) if days < 0 => {
+        Some(d) if d < 0 => {
             return Err(ApiError::BadRequest(
                 "days must be a non-negative integer".into(),
             ));
         }
-        Some(days) => {
-            let end = Duration::try_days(days)
+        Some(d) => {
+            let end = Duration::try_days(d)
                 .and_then(|delta| today.checked_add_signed(delta))
                 .ok_or_else(|| ApiError::BadRequest("days value is out of range".into()))?;
             (q.from, q.to.or(Some(end)))
         }
         None => (q.from, q.to),
     };
-
-    let min_specialist_funds = q
-        .min_specialist_funds
-        .unwrap_or(usize::from(q.specialist_only.unwrap_or(false)));
-
     let filter = MarketCalendarFilter {
         scope,
         stage,
         catalyst_type,
         from_date,
         to_date,
-        min_specialist_funds,
+        min_specialist_funds: q
+            .min_specialist_funds
+            .unwrap_or(usize::from(q.specialist_only.unwrap_or(false))),
         fund_name: q.fund,
         public_only: q.public_only.unwrap_or(false),
         include_resolved: q.include_resolved.unwrap_or(false),
         query: q.q,
         limit: q.limit,
     };
-
     let store = state.lock_store()?;
-    let resp = build_market_catalyst_calendar_from_store(&store, today, &filter)?;
-    Ok(Json(resp))
+    Ok(Json(build_market_catalyst_calendar_from_store(
+        &store, today, &filter,
+    )?))
 }
 
 async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
@@ -370,26 +335,25 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
 ) -> Result<Json<MarketCatalystSyncResponse>, ApiError> {
     let today = Utc::now().date_naive();
     let mut warnings = Vec::new();
+    let (ua_res, dir_updated_at) = state.with_store(|s| {
+        Ok((
+            resolve_sec_user_agent(s),
+            s.sec_company_directory_updated_at()?,
+        ))
+    })?;
 
-    let (user_agent_res, dir_updated_at) = {
-        let store = state.lock_store()?;
-        (
-            resolve_sec_user_agent(&store),
-            store.sec_company_directory_updated_at()?,
-        )
-    };
-
-    if let Ok(ref user_agent) = user_agent_res {
+    if let Ok(ref ua) = ua_res {
         match ensure_sec_company_directory_fresh(
             state.research.filings.as_ref(),
             dir_updated_at,
-            user_agent,
+            ua,
         )
         .await
         {
             Ok(Some(rows)) => {
-                let store = state.lock_store()?;
-                if let Err(err) = store.replace_sec_company_directory(&rows, Utc::now()) {
+                if let Err(err) =
+                    state.with_store(|s| Ok(s.replace_sec_company_directory(&rows, Utc::now())?))
+                {
                     warnings.push(format!("SEC company directory cache write: {err}"));
                 }
             }
@@ -398,13 +362,9 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
         }
     }
 
-    let lookup = {
-        let store = state.lock_store()?;
-        NameTickerLookup::from_store(&store)?
-    };
-
+    let lookup = state.with_store(|s| Ok(NameTickerLookup::from_store(s)?))?;
     let now = Utc::now();
-    let mut fetched_trials: Vec<DiscoveryTrialInflection> = Vec::new();
+    let mut fetched_trials = Vec::new();
     let mut trials_sync_ok = false;
     match state
         .research
@@ -415,8 +375,9 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
         Ok(hits) => {
             trials_sync_ok = true;
             for hit in hits {
-                let ticker = lookup.resolve(None, &hit.sponsor);
-                if let Some(inf) = trial_hit_to_inflection(&hit, ticker, today, now) {
+                if let Some(inf) =
+                    trial_hit_to_inflection(&hit, lookup.resolve(None, &hit.sponsor), today, now)
+                {
                     fetched_trials.push(inf);
                 }
             }
@@ -424,7 +385,7 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
         Err(err) => warnings.push(format!("ClinicalTrials.gov Phase 2/3 readouts: {err}")),
     }
 
-    let mut fetched_pdufa: Vec<DiscoveryPdufaEvent> = Vec::new();
+    let mut fetched_pdufa = Vec::new();
     match state
         .research
         .press_releases
@@ -433,16 +394,17 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
     {
         Ok(mut events) => {
             for ev in &mut events {
-                if ev.ticker.is_none() {
-                    ev.ticker = lookup.resolve(None, &ev.company_name);
-                }
+                ev.ticker = ev
+                    .ticker
+                    .take()
+                    .or_else(|| lookup.resolve(None, &ev.company_name));
             }
             fetched_pdufa = events;
         }
         Err(err) => warnings.push(format!("FDA PDUFA wire scan: {err}")),
     }
 
-    let mut fetched_conferences: Vec<DiscoveryConferenceEvent> = Vec::new();
+    let mut fetched_conferences = Vec::new();
     match state
         .research
         .press_releases
@@ -451,39 +413,40 @@ async fn sync_market_catalyst_feeds<P: MarketDataProvider>(
     {
         Ok(mut events) => {
             for ev in &mut events {
-                if ev.ticker.is_none() {
-                    ev.ticker = lookup.resolve(None, &ev.company_name);
-                }
+                ev.ticker = ev
+                    .ticker
+                    .take()
+                    .or_else(|| lookup.resolve(None, &ev.company_name));
             }
             fetched_conferences = events;
         }
         Err(err) => warnings.push(format!("Medical conference wire scan: {err}")),
     }
 
-    let (synced_pdufa_count, synced_trials_count, synced_conferences_count, calendar) = {
-        let store = state.lock_store()?;
-        let c_trials = if trials_sync_ok {
-            store.replace_discovery_trial_inflections(&fetched_trials)?
-        } else {
-            0
-        };
-        let c_pdufa = if fetched_pdufa.is_empty() {
-            0
-        } else {
-            store.upsert_discovery_pdufa_batch(&fetched_pdufa)?
-        };
-        let c_conf = if fetched_conferences.is_empty() {
-            0
-        } else {
-            store.upsert_discovery_conference_batch(&fetched_conferences)?
-        };
-        let calendar = build_market_catalyst_calendar_from_store(
-            &store,
-            today,
-            &MarketCalendarFilter::default(),
-        )?;
-        (c_pdufa, c_trials, c_conf, calendar)
-    };
+    let (synced_pdufa_count, synced_trials_count, synced_conferences_count, calendar) = state
+        .with_store(|store| {
+            let c_trials = if trials_sync_ok {
+                store.replace_discovery_trial_inflections(&fetched_trials)?
+            } else {
+                0
+            };
+            let c_pdufa = if fetched_pdufa.is_empty() {
+                0
+            } else {
+                store.upsert_discovery_pdufa_batch(&fetched_pdufa)?
+            };
+            let c_conf = if fetched_conferences.is_empty() {
+                0
+            } else {
+                store.upsert_discovery_conference_batch(&fetched_conferences)?
+            };
+            let calendar = build_market_catalyst_calendar_from_store(
+                store,
+                today,
+                &MarketCalendarFilter::default(),
+            )?;
+            Ok((c_pdufa, c_trials, c_conf, calendar))
+        })?;
 
     Ok(Json(MarketCatalystSyncResponse {
         synced_pdufa_count,

@@ -10,13 +10,9 @@ use crate::ids::AssetId;
 pub struct Ticker(String);
 
 impl Ticker {
-    /// Trims whitespace and normalizes to uppercase so `"aapl"` and `"AAPL"`
-    /// never diverge across storage or lookups.
     pub fn new(value: impl Into<String>) -> Self {
-        let normalized = value.into().trim().to_ascii_uppercase();
-        Self(normalized)
+        Self(value.into().trim().to_ascii_uppercase())
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -24,7 +20,7 @@ impl Ticker {
 
 impl fmt::Display for Ticker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -41,11 +37,11 @@ pub enum Currency {
 impl Currency {
     pub fn code(&self) -> &'static str {
         match self {
-            Currency::Usd => "USD",
-            Currency::Eur => "EUR",
-            Currency::Gbp => "GBP",
-            Currency::Chf => "CHF",
-            Currency::Jpy => "JPY",
+            Self::Usd => "USD",
+            Self::Eur => "EUR",
+            Self::Gbp => "GBP",
+            Self::Chf => "CHF",
+            Self::Jpy => "JPY",
         }
     }
 }
@@ -58,14 +54,13 @@ impl fmt::Display for Currency {
 
 impl FromStr for Currency {
     type Err = AssetError;
-
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_uppercase().as_str() {
-            "USD" => Ok(Currency::Usd),
-            "EUR" => Ok(Currency::Eur),
-            "GBP" => Ok(Currency::Gbp),
-            "CHF" => Ok(Currency::Chf),
-            "JPY" => Ok(Currency::Jpy),
+            "USD" => Ok(Self::Usd),
+            "EUR" => Ok(Self::Eur),
+            "GBP" => Ok(Self::Gbp),
+            "CHF" => Ok(Self::Chf),
+            "JPY" => Ok(Self::Jpy),
             _ => Err(AssetError::UnknownCurrency(value.to_string())),
         }
     }
@@ -81,8 +76,8 @@ pub enum AssetType {
 impl AssetType {
     pub fn label(&self) -> &'static str {
         match self {
-            AssetType::Stock => "Stock",
-            AssetType::Etf => "ETF",
+            Self::Stock => "Stock",
+            Self::Etf => "ETF",
         }
     }
 }
@@ -95,17 +90,15 @@ impl fmt::Display for AssetType {
 
 impl FromStr for AssetType {
     type Err = AssetError;
-
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "stock" | "equity" => Ok(AssetType::Stock),
-            "etf" => Ok(AssetType::Etf),
+            "stock" | "equity" => Ok(Self::Stock),
+            "etf" => Ok(Self::Etf),
             _ => Err(AssetError::UnknownAssetType(value.to_string())),
         }
     }
 }
 
-/// Static descriptive metadata for a tradable instrument.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asset {
     id: AssetId,
@@ -119,6 +112,11 @@ pub struct Asset {
     sector: Option<String>,
     industry: Option<String>,
     country: Option<String>,
+}
+
+fn norm_opt(val: impl Into<String>) -> Option<String> {
+    let s = val.into().trim().to_ascii_uppercase();
+    (!s.is_empty()).then_some(s)
 }
 
 impl Asset {
@@ -174,17 +172,13 @@ impl Asset {
     }
 
     pub fn with_yahoo_symbol(mut self, symbol: impl Into<String>) -> Self {
-        let normalized = symbol.into().trim().to_ascii_uppercase();
-        self.yahoo_symbol = (!normalized.is_empty()).then_some(normalized);
+        self.yahoo_symbol = norm_opt(symbol);
         self
     }
-
     pub fn with_isin(mut self, isin: impl Into<String>) -> Self {
-        let normalized = isin.into().trim().to_ascii_uppercase();
-        self.isin = (!normalized.is_empty()).then_some(normalized);
+        self.isin = norm_opt(isin);
         self
     }
-
     pub fn with_classification(
         mut self,
         sector: Option<String>,
@@ -200,49 +194,36 @@ impl Asset {
     pub fn id(&self) -> AssetId {
         self.id
     }
-
     pub fn ticker(&self) -> &Ticker {
         &self.ticker
     }
-
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub fn exchange(&self) -> &str {
         &self.exchange
     }
-
     pub fn currency(&self) -> Currency {
         self.currency
     }
-
     pub fn asset_type(&self) -> AssetType {
         self.asset_type
     }
-
     pub fn yahoo_symbol(&self) -> Option<&str> {
         self.yahoo_symbol.as_deref()
     }
-
-    /// Symbol to query against Yahoo Finance: uses `yahoo_symbol` if configured
-    /// (e.g. `"VWCE.DE"` for XETRA), falling back to the bare `ticker`.
     pub fn market_symbol(&self) -> &str {
         self.yahoo_symbol.as_deref().unwrap_or(self.ticker.as_str())
     }
-
     pub fn isin(&self) -> Option<&str> {
         self.isin.as_deref()
     }
-
     pub fn sector(&self) -> Option<&str> {
         self.sector.as_deref()
     }
-
     pub fn industry(&self) -> Option<&str> {
         self.industry.as_deref()
     }
-
     pub fn country(&self) -> Option<&str> {
         self.country.as_deref()
     }
@@ -275,9 +256,7 @@ mod tests {
         );
         assert_eq!(vwce.exchange(), "XETRA");
         assert_eq!(vwce.market_symbol(), "VWCE");
-
-        let vwce = vwce.with_yahoo_symbol("vwce.de");
-        assert_eq!(vwce.market_symbol(), "VWCE.DE");
+        assert_eq!(vwce.with_yahoo_symbol("vwce.de").market_symbol(), "VWCE.DE");
     }
 
     #[test]
@@ -303,14 +282,14 @@ mod tests {
 
     #[test]
     fn currency_round_trips_through_its_code() {
-        for currency in [
+        for c in [
             Currency::Usd,
             Currency::Eur,
             Currency::Gbp,
             Currency::Chf,
             Currency::Jpy,
         ] {
-            assert_eq!(currency.code().parse::<Currency>(), Ok(currency));
+            assert_eq!(c.code().parse::<Currency>(), Ok(c));
         }
     }
 }

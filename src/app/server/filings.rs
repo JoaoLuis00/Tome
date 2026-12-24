@@ -1,6 +1,3 @@
-//! Phase 6B REST handlers: SEC EDGAR filings, XBRL cash runway, pro-forma
-//! overrides, SEC CIK mapping, and the cross-portfolio Biotech Matrix.
-
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -18,7 +15,7 @@ use crate::app::research_providers::sec_edgar::{
     MAX_MATERIAL_DOCS_PER_SYNC, is_business_summary_candidate, is_material_text_candidate,
 };
 use crate::app::storage::{StorageError, Store, StoredReadoutEndpoint};
-use crate::domain::asset::Asset;
+use crate::domain::asset::{Asset, Currency};
 use crate::domain::catalyst_valuation::{FinancingTrapFlag, MispricingSignal};
 use crate::domain::clinical_evidence::{
     EndpointHierarchy, EndpointType, ReadoutAnalysisPopulation, ReadoutEndpoint,
@@ -51,12 +48,10 @@ use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
 use super::clinical_evidence::BulkEvidenceCache;
 use super::pipeline::load_cached_usd_fx_rates;
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, ensure_asset, opt_trimmed, require_asset, require_row};
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
 const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
-
-// ---- SEC Filings ----
 
 #[derive(Deserialize)]
 pub(super) struct ListFilingsQuery {
@@ -101,14 +96,12 @@ pub(super) async fn list_filings<P: MarketDataProvider>(
         None | Some("") | Some("all") => None,
         Some(raw) => Some(FilingCategory::from_str(raw).map_err(ApiError::BadRequest)?),
     };
-
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
+    ensure_asset(&store, asset_id)?;
     let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
     let (cik, entity_name, synced_at) = extract_cik_info(ext.as_ref());
     let filings = store.list_sec_filings(asset_id, category, query.limit)?;
     let document_metas = store.list_sec_filing_document_metas(asset_id)?;
-
     Ok(Json(AssetFilingsResponse {
         asset_id,
         cik,
@@ -124,18 +117,12 @@ pub(super) async fn sync_filings<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     body: Option<Json<SyncSecRequest>>,
 ) -> Result<Json<FilingsSyncResponse>, ApiError> {
-    let req_cik = body
-        .and_then(|Json(r)| r.cik)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let resp = sync_asset_filings_inner(&state, asset_id, req_cik, false).await?;
-    Ok(Json(resp))
+    let req_cik = opt_trimmed(body.as_ref().and_then(|Json(r)| r.cik.as_deref()));
+    Ok(Json(
+        sync_asset_filings_inner(&state, asset_id, req_cik, false).await?,
+    ))
 }
 
-/// Core SEC submissions sync shared by `POST /api/assets/{id}/filings/sync` and the
-/// event-driven background poller. When `trigger_xbrl_on_new_financial` is `true`,
-/// detecting a newly filed `10-Q`/`10-K`/`20-F`/`40-F` (after baseline sync)
-/// immediately triggers an event-driven XBRL runway sync and `LowRunway` alert check.
 pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
     state: &AppState<P>,
     asset_id: AssetId,
@@ -143,22 +130,20 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
     trigger_xbrl_on_new_financial: bool,
 ) -> Result<FilingsSyncResponse, ApiError> {
     let _guard = state.try_begin_sync(asset_id, "sec_filings")?;
-
     let normalized_req_cik = req_cik
         .as_deref()
         .map(normalize_sec_cik)
         .transpose()
         .map_err(ApiError::BadRequest)?;
-
-    let (asset, stored_cik, user_agent) = {
-        let store = state.lock_store()?;
-        let asset = require_asset(&store, asset_id)?;
-        let stored = store
-            .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
-            .map(|e| e.external_id);
-        let ua = resolve_sec_user_agent(&store)?;
-        (asset, stored, ua)
-    };
+    let (asset, stored_cik, user_agent) = state.with_store(|store| {
+        Ok((
+            require_asset(store, asset_id)?,
+            store
+                .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+                .map(|e| e.external_id),
+            resolve_sec_user_agent(store)?,
+        ))
+    })?;
 
     let cik_override = normalized_req_cik.as_deref().or(stored_cik.as_deref());
     let result = state
@@ -166,7 +151,6 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         .filings
         .fetch_filings(&asset, cik_override, &user_agent)
         .await?;
-
     let now = Utc::now();
 
     let (
@@ -183,16 +167,15 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         let cik_changed = existing_ext
             .as_ref()
             .is_some_and(|e| e.external_id != result.cik);
-        let (_, prev_entity_name, prev_filings_synced_at, prev_baseline_accessions) = if cik_changed
-        {
+        let (_, prev_entity, prev_synced_at, prev_baseline) = if cik_changed {
             (None, None, None, Vec::new())
         } else {
             extract_cik_info_full(existing_ext.as_ref())
         };
-        let was_first_sync = prev_filings_synced_at.is_none();
-        let existing_accessions: std::collections::HashSet<String> = if cik_changed {
+        let was_first = prev_synced_at.is_none();
+        let existing_accessions: HashSet<String> = if cik_changed {
             store.delete_sec_filings_for_asset(asset_id)?;
-            std::collections::HashSet::new()
+            HashSet::new()
         } else {
             store
                 .list_sec_filings(asset_id, None, None)?
@@ -201,9 +184,9 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
                 .collect()
         };
 
-        let entity_name = result.entity_name.clone().or(prev_entity_name);
+        let entity_name = result.entity_name.clone().or(prev_entity);
         let cutoff = now.date_naive() - chrono::Duration::days(7);
-        let baseline_accessions = if was_first_sync || cik_changed {
+        let baseline = if was_first || cik_changed {
             result
                 .filings
                 .iter()
@@ -211,31 +194,29 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
                 .map(|f| f.accession_number.clone())
                 .collect()
         } else {
-            prev_baseline_accessions
+            prev_baseline
         };
-        let metadata_json = build_cik_metadata_with_baseline(
-            entity_name.as_deref(),
-            Some(now),
-            &baseline_accessions,
-        );
-
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
-            provider: PROVIDER_SEC_CIK.to_string(),
+            provider: PROVIDER_SEC_CIK.into(),
             external_id: result.cik.clone(),
-            metadata_json,
+            metadata_json: build_cik_metadata_with_baseline(
+                entity_name.as_deref(),
+                Some(now),
+                &baseline,
+            ),
             synced_at: now,
         })?;
         let new_count = store.upsert_sec_filings_batch(&result.filings)?;
         let cached = store.list_sec_filings(asset_id, None, None)?;
-        let cached_doc_accessions = store.cached_sec_document_accessions(asset_id)?;
+        let cached_accs = store.cached_sec_document_accessions(asset_id)?;
         let doc_candidates =
-            select_material_uncached_filings(&cached, &cached_doc_accessions, now.date_naive());
+            select_material_uncached_filings(&cached, &cached_accs, now.date_naive());
 
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
         let mut has_new_financial = false;
-        if !was_first_sync && !cik_changed && new_count > 0 {
+        if !was_first && !cik_changed && new_count > 0 {
             let newly_inserted: Vec<_> = cached
                 .iter()
                 .filter(|f| !existing_accessions.contains(&f.accession_number))
@@ -276,26 +257,19 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         )
     };
 
-    // Fetch & cache stripped plain text of material 8-K / 6-K bodies + Ex. 99.1 / 99.2
-    // outside the SQLite lock. Failures here are non-fatal to filings metadata sync.
     let mut docs_cached = 0usize;
     if !doc_candidates.is_empty()
-        && let Ok(fetched_docs) = state
+        && let Ok(fetched) = state
             .research
             .filings
             .fetch_filing_documents(&result.cik, &doc_candidates, &user_agent)
             .await
-        && !fetched_docs.is_empty()
+        && !fetched.is_empty()
     {
-        let store = state.lock_store()?;
-        docs_cached = store.upsert_sec_filing_documents_batch(&fetched_docs)?;
+        docs_cached = state.with_store(|s| Ok(s.upsert_sec_filing_documents_batch(&fetched)?))?;
     }
 
-    let document_metas = {
-        let store = state.lock_store()?;
-        store.list_sec_filing_document_metas(asset_id)?
-    };
-
+    let document_metas = state.with_store(|s| Ok(s.list_sec_filing_document_metas(asset_id)?))?;
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
         let _ = dispatch_instant_alerts(
             state.store_arc(),
@@ -305,9 +279,6 @@ pub(crate) async fn sync_asset_filings_inner<P: MarketDataProvider>(
         )
         .await;
     }
-
-    // Event-driven XBRL refresh: only fetch multi-MB companyfacts when a brand-new
-    // 10-Q/10-K/20-F financial filing lands.
     if trigger_xbrl_on_new_financial && has_new_financial {
         drop(_guard);
         let _ = sync_asset_runway_inner(state, asset_id, Some(result.cik.clone()), true).await;
@@ -353,48 +324,33 @@ pub(crate) fn select_material_uncached_filings(
             .collect();
     }
 
-    // Also cache a compact Item 1 Business & Collaboration/License Agreements excerpt
-    // from the single most recent uncached 10-K / 20-F / S-1 / F-1 filing.
-    if let Some(latest_business) = cached
+    let is_annual = |f: &SecFiling| {
+        matches!(
+            f.form_type
+                .trim()
+                .to_ascii_uppercase()
+                .trim_end_matches("/A"),
+            "10-K" | "20-F"
+        )
+    };
+    if let Some(latest_biz) = cached
         .iter()
         .filter(|f| is_business_summary_candidate(f))
         .max_by(|a, b| {
-            let a_is_annual = matches!(
-                a.form_type
-                    .trim()
-                    .to_ascii_uppercase()
-                    .trim_end_matches("/A"),
-                "10-K" | "20-F"
-            );
-            let b_is_annual = matches!(
-                b.form_type
-                    .trim()
-                    .to_ascii_uppercase()
-                    .trim_end_matches("/A"),
-                "10-K" | "20-F"
-            );
             a.filing_date
                 .cmp(&b.filing_date)
-                .then_with(|| a_is_annual.cmp(&b_is_annual))
+                .then_with(|| is_annual(a).cmp(&is_annual(b)))
         })
-        && !cached_doc_accessions.contains(&latest_business.accession_number)
+        && !cached_doc_accessions.contains(&latest_biz.accession_number)
         && !selected
             .iter()
-            .any(|s| s.accession_number == latest_business.accession_number)
+            .any(|s| s.accession_number == latest_biz.accession_number)
     {
-        selected.push(latest_business.clone());
+        selected.push(latest_biz.clone());
     }
-
     selected
 }
 
-/// Computes an asset's `RunwaySummary` from cached `BiotechFinancials` plus any
-/// pre-loaded cached SEC documents (applying post-quarter offerings, greenshoes,
-/// debt draws, and pre-funded warrant share counts).
-///
-/// For recent IPOs / reverse mergers with no XBRL `BiotechFinancials` row yet,
-/// synthesizes a pro-forma summary whenever cached SEC filings contain financing
-/// proceeds or pre-funded warrants.
 pub(crate) fn compute_asset_runway_from_docs(
     asset_id: AssetId,
     fallback_currency: &str,
@@ -408,27 +364,19 @@ pub(crate) fn compute_asset_runway_from_docs(
         .collect();
     match financials {
         Some(fin) => Some(compute_runway_with_pro_forma(fin, &ctxs, today)),
+        None if ctxs.is_empty() => None,
         None => {
-            if ctxs.is_empty() {
-                return None;
-            }
             let empty = BiotechFinancials::empty(asset_id, fallback_currency);
-            let summary = compute_runway_with_pro_forma(&empty, &ctxs, today);
-            if summary.cash_is_pro_forma
-                || summary.debt_is_pro_forma
-                || summary.pre_funded_warrant_shares.is_some()
-                || !summary.post_quarter_financings.is_empty()
-            {
-                Some(summary)
-            } else {
-                None
-            }
+            let s = compute_runway_with_pro_forma(&empty, &ctxs, today);
+            (s.cash_is_pro_forma
+                || s.debt_is_pro_forma
+                || s.pre_funded_warrant_shares.is_some()
+                || !s.post_quarter_financings.is_empty())
+            .then_some(s)
         }
     }
 }
 
-/// Loads cached SEC documents for `asset_id` from SQLite and computes its
-/// pro-forma-enriched `RunwaySummary`.
 pub(crate) fn compute_asset_runway_from_store(
     store: &Store,
     asset_id: AssetId,
@@ -445,8 +393,6 @@ pub(crate) fn compute_asset_runway_from_store(
         today,
     ))
 }
-
-// ---- Cached 8-K / 6-K & Exhibit 99.1 / 99.2 Document Inspection + Readout Extraction ----
 
 #[derive(Serialize)]
 pub(super) struct FilingDocumentDetail {
@@ -527,9 +473,10 @@ pub(super) async fn get_filing_documents<P: MarketDataProvider>(
     Path((asset_id, accession)): Path<(AssetId, String)>,
 ) -> Result<Json<FilingDocumentsResponse>, ApiError> {
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-    let resp = build_filing_documents_response(&store, asset_id, &accession)?;
-    Ok(Json(resp))
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(build_filing_documents_response(
+        &store, asset_id, &accession,
+    )?))
 }
 
 pub(super) async fn fetch_filing_documents<P: MarketDataProvider>(
@@ -537,9 +484,8 @@ pub(super) async fn fetch_filing_documents<P: MarketDataProvider>(
     Path((asset_id, accession)): Path<(AssetId, String)>,
 ) -> Result<Json<FilingDocumentsResponse>, ApiError> {
     let acc = accession.trim().to_string();
-    let (filing, cik, user_agent) = {
-        let store = state.lock_store()?;
-        ensure_asset_exists(&store, asset_id)?;
+    let (filing, cik, user_agent) = state.with_store(|store| {
+        ensure_asset(store, asset_id)?;
         let filing = store
             .get_sec_filing_by_accession(asset_id, &acc)?
             .ok_or_else(|| {
@@ -552,22 +498,21 @@ pub(super) async fn fetch_filing_documents<P: MarketDataProvider>(
             .ok_or_else(|| {
                 ApiError::BadRequest("SEC CIK is not set for this asset; sync filings first".into())
             })?;
-        let ua = resolve_sec_user_agent(&store)?;
-        (filing, ext.external_id, ua)
-    };
+        Ok((filing, ext.external_id, resolve_sec_user_agent(store)?))
+    })?;
 
     let fetched = state
         .research
         .filings
         .fetch_filing_documents(&cik, &[filing], &user_agent)
         .await?;
-
     let store = state.lock_store()?;
     if !fetched.is_empty() {
         store.upsert_sec_filing_documents_batch(&fetched)?;
     }
-    let resp = build_filing_documents_response(&store, asset_id, &acc)?;
-    Ok(Json(resp))
+    Ok(Json(build_filing_documents_response(
+        &store, asset_id, &acc,
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -623,14 +568,9 @@ pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
 ) -> Result<(StatusCode, Json<ExtractFilingReadoutResponse>), ApiError> {
     let acc = accession.trim().to_string();
     let role = req.doc_role.trim().to_string();
-
-    let readout_date_override = req
-        .readout_date
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let readout_date_override = opt_trimmed(req.readout_date.as_deref())
         .map(|raw| {
-            NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+            NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(|_| {
                 ApiError::BadRequest(format!(
                     "invalid readout_date '{raw}' (expected YYYY-MM-DD)"
                 ))
@@ -643,19 +583,20 @@ pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
     let p_override = parse_optional_decimal_field(req.p_value.as_deref(), "p_value")?;
 
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-    let trial = store
-        .get_clinical_trial(req.trial_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("clinical trial {} not found", req.trial_id)))?;
+    ensure_asset(&store, asset_id)?;
+    let trial = require_row(
+        store.get_clinical_trial(req.trial_id)?,
+        "clinical trial",
+        req.trial_id,
+    )?;
     if trial.asset_id != asset_id {
         return Err(ApiError::BadRequest(format!(
             "trial {} does not belong to asset {asset_id}",
             req.trial_id
         )));
     }
-
-    let docs = store.list_sec_filing_documents_for_accession(asset_id, &acc)?;
-    let doc = docs
+    let doc = store
+        .list_sec_filing_documents_for_accession(asset_id, &acc)?
         .into_iter()
         .find(|d| d.doc_role == role)
         .ok_or_else(|| {
@@ -670,29 +611,27 @@ pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
         filing.as_ref().map(|f| f.form_type.as_str()),
     );
 
-    let title = clean_optional(req.title).unwrap_or(draft.title);
+    let title = opt_trimmed(req.title.as_deref()).unwrap_or(draft.title);
     if title.is_empty() {
         return Err(ApiError::BadRequest("title must not be empty".into()));
     }
     let primary_endpoint_name =
-        clean_optional(req.primary_endpoint_name).unwrap_or(draft.primary_endpoint_name);
-    let ep_type_str = clean_optional(req.endpoint_type).unwrap_or(draft.endpoint_type);
+        opt_trimmed(req.primary_endpoint_name.as_deref()).unwrap_or(draft.primary_endpoint_name);
+    let ep_type_str = opt_trimmed(req.endpoint_type.as_deref()).unwrap_or(draft.endpoint_type);
     let endpoint_type =
         ReadoutEndpointType::from_str(&ep_type_str).map_err(ApiError::BadRequest)?;
-    let pop_str = clean_optional(req.analysis_population).unwrap_or(draft.analysis_population);
+    let pop_str =
+        opt_trimmed(req.analysis_population.as_deref()).unwrap_or(draft.analysis_population);
     let analysis_population =
         ReadoutAnalysisPopulation::from_str(&pop_str).map_err(ApiError::BadRequest)?;
     let effect_size_label =
-        clean_optional(req.effect_size_label).unwrap_or(draft.effect_size_label);
+        opt_trimmed(req.effect_size_label.as_deref()).unwrap_or(draft.effect_size_label);
 
     let hazard_ratio = hr_override.or(draft.hazard_ratio);
     let ci_lower = ci_lo_override.or(draft.ci_lower);
     let ci_upper = ci_hi_override.or(draft.ci_upper);
     let p_value = p_override.or(draft.p_value);
-
-    if let Some(p) = p_value
-        && (p < Decimal::ZERO || p > Decimal::ONE)
-    {
+    if p_value.is_some_and(|p| p < Decimal::ZERO || p > Decimal::ONE) {
         return Err(ApiError::BadRequest(
             "p_value must be between 0 and 1".into(),
         ));
@@ -729,7 +668,7 @@ pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
         multiplicity_adjusted: false,
         primary_endpoint_met: req.primary_endpoint_met.or(draft.primary_endpoint_met),
         arms: Vec::new(),
-        raw_notes: clean_optional(req.raw_notes).unwrap_or(draft.raw_notes),
+        raw_notes: opt_trimmed(req.raw_notes.as_deref()).unwrap_or(draft.raw_notes),
         created_at: now,
         updated_at: now,
     };
@@ -781,8 +720,6 @@ pub(super) async fn extract_filing_readout<P: MarketDataProvider>(
     ))
 }
 
-// ---- SEC CIK Manual Override ----
-
 #[derive(Deserialize)]
 pub(super) struct PutSecCikRequest {
     cik: Option<String>,
@@ -799,46 +736,32 @@ pub(super) async fn put_sec_cik<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     Json(req): Json<PutSecCikRequest>,
 ) -> Result<Json<SecCikResponse>, ApiError> {
-    let cleaned = req
-        .cik
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(normalize_sec_cik)
+    let cleaned = opt_trimmed(req.cik.as_deref())
+        .map(|s| normalize_sec_cik(&s))
         .transpose()
         .map_err(ApiError::BadRequest)?;
-
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-
+    ensure_asset(&store, asset_id)?;
     let existing = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
 
     match &cleaned {
         Some(cik) => {
-            let cik_changed =
-                existing.as_ref().map(|e| e.external_id.as_str()) != Some(cik.as_str());
-            if cik_changed {
+            let changed = existing.as_ref().map(|e| e.external_id.as_str()) != Some(cik.as_str());
+            if changed {
                 store.delete_sec_filings_for_asset(asset_id)?;
             }
-            let metadata_json = if cik_changed {
-                None
-            } else {
-                existing.as_ref().and_then(|e| e.metadata_json.clone())
-            };
-            let synced_at = if cik_changed {
-                Utc::now()
-            } else {
-                existing
-                    .as_ref()
-                    .map(|e| e.synced_at)
-                    .unwrap_or_else(Utc::now)
-            };
             store.upsert_asset_external_id(&AssetExternalId {
                 asset_id,
-                provider: PROVIDER_SEC_CIK.to_string(),
+                provider: PROVIDER_SEC_CIK.into(),
                 external_id: cik.clone(),
-                metadata_json,
-                synced_at,
+                metadata_json: (!changed)
+                    .then(|| existing.as_ref().and_then(|e| e.metadata_json.clone()))
+                    .flatten(),
+                synced_at: if changed {
+                    Utc::now()
+                } else {
+                    existing.as_ref().map_or_else(Utc::now, |e| e.synced_at)
+                },
             })?;
         }
         None => {
@@ -848,14 +771,11 @@ pub(super) async fn put_sec_cik<P: MarketDataProvider>(
             }
         }
     }
-
     Ok(Json(SecCikResponse {
         asset_id,
         cik: cleaned,
     }))
 }
-
-// ---- Biotech Cash Runway & Pro-Forma Overrides ----
 
 #[derive(Serialize)]
 pub(crate) struct AssetRunwayResponse {
@@ -891,15 +811,13 @@ pub(super) async fn get_runway<P: MarketDataProvider>(
     let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
     let (cik, entity_name, _) = extract_cik_info(ext.as_ref());
     let financials = store.get_biotech_financials(asset_id)?;
-    let today = Utc::now().date_naive();
     let summary = compute_asset_runway_from_store(
         &store,
         asset_id,
         &asset.currency().to_string(),
         financials.as_ref(),
-        today,
+        Utc::now().date_naive(),
     )?;
-
     Ok(Json(AssetRunwayResponse {
         asset_id,
         cik,
@@ -922,13 +840,9 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         req.override_quarterly_burn.as_deref(),
         "override_quarterly_burn",
     )?;
-    let stated_runway_note = clean_optional(req.stated_runway_note);
-    let shelf_atm_notes = clean_optional(req.shelf_atm_notes);
-    let requested_ccy = req
-        .reporting_currency
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let stated_runway_note = opt_trimmed(req.stated_runway_note.as_deref());
+    let shelf_atm_notes = opt_trimmed(req.shelf_atm_notes.as_deref());
+    let requested_ccy = opt_trimmed(req.reporting_currency.as_deref())
         .map(|raw| {
             let up = raw.to_ascii_uppercase();
             if up.len() != 3 || !up.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -942,55 +856,48 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
 
     let now = Utc::now();
     let today = now.date_naive();
-
-    let (cik, entity_name, financials, summary) = {
-        let store = state.lock_store()?;
-        let asset = require_asset(&store, asset_id)?;
+    let (cik, entity_name, financials, summary) = state.with_store(|store| {
+        let asset = require_asset(store, asset_id)?;
         let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
         let (cik, entity_name, _) = extract_cik_info(ext.as_ref());
-
         let mut fin = store
             .get_biotech_financials(asset_id)?
             .unwrap_or_else(|| BiotechFinancials::empty(asset_id, asset.currency().to_string()));
-
         if let Some(ccy) = requested_ccy {
             fin.reporting_currency = ccy;
         }
-        let runway_override_changed = fin.override_cash != override_cash
+        let runway_changed = fin.override_cash != override_cash
             || fin.override_quarterly_burn != override_quarterly_burn;
-
         fin.override_cash = override_cash;
         fin.override_debt = override_debt;
         fin.override_quarterly_burn = override_quarterly_burn;
         fin.stated_runway_note = stated_runway_note;
         fin.shelf_atm_notes = shelf_atm_notes;
 
-        let has_any_override = fin.override_cash.is_some()
+        let has_any = fin.override_cash.is_some()
             || fin.override_debt.is_some()
             || fin.override_quarterly_burn.is_some()
             || fin.stated_runway_note.is_some()
             || fin.shelf_atm_notes.is_some();
-        fin.override_updated_at = if !has_any_override {
+        fin.override_updated_at = if !has_any {
             None
-        } else if runway_override_changed || fin.override_updated_at.is_none() {
+        } else if runway_changed || fin.override_updated_at.is_none() {
             Some(now)
         } else {
             fin.override_updated_at
         };
-
         store.upsert_biotech_financials(&fin)?;
         let summary = compute_asset_runway_from_store(
-            &store,
+            store,
             asset_id,
             &asset.currency().to_string(),
             Some(&fin),
             today,
         )?;
-        (cik, entity_name, fin, summary)
-    };
+        Ok((cik, entity_name, fin, summary))
+    })?;
 
     ensure_reporting_currency_fx_cached(&state, &financials.reporting_currency).await;
-
     Ok(Json(AssetRunwayResponse {
         asset_id,
         cik,
@@ -1005,12 +912,10 @@ pub(super) async fn sync_runway<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     body: Option<Json<SyncSecRequest>>,
 ) -> Result<Json<AssetRunwayResponse>, ApiError> {
-    let req_cik = body
-        .and_then(|Json(r)| r.cik)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let resp = sync_asset_runway_inner(&state, asset_id, req_cik, false).await?;
-    Ok(Json(resp))
+    let req_cik = opt_trimmed(body.as_ref().and_then(|Json(r)| r.cik.as_deref()));
+    Ok(Json(
+        sync_asset_runway_inner(&state, asset_id, req_cik, false).await?,
+    ))
 }
 
 pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
@@ -1020,22 +925,20 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
     evaluate_low_runway: bool,
 ) -> Result<AssetRunwayResponse, ApiError> {
     let _guard = state.try_begin_sync(asset_id, "xbrl_runway")?;
-
     let normalized_req_cik = req_cik
         .as_deref()
         .map(normalize_sec_cik)
         .transpose()
         .map_err(ApiError::BadRequest)?;
-
-    let (asset, stored_cik, user_agent) = {
-        let store = state.lock_store()?;
-        let asset = require_asset(&store, asset_id)?;
-        let stored = store
-            .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
-            .map(|e| e.external_id);
-        let ua = resolve_sec_user_agent(&store)?;
-        (asset, stored, ua)
-    };
+    let (asset, stored_cik, user_agent) = state.with_store(|store| {
+        Ok((
+            require_asset(store, asset_id)?,
+            store
+                .get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?
+                .map(|e| e.external_id),
+            resolve_sec_user_agent(store)?,
+        ))
+    })?;
 
     let cik_override = normalized_req_cik.as_deref().or(stored_cik.as_deref());
     let snap = state
@@ -1043,7 +946,6 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
         .xbrl
         .fetch_xbrl_financials(&asset, cik_override, &user_agent)
         .await?;
-
     let now = Utc::now();
     let today = now.date_naive();
 
@@ -1056,25 +958,21 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
         if cik_changed {
             store.delete_sec_filings_for_asset(asset_id)?;
         }
-
-        let (_, prev_entity_name, prev_filings_synced_at, prev_baseline_accessions) = if cik_changed
-        {
+        let (_, prev_entity, prev_synced_at, prev_baseline) = if cik_changed {
             (None, None, None, Vec::new())
         } else {
             extract_cik_info_full(existing_ext.as_ref())
         };
-        let entity_name = snap.entity_name.clone().or(prev_entity_name);
-        let metadata_json = build_cik_metadata_with_baseline(
-            entity_name.as_deref(),
-            prev_filings_synced_at,
-            &prev_baseline_accessions,
-        );
-
+        let entity_name = snap.entity_name.clone().or(prev_entity);
         store.upsert_asset_external_id(&AssetExternalId {
             asset_id,
-            provider: PROVIDER_SEC_CIK.to_string(),
+            provider: PROVIDER_SEC_CIK.into(),
             external_id: snap.cik.clone(),
-            metadata_json,
+            metadata_json: build_cik_metadata_with_baseline(
+                entity_name.as_deref(),
+                prev_synced_at,
+                &prev_baseline,
+            ),
             synced_at: now,
         })?;
         let fin = store.merge_xbrl_financials(asset_id, &snap, now)?;
@@ -1122,7 +1020,6 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
         )
         .await;
     }
-
     ensure_reporting_currency_fx_cached(state, &financials.reporting_currency).await;
 
     Ok(AssetRunwayResponse {
@@ -1134,10 +1031,6 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
     })
 }
 
-/// Best-effort fetch & cache of `{CODE}USD=X` into `price_cache` whenever an asset's
-/// reporting currency is non-USD and no fresh (<24h) cached rate exists.
-/// Keeps Biotech Matrix / pipeline EV valuation zero-network while supporting non-core
-/// reporting currencies like `DKK`, `SEK`, `CAD`, `AUD`, and `HKD`.
 async fn ensure_reporting_currency_fx_cached<P: MarketDataProvider>(
     state: &AppState<P>,
     reporting_currency: &str,
@@ -1150,28 +1043,21 @@ async fn ensure_reporting_currency_fx_cached<P: MarketDataProvider>(
     let inverse_sym = crate::market_data::FxRates::yahoo_symbol_code("USD", &code);
     let now = Utc::now();
     let max_age = chrono::Duration::hours(24);
-
-    let needs_fetch = {
-        let Ok(store) = state.lock_store() else {
-            return;
-        };
-        let direct_fresh = store
-            .get_cached_price(&direct_sym)
-            .ok()
-            .flatten()
-            .is_some_and(|p| now.signed_duration_since(p.as_of) < max_age);
-        let inverse_fresh = store
-            .get_cached_price(&inverse_sym)
-            .ok()
-            .flatten()
-            .is_some_and(|p| now.signed_duration_since(p.as_of) < max_age);
-        !direct_fresh && !inverse_fresh
-    };
-
+    let needs_fetch = state
+        .with_store(|store| {
+            let fresh = |sym: &str| {
+                store
+                    .get_cached_price(sym)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| now.signed_duration_since(p.as_of) < max_age)
+            };
+            Ok(!fresh(&direct_sym) && !fresh(&inverse_sym))
+        })
+        .unwrap_or(false);
     if !needs_fetch {
         return;
     }
-
     if let Ok(rate) = state.provider.fx_rate_code(&code, "USD").await
         && rate > Decimal::ZERO
         && let Ok(store) = state.lock_store()
@@ -1179,8 +1065,6 @@ async fn ensure_reporting_currency_fx_cached<P: MarketDataProvider>(
         let _ = store.upsert_cached_price(&direct_sym, rate, Utc::now());
     }
 }
-
-// ---- Cross-Portfolio Biotech Matrix (Cached-First Bulk Rollup) ----
 
 #[derive(Serialize)]
 pub(super) struct BiotechMatrixRow {
@@ -1244,8 +1128,6 @@ pub(super) struct BiotechMatrixRow {
     scorecard: ScorecardCompactSummary,
 }
 
-/// Cached-first bulk rollup across all held, watchlisted, and researched assets.
-/// Performs zero network I/O, using bulk research rollups and local SQLite cache lookups.
 pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<Vec<BiotechMatrixRow>>, ApiError> {
@@ -1263,59 +1145,38 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let cik_map = store.list_asset_external_ids_by_provider(PROVIDER_SEC_CIK)?;
     let mut programs_map = store.list_all_drug_programs_grouped()?;
     let mut trials_map = store.list_all_clinical_trials_grouped()?;
-    let (mut next_catalysts, overdue_catalyst_counts) =
+    let (mut next_catalysts, overdue_counts) =
         store.list_next_upcoming_catalysts_by_asset(today)?;
     let fx = load_cached_usd_fx_rates(&store)?;
 
-    let mut thesis_map: HashMap<AssetId, AssetThesis> = HashMap::with_capacity(theses.len());
-    let mut fin_map: HashMap<AssetId, BiotechFinancials> =
-        HashMap::with_capacity(financials_list.len());
-    let mut included_ids: HashSet<AssetId> = HashSet::new();
-
-    for &id in &held_ids {
-        included_ids.insert(id);
-    }
-    for &id in &watchlisted_ids {
-        included_ids.insert(id);
-    }
-    for t in theses {
-        included_ids.insert(t.asset_id);
-        thesis_map.insert(t.asset_id, t);
-    }
-    for f in financials_list {
-        included_ids.insert(f.asset_id);
-        fin_map.insert(f.asset_id, f);
-    }
-    for &id in filing_counts.keys() {
-        included_ids.insert(id);
-    }
-    for &id in note_counts.keys() {
-        included_ids.insert(id);
-    }
-    for &id in rating_counts.keys() {
-        included_ids.insert(id);
-    }
-    for &id in programs_map.keys() {
-        included_ids.insert(id);
-    }
-    for &id in trials_map.keys() {
-        included_ids.insert(id);
-    }
-    for &id in next_catalysts.keys() {
-        included_ids.insert(id);
-    }
+    let mut thesis_map: HashMap<AssetId, AssetThesis> =
+        theses.into_iter().map(|t| (t.asset_id, t)).collect();
+    let mut fin_map: HashMap<AssetId, BiotechFinancials> = financials_list
+        .into_iter()
+        .map(|f| (f.asset_id, f))
+        .collect();
+    let mut included: HashSet<AssetId> = HashSet::new();
+    included.extend(held_ids.iter().copied());
+    included.extend(watchlisted_ids.iter().copied());
+    included.extend(thesis_map.keys().copied());
+    included.extend(fin_map.keys().copied());
+    included.extend(filing_counts.keys().copied());
+    included.extend(note_counts.keys().copied());
+    included.extend(rating_counts.keys().copied());
+    included.extend(programs_map.keys().copied());
+    included.extend(trials_map.keys().copied());
+    included.extend(next_catalysts.keys().copied());
 
     let assets = store.list_assets()?;
-    let asset_pairs: Vec<(AssetId, String)> = assets
+    let asset_pairs: Vec<_> = assets
         .iter()
-        .filter(|a| included_ids.contains(&a.id()))
+        .filter(|a| included.contains(&a.id()))
         .map(|a| (a.id(), a.ticker().as_str().to_string()))
         .collect();
     let fund_counts = super::funds::compute_matrix_fund_counts(&store, &asset_pairs)?;
-
-    let included_symbols: Vec<String> = assets
+    let included_symbols: Vec<_> = assets
         .iter()
-        .filter(|a| included_ids.contains(&a.id()))
+        .filter(|a| included.contains(&a.id()))
         .map(|a| a.market_symbol().trim().to_ascii_uppercase())
         .collect();
     let quote_map = store.list_cached_quotes_by_symbols(&included_symbols)?;
@@ -1328,18 +1189,17 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let competitive_matrices = store.list_competitive_matrix_sets()?;
     let commercial_models = store.list_all_program_commercial_models()?;
     let ip_profiles = store.list_all_program_ip_exclusivities()?;
-    let (_tracked_funds, latest_fund_quarters) = super::funds::load_latest_fund_quarters(&store)?;
-    let fund_refs: Vec<FundLatestQuarter<'_>> = latest_fund_quarters
+    let (_, latest_quarters) = super::funds::load_latest_fund_quarters(&store)?;
+    let fund_refs: Vec<FundLatestQuarter<'_>> = latest_quarters
         .iter()
-        .map(|item| FundLatestQuarter {
-            fund: &item.fund,
-            summary: &item.summary,
+        .map(|i| FundLatestQuarter {
+            fund: &i.fund,
+            summary: &i.summary,
         })
         .collect();
-    let db_settings = store.list_settings()?;
-    let binary_settings = parse_binary_risk_settings(&db_settings);
+    let binary_settings = parse_binary_risk_settings(&store.list_settings()?);
     let ipo_ctx = super::ipo::IpoContext::load(&store)?;
-    let smart_money_filing_age_days = store
+    let smart_money_age = store
         .list_all_fund_13f_filings()?
         .into_iter()
         .map(|f| f.filing_date)
@@ -1349,7 +1209,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let mut rows = Vec::new();
     for asset in assets {
         let id = asset.id();
-        if !included_ids.contains(&id) {
+        if !included.contains(&id) {
             continue;
         }
         let sym_key = asset.market_symbol().trim().to_ascii_uppercase();
@@ -1364,12 +1224,8 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             &cached_docs,
             today,
         );
-        let cik = cik_map.get(&id).map(|e| e.external_id.clone());
-
         let programs = programs_map.remove(&id).unwrap_or_default();
-        let program_count = programs.len();
         let asset_trials = trials_map.remove(&id).unwrap_or_default();
-        let trial_count = asset_trials.len();
         let lead_rigor = compute_lead_trial_rigor(&asset_trials);
         let targets = evidence_cache.target_symbols_for_programs(&programs);
         let reported_mcap = fundamentals
@@ -1382,7 +1238,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             runway.as_ref(),
         );
         let mcap_usd = effective_mcap.and_then(|m| {
-            fx.rate(asset.currency(), crate::domain::asset::Currency::Usd)
+            fx.rate(asset.currency(), Currency::Usd)
                 .map(|r| (m * r).round_dp(2))
         });
         let ev_usd = compute_enterprise_value_usd(
@@ -1396,15 +1252,10 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                 .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
             &fx,
         );
-        let evidence_opt = if !programs.is_empty() || trial_count > 0 {
-            Some(evidence_cache.assemble_for_asset(id, &programs, &asset_trials))
-        } else {
-            None
-        };
-        let empty_calibrations = HashMap::new();
-        let cal_ref = evidence_opt
-            .as_ref()
-            .map_or(&empty_calibrations, |ev| &ev.calibrations);
+        let evidence = (!programs.is_empty() || !asset_trials.is_empty())
+            .then(|| evidence_cache.assemble_for_asset(id, &programs, &asset_trials));
+        let empty_cal = HashMap::new();
+        let cal_ref = evidence.as_ref().map_or(&empty_cal, |ev| &ev.calibrations);
         let pipe_val = compute_pipeline_valuation_with_evidence(&programs, ev_usd, cal_ref);
         let lead_prog = programs
             .iter()
@@ -1416,20 +1267,15 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                     .filter(|p| p.stage != ProgramStage::Discontinued)
                     .max_by_key(|p| p.stage.rank())
             });
-        let lead_modality = lead_prog.map(|p| p.modality);
-        let lead_manual_pos_pct = lead_prog.and_then(|p| p.probability_of_success);
-        let lead_evidence_pos_pct =
-            lead_prog.and_then(|p| cal_ref.get(&p.id).map(|c| c.evidence_pos_pct));
         let lead_translational_grade = lead_prog.and_then(|p| {
-            evidence_opt
-                .as_ref()
-                .and_then(|ev| ev.translational_summaries.get(&p.id))
-                .and_then(|s| s.grade.clone())
+            evidence
+                .as_ref()?
+                .translational_summaries
+                .get(&p.id)?
+                .grade
+                .clone()
         });
-        let readout_count = evidence_opt
-            .as_ref()
-            .map_or(0, |ev| ev.readout_audits.len());
-        let fda_boxed_warning_count = evidence_opt.as_ref().map_or(0, |ev| {
+        let fda_boxed = evidence.as_ref().map_or(0, |ev| {
             ev.fda_labels_by_program
                 .values()
                 .flatten()
@@ -1440,7 +1286,6 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let next_catalyst_days = next_catalyst
             .as_ref()
             .map(|c| (c.target_date - today).num_days());
-
         let asset_filings = filings_map.remove(&id).unwrap_or_default();
         let asset_revisions = revisions_map.remove(&id).unwrap_or_default();
         let cat_slice: Vec<Catalyst> = next_catalyst.iter().cloned().collect();
@@ -1469,13 +1314,10 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                 &binary_settings,
             );
             (payoff.up_down_skew, payoff.financing_flags)
-        } else {
-            let mut flags = Vec::new();
-            if implied.multi_asset_ambiguity {
-                flags.push(FinancingTrapFlag::MultiAssetAttributionAmbiguity);
-            }
-            if let Some(cat) = cat_slice.first() {
-                flags = evaluate_catalyst_financing_flags(
+        } else if let Some(cat) = cat_slice.first() {
+            (
+                None,
+                evaluate_catalyst_financing_flags(
                     cat,
                     ev_usd,
                     runway.as_ref(),
@@ -1483,18 +1325,23 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
                     implied.slippage_days_applied,
                     implied.multi_asset_ambiguity,
                     today,
-                );
+                ),
+            )
+        } else {
+            let mut flags = Vec::new();
+            if implied.multi_asset_ambiguity {
+                flags.push(FinancingTrapFlag::MultiAssetAttributionAmbiguity);
             }
             (None, flags)
         };
-        let tracked_funds_count = fund_counts.get(&id).map_or(0, |(c, _)| *c);
-        let tracked_funds_added_count = fund_counts.get(&id).map_or(0, |(_, a)| *a);
+        let (tracked_funds_count, tracked_funds_added_count) =
+            fund_counts.get(&id).copied().unwrap_or((0, 0));
         let mispricing_signals = detect_mispricing_signals(
             ev_usd,
             &implied,
             &financing_flags,
             tracked_funds_added_count,
-            smart_money_filing_age_days,
+            smart_money_age,
         );
         let op_report = detect_operational_convergence(
             id,
@@ -1505,24 +1352,21 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             None,
             today,
         );
-
-        let asset_readouts: Vec<TrialReadout> = evidence_opt
+        let asset_readouts: Vec<TrialReadout> = evidence
             .as_ref()
             .map(|ev| ev.readout_audits.iter().map(|(r, _)| r.clone()).collect())
             .unwrap_or_default();
         let lead_conviction = lead_prog.and_then(|lp| {
             super::causal_synthesis::build_offline_program_conviction_tree(&store, lp.id).ok()
         });
-        let fund_ownership = if fund_refs.is_empty() {
-            None
-        } else {
-            Some(compute_ticker_fund_ownership(
+        let fund_ownership = (!fund_refs.is_empty()).then(|| {
+            compute_ticker_fund_ownership(
                 id,
                 asset.ticker().as_str(),
                 financials.as_ref().and_then(|f| f.shares_outstanding),
                 &fund_refs,
-            ))
-        };
+            )
+        });
         let asset_overrides = overrides_map.remove(&id).unwrap_or_default();
         let ipo_status = ipo_ctx
             .resolve_for_asset(
@@ -1565,7 +1409,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             asset,
             is_held: held_ids.contains(&id),
             is_watchlisted: watchlisted_ids.contains(&id),
-            cik,
+            cik: cik_map.get(&id).map(|e| e.external_id.clone()),
             thesis: thesis_map.remove(&id),
             quote,
             fundamentals,
@@ -1576,15 +1420,16 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             note_count: note_counts.get(&id).copied().unwrap_or(0),
             analyst_rating_count: rating_counts.get(&id).copied().unwrap_or(0),
             lead_stage: pipe_val.lead_stage,
-            program_count,
-            trial_count,
+            program_count: programs.len(),
+            trial_count: asset_trials.len(),
             lead_trial_rigor_score: lead_rigor.as_ref().map(|r| r.total),
             lead_trial_rigor_grade: lead_rigor.map(|r| r.grade),
-            lead_manual_pos_pct,
-            lead_evidence_pos_pct,
+            lead_manual_pos_pct: lead_prog.and_then(|p| p.probability_of_success),
+            lead_evidence_pos_pct: lead_prog
+                .and_then(|p| cal_ref.get(&p.id).map(|c| c.evidence_pos_pct)),
             lead_translational_grade,
-            readout_count,
-            fda_boxed_warning_count,
+            readout_count: evidence.as_ref().map_or(0, |ev| ev.readout_audits.len()),
+            fda_boxed_warning_count: fda_boxed,
             total_pipeline_value_usd: pipe_val.total_pipeline_value_usd,
             evidence_pipeline_value_usd: pipe_val.evidence_total_pipeline_value_usd,
             enterprise_value_usd: pipe_val.enterprise_value_usd,
@@ -1592,11 +1437,11 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             evidence_pipeline_to_ev_ratio: pipe_val.evidence_pipeline_to_ev_ratio,
             next_catalyst,
             next_catalyst_days,
-            overdue_catalyst_count: overdue_catalyst_counts.get(&id).copied().unwrap_or(0),
+            overdue_catalyst_count: overdue_counts.get(&id).copied().unwrap_or(0),
             tracked_funds_count,
             tracked_funds_added_count,
             targets,
-            lead_modality,
+            lead_modality: lead_prog.map(|p| p.modality),
             implied_pos_bear_pct: implied.bear_implied_pos_pct,
             implied_pos_base_pct: implied.base_implied_pos_pct,
             implied_pos_bull_pct: implied.bull_implied_pos_pct,
@@ -1604,13 +1449,12 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             up_down_skew,
             financing_flags,
             mispricing_signals,
-            smart_money_filing_age_days,
+            smart_money_filing_age_days: smart_money_age,
             operational_distress_level: op_report.distress_level,
             scorecard,
         });
     }
 
-    // Held positions first, then shortest runway (most urgent), then ticker alphabetical.
     rows.sort_by(|a, b| {
         b.is_held
             .cmp(&a.is_held)
@@ -1619,7 +1463,6 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
             })
             .then_with(|| a.asset.ticker().as_str().cmp(b.asset.ticker().as_str()))
     });
-
     Ok(Json(rows))
 }
 
@@ -1636,34 +1479,20 @@ fn runway_sort_key(runway: Option<&RunwaySummary>) -> (u8, Decimal) {
     }
 }
 
-// ---- Helpers ----
-
 pub(crate) fn resolve_sec_user_agent(store: &Store) -> Result<String, ApiError> {
-    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT)
+        && let Some(trimmed) = opt_trimmed(Some(&env_val))
+    {
+        return Ok(trimmed);
     }
-    if let Some(db_val) = store.get_setting(KEY_SEC_USER_AGENT)? {
-        let trimmed = db_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+    if let Some(db_val) = store.get_setting(KEY_SEC_USER_AGENT)?
+        && let Some(trimmed) = opt_trimmed(Some(&db_val))
+    {
+        return Ok(trimmed);
     }
     Err(ApiError::Unprocessable(
         "SEC User-Agent is not configured. Open Settings (gear icon) and enter a contact email (e.g. 'TomeResearch you@example.com'), or set TOME_SEC_USER_AGENT.".into(),
     ))
-}
-
-fn require_asset(store: &Store, asset_id: AssetId) -> Result<Asset, ApiError> {
-    store
-        .get_asset(asset_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))
-}
-
-fn ensure_asset_exists(store: &Store, asset_id: AssetId) -> Result<(), ApiError> {
-    require_asset(store, asset_id).map(|_| ())
 }
 
 fn build_cik_metadata_with_baseline(
@@ -1672,7 +1501,7 @@ fn build_cik_metadata_with_baseline(
     baseline_accessions: &[String],
 ) -> Option<String> {
     let mut map = serde_json::Map::new();
-    if let Some(name) = entity_name.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = opt_trimmed(entity_name) {
         map.insert("entity_name".into(), json!(name));
     }
     if let Some(ts) = filings_synced_at {
@@ -1681,11 +1510,7 @@ fn build_cik_metadata_with_baseline(
     if !baseline_accessions.is_empty() {
         map.insert("baseline_accessions".into(), json!(baseline_accessions));
     }
-    if map.is_empty() {
-        None
-    } else {
-        Some(serde_json::Value::Object(map).to_string())
-    }
+    (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
 }
 
 pub(crate) fn extract_cik_info(
@@ -1710,30 +1535,25 @@ fn extract_cik_info_full(
         .metadata_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-    let entity_name = meta
+    let entity = meta
         .as_ref()
-        .and_then(|v| v.get("entity_name").and_then(|n| n.as_str()))
+        .and_then(|v| v.get("entity_name")?.as_str())
         .map(str::to_string);
-    let filings_synced_at = meta
+    let synced_at = meta
         .as_ref()
-        .and_then(|v| v.get("filings_synced_at").and_then(|n| n.as_str()))
+        .and_then(|v| v.get("filings_synced_at")?.as_str())
         .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         .map(|dt| dt.with_timezone(&Utc));
-    let baseline_accessions = meta
+    let baseline = meta
         .as_ref()
-        .and_then(|v| v.get("baseline_accessions").and_then(|a| a.as_array()))
+        .and_then(|v| v.get("baseline_accessions")?.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
+                .filter_map(|i| i.as_str().map(str::to_string))
                 .collect()
         })
         .unwrap_or_default();
-    (
-        Some(e.external_id.clone()),
-        entity_name,
-        filings_synced_at,
-        baseline_accessions,
-    )
+    (Some(e.external_id.clone()), entity, synced_at, baseline)
 }
 
 fn parse_optional_non_negative_decimal(
@@ -1755,14 +1575,10 @@ fn parse_optional_decimal_field(
     raw: Option<&str>,
     field: &str,
 ) -> Result<Option<Decimal>, ApiError> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = opt_trimmed(raw) else {
         return Ok(None);
     };
-    let val = Decimal::from_str(text)
-        .map_err(|_| ApiError::BadRequest(format!("invalid decimal for `{field}`: '{text}'")))?;
-    Ok(Some(val))
-}
-
-fn clean_optional(raw: Option<String>) -> Option<String> {
-    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    Decimal::from_str(&text)
+        .map(Some)
+        .map_err(|_| ApiError::BadRequest(format!("invalid decimal for `{field}`: '{text}'")))
 }

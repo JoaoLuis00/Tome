@@ -8,7 +8,7 @@ use crate::errors::MarketDataError;
 use crate::ids::AssetId;
 use crate::market_data::{AssetFundamentals, Candle, ChartRange, MarketDataProvider, QuoteSummary};
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, require_asset};
 
 #[derive(Deserialize)]
 pub(super) struct QuoteQuery {
@@ -29,32 +29,21 @@ pub(super) async fn get_asset_quote<P: MarketDataProvider>(
     Query(query): Query<QuoteQuery>,
 ) -> Result<Json<AssetQuoteResponse>, ApiError> {
     let ttl = Duration::seconds(query.ttl_secs.unwrap_or(60));
-    let (asset, cached) = {
-        let store = state.lock_store()?;
-        let asset = store
-            .get_asset(id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
-        let cached = store.get_cached_quote(asset.market_symbol())?;
-        (asset, cached)
-    };
-
-    let now = Utc::now();
+    let (asset, cached) = state.with_store(|s| {
+        let a = require_asset(s, id)?;
+        let c = s.get_cached_quote(a.market_symbol())?;
+        Ok((a, c))
+    })?;
     if let Some(q) = cached
-        && (query.offline || now - q.as_of <= ttl)
+        && (query.offline || Utc::now() - q.as_of <= ttl)
     {
         return Ok(Json(AssetQuoteResponse { asset, quote: q }));
     }
-
     if query.offline {
         return Err(MarketDataError::NotFound(asset.id()).into());
     }
-
     let quote = state.provider.quote_summary(&asset).await?;
-    {
-        let store = state.lock_store()?;
-        store.upsert_cached_quote(asset.market_symbol(), &quote)?;
-    }
-
+    state.with_store(|s| Ok(s.upsert_cached_quote(asset.market_symbol(), &quote)?))?;
     Ok(Json(AssetQuoteResponse { asset, quote }))
 }
 
@@ -67,7 +56,7 @@ pub(super) struct HistoryQuery {
 }
 
 fn default_chart_range() -> String {
-    "1y".to_string()
+    "1y".into()
 }
 
 #[derive(Serialize)]
@@ -89,44 +78,30 @@ pub(super) async fn get_asset_history<P: MarketDataProvider>(
             query.range
         ))
     })?;
-    let ttl = if range.is_intraday() {
-        Duration::minutes(2)
-    } else {
-        Duration::minutes(15)
-    };
-
-    let (asset, cached) = {
-        let store = state.lock_store()?;
-        let asset = store
-            .get_asset(id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
-        let cached = store.get_cached_candles(asset.market_symbol(), range.key())?;
-        (asset, cached)
-    };
-
-    let now = Utc::now();
-    if let Some(cached) = cached
-        && (query.offline || now - cached.as_of <= ttl)
+    let ttl = Duration::minutes(if range.is_intraday() { 2 } else { 15 });
+    let (asset, cached) = state.with_store(|s| {
+        let a = require_asset(s, id)?;
+        let c = s.get_cached_candles(a.market_symbol(), range.key())?;
+        Ok((a, c))
+    })?;
+    if let Some(c) = cached
+        && (query.offline || Utc::now() - c.as_of <= ttl)
     {
         return Ok(Json(AssetHistoryResponse {
             asset,
             range,
-            as_of: cached.as_of,
-            candles: cached.candles,
+            as_of: c.as_of,
+            candles: c.candles,
         }));
     }
-
     if query.offline {
         return Err(MarketDataError::NotFound(asset.id()).into());
     }
-
     let candles = state.provider.history(&asset, range).await?;
     let as_of = Utc::now();
-    {
-        let store = state.lock_store()?;
-        store.upsert_cached_candles(asset.market_symbol(), range.key(), &candles, as_of)?;
-    }
-
+    state.with_store(|s| {
+        Ok(s.upsert_cached_candles(asset.market_symbol(), range.key(), &candles, as_of)?)
+    })?;
     Ok(Json(AssetHistoryResponse {
         asset,
         range,
@@ -146,37 +121,26 @@ pub(super) async fn get_asset_fundamentals<P: MarketDataProvider>(
     Path(id): Path<AssetId>,
     Query(query): Query<QuoteQuery>,
 ) -> Result<Json<AssetFundamentalsResponse>, ApiError> {
-    // Fundamentals change slowly (earnings/quarterly), so cache for 6 hours by default.
     let ttl = Duration::seconds(query.ttl_secs.unwrap_or(21_600));
-    let (asset, cached) = {
-        let store = state.lock_store()?;
-        let asset = store
-            .get_asset(id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
-        let cached = store.get_cached_fundamentals(asset.market_symbol())?;
-        (asset, cached)
-    };
-
-    let now = Utc::now();
+    let (asset, cached) = state.with_store(|s| {
+        let a = require_asset(s, id)?;
+        let c = s.get_cached_fundamentals(a.market_symbol())?;
+        Ok((a, c))
+    })?;
     if let Some(f) = cached
-        && (query.offline || now - f.as_of <= ttl)
+        && (query.offline || Utc::now() - f.as_of <= ttl)
     {
         return Ok(Json(AssetFundamentalsResponse {
             asset,
             fundamentals: f,
         }));
     }
-
     if query.offline {
         return Err(MarketDataError::NotFound(asset.id()).into());
     }
-
     let fundamentals = state.provider.fundamentals(&asset).await?;
-    {
-        let store = state.lock_store()?;
-        store.upsert_cached_fundamentals(asset.market_symbol(), &fundamentals)?;
-    }
-
+    state
+        .with_store(|s| Ok(s.upsert_cached_fundamentals(asset.market_symbol(), &fundamentals)?))?;
     Ok(Json(AssetFundamentalsResponse {
         asset,
         fundamentals,

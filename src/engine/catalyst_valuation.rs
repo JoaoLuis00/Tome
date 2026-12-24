@@ -1,804 +1,583 @@
-//! Phase 8A pure engine: Reverse-Implied MoA Valuation, Financing-Trap Detection,
-//! and Fractional-Kelly / Binary-Loss-Cap Position Sizing (Feature #3).
-//!
-//! Zero I/O; exact `Decimal` math throughout.
-
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
 use rust_decimal::{Decimal, dec};
 
 use crate::domain::catalyst_valuation::{
-    BinaryRiskSettings, CatalystPayoffProfile, FinancingTrapFlag, ImpliedMoaValuation,
-    MispricingSignal, SETTING_FRACTIONAL_KELLY, SETTING_MAX_BINARY_LOSS_PCT,
-    SETTING_POST_MISS_CASH_HAIRCUT_PCT,
+    BinaryRiskSettings, CatalystPayoffProfile,
+    FinancingTrapFlag::{self, *},
+    ImpliedMoaValuation,
+    MispricingSignal::{self, *},
+    SETTING_FRACTIONAL_KELLY, SETTING_MAX_BINARY_LOSS_PCT, SETTING_POST_MISS_CASH_HAIRCUT_PCT,
 };
 use crate::domain::clinical_evidence::PosCalibration;
 use crate::domain::research::{
-    Catalyst, CatalystOutcome, DrugProgram, FilingCategory, ProgramStage, RunwayStatus,
-    RunwaySummary, SecFiling, TrialAmendmentKind, TrialRevision,
+    Catalyst, CatalystOutcome::Upcoming, DrugProgram, FilingCategory::Dilution, ProgramStage,
+    RunwayStatus::Burning, RunwaySummary, SecFiling, TrialAmendmentKind::PrimaryCompletionChanged,
+    TrialRevision,
 };
 use crate::engine::clinical_evidence::{historical_pos_base_rate, infer_therapeutic_area};
+use crate::engine::math::{pick, select_lead_program};
 use crate::ids::DrugProgramId;
 
-const DEFAULT_OWNERSHIP_PCT: Decimal = dec!(100);
-const DEFAULT_PEAK_SALES_MULTIPLE: Decimal = dec!(3.5);
-const DAYS_PER_MONTH: Decimal = dec!(30.4375);
+const D_OWN: Decimal = dec!(100);
+const D_MULT: Decimal = dec!(3.5);
+const D_PER_M: Decimal = dec!(30.4375);
+const Z: Decimal = Decimal::ZERO;
 
 /// Resolve persisted `app_settings` key-value pairs into bounded [`BinaryRiskSettings`].
 pub fn parse_binary_risk_settings(settings: &HashMap<String, String>) -> BinaryRiskSettings {
     let mut out = BinaryRiskSettings::default();
-    if let Some(raw) = settings.get(SETTING_POST_MISS_CASH_HAIRCUT_PCT)
-        && let Ok(val) = raw.trim().parse::<Decimal>()
-        && (Decimal::ZERO..=dec!(100)).contains(&val)
+    let get = |k| {
+        settings
+            .get(k)
+            .and_then(|s| s.trim().parse::<Decimal>().ok())
+    };
+    if let Some(v) = get(SETTING_POST_MISS_CASH_HAIRCUT_PCT).filter(|v| (Z..=dec!(100)).contains(v))
     {
-        out.post_miss_cash_haircut_pct = val.round_dp(1);
+        out.post_miss_cash_haircut_pct = v.round_dp(1);
     }
-    if let Some(raw) = settings.get(SETTING_FRACTIONAL_KELLY)
-        && let Ok(val) = raw.trim().parse::<Decimal>()
-        && val > Decimal::ZERO
-        && val <= Decimal::ONE
-    {
-        out.fractional_kelly = val.round_dp(2);
+    if let Some(v) = get(SETTING_FRACTIONAL_KELLY).filter(|&v| v > Z && v <= Decimal::ONE) {
+        out.fractional_kelly = v.round_dp(2);
     }
-    if let Some(raw) = settings.get(SETTING_MAX_BINARY_LOSS_PCT)
-        && let Ok(val) = raw.trim().parse::<Decimal>()
-        && val > Decimal::ZERO
-        && val <= dec!(25)
-    {
-        out.max_binary_loss_pct = val.round_dp(2);
+    if let Some(v) = get(SETTING_MAX_BINARY_LOSS_PCT).filter(|&v| v > Z && v <= dec!(25)) {
+        out.max_binary_loss_pct = v.round_dp(2);
     }
     out
 }
 
 /// Validate user-supplied [`BinaryRiskSettings`] before persistence.
-pub fn validate_binary_risk_settings(settings: &BinaryRiskSettings) -> Result<(), String> {
-    if !(Decimal::ZERO..=dec!(100)).contains(&settings.post_miss_cash_haircut_pct) {
+pub fn validate_binary_risk_settings(s: &BinaryRiskSettings) -> Result<(), String> {
+    if !(Z..=dec!(100)).contains(&s.post_miss_cash_haircut_pct) {
         return Err("post_miss_cash_haircut_pct must be between 0 and 100".into());
     }
-    if settings.fractional_kelly <= Decimal::ZERO || settings.fractional_kelly > Decimal::ONE {
+    if s.fractional_kelly <= Z || s.fractional_kelly > Decimal::ONE {
         return Err("fractional_kelly must be in (0, 1]".into());
     }
-    if settings.max_binary_loss_pct <= Decimal::ZERO || settings.max_binary_loss_pct > dec!(25) {
+    if s.max_binary_loss_pct <= Z || s.max_binary_loss_pct > dec!(25) {
         return Err("max_binary_loss_pct must be in (0, 25]".into());
     }
     Ok(())
 }
 
 /// Sum positive primary-completion slippage days across tracked trial revisions.
-pub fn compute_cumulative_slippage_days(revisions: &[TrialRevision]) -> i64 {
-    let mut total = 0i64;
-    for rev in revisions {
-        for amend in &rev.amendments {
-            if amend.kind != TrialAmendmentKind::PrimaryCompletionChanged {
-                continue;
-            }
-            let (Some(old_raw), Some(new_raw)) =
-                (amend.old_value.as_deref(), amend.new_value.as_deref())
-            else {
-                continue;
-            };
-            let (Ok(old_d), Ok(new_d)) = (
-                NaiveDate::parse_from_str(old_raw.trim(), "%Y-%m-%d"),
-                NaiveDate::parse_from_str(new_raw.trim(), "%Y-%m-%d"),
-            ) else {
-                continue;
-            };
-            let delta = (new_d - old_d).num_days();
-            if delta > 0 {
-                total = total.saturating_add(delta);
+pub fn compute_cumulative_slippage_days(revs: &[TrialRevision]) -> i64 {
+    revs.iter()
+        .flat_map(|r| &r.amendments)
+        .filter(|a| a.kind == PrimaryCompletionChanged)
+        .filter_map(|a| {
+            let (od, nd) = (
+                NaiveDate::parse_from_str(a.old_value.as_deref()?.trim(), "%Y-%m-%d").ok()?,
+                NaiveDate::parse_from_str(a.new_value.as_deref()?.trim(), "%Y-%m-%d").ok()?,
+            );
+            Some((nd - od).num_days()).filter(|&d| d > 0)
+        })
+        .fold(0i64, i64::saturating_add)
+}
+
+fn prog_denom(p: &DrugProgram) -> Option<Decimal> {
+    let (pk, own, mu) = (
+        p.peak_sales_usd.filter(|&v| v > Z)?,
+        p.ownership_pct.unwrap_or(D_OWN),
+        p.peak_sales_multiple.unwrap_or(D_MULT),
+    );
+    (own > Z && mu > Z)
+        .then(|| pk.checked_mul(own)?.checked_div(dec!(100))?.checked_mul(mu))
+        .flatten()
+}
+
+fn eff_pos(p: &DrugProgram, cals: &HashMap<DrugProgramId, PosCalibration>) -> Option<Decimal> {
+    cals.get(&p.id)
+        .map(|c| c.evidence_pos_pct)
+        .or(p.probability_of_success)
+}
+
+fn rnpv_split(
+    progs: &[DrugProgram],
+    fid: Option<DrugProgramId>,
+    cals: &HashMap<DrugProgramId, PosCalibration>,
+) -> (Decimal, Decimal, Option<Decimal>, bool) {
+    let (mut cnt, mut tot, mut foc, mut nf) = (0usize, Z, Z, Z);
+    for p in progs
+        .iter()
+        .filter(|p| p.stage != ProgramStage::Discontinued)
+    {
+        if let Some(v) = prog_denom(p).and_then(|d| {
+            eff_pos(p, cals)
+                .filter(|ps| (Z..=dec!(100)).contains(ps))
+                .and_then(|ps| d.checked_mul(ps)?.checked_div(dec!(100)))
+        }) {
+            cnt += 1;
+            tot += v;
+            if fid == Some(p.id) {
+                foc = v;
+            } else {
+                nf += v;
             }
         }
     }
-    total
+    let sh = (tot > Z && foc > Z).then(|| (foc * dec!(100) / tot).round_dp(1));
+    (foc, nf, sh, cnt >= 2 && sh.is_some_and(|s| s < dec!(65)))
 }
 
-use crate::engine::math::select_lead_program;
-
-fn program_value_denom(program: &DrugProgram) -> Option<Decimal> {
-    let peak = program.peak_sales_usd?;
-    if peak <= Decimal::ZERO {
-        return None;
+fn hit_step_up_pos(p: &DrugProgram, cur: Decimal) -> Decimal {
+    use ProgramStage::*;
+    if matches!(p.stage, Phase3 | Filed | Approved) {
+        return dec!(100);
     }
-    let ownership = program.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
-    let multiple = program
-        .peak_sales_multiple
-        .unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
-    if ownership <= Decimal::ZERO || multiple <= Decimal::ZERO {
-        return None;
-    }
-    peak.checked_mul(ownership)?
-        .checked_div(dec!(100))?
-        .checked_mul(multiple)
-}
-
-fn program_estimated_value(
-    program: &DrugProgram,
-    calibrations: &HashMap<DrugProgramId, PosCalibration>,
-) -> Option<Decimal> {
-    let denom = program_value_denom(program)?;
-    let pos = calibrations
-        .get(&program.id)
-        .map(|c| c.evidence_pos_pct)
-        .or(program.probability_of_success)?;
-    if !(Decimal::ZERO..=dec!(100)).contains(&pos) {
-        return None;
-    }
-    denom.checked_mul(pos)?.checked_div(dec!(100))
-}
-
-fn next_stage_after(stage: ProgramStage) -> ProgramStage {
-    match stage {
-        ProgramStage::Preclinical => ProgramStage::Phase1,
-        ProgramStage::Phase1 => ProgramStage::Phase2,
-        ProgramStage::Phase1_2 => ProgramStage::Phase2,
-        ProgramStage::Phase2 => ProgramStage::Phase3,
-        ProgramStage::Phase2_3 => ProgramStage::Filed,
-        ProgramStage::Phase3 => ProgramStage::Approved,
-        ProgramStage::Filed => ProgramStage::Approved,
-        ProgramStage::Approved => ProgramStage::Approved,
-        ProgramStage::Discontinued => ProgramStage::Discontinued,
-    }
-}
-
-fn hit_step_up_pos(program: &DrugProgram, current_pos: Decimal) -> Decimal {
-    let ta = program
+    let next = match p.stage {
+        Preclinical => Phase1,
+        Phase1 | Phase1_2 => Phase2,
+        Phase2 => Phase3,
+        Phase2_3 => Filed,
+        _ => Approved,
+    };
+    let ta = p
         .therapeutic_area
-        .unwrap_or_else(|| infer_therapeutic_area(&program.indication));
-    let next_stage = next_stage_after(program.stage);
-    let next_base = historical_pos_base_rate(ta, next_stage);
-    match program.stage {
-        ProgramStage::Phase3 | ProgramStage::Filed | ProgramStage::Approved => dec!(100),
-        _ => next_base
-            .max((current_pos + dec!(25)).min(dec!(90)))
-            .min(dec!(95)),
-    }
+        .unwrap_or_else(|| infer_therapeutic_area(&p.indication));
+    historical_pos_base_rate(ta, next)
+        .max((cur + dec!(25)).min(dec!(90)))
+        .min(dec!(95))
 }
 
-fn months_between_with_slippage(
-    today: NaiveDate,
-    target_date: NaiveDate,
-    slippage_days: i64,
-) -> Decimal {
-    let raw_days = (target_date - today).num_days().max(0);
-    let total_days = raw_days.saturating_add(slippage_days.max(0));
-    (Decimal::from(total_days) / DAYS_PER_MONTH).round_dp(2)
+fn months_to(today: NaiveDate, target: NaiveDate, slip: i64) -> Decimal {
+    (Decimal::from(
+        (target - today)
+            .num_days()
+            .max(0)
+            .saturating_add(slip.max(0)),
+    ) / D_PER_M)
+        .round_dp(2)
 }
 
-/// Invert live Enterprise Value against active pipeline peak sales to derive
-/// Bear (0.70× peak) / Base (1.00×) / Bull (1.30×) market-implied PoS, dual
-/// implied peak sales, pre-catalyst burn, and multi-asset attribution ambiguity.
+/// Invert live Enterprise Value against active pipeline peak sales.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_implied_moa_valuation(
-    enterprise_value_usd: Option<Decimal>,
+    ev_usd: Option<Decimal>,
     runway: Option<&RunwaySummary>,
-    programs: &[DrugProgram],
-    calibrations: &HashMap<DrugProgramId, PosCalibration>,
-    catalysts: &[Catalyst],
-    revisions: &[TrialRevision],
+    progs: &[DrugProgram],
+    cals: &HashMap<DrugProgramId, PosCalibration>,
+    cats: &[Catalyst],
+    revs: &[TrialRevision],
     today: NaiveDate,
     _settings: &BinaryRiskSettings,
 ) -> ImpliedMoaValuation {
-    let slippage_days_applied = compute_cumulative_slippage_days(revisions);
-    let slippage_months = Decimal::from(slippage_days_applied.max(0)) / DAYS_PER_MONTH;
-
-    let effective_runway_months = runway.and_then(|r| {
-        r.runway_months
-            .map(|m| (m - slippage_months).max(Decimal::ZERO).round_dp(1))
-    });
-
-    let lead = select_lead_program(programs);
-
-    // Find earliest upcoming catalyst on lead program (fallback: earliest upcoming on asset).
-    let next_cat = lead
+    let (slip, lead) = (
+        compute_cumulative_slippage_days(revs),
+        select_lead_program(progs),
+    );
+    let slip_mo = Decimal::from(slip.max(0)) / D_PER_M;
+    let eff_rm = runway.and_then(|r| r.runway_months.map(|m| (m - slip_mo).max(Z).round_dp(1)));
+    let next_c = lead
         .and_then(|lp| {
-            catalysts
-                .iter()
-                .filter(|c| c.outcome == CatalystOutcome::Upcoming && c.program_id == Some(lp.id))
+            cats.iter()
+                .filter(|c| c.outcome == Upcoming && c.program_id == Some(lp.id))
                 .min_by_key(|c| c.target_date)
         })
         .or_else(|| {
-            catalysts
-                .iter()
-                .filter(|c| c.outcome == CatalystOutcome::Upcoming)
+            cats.iter()
+                .filter(|c| c.outcome == Upcoming)
                 .min_by_key(|c| c.target_date)
         });
-
-    let projected_pre_catalyst_burn_usd = match (runway, next_cat) {
-        (Some(r), Some(cat)) if r.status == RunwayStatus::Burning => {
-            r.monthly_burn.filter(|b| *b > Decimal::ZERO).map(|mb| {
-                let months =
-                    months_between_with_slippage(today, cat.target_date, slippage_days_applied);
-                (mb * months).round_dp(2)
-            })
-        }
-        _ => None,
-    };
-
-    // Multi-asset rNPV attribution share.
-    let mut total_active_rnpv = Decimal::ZERO;
-    let mut valued_active_count = 0usize;
-    let mut lead_rnpv = Decimal::ZERO;
-    let mut non_lead_rnpv = Decimal::ZERO;
-
-    for p in programs
-        .iter()
-        .filter(|p| p.stage != ProgramStage::Discontinued)
+    let pre_burn = runway
+        .filter(|r| r.status == Burning)
+        .and_then(|r| r.monthly_burn.filter(|b| *b > Z))
+        .zip(next_c)
+        .map(|(mb, c)| (mb * months_to(today, c.target_date, slip)).round_dp(2));
+    let (_, nl_rnpv, lr_sh, amb) = rnpv_split(progs, lead.map(|l| l.id), cals);
+    let ev_pos = lead.and_then(|lp| eff_pos(lp, cals));
+    let (bear, base, bull, imp_pk) = if let Some(lp) = lead
+        && let (Some(ev), Some(den)) = (ev_usd, prog_denom(lp))
     {
-        if let Some(val) = program_estimated_value(p, calibrations) {
-            valued_active_count += 1;
-            total_active_rnpv += val;
-            if lead.is_some_and(|lp| lp.id == p.id) {
-                lead_rnpv = val;
-            } else {
-                non_lead_rnpv += val;
-            }
-        }
-    }
-
-    let lead_rnpv_share_pct = if total_active_rnpv > Decimal::ZERO && lead_rnpv > Decimal::ZERO {
-        Some((lead_rnpv * dec!(100) / total_active_rnpv).round_dp(1))
+        let ev_l = (ev - nl_rnpv).max(Z);
+        let solve = |sc: Decimal| {
+            den.checked_mul(sc)
+                .filter(|&d| d > Z)
+                .map(|sd| ((ev_l * dec!(100)) / sd).clamp(Z, dec!(100)).round_dp(1))
+        };
+        let ip = ev_pos.filter(|p| *p > Z).and_then(|pos| {
+            let f = (pos / dec!(100))
+                * (lp.ownership_pct.unwrap_or(D_OWN) / dec!(100))
+                * lp.peak_sales_multiple.unwrap_or(D_MULT);
+            (f > Z).then(|| (ev_l / f).round_dp(2))
+        });
+        (
+            solve(dec!(0.70)),
+            solve(Decimal::ONE),
+            solve(dec!(1.30)),
+            ip,
+        )
     } else {
-        None
-    };
-    let multi_asset_ambiguity =
-        valued_active_count >= 2 && lead_rnpv_share_pct.is_some_and(|share| share < dec!(65));
-
-    let evidence_pos_pct = lead.and_then(|lp| {
-        calibrations
-            .get(&lp.id)
-            .map(|c| c.evidence_pos_pct)
-            .or(lp.probability_of_success)
-    });
-
-    let Some(lead_prog) = lead else {
-        return ImpliedMoaValuation {
-            bear_implied_pos_pct: None,
-            base_implied_pos_pct: None,
-            bull_implied_pos_pct: None,
-            implied_peak_sales_usd: None,
-            evidence_pos_pct: None,
-            pos_edge_pp: None,
-            lead_rnpv_share_pct,
-            multi_asset_ambiguity,
-            projected_pre_catalyst_burn_usd,
-            effective_runway_months,
-            slippage_days_applied,
-        };
-    };
-
-    let (bear_implied_pos_pct, base_implied_pos_pct, bull_implied_pos_pct, implied_peak_sales_usd) =
-        match (enterprise_value_usd, program_value_denom(lead_prog)) {
-            (Some(ev), Some(denom)) if denom > Decimal::ZERO => {
-                // Lead EV attributed after stripping non-lead active pipeline value.
-                let ev_for_lead = (ev - non_lead_rnpv).max(Decimal::ZERO);
-                let solve_pos = |scale: Decimal| -> Option<Decimal> {
-                    let scaled_denom = denom.checked_mul(scale)?;
-                    if scaled_denom <= Decimal::ZERO {
-                        return None;
-                    }
-                    let raw = (ev_for_lead * dec!(100)) / scaled_denom;
-                    Some(raw.clamp(Decimal::ZERO, dec!(100)).round_dp(1))
-                };
-                // Bear peak sales (0.70x) requires higher PoS to justify EV;
-                // Bull peak sales (1.30x) requires lower PoS to justify EV.
-                let bear = solve_pos(dec!(0.70));
-                let base = solve_pos(Decimal::ONE);
-                let bull = solve_pos(dec!(1.30));
-
-                let implied_peak =
-                    evidence_pos_pct
-                        .filter(|p| *p > Decimal::ZERO)
-                        .and_then(|pos| {
-                            let own = lead_prog.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
-                            let mult = lead_prog
-                                .peak_sales_multiple
-                                .unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
-                            let factor = (pos / dec!(100)) * (own / dec!(100)) * mult;
-                            if factor > Decimal::ZERO {
-                                Some((ev_for_lead / factor).round_dp(2))
-                            } else {
-                                None
-                            }
-                        });
-                (bear, base, bull, implied_peak)
-            }
-            _ => (None, None, None, None),
-        };
-
-    let pos_edge_pp = match (evidence_pos_pct, base_implied_pos_pct) {
-        (Some(ev_pos), Some(imp)) => Some((ev_pos - imp).round_dp(1)),
-        _ => None,
+        (None, None, None, None)
     };
 
     ImpliedMoaValuation {
-        bear_implied_pos_pct,
-        base_implied_pos_pct,
-        bull_implied_pos_pct,
-        implied_peak_sales_usd,
-        evidence_pos_pct,
-        pos_edge_pp,
-        lead_rnpv_share_pct,
-        multi_asset_ambiguity,
-        projected_pre_catalyst_burn_usd,
-        effective_runway_months,
-        slippage_days_applied,
+        bear_implied_pos_pct: bear,
+        base_implied_pos_pct: base,
+        bull_implied_pos_pct: bull,
+        implied_peak_sales_usd: imp_pk,
+        evidence_pos_pct: ev_pos,
+        pos_edge_pp: ev_pos.zip(base).map(|(e, i)| (e - i).round_dp(1)),
+        lead_rnpv_share_pct: lr_sh,
+        multi_asset_ambiguity: amb,
+        projected_pre_catalyst_burn_usd: pre_burn,
+        effective_runway_months: eff_rm,
+        slippage_days_applied: slip,
     }
 }
 
-/// Evaluate financing traps for a specific upcoming catalyst against cash runway,
-/// projected pre-catalyst burn, slippage history, and recent dilution filings.
+/// Evaluate financing traps for a specific upcoming catalyst.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_catalyst_financing_flags(
-    catalyst: &Catalyst,
-    enterprise_value_usd: Option<Decimal>,
+    cat: &Catalyst,
+    ev_usd: Option<Decimal>,
     runway: Option<&RunwaySummary>,
     filings: &[SecFiling],
-    slippage_days: i64,
-    multi_asset_ambiguity: bool,
+    slip: i64,
+    amb: bool,
     today: NaiveDate,
 ) -> Vec<FinancingTrapFlag> {
-    let mut flags = Vec::new();
-    let months_to_cat = months_between_with_slippage(today, catalyst.target_date, slippage_days);
-
-    if let Some(r) = runway
-        && r.status == RunwayStatus::Burning
-    {
-        let buffer_required = if slippage_days > 0 { dec!(9) } else { dec!(6) };
-        let recent_shelf = filings.iter().any(|f| {
-            f.category == FilingCategory::Dilution && (today - f.filing_date).num_days() <= 180
-        });
-
-        let cliff_by_runway = r
-            .runway_months
-            .is_some_and(|rm| rm < months_to_cat + buffer_required);
-        let cliff_by_shelf = recent_shelf && r.runway_months.is_some_and(|rm| rm < dec!(12));
-
-        if cliff_by_runway || cliff_by_shelf {
-            flags.push(FinancingTrapFlag::PreCatalystDilutionCliff);
-        }
-
-        if let (Some(ev), Some(net_cash), Some(mb)) =
-            (enterprise_value_usd, r.net_cash, r.monthly_burn)
-            && ev <= Decimal::ZERO
-            && net_cash > Decimal::ZERO
-            && mb > Decimal::ZERO
+    let (mut flags, mo_cat) = (Vec::new(), months_to(today, cat.target_date, slip));
+    if let Some(r) = runway.filter(|r| r.status == Burning) {
+        let buf = pick(slip > 0, dec!(9), dec!(6));
+        let shelf = filings
+            .iter()
+            .any(|f| f.category == Dilution && (today - f.filing_date).num_days() <= 180);
+        if r.runway_months
+            .is_some_and(|rm| rm < mo_cat + buf || (shelf && rm < dec!(12)))
         {
-            let projected_burn = mb * months_to_cat;
-            if projected_burn > net_cash * dec!(0.40) {
-                flags.push(FinancingTrapFlag::FakeBelowCashMirage);
-            }
+            flags.push(PreCatalystDilutionCliff);
+        }
+        if let (Some(ev), Some(nc), Some(mb)) = (ev_usd, r.net_cash, r.monthly_burn)
+            && ev <= Z
+            && nc > Z
+            && mb > Z
+            && (mb * mo_cat) > nc * dec!(0.40)
+        {
+            flags.push(FakeBelowCashMirage);
         }
     }
-
-    if multi_asset_ambiguity {
-        flags.push(FinancingTrapFlag::MultiAssetAttributionAmbiguity);
+    if amb {
+        flags.push(MultiAssetAttributionAmbiguity);
     }
-
     flags
 }
 
-/// Compute asymmetric Hit / Miss payoff, expected value, up/down skew, raw Kelly,
-/// and conservative loss-capped max position weight for a single upcoming catalyst.
+/// Compute asymmetric Hit / Miss payoff, EV, skew, raw Kelly, and loss-capped max position weight.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_catalyst_payoff(
-    catalyst: &Catalyst,
-    programs: &[DrugProgram],
-    calibrations: &HashMap<DrugProgramId, PosCalibration>,
-    market_cap_usd: Option<Decimal>,
-    enterprise_value_usd: Option<Decimal>,
+    cat: &Catalyst,
+    progs: &[DrugProgram],
+    cals: &HashMap<DrugProgramId, PosCalibration>,
+    mcap_usd: Option<Decimal>,
+    ev_usd: Option<Decimal>,
     runway: Option<&RunwaySummary>,
     filings: &[SecFiling],
-    revisions: &[TrialRevision],
+    revs: &[TrialRevision],
     today: NaiveDate,
     settings: &BinaryRiskSettings,
 ) -> CatalystPayoffProfile {
-    let slippage_days = compute_cumulative_slippage_days(revisions);
-    let target_program = catalyst
-        .program_id
-        .and_then(|pid| programs.iter().find(|p| p.id == pid))
-        .or_else(|| select_lead_program(programs));
-
-    // Compute multi-asset ambiguity & residual non-target pipeline value.
-    let mut total_active_rnpv = Decimal::ZERO;
-    let mut valued_count = 0usize;
-    let mut target_rnpv = Decimal::ZERO;
-    let mut non_target_rnpv = Decimal::ZERO;
-    for p in programs
-        .iter()
-        .filter(|p| p.stage != ProgramStage::Discontinued)
-    {
-        if let Some(val) = program_estimated_value(p, calibrations) {
-            valued_count += 1;
-            total_active_rnpv += val;
-            if target_program.is_some_and(|tp| tp.id == p.id) {
-                target_rnpv = val;
-            } else {
-                non_target_rnpv += val;
-            }
-        }
-    }
-    let multi_asset_ambiguity = valued_count >= 2
-        && total_active_rnpv > Decimal::ZERO
-        && (target_rnpv * dec!(100) / total_active_rnpv) < dec!(65);
-
-    let financing_flags = evaluate_catalyst_financing_flags(
-        catalyst,
-        enterprise_value_usd,
-        runway,
-        filings,
-        slippage_days,
-        multi_asset_ambiguity,
-        today,
+    let (slip, t_prog) = (
+        compute_cumulative_slippage_days(revs),
+        cat.program_id
+            .and_then(|id| progs.iter().find(|p| p.id == id))
+            .or_else(|| select_lead_program(progs)),
     );
-    let dilution_adjusted = financing_flags.contains(&FinancingTrapFlag::PreCatalystDilutionCliff);
-
-    let Some(prog) = target_program else {
-        return CatalystPayoffProfile {
-            catalyst_id: catalyst.id,
-            program_id: catalyst.program_id,
-            program_name: None,
-            hit_ev_usd: None,
-            miss_floor_ev_usd: None,
-            hit_upside_pct: None,
-            miss_downside_pct: None,
-            expected_value_pct: None,
-            up_down_skew: None,
-            raw_kelly_pct: None,
-            recommended_max_weight_pct: None,
-            dilution_adjusted,
-            financing_flags,
-        };
+    let (_, nt_rnpv, _, amb) = rnpv_split(progs, t_prog.map(|p| p.id), cals);
+    let flags = evaluate_catalyst_financing_flags(cat, ev_usd, runway, filings, slip, amb, today);
+    let dil_adj = flags.contains(&PreCatalystDilutionCliff);
+    let none_p = |pid, pnm: Option<String>, f| CatalystPayoffProfile {
+        catalyst_id: cat.id,
+        program_id: pid,
+        program_name: pnm,
+        hit_ev_usd: None,
+        miss_floor_ev_usd: None,
+        hit_upside_pct: None,
+        miss_downside_pct: None,
+        expected_value_pct: None,
+        up_down_skew: None,
+        raw_kelly_pct: None,
+        recommended_max_weight_pct: None,
+        dilution_adjusted: dil_adj,
+        financing_flags: f,
     };
-
-    let cal = calibrations.get(&prog.id);
-    let pos_pct = cal
-        .map(|c| c.evidence_pos_pct)
-        .or(prog.probability_of_success);
-    let low_confidence = cal.is_some_and(|c| c.confidence.eq_ignore_ascii_case("low"));
-
-    let (Some(denom), Some(pos), Some(mcap)) = (
-        program_value_denom(prog),
-        pos_pct,
-        market_cap_usd.filter(|m| *m > Decimal::ZERO),
+    let Some(prog) = t_prog else {
+        return none_p(cat.program_id, None, flags);
+    };
+    let low_conf = cals
+        .get(&prog.id)
+        .is_some_and(|c| c.confidence.eq_ignore_ascii_case("low"));
+    let (Some(den), Some(pos), Some(mcap)) = (
+        prog_denom(prog),
+        eff_pos(prog, cals),
+        mcap_usd.filter(|m| *m > Z),
     ) else {
-        return CatalystPayoffProfile {
-            catalyst_id: catalyst.id,
-            program_id: Some(prog.id),
-            program_name: Some(prog.name.clone()),
-            hit_ev_usd: None,
-            miss_floor_ev_usd: None,
-            hit_upside_pct: None,
-            miss_downside_pct: None,
-            expected_value_pct: None,
-            up_down_skew: None,
-            raw_kelly_pct: None,
-            recommended_max_weight_pct: None,
-            dilution_adjusted,
-            financing_flags,
-        };
+        return none_p(Some(prog.id), Some(prog.name.clone()), flags);
     };
 
-    let months_to_cat = months_between_with_slippage(today, catalyst.target_date, slippage_days);
-    let pre_cat_burn = runway
-        .filter(|r| r.status == RunwayStatus::Burning)
-        .and_then(|r| r.monthly_burn)
-        .filter(|b| *b > Decimal::ZERO)
-        .map(|mb| mb * months_to_cat)
-        .unwrap_or(Decimal::ZERO);
-    let current_net_cash = runway.and_then(|r| r.net_cash).unwrap_or(Decimal::ZERO);
-    let residual_net_cash = (current_net_cash - pre_cat_burn).max(Decimal::ZERO);
-    let haircut_factor = settings.post_miss_cash_haircut_pct / dec!(100);
-    let miss_cash_floor = (residual_net_cash * haircut_factor).round_dp(2);
-
-    // Hit scenario: lead program steps up to next-stage PoS; residual cash remains intact.
-    let hit_pos = hit_step_up_pos(prog, pos);
-    let hit_prog_val = (denom * hit_pos / dec!(100)).round_dp(2);
-    let hit_ev_usd = (hit_prog_val + non_target_rnpv).round_dp(2);
-    let hit_equity_raw = hit_ev_usd + residual_net_cash;
-    // Dock Hit equity by 20% when PreCatalystDilutionCliff is flagged.
-    let hit_equity = if dilution_adjusted {
-        (hit_equity_raw * dec!(0.80)).round_dp(2)
-    } else {
-        hit_equity_raw
-    };
-
-    // Miss scenario: failed program goes to zero; market values company at hair-cut residual cash + non-target pipeline.
-    let miss_floor_equity = (miss_cash_floor + non_target_rnpv).round_dp(2);
-    let miss_floor_ev_usd = non_target_rnpv.round_dp(2);
-
-    let hit_upside_pct = (((hit_equity - mcap) * dec!(100)) / mcap).round_dp(1);
-    let miss_downside_pct = (((mcap - miss_floor_equity) * dec!(100)) / mcap)
-        .clamp(Decimal::ZERO, dec!(99))
-        .round_dp(1);
-
-    let p = (pos / dec!(100)).clamp(Decimal::ZERO, Decimal::ONE);
+    let mo_cat = months_to(today, cat.target_date, slip);
+    let pre_b = runway
+        .filter(|r| r.status == Burning)
+        .and_then(|r| r.monthly_burn.filter(|b| *b > Z))
+        .map_or(Z, |mb| mb * mo_cat);
+    let res_c = (runway.and_then(|r| r.net_cash).unwrap_or(Z) - pre_b).max(Z);
+    let hit_ev = ((den * hit_step_up_pos(prog, pos) / dec!(100)).round_dp(2) + nt_rnpv).round_dp(2);
+    let hit_eq = pick(
+        dil_adj,
+        ((hit_ev + res_c) * dec!(0.80)).round_dp(2),
+        hit_ev + res_c,
+    );
+    let miss_eq = ((res_c * settings.post_miss_cash_haircut_pct / dec!(100)).round_dp(2) + nt_rnpv)
+        .round_dp(2);
+    let (hit_up, miss_dn) = (
+        (((hit_eq - mcap) * dec!(100)) / mcap).round_dp(1),
+        (((mcap - miss_eq) * dec!(100)) / mcap)
+            .clamp(Z, dec!(99))
+            .round_dp(1),
+    );
+    let p = (pos / dec!(100)).clamp(Z, Decimal::ONE);
     let q = Decimal::ONE - p;
-    let expected_value_pct = (p * hit_upside_pct - q * miss_downside_pct).round_dp(1);
-
-    let up_down_skew = if miss_downside_pct > Decimal::ZERO {
-        Some((hit_upside_pct / miss_downside_pct).round_dp(2))
-    } else if hit_upside_pct > Decimal::ZERO {
+    let skew = if miss_dn > Z {
+        Some((hit_up / miss_dn).round_dp(2))
+    } else if hit_up > Z {
         Some(dec!(99.99))
     } else {
         None
     };
-
-    let (raw_kelly_pct, recommended_max_weight_pct) =
-        if hit_upside_pct > Decimal::ZERO && miss_downside_pct > Decimal::ZERO {
-            let b = hit_upside_pct / dec!(100);
-            let l = miss_downside_pct / dec!(100);
-            let raw_f = (p / l) - (q / b);
-            let raw_kelly = (raw_f * dec!(100)).max(Decimal::ZERO).round_dp(2);
-            let mut frac_kelly = raw_kelly * settings.fractional_kelly;
-            if low_confidence {
-                frac_kelly *= dec!(0.75);
-            }
-            let loss_cap_wt = (settings.max_binary_loss_pct * dec!(100) / miss_downside_pct)
-                .min(dec!(25))
-                .max(Decimal::ZERO);
-            let rec = frac_kelly.min(loss_cap_wt).max(Decimal::ZERO).round_dp(2);
-            (Some(raw_kelly), Some(rec))
-        } else if hit_upside_pct > Decimal::ZERO && miss_downside_pct == Decimal::ZERO {
-            // Free option (residual cash floor >= market cap): cap at single-name
-            // fractional-Kelly ceiling rather than collapsing to 0%.
-            let raw_kelly = dec!(100);
-            let mut rec = (raw_kelly * settings.fractional_kelly).min(dec!(25));
-            if low_confidence {
-                rec *= dec!(0.75);
-            }
-            if dilution_adjusted {
-                rec *= dec!(0.75);
-            }
-            (Some(raw_kelly), Some(rec.max(Decimal::ZERO).round_dp(2)))
-        } else {
-            (Some(Decimal::ZERO), Some(Decimal::ZERO))
-        };
+    let (rk, rec_w) = if hit_up > Z && miss_dn > Z {
+        let rk = (((p / (miss_dn / dec!(100))) - (q / (hit_up / dec!(100)))) * dec!(100))
+            .max(Z)
+            .round_dp(2);
+        let fk = rk * settings.fractional_kelly * pick(low_conf, dec!(0.75), Decimal::ONE);
+        let lc = (settings.max_binary_loss_pct * dec!(100) / miss_dn).clamp(Z, dec!(25));
+        (rk, fk.min(lc).max(Z).round_dp(2))
+    } else if hit_up > Z && miss_dn == Z {
+        let r = (dec!(100) * settings.fractional_kelly).min(dec!(25))
+            * pick(low_conf, dec!(0.75), Decimal::ONE)
+            * pick(dil_adj, dec!(0.75), Decimal::ONE);
+        (dec!(100), r.max(Z).round_dp(2))
+    } else {
+        (Z, Z)
+    };
 
     CatalystPayoffProfile {
-        catalyst_id: catalyst.id,
+        catalyst_id: cat.id,
         program_id: Some(prog.id),
         program_name: Some(prog.name.clone()),
-        hit_ev_usd: Some(hit_ev_usd),
-        miss_floor_ev_usd: Some(miss_floor_ev_usd),
-        hit_upside_pct: Some(hit_upside_pct),
-        miss_downside_pct: Some(miss_downside_pct),
-        expected_value_pct: Some(expected_value_pct),
-        up_down_skew,
-        raw_kelly_pct,
-        recommended_max_weight_pct,
-        dilution_adjusted,
-        financing_flags,
+        hit_ev_usd: Some(hit_ev),
+        miss_floor_ev_usd: Some(nt_rnpv.round_dp(2)),
+        hit_upside_pct: Some(hit_up),
+        miss_downside_pct: Some(miss_dn),
+        expected_value_pct: Some((p * hit_up - q * miss_dn).round_dp(1)),
+        up_down_skew: skew,
+        raw_kelly_pct: Some(rk),
+        recommended_max_weight_pct: Some(rec_w),
+        dilution_adjusted: dil_adj,
+        financing_flags: flags,
     }
 }
 
-/// Detect actionable mispricing signals combining reverse-implied PoS, financing traps,
-/// and 13F specialist fund accumulation (with filing-age guard).
+/// Detect actionable mispricing signals combining reverse-implied PoS, financing traps, and 13F backing.
 pub fn detect_mispricing_signals(
-    enterprise_value_usd: Option<Decimal>,
+    ev_usd: Option<Decimal>,
     implied: &ImpliedMoaValuation,
-    financing_flags: &[FinancingTrapFlag],
-    tracked_funds_added_count: usize,
-    smart_money_filing_age_days: Option<i64>,
+    flags: &[FinancingTrapFlag],
+    added_cnt: usize,
+    age_days: Option<i64>,
 ) -> Vec<MispricingSignal> {
-    let mut signals = Vec::new();
-    let has_cash_trap = financing_flags.contains(&FinancingTrapFlag::FakeBelowCashMirage)
-        || financing_flags.contains(&FinancingTrapFlag::PreCatalystDilutionCliff);
-
-    let free_option_price = enterprise_value_usd.is_some_and(|ev| ev <= Decimal::ZERO)
-        || implied
-            .base_implied_pos_pct
-            .is_some_and(|imp| imp <= dec!(10));
-    let credible_evidence = implied
-        .evidence_pos_pct
-        .is_some_and(|ev_pos| ev_pos >= dec!(20));
-
-    if free_option_price && credible_evidence && !has_cash_trap {
-        signals.push(MispricingSignal::FreeOptionMoa);
-    }
-
-    let fresh_13f = smart_money_filing_age_days.is_none_or(|age| age <= 135);
-    if implied.pos_edge_pp.is_some_and(|edge| edge >= dec!(10))
-        && tracked_funds_added_count >= 2
-        && fresh_13f
+    let mut sigs = Vec::new();
+    let trap = flags
+        .iter()
+        .any(|f| matches!(f, FakeBelowCashMirage | PreCatalystDilutionCliff));
+    if (ev_usd.is_some_and(|e| e <= Z)
+        || implied.base_implied_pos_pct.is_some_and(|i| i <= dec!(10)))
+        && implied.evidence_pos_pct.is_some_and(|p| p >= dec!(20))
+        && !trap
     {
-        signals.push(MispricingSignal::SilentSmartMoneyAccumulation);
+        sigs.push(FreeOptionMoa);
     }
-
-    signals
+    if implied.pos_edge_pp.is_some_and(|e| e >= dec!(10))
+        && added_cnt >= 2
+        && age_days.is_none_or(|a| a <= 135)
+    {
+        sigs.push(SilentSmartMoneyAccumulation);
+    }
+    sigs
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+
     use super::*;
     use crate::domain::clinical_evidence::TherapeuticArea;
     use crate::domain::research::{
         CatalystType, DatePrecision, DrugModality, RunwayTier, TrialAmendment,
         TrialAmendmentSeverity,
     };
-    use crate::engine::test_fixtures::{catalyst, program};
+    use crate::engine::test_fixtures::{catalyst, program, ymd};
     use crate::ids::{AssetId, ClinicalTrialId, TrialRevisionId};
-    use chrono::Utc;
 
-    fn sample_program(asset_id: AssetId, peak_m: i64, pos: Decimal, is_lead: bool) -> DrugProgram {
+    fn prog(aid: AssetId, pk_m: i64, pos: i64, lead: bool) -> DrugProgram {
         DrugProgram {
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP agonist".into(),
             indication: "Obesity".into(),
             therapeutic_area: Some(TherapeuticArea::Cardiometabolic),
-            is_lead,
-            peak_sales_usd: Some(Decimal::from(peak_m) * dec!(1_000_000)),
-            probability_of_success: Some(pos),
+            is_lead: lead,
+            peak_sales_usd: Some(Decimal::from(pk_m) * dec!(1_000_000)),
+            probability_of_success: Some(Decimal::from(pos)),
             peak_sales_multiple: Some(dec!(4)),
-            ..program(
-                asset_id,
-                if is_lead { "VK2735" } else { "VK2809" },
-                ProgramStage::Phase2,
-            )
+            ..program(aid, pick(lead, "VK2735", "VK2809"), ProgramStage::Phase2)
         }
     }
 
-    fn sample_runway(net_cash_m: i64, monthly_burn_m: i64, runway_mo: Decimal) -> RunwaySummary {
-        #[rustfmt::skip]
-        let r = RunwaySummary {
+    fn rw(nc_m: i64, mb_m: i64, mo: Decimal) -> RunwaySummary {
+        RunwaySummary {
             reporting_currency: "USD".into(),
-            total_cash: Some(Decimal::from(net_cash_m) * dec!(1_000_000)), cash_is_override: false,
-            total_debt: Some(Decimal::ZERO), debt_is_override: false,
-            net_cash: Some(Decimal::from(net_cash_m) * dec!(1_000_000)),
-            effective_quarterly_burn: Some(Decimal::from(monthly_burn_m * 3) * dec!(1_000_000)),
-            burn_is_override: false,
-            monthly_burn: Some(Decimal::from(monthly_burn_m) * dec!(1_000_000)),
-            runway_months: Some(runway_mo), reported_runway_months: Some(runway_mo),
-            anchor_date: None, elapsed_months: None, cash_out_date: None,
-            status: RunwayStatus::Burning, tier: RunwayTier::Healthy,
-            dilution_1y_pct: None, dilution_3y_pct: None, rd_expense_ttm: None,
-            shares_outstanding: None, period_end_date: None,
-            ..RunwaySummary::default()
-        };
-        r
+            total_cash: Some(Decimal::from(nc_m) * dec!(1_000_000)),
+            total_debt: Some(Z),
+            net_cash: Some(Decimal::from(nc_m) * dec!(1_000_000)),
+            effective_quarterly_burn: Some(Decimal::from(mb_m * 3) * dec!(1_000_000)),
+            monthly_burn: Some(Decimal::from(mb_m) * dec!(1_000_000)),
+            runway_months: Some(mo),
+            reported_runway_months: Some(mo),
+            status: Burning,
+            tier: RunwayTier::Healthy,
+            ..Default::default()
+        }
     }
 
-    fn sample_catalyst(asset_id: AssetId, prog_id: DrugProgramId, date: NaiveDate) -> Catalyst {
+    fn cat(aid: AssetId, pid: DrugProgramId, d: NaiveDate) -> Catalyst {
         Catalyst {
-            program_id: Some(prog_id),
+            program_id: Some(pid),
             catalyst_type: CatalystType::Phase2Readout,
             date_precision: DatePrecision::Quarter,
             date_label: "Q4 2026".into(),
-            ..catalyst(asset_id, "Phase 2b readout", date)
+            ..catalyst(aid, "Phase 2b readout", d)
         }
     }
 
     #[test]
     fn implied_pos_solves_bear_base_bull_and_edge() {
-        let asset_id = AssetId::new();
-        // Peak = $1B, 100% own, 4x multiple => denom = $4B. EV = $1B => base implied PoS = 25.0%.
-        let prog = sample_program(asset_id, 1000, dec!(40), true);
-        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let cat = sample_catalyst(
-            asset_id,
-            prog.id,
-            NaiveDate::from_ymd_opt(2026, 7, 1).unwrap(),
-        );
-        let runway = sample_runway(500, 20, dec!(25));
-        let settings = BinaryRiskSettings::default();
-
-        let val = solve_implied_moa_valuation(
+        let (aid, p) = (AssetId::new(), prog(AssetId::new(), 1000, 40, true));
+        let c = cat(aid, p.id, ymd(2026, 7, 1));
+        let v = solve_implied_moa_valuation(
             Some(dec!(1_000_000_000)),
-            Some(&runway),
-            &[prog],
+            Some(&rw(500, 20, dec!(25))),
+            &[p],
             &HashMap::new(),
-            &[cat],
+            &[c],
             &[],
-            today,
-            &settings,
+            ymd(2026, 1, 1),
+            &BinaryRiskSettings::default(),
         );
-
-        assert_eq!(val.base_implied_pos_pct, Some(dec!(25.0)));
-        assert_eq!(val.bear_implied_pos_pct, Some(dec!(35.7)));
-        assert_eq!(val.bull_implied_pos_pct, Some(dec!(19.2)));
-        assert_eq!(val.pos_edge_pp, Some(dec!(15.0)));
-        assert!(!val.multi_asset_ambiguity);
+        assert!(
+            (
+                v.base_implied_pos_pct,
+                v.bear_implied_pos_pct,
+                v.bull_implied_pos_pct,
+                v.pos_edge_pp,
+                v.multi_asset_ambiguity
+            ) == (
+                Some(dec!(25.0)),
+                Some(dec!(35.7)),
+                Some(dec!(19.2)),
+                Some(dec!(15.0)),
+                false
+            )
+        );
     }
 
     #[test]
     fn negative_ev_below_cash_detects_free_option_vs_mirage() {
-        let asset_id = AssetId::new();
-        let prog = sample_program(asset_id, 500, dec!(35), true);
-        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let cat = sample_catalyst(
-            asset_id,
-            prog.id,
-            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        let aid = AssetId::new();
+        let (p, today, hl) = (
+            prog(aid, 500, 35, true),
+            ymd(2026, 1, 1),
+            rw(300, 5, dec!(60)),
         );
-        let settings = BinaryRiskSettings::default();
-
-        // Healthy cash ($300M), low burn ($5M/mo -> $55M pre-cat burn = 18% of cash): FreeOptionMoa
-        let healthy = sample_runway(300, 5, dec!(60));
-        let implied = solve_implied_moa_valuation(
+        let c = cat(aid, p.id, ymd(2026, 12, 1));
+        let imp = solve_implied_moa_valuation(
             Some(dec!(-50_000_000)),
-            Some(&healthy),
-            std::slice::from_ref(&prog),
+            Some(&hl),
+            std::slice::from_ref(&p),
             &HashMap::new(),
-            std::slice::from_ref(&cat),
+            std::slice::from_ref(&c),
             &[],
             today,
-            &settings,
+            &BinaryRiskSettings::default(),
         );
-        assert_eq!(implied.base_implied_pos_pct, Some(dec!(0.0)));
-        let flags_healthy = evaluate_catalyst_financing_flags(
-            &cat,
+        let fh = evaluate_catalyst_financing_flags(
+            &c,
             Some(dec!(-50_000_000)),
-            Some(&healthy),
-            &[],
-            0,
-            false,
-            today,
-        );
-        assert!(flags_healthy.is_empty());
-        let sigs = detect_mispricing_signals(
-            Some(dec!(-50_000_000)),
-            &implied,
-            &flags_healthy,
-            2,
-            Some(45),
-        );
-        assert!(sigs.contains(&MispricingSignal::FreeOptionMoa));
-        assert!(sigs.contains(&MispricingSignal::SilentSmartMoneyAccumulation));
-
-        // High burn ($15M/mo -> $165M pre-cat burn > 40% of $250M cash): FakeBelowCashMirage blocks FreeOptionMoa
-        let mirage = sample_runway(250, 15, dec!(16.7));
-        let flags_mirage = evaluate_catalyst_financing_flags(
-            &cat,
-            Some(dec!(-50_000_000)),
-            Some(&mirage),
+            Some(&hl),
             &[],
             0,
             false,
             today,
         );
-        assert!(flags_mirage.contains(&FinancingTrapFlag::FakeBelowCashMirage));
-        assert!(flags_mirage.contains(&FinancingTrapFlag::PreCatalystDilutionCliff));
-        let sigs_mirage =
-            detect_mispricing_signals(Some(dec!(-50_000_000)), &implied, &flags_mirage, 0, None);
-        assert!(!sigs_mirage.contains(&MispricingSignal::FreeOptionMoa));
+        let sigs = detect_mispricing_signals(Some(dec!(-50_000_000)), &imp, &fh, 2, Some(45));
+        assert!(
+            imp.base_implied_pos_pct == Some(dec!(0.0))
+                && fh.is_empty()
+                && sigs.contains(&FreeOptionMoa)
+                && sigs.contains(&SilentSmartMoneyAccumulation)
+        );
+        let fm = evaluate_catalyst_financing_flags(
+            &c,
+            Some(dec!(-50_000_000)),
+            Some(&rw(250, 15, dec!(16.7))),
+            &[],
+            0,
+            false,
+            today,
+        );
+        assert!(
+            fm.contains(&FakeBelowCashMirage)
+                && fm.contains(&PreCatalystDilutionCliff)
+                && !detect_mispricing_signals(Some(dec!(-50_000_000)), &imp, &fm, 0, None)
+                    .contains(&FreeOptionMoa)
+        );
     }
 
     #[test]
     fn catalyst_payoff_applies_haircut_and_kelly_loss_cap() {
-        let asset_id = AssetId::new();
-        let prog = sample_program(asset_id, 1000, dec!(45), true);
-        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let cat = sample_catalyst(
-            asset_id,
-            prog.id,
-            NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
-        );
-        let runway = sample_runway(200, 5, dec!(40));
-        let settings = BinaryRiskSettings::default(); // 65% haircut, 0.25 Kelly, 3.0% loss cap
-
-        let payoff = compute_catalyst_payoff(
-            &cat,
-            &[prog],
+        let aid = AssetId::new();
+        let p = prog(aid, 1000, 45, true);
+        let c = cat(aid, p.id, ymd(2026, 6, 1));
+        let po = compute_catalyst_payoff(
+            &c,
+            &[p],
             &HashMap::new(),
             Some(dec!(1_000_000_000)),
             Some(dec!(800_000_000)),
-            Some(&runway),
+            Some(&rw(200, 5, dec!(40))),
             &[],
             &[],
-            today,
-            &settings,
+            ymd(2026, 1, 1),
+            &BinaryRiskSettings::default(),
         );
-
-        assert!(payoff.hit_upside_pct.unwrap() > dec!(100));
-        // Miss floor = 0.65 * (~175M residual cash) ~= $114M -> ~88.6% downside -> 3% / 88.6% = ~3.39% max weight
-        assert!(payoff.miss_downside_pct.unwrap() > dec!(85));
-        let rec = payoff.recommended_max_weight_pct.unwrap();
-        assert!(rec > Decimal::ZERO && rec <= dec!(3.6));
-        assert!(!payoff.dilution_adjusted);
+        let rec = po.recommended_max_weight_pct.unwrap();
+        assert!(
+            po.hit_upside_pct.unwrap() > dec!(100)
+                && po.miss_downside_pct.unwrap() > dec!(85)
+                && !po.dilution_adjusted
+                && rec > Z
+                && rec <= dec!(3.6)
+        );
     }
 
     #[test]
     fn cumulative_slippage_days_only_counts_positive_pushes() {
+        let mka = |o: &str, n: &str| TrialAmendment {
+            kind: PrimaryCompletionChanged,
+            field: "primary_completion_date".into(),
+            old_value: Some(o.into()),
+            new_value: Some(n.into()),
+            severity: TrialAmendmentSeverity::Warning,
+            summary: String::new(),
+        };
         let rev = TrialRevision {
             id: TrialRevisionId::new(),
             trial_id: ClinicalTrialId::new(),
@@ -806,22 +585,8 @@ mod tests {
             detected_at: Utc::now(),
             summary: "pushed".into(),
             amendments: vec![
-                TrialAmendment {
-                    kind: TrialAmendmentKind::PrimaryCompletionChanged,
-                    field: "primary_completion_date".into(),
-                    old_value: Some("2026-06-01".into()),
-                    new_value: Some("2026-09-01".into()),
-                    severity: TrialAmendmentSeverity::Warning,
-                    summary: "push".into(),
-                },
-                TrialAmendment {
-                    kind: TrialAmendmentKind::PrimaryCompletionChanged,
-                    field: "primary_completion_date".into(),
-                    old_value: Some("2026-09-01".into()),
-                    new_value: Some("2026-08-01".into()),
-                    severity: TrialAmendmentSeverity::Warning,
-                    summary: "pulled in".into(),
-                },
+                mka("2026-06-01", "2026-09-01"),
+                mka("2026-09-01", "2026-08-01"),
             ],
         };
         assert_eq!(compute_cumulative_slippage_days(&[rev]), 92);
@@ -829,54 +594,59 @@ mod tests {
 
     #[test]
     fn free_option_zero_downside_uses_fractional_kelly_ceiling_and_dilution_discount() {
-        let asset_id = AssetId::new();
-        let prog = sample_program(asset_id, 1000, dec!(45), true);
-        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
-        let cat = sample_catalyst(
-            asset_id,
-            prog.id,
-            NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(),
+        let aid = AssetId::new();
+        let (p, today, st) = (
+            prog(aid, 1000, 45, true),
+            ymd(2026, 1, 1),
+            BinaryRiskSettings::default(),
         );
-        let settings = BinaryRiskSettings::default(); // 65% haircut, 0.25 Kelly, 3.0% loss cap
-
-        // Net cash = $500M, burn = $2M/mo -> ~$492M residual cash -> 65% floor = ~$320M >= $300M mcap -> miss_downside = 0%
-        let healthy = sample_runway(500, 2, dec!(250));
-        let payoff = compute_catalyst_payoff(
-            &cat,
-            std::slice::from_ref(&prog),
+        let c = cat(aid, p.id, ymd(2026, 5, 1));
+        let po = compute_catalyst_payoff(
+            &c,
+            std::slice::from_ref(&p),
             &HashMap::new(),
             Some(dec!(300_000_000)),
             Some(dec!(-200_000_000)),
-            Some(&healthy),
+            Some(&rw(500, 2, dec!(250))),
             &[],
             &[],
             today,
-            &settings,
+            &st,
         );
-        assert_eq!(payoff.miss_downside_pct, Some(dec!(0.0)));
-        assert_eq!(payoff.up_down_skew, Some(dec!(99.99)));
-        assert_eq!(payoff.raw_kelly_pct, Some(dec!(100)));
-        assert_eq!(payoff.recommended_max_weight_pct, Some(dec!(25.00)));
-        assert!(!payoff.dilution_adjusted);
-
-        // With dilution cliff (runway 8m < 4m + 6m buffer) -> 0.75x dilution discount => 18.75%
-        let tight = sample_runway(500, 62, dec!(8));
-        // Still keep mcap <= 65% * (500 - ~248) = ~163M so miss_downside == 0% while PreCatalystDilutionCliff fires
-        let payoff_dil = compute_catalyst_payoff(
-            &cat,
-            &[prog],
+        assert!(
+            (
+                po.miss_downside_pct,
+                po.up_down_skew,
+                po.raw_kelly_pct,
+                po.recommended_max_weight_pct,
+                po.dilution_adjusted
+            ) == (
+                Some(dec!(0.0)),
+                Some(dec!(99.99)),
+                Some(dec!(100)),
+                Some(dec!(25.00)),
+                false
+            )
+        );
+        let pd = compute_catalyst_payoff(
+            &c,
+            &[p],
             &HashMap::new(),
             Some(dec!(120_000_000)),
             Some(dec!(-380_000_000)),
-            Some(&tight),
+            Some(&rw(500, 62, dec!(8))),
             &[],
             &[],
             today,
-            &settings,
+            &st,
         );
-        assert_eq!(payoff_dil.miss_downside_pct, Some(dec!(0.0)));
-        assert!(payoff_dil.dilution_adjusted);
-        assert_eq!(payoff_dil.raw_kelly_pct, Some(dec!(100)));
-        assert_eq!(payoff_dil.recommended_max_weight_pct, Some(dec!(18.75)));
+        assert!(
+            (
+                pd.miss_downside_pct,
+                pd.dilution_adjusted,
+                pd.raw_kelly_pct,
+                pd.recommended_max_weight_pct
+            ) == (Some(dec!(0.0)), true, Some(dec!(100)), Some(dec!(18.75)))
+        );
     }
 }

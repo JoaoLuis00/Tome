@@ -10,7 +10,6 @@ use crate::domain::research::{CatalystImpact, CatalystOutcome, CatalystType, Dat
 use crate::ids::{AssetId, CatalystId};
 
 string_enum! {
-    /// Underlying source that surfaced a market-wide catalyst event.
     #[derive(PartialOrd, Ord)]
     pub enum MarketCatalystSource {
         Tracked => ("tracked", "Tracked Catalyst"),
@@ -22,7 +21,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Coarse stage / event family used for market-wide catalyst filtering.
     #[derive(PartialOrd, Ord)]
     pub enum MarketCatalystStage {
         Pdufa => ("pdufa", "FDA PDUFA / Reg") | "fda" | "regulatory" | "fda_regulatory" | "adcom",
@@ -36,7 +34,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Portfolio relationship for a market-wide catalyst event.
     #[derive(PartialOrd, Ord)]
     pub enum MarketCatalystScope {
         Held => ("held", "Held"),
@@ -47,8 +44,6 @@ string_enum! {
     from_str_quoted: "unknown market catalyst scope";
 }
 
-/// Cached upcoming major medical conference presentation discovered from newswire
-/// press releases across the broader biotech universe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryConferenceEvent {
     pub event_key: String,
@@ -71,7 +66,6 @@ pub struct DiscoveryConferenceEvent {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Specialist biotech fund backing summary attached to a market catalyst issuer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialistBackingSummary {
     pub fund_count: usize,
@@ -82,8 +76,6 @@ pub struct SpecialistBackingSummary {
     pub has_activist_13d: bool,
 }
 
-/// Unified upcoming biotech catalyst row spanning held, watchlisted, tracked,
-/// and broader unheld market companies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketCatalystEvent {
     pub event_key: String,
@@ -135,7 +127,6 @@ pub struct MarketCatalystEvent {
     pub has_activist_13d: bool,
 }
 
-/// Summary counts for the market-wide biotech catalyst calendar.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketCatalystCounts {
     pub total: usize,
@@ -152,7 +143,6 @@ pub struct MarketCatalystCounts {
     pub specialist_backed: usize,
 }
 
-/// Last-sync timestamps for each underlying market-wide catalyst feed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketCatalystFreshness {
     #[serde(default)]
@@ -165,7 +155,6 @@ pub struct MarketCatalystFreshness {
     pub last_13f_sync_at: Option<DateTime<Utc>>,
 }
 
-/// Full API response for `GET /api/catalysts/market`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketCatalystCalendarResponse {
     pub as_of: NaiveDate,

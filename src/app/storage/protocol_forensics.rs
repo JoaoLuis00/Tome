@@ -1,10 +1,3 @@
-//! Phase 8B SQLite persistence (v16):
-//! - `protocol_comparisons` (Phase-to-Phase protocol cross-examinations)
-//! - `trial_safety_profiles` (structured CT.gov safety & disposition snapshots)
-//! - `curated_control_benchmarks` (user-pinned SoC / peer control benchmarks)
-
-use std::str::FromStr;
-
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::domain::protocol_forensics::ProtocolCrossExamResult;
@@ -12,15 +5,14 @@ use crate::domain::safety_forensics::{CuratedControlBenchmark, TrialSafetyProfil
 use crate::ids::{ClinicalTrialId, ControlBenchmarkId, DrugProgramId, ProtocolComparisonId};
 
 use super::{
-    StorageError, Store, from_opt_json, invalid, parse_dt, parse_optional_decimal,
-    parse_required_decimal,
+    StorageError, Store, col_bool, col_dec, col_dt, col_json, col_opt_dec, col_parse,
+    from_opt_json, to_json,
 };
 
-impl Store {
-    // -----------------------------------------------------------------------
-    // Protocol Comparisons
-    // -----------------------------------------------------------------------
+const BENCHMARK_COLS: &str = "id, program_id, label, source_citation, endpoint_name, timepoint_weeks, line_of_therapy, \
+    control_rate_or_mean, control_sd, control_n, is_binary_rate, higher_is_better, created_at";
 
+impl Store {
     pub fn insert_protocol_comparison(
         &self,
         result: &ProtocolCrossExamResult,
@@ -28,21 +20,11 @@ impl Store {
         let id = result.id.unwrap_or_default();
         let mut to_store = result.clone();
         to_store.id = Some(id);
-        let result_json = serde_json::to_string(&to_store).map_err(invalid)?;
-
         self.conn.execute(
-            "INSERT INTO protocol_comparisons (
-                id, early_trial_id, pivotal_trial_id,
-                translation_risk_score, risk_tier, result_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO protocol_comparisons (id, early_trial_id, pivotal_trial_id, translation_risk_score, risk_tier, result_json, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![
-                id.to_string(),
-                result.early_trial_id.to_string(),
-                result.pivotal_trial_id.to_string(),
-                result.translation_risk_score.to_string(),
-                result.risk_tier.as_str(),
-                result_json,
-                result.created_at.to_rfc3339(),
+                id.to_string(), result.early_trial_id.to_string(), result.pivotal_trial_id.to_string(),
+                result.translation_risk_score.to_string(), result.risk_tier.as_str(), to_json(&to_store)?, result.created_at.to_rfc3339(),
             ],
         )?;
         Ok(id)
@@ -52,63 +34,33 @@ impl Store {
         &self,
         trial_id: ClinicalTrialId,
     ) -> Result<Vec<ProtocolCrossExamResult>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, result_json
-               FROM protocol_comparisons
-              WHERE early_trial_id = ?1 OR pivotal_trial_id = ?1
-              ORDER BY created_at DESC
-              LIMIT 50",
-        )?;
-        let rows = stmt.query_map(params![trial_id.to_string()], |row| {
-            let id_str: String = row.get(0)?;
-            let json_str: String = row.get(1)?;
-            Ok((id_str, json_str))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (id_str, json_str) = r?;
-            let id = ProtocolComparisonId::from_str(&id_str).map_err(invalid)?;
-            let mut parsed: ProtocolCrossExamResult =
-                serde_json::from_str(&json_str).map_err(invalid)?;
-            parsed.id = Some(id);
-            out.push(parsed);
-        }
-        Ok(out)
+        self.query_all(
+            "SELECT id, result_json FROM protocol_comparisons WHERE early_trial_id = ?1 OR pivotal_trial_id = ?1 ORDER BY created_at DESC LIMIT 50",
+            params![trial_id.to_string()],
+            |r| {
+                let id = col_parse(r, 0)?;
+                let mut parsed: ProtocolCrossExamResult = col_json(r, 1)?;
+                parsed.id = Some(id);
+                Ok(parsed)
+            },
+        )
     }
 
     pub fn delete_protocol_comparison(
         &self,
         id: ProtocolComparisonId,
     ) -> Result<bool, StorageError> {
-        let affected = self.conn.execute(
-            "DELETE FROM protocol_comparisons WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        Ok(affected > 0)
+        self.delete_by_key("protocol_comparisons", "id", &id.to_string())
     }
-
-    // -----------------------------------------------------------------------
-    // Trial Safety Profiles
-    // -----------------------------------------------------------------------
 
     pub fn upsert_trial_safety_profile(
         &self,
         profile: &TrialSafetyProfile,
     ) -> Result<(), StorageError> {
-        let profile_json = serde_json::to_string(profile).map_err(invalid)?;
         self.conn.execute(
-            "INSERT INTO trial_safety_profiles (trial_id, nct_id, profile_json, fetched_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(trial_id) DO UPDATE SET
-                nct_id = excluded.nct_id,
-                profile_json = excluded.profile_json,
-                fetched_at = excluded.fetched_at",
-            params![
-                profile.trial_id.to_string(),
-                profile.nct_id,
-                profile_json,
-                profile.fetched_at.to_rfc3339(),
-            ],
+            "INSERT INTO trial_safety_profiles (trial_id, nct_id, profile_json, fetched_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(trial_id) DO UPDATE SET nct_id = excluded.nct_id, profile_json = excluded.profile_json, fetched_at = excluded.fetched_at",
+            params![profile.trial_id.to_string(), profile.nct_id, to_json(profile)?, profile.fetched_at.to_rfc3339()],
         )?;
         Ok(())
     }
@@ -122,77 +74,42 @@ impl Store {
             .query_row(
                 "SELECT profile_json FROM trial_safety_profiles WHERE trial_id = ?1",
                 params![trial_id.to_string()],
-                |row| row.get(0),
+                |r| r.get(0),
             )
             .optional()?;
         from_opt_json(raw)
     }
 
-    // -----------------------------------------------------------------------
-    // Curated Control Benchmarks
-    // -----------------------------------------------------------------------
-
     pub fn list_curated_control_benchmarks(
         &self,
         program_id: DrugProgramId,
     ) -> Result<Vec<CuratedControlBenchmark>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, program_id, label, source_citation, endpoint_name,
-                    timepoint_weeks, line_of_therapy, control_rate_or_mean,
-                    control_sd, control_n, is_binary_rate, higher_is_better, created_at
-               FROM curated_control_benchmarks
-              WHERE program_id = ?1
-              ORDER BY created_at DESC",
-        )?;
-        let rows = stmt.query_map(
-            params![program_id.to_string()],
-            Self::read_control_benchmark_row,
-        )?;
-        rows.map(|r| r?).collect()
+        self.query_all(&format!("SELECT {BENCHMARK_COLS} FROM curated_control_benchmarks WHERE program_id = ?1 ORDER BY created_at DESC"), params![program_id.to_string()], Self::read_control_benchmark_row)
     }
 
     pub fn get_curated_control_benchmark(
         &self,
         id: ControlBenchmarkId,
     ) -> Result<Option<CuratedControlBenchmark>, StorageError> {
-        self.conn
-            .query_row(
-                "SELECT id, program_id, label, source_citation, endpoint_name,
-                        timepoint_weeks, line_of_therapy, control_rate_or_mean,
-                        control_sd, control_n, is_binary_rate, higher_is_better, created_at
-                   FROM curated_control_benchmarks
-                  WHERE id = ?1",
-                params![id.to_string()],
-                Self::read_control_benchmark_row,
-            )
-            .optional()?
-            .transpose()
+        self.query_opt(
+            &format!("SELECT {BENCHMARK_COLS} FROM curated_control_benchmarks WHERE id = ?1"),
+            params![id.to_string()],
+            Self::read_control_benchmark_row,
+        )
     }
 
     pub fn insert_curated_control_benchmark(
         &self,
-        benchmark: &CuratedControlBenchmark,
+        b: &CuratedControlBenchmark,
     ) -> Result<(), StorageError> {
         self.conn.execute(
-            "INSERT INTO curated_control_benchmarks (
-                id, program_id, label, source_citation, endpoint_name,
-                timepoint_weeks, line_of_therapy, control_rate_or_mean,
-                control_sd, control_n, is_binary_rate, higher_is_better, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO curated_control_benchmarks (id, program_id, label, source_citation, endpoint_name, timepoint_weeks, line_of_therapy,
+                control_rate_or_mean, control_sd, control_n, is_binary_rate, higher_is_better, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
-                benchmark.id.to_string(),
-                benchmark.program_id.to_string(),
-                benchmark.label,
-                benchmark.source_citation,
-                benchmark.endpoint_name,
-                benchmark.timepoint_weeks.map(|d| d.to_string()),
-                benchmark.line_of_therapy,
-                benchmark.control_rate_or_mean.to_string(),
-                benchmark.control_sd.map(|d| d.to_string()),
-                benchmark.control_n,
-                i64::from(benchmark.is_binary_rate),
-                i64::from(benchmark.higher_is_better),
-                benchmark.created_at.to_rfc3339(),
+                b.id.to_string(), b.program_id.to_string(), b.label, b.source_citation, b.endpoint_name,
+                b.timepoint_weeks.map(|d| d.to_string()), b.line_of_therapy, b.control_rate_or_mean.to_string(),
+                b.control_sd.map(|d| d.to_string()), b.control_n, i64::from(b.is_binary_rate), i64::from(b.higher_is_better), b.created_at.to_rfc3339(),
             ],
         )?;
         Ok(())
@@ -203,49 +120,27 @@ impl Store {
         program_id: DrugProgramId,
         benchmark_id: ControlBenchmarkId,
     ) -> Result<bool, StorageError> {
-        let affected = self.conn.execute(
+        Ok(self.conn.execute(
             "DELETE FROM curated_control_benchmarks WHERE id = ?1 AND program_id = ?2",
             params![benchmark_id.to_string(), program_id.to_string()],
-        )?;
-        Ok(affected > 0)
+        )? > 0)
     }
 
-    fn read_control_benchmark_row(
-        row: &Row<'_>,
-    ) -> rusqlite::Result<Result<CuratedControlBenchmark, StorageError>> {
-        let id_str: String = row.get(0)?;
-        let prog_str: String = row.get(1)?;
-        let label: String = row.get(2)?;
-        let source_citation: String = row.get(3)?;
-        let endpoint_name: String = row.get(4)?;
-        let timepoint_weeks_raw: Option<String> = row.get(5)?;
-        let line_of_therapy: String = row.get(6)?;
-        let control_rate_raw: Option<String> = row.get(7)?;
-        let control_sd_raw: Option<String> = row.get(8)?;
-        let control_n: i64 = row.get(9)?;
-        let is_binary_rate: i64 = row.get(10)?;
-        let higher_is_better: i64 = row.get(11)?;
-        let created_raw: String = row.get(12)?;
-
-        Ok((|| {
-            Ok(CuratedControlBenchmark {
-                id: ControlBenchmarkId::from_str(&id_str).map_err(invalid)?,
-                program_id: DrugProgramId::from_str(&prog_str).map_err(invalid)?,
-                label,
-                source_citation,
-                endpoint_name,
-                timepoint_weeks: parse_optional_decimal(timepoint_weeks_raw)?,
-                line_of_therapy,
-                control_rate_or_mean: parse_required_decimal(
-                    control_rate_raw,
-                    "control_rate_or_mean",
-                )?,
-                control_sd: parse_optional_decimal(control_sd_raw)?,
-                control_n,
-                is_binary_rate: is_binary_rate != 0,
-                higher_is_better: higher_is_better != 0,
-                created_at: parse_dt(&created_raw)?,
-            })
-        })())
+    fn read_control_benchmark_row(r: &Row<'_>) -> Result<CuratedControlBenchmark, StorageError> {
+        Ok(CuratedControlBenchmark {
+            id: col_parse(r, 0)?,
+            program_id: col_parse(r, 1)?,
+            label: r.get(2)?,
+            source_citation: r.get(3)?,
+            endpoint_name: r.get(4)?,
+            timepoint_weeks: col_opt_dec(r, 5)?,
+            line_of_therapy: r.get(6)?,
+            control_rate_or_mean: col_dec(r, 7, "control_rate_or_mean")?,
+            control_sd: col_opt_dec(r, 8)?,
+            control_n: r.get(9)?,
+            is_binary_rate: col_bool(r, 10)?,
+            higher_is_better: col_bool(r, 11)?,
+            created_at: col_dt(r, 12)?,
+        })
     }
 }

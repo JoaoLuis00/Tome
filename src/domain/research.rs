@@ -20,26 +20,13 @@ pub struct Watchlist {
 
 string_enum! {
     #[derive(Default)]
-    pub enum ThesisStance {
-        Bullish => "bullish",
-        Neutral => "neutral",
-        Bearish => "bearish",
-        #[default]
-        Watching => "watching",
-    }
+    pub enum ThesisStance { Bullish => "bullish", Neutral => "neutral", Bearish => "bearish", #[default] Watching => "watching" }
     from_str_quoted: "invalid thesis stance:";
 }
 
 string_enum! {
     #[derive(Default)]
-    pub enum Conviction {
-        High => "high",
-        #[default]
-        Medium => "medium",
-        Low => "low",
-        Speculative => "speculative",
-        Pass => "pass",
-    }
+    pub enum Conviction { High => "high", #[default] Medium => "medium", Low => "low", Speculative => "speculative", Pass => "pass" }
     from_str_quoted: "invalid conviction:";
 }
 
@@ -115,9 +102,6 @@ pub struct AnalystRating {
     pub created_at: DateTime<Utc>,
 }
 
-// ---- Phase 6B: External IDs, SEC Filings & Biotech Runway ----
-
-/// Provider key for 10-digit zero-padded SEC EDGAR CIKs in `asset_external_ids`.
 pub const PROVIDER_SEC_CIK: &str = "sec_cik";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,12 +127,9 @@ string_enum! {
 }
 
 impl FilingCategory {
-    /// Classifies an SEC form type (e.g. `10-Q`, `8-K`, `S-3ASR`, `424B5`, `SC 13D/A`)
-    /// into a research-focused filing category.
     pub fn from_form_type(form: &str) -> Self {
         let norm = form.trim().to_ascii_uppercase();
-        let base = norm.strip_suffix("/A").unwrap_or(&norm);
-        match base {
+        match norm.strip_suffix("/A").unwrap_or(&norm) {
             "10-K" | "10-Q" | "20-F" | "40-F" | "10-KT" | "10-QT" => Self::Financial,
             "8-K" | "6-K" => Self::Material,
             "S-3" | "S-3ASR" | "S-3MEF" | "424B5" | "424B4" | "424B3" | "424B2" | "S-1"
@@ -161,74 +142,35 @@ impl FilingCategory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IpoConfidence {
-    Confirmed,
-    Heuristic,
+string_enum! {
+    pub enum IpoConfidence { Confirmed => "confirmed", Heuristic => "heuristic" }
+    no_display;
 }
 
-impl IpoConfidence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Confirmed => "confirmed",
-            Self::Heuristic => "heuristic",
-        }
+string_enum! {
+    pub enum IpoSignalSource {
+        SecIpoFiling => "sec_ipo_filing",
+        SecReverseMerger => "sec_reverse_merger",
+        MarketFirstTrade => "market_first_trade",
+        First13fSyndicate => "first_13f_syndicate",
     }
+    no_display;
+    parse_opt;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IpoSignalSource {
-    SecIpoFiling,
-    SecReverseMerger,
-    MarketFirstTrade,
-    First13fSyndicate,
-}
-
-impl IpoSignalSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SecIpoFiling => "sec_ipo_filing",
-            Self::SecReverseMerger => "sec_reverse_merger",
-            Self::MarketFirstTrade => "market_first_trade",
-            Self::First13fSyndicate => "first_13f_syndicate",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "sec_ipo_filing" => Some(Self::SecIpoFiling),
-            "sec_reverse_merger" => Some(Self::SecReverseMerger),
-            "market_first_trade" => Some(Self::MarketFirstTrade),
-            "first_13f_syndicate" => Some(Self::First13fSyndicate),
-            _ => None,
-        }
-    }
-}
-
-/// Recent IPO / reverse-merger listing context attached to 13F consensus,
-/// ticker ownership, Discovery Radar candidates, and the 7-Rule Scorecard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpoStatus {
-    /// Best-known public listing/IPO date (from SEC 8-A12B/424B4/S-1 or market first trade).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipo_date: Option<NaiveDate>,
-    /// Days elapsed from `ipo_date` to evaluation date (when `ipo_date` is known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub days_since_ipo: Option<i64>,
-    /// True when the issuer listed within the trailing 365 days (or matched a debut-13F heuristic).
     pub is_recent_ipo: bool,
-    /// True when the latest 13F quarter is the issuer's IPO debut quarter (pre-IPO VC shares
-    /// appearing on Form 13F for the first time, rather than open-market QoQ adds).
     pub is_ipo_debut_quarter: bool,
     pub confidence: IpoConfidence,
     pub source: IpoSignalSource,
-    /// Concise human-readable badge label (e.g. `Recent IPO` or `First 13F Qtr`).
     pub label: String,
 }
 
-/// Persisted lightweight listing-date cache entry for registered or unsynced 13F issuers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedIssuerIpo {
     pub lookup_key: String,
@@ -239,7 +181,6 @@ pub struct CachedIssuerIpo {
     pub checked_at: DateTime<Utc>,
 }
 
-/// Cached SEC filing record (10-K, 10-Q, 8-K, S-3, Form 4, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecFiling {
     pub asset_id: AssetId,
@@ -256,15 +197,11 @@ pub struct SecFiling {
     pub items: Vec<String>,
 }
 
-/// Stripped plain-text cache of an SEC Form 8-K / 6-K primary filing body or
-/// Exhibit 99.1 / 99.2 document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecFilingDocument {
     pub asset_id: AssetId,
     pub accession_number: String,
-    /// Document role within the filing: `"primary"`, `"ex99_1"`, or `"ex99_2"`.
     pub doc_role: String,
-    /// SEC document type label (e.g. `"8-K"`, `"6-K"`, `"EX-99.1"`, `"EX-99.2"`).
     pub doc_type: String,
     pub filename: String,
     pub description: Option<String>,
@@ -275,7 +212,6 @@ pub struct SecFilingDocument {
     pub fetched_at: DateTime<Utc>,
 }
 
-/// Lightweight metadata view of a cached `SecFilingDocument` (omits `plain_text` blob).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecFilingDocumentMeta {
     pub asset_id: AssetId,
@@ -294,7 +230,6 @@ pub struct SecFilingDocumentMeta {
     pub form_type: Option<String>,
 }
 
-/// Cached `SecFilingDocument` joined with its parent filing's date and form type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedSecFilingDocument {
     pub document: SecFilingDocument,
@@ -302,40 +237,23 @@ pub struct CachedSecFilingDocument {
     pub form_type: Option<String>,
 }
 
-/// Category of post-quarter or corporate financing event extracted from SEC filings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinancingEventKind {
-    PublicOffering,
-    GreenshoeExercise,
-    PrivatePlacement,
-    AtmProceeds,
-    DebtFacilityDraw,
-}
-
-impl FinancingEventKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PublicOffering => "Public Offering",
-            Self::GreenshoeExercise => "Greenshoe Exercise",
-            Self::PrivatePlacement => "Private Placement",
-            Self::AtmProceeds => "ATM Proceeds",
-            Self::DebtFacilityDraw => "Debt Facility Draw",
-        }
+copy_enum! {
+    pub enum FinancingEventKind {
+        PublicOffering => "Public Offering",
+        GreenshoeExercise => "Greenshoe Exercise",
+        PrivatePlacement => "Private Placement",
+        AtmProceeds => "ATM Proceeds",
+        DebtFacilityDraw => "Debt Facility Draw",
     }
 }
 
-/// A deterministic post-quarter financing or debt-facility draw extracted from an SEC filing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinancingEventSignal {
     pub kind: FinancingEventKind,
-    /// Proceeds or drawn tranche amount in the filing's reporting currency (typically USD).
     #[serde(with = "rust_decimal::serde::str")]
     pub amount: Decimal,
-    /// `true` when explicitly disclosed as net proceeds; `false` when gross or unspecified.
     #[serde(default)]
     pub is_net_proceeds: bool,
-    /// `true` when the draw increases total debt as well as cash (non-dilutive debt facility).
     #[serde(default)]
     pub adds_debt: bool,
     #[serde(default)]
@@ -350,16 +268,12 @@ pub struct FinancingEventSignal {
     pub evidence: String,
 }
 
-/// Share-structure disclosures extracted from SEC filings (pre-funded warrants and diluted counts).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ShareStructureSignal {
-    /// Pre-funded warrants (nominal exercise price; economically equivalent to common shares).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub pre_funded_warrant_shares: Option<Decimal>,
-    /// Common shares disclosed alongside pre-funded warrants in the same paragraph/table.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub reported_common_shares: Option<Decimal>,
-    /// Combined common + pre-funded warrant (or explicit fully diluted) share count when stated.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub fully_diluted_shares: Option<Decimal>,
     #[serde(default)]
@@ -370,8 +284,6 @@ pub struct ShareStructureSignal {
     pub evidence: String,
 }
 
-/// Deterministically extracted clinical, regulatory, financing, deal-economics,
-/// and cash-runway signals from a cached SEC filing or exhibit plain-text document.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ExtractedFilingSignals {
     #[serde(default)]
@@ -399,8 +311,6 @@ pub struct ExtractedFilingSignals {
     pub deal_economics_mentions: Vec<String>,
 }
 
-/// Pre-populated draft payload for creating a `TrialReadout` (and optional
-/// `ReadoutEndpoint`) from a cached SEC filing or Exhibit 99.1 / 99.2 document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilingReadoutDraft {
     #[serde(default)]
@@ -428,11 +338,6 @@ pub struct FilingReadoutDraft {
     pub raw_notes: String,
 }
 
-/// Cached XBRL financials paired with optional manual / pro-forma overrides.
-///
-/// Sign convention for `quarterly_operating_burn` and `override_quarterly_burn`:
-/// - Positive values represent cash outflow (burn) per quarter.
-/// - Zero or negative values represent cash-flow positive / self-funding operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiotechFinancials {
     pub asset_id: AssetId,
@@ -491,27 +396,9 @@ impl BiotechFinancials {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunwayStatus {
-    Burning,
-    CashFlowPositive,
-    #[default]
-    Unknown,
-}
+copy_enum! { #[derive(Default)] pub enum RunwayStatus { Burning, CashFlowPositive, #[default] Unknown } }
+copy_enum! { #[derive(Default)] pub enum RunwayTier { Critical, Watch, Healthy, CashFlowPositive, #[default] Unknown } }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunwayTier {
-    Critical,
-    Watch,
-    Healthy,
-    CashFlowPositive,
-    #[default]
-    Unknown,
-}
-
-/// Pure engine output summarizing effective cash, burn, runway, pro-forma adjustments, and dilution.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunwaySummary {
     pub reporting_currency: String,
@@ -539,10 +426,8 @@ pub struct RunwaySummary {
     pub burn_is_override: bool,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub monthly_burn: Option<Decimal>,
-    /// Remaining estimated runway months as of `today` (rolled forward from `anchor_date`).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub runway_months: Option<Decimal>,
-    /// Runway months as of `anchor_date` (`period_end_date` or `override_updated_at`) before rolling forward.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub reported_runway_months: Option<Decimal>,
     #[serde(default)]
@@ -571,7 +456,6 @@ pub struct RunwaySummary {
     pub period_end_date: Option<NaiveDate>,
 }
 
-/// Normalizes a raw CIK string into a 10-digit zero-padded SEC CIK.
 pub fn normalize_sec_cik(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -588,10 +472,6 @@ pub fn normalize_sec_cik(raw: &str) -> Result<String, String> {
     }
     Ok(format!("{stripped:0>10}"))
 }
-
-// ---------------------------------------------------------------------------
-// Phase 6C — Drug Pipeline, ClinicalTrials.gov v2 & Catalysts
-// ---------------------------------------------------------------------------
 
 string_enum! {
     #[derive(Default)]
@@ -635,7 +515,6 @@ string_enum! {
 }
 
 impl ProgramStage {
-    /// Sort key for selecting the most advanced active stage in an asset's pipeline.
     pub fn rank(self) -> u8 {
         match self {
             Self::Discontinued => 0,
@@ -680,7 +559,6 @@ pub struct DrugProgram {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Pure engine output for an individual drug program's rNPV-lite estimate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramValuation {
     pub program_id: DrugProgramId,
@@ -703,7 +581,6 @@ pub struct ProgramValuation {
     pub pos_calibration: Option<PosCalibration>,
 }
 
-/// Pure engine output summarizing an asset's rNPV-lite pipeline valuation vs Enterprise Value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineValuationSummary {
     pub active_program_count: usize,
@@ -728,14 +605,7 @@ pub struct PipelineValuationSummary {
 
 string_enum! {
     #[derive(Default)]
-    pub enum DatePrecision {
-        #[default]
-        Exact => "exact",
-        Month => "month",
-        Quarter => "quarter",
-        Half => "half",
-        Year => "year",
-    }
+    pub enum DatePrecision { #[default] Exact => "exact", Month => "month", Quarter => "quarter", Half => "half", Year => "year" }
     from_str_quoted: "unknown date precision";
 }
 
@@ -772,7 +642,6 @@ string_enum! {
     from_str_quoted: "unknown endpoint hardness";
 }
 
-/// Deep ClinicalTrials.gov v2 protocol metadata captured during search and sync.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrialProtocolDetails {
     #[serde(default)]
@@ -857,29 +726,15 @@ pub struct TrialRigorScore {
     pub dimensions: Vec<TrialRigorDimension>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrialAmendmentKind {
-    StatusChanged,
-    PrimaryCompletionChanged,
-    EnrollmentChanged,
-    PrimaryEndpointChanged,
-    ArmsChanged,
-    ResultsPosted,
-    WhyStoppedAdded,
-    EligibilityChanged,
-    OutcomeTimeframeChanged,
-    SiteFootprintShrunk,
-    SecondaryOutcomeChanged,
+copy_enum! {
+    pub enum TrialAmendmentKind {
+        StatusChanged, PrimaryCompletionChanged, EnrollmentChanged, PrimaryEndpointChanged,
+        ArmsChanged, ResultsPosted, WhyStoppedAdded, EligibilityChanged,
+        OutcomeTimeframeChanged, SiteFootprintShrunk, SecondaryOutcomeChanged,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrialAmendmentSeverity {
-    Info,
-    Warning,
-    Critical,
-}
+copy_enum! { #[derive(PartialOrd, Ord)] pub enum TrialAmendmentSeverity { Info, Warning, Critical } }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialAmendment {
@@ -930,7 +785,6 @@ pub struct ClinicalTrial {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Lightweight study record returned by `ClinicalTrialsProvider` searches and NCT lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClinicalTrialSearchHit {
     pub nct_id: String,
@@ -948,7 +802,6 @@ pub struct ClinicalTrialSearchHit {
     pub protocol: Option<TrialProtocolDetails>,
 }
 
-/// Captures status, date, and protocol changes detected during a trial sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialDiff {
     pub trial_id: ClinicalTrialId,
@@ -969,7 +822,6 @@ impl TrialDiff {
     }
 }
 
-/// Query parameters for indication/MoA competitive landscape & trial graveyard lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LandscapeQuery {
     #[serde(default)]
@@ -984,25 +836,13 @@ pub struct LandscapeQuery {
     pub limit: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReasonCategory {
-    EfficacyFutility,
-    SafetyToxicity,
-    EnrollmentOperational,
-    BusinessStrategic,
-    Other,
-}
-
-impl StopReasonCategory {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::EfficacyFutility => "Efficacy / Futility",
-            Self::SafetyToxicity => "Safety / Toxicity",
-            Self::EnrollmentOperational => "Enrollment / Operational",
-            Self::BusinessStrategic => "Business / Strategic",
-            Self::Other => "Other / Unspecified",
-        }
+copy_enum! {
+    pub enum StopReasonCategory {
+        EfficacyFutility => "Efficacy / Futility",
+        SafetyToxicity => "Safety / Toxicity",
+        EnrollmentOperational => "Enrollment / Operational",
+        BusinessStrategic => "Business / Strategic",
+        Other => "Other / Unspecified",
     }
 }
 
@@ -1062,13 +902,7 @@ string_enum! {
 
 string_enum! {
     #[derive(Default)]
-    pub enum CatalystImpact {
-        Binary => "binary",
-        High => "high",
-        #[default]
-        Medium => "medium",
-        Low => "low",
-    }
+    pub enum CatalystImpact { Binary => "binary", High => "high", #[default] Medium => "medium", Low => "low" }
     from_str_quoted: "unknown catalyst impact";
 }
 
@@ -1107,15 +941,14 @@ pub struct Catalyst {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Normalizes a ClinicalTrials.gov identifier into uppercase `NCT` + 8 digits (non-zero).
 pub fn normalize_nct_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().to_ascii_uppercase();
-    if trimmed.len() == 11
-        && trimmed.starts_with("NCT")
-        && trimmed[3..].bytes().all(|b| b.is_ascii_digit())
-        && !trimmed[3..].bytes().all(|b| b == b'0')
+    let t = raw.trim().to_ascii_uppercase();
+    if t.len() == 11
+        && t.starts_with("NCT")
+        && t[3..].bytes().all(|b| b.is_ascii_digit())
+        && !t[3..].bytes().all(|b| b == b'0')
     {
-        Ok(trimmed)
+        Ok(t)
     } else {
         Err(format!(
             "invalid NCT identifier '{raw}' (expected NCT followed by 8 non-zero digits, e.g. NCT06068946)"
@@ -1123,36 +956,21 @@ pub fn normalize_nct_id(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Returns the last calendar day of `(year, month)`.
 pub fn month_end(year: i32, month: u32) -> Option<NaiveDate> {
     if !(1..=12).contains(&month) {
         return None;
     }
-    let (next_y, next_m) = if month == 12 {
+    let (ny, nm) = if month == 12 {
         (year.checked_add(1)?, 1)
     } else {
         (year, month + 1)
     };
-    NaiveDate::from_ymd_opt(next_y, next_m, 1)?.pred_opt()
+    NaiveDate::from_ymd_opt(ny, nm, 1)?.pred_opt()
 }
 
-fn month_abbrev(month: u32) -> &'static str {
-    match month {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        12 => "Dec",
-        _ => "???",
-    }
-}
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 fn parse_month_name(tok: &str) -> Option<u32> {
     match tok.trim().to_ascii_lowercase().as_str() {
@@ -1176,8 +994,9 @@ fn parse_year_4(tok: &str) -> Option<i32> {
     if tok.len() != 4 || !tok.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let y = tok.parse::<i32>().ok()?;
-    (1900..=2200).contains(&y).then_some(y)
+    tok.parse::<i32>()
+        .ok()
+        .filter(|y| (1900..=2200).contains(y))
 }
 
 fn validate_year_bounds(year: i32) -> Result<i32, String> {
@@ -1190,16 +1009,24 @@ fn validate_year_bounds(year: i32) -> Result<i32, String> {
     }
 }
 
-/// Resolves exact or fuzzy catalyst dates (`YYYY-MM-DD`, `2026-08`/`Aug 2026`, `Q3 2026`,
-/// `2H 2026`, `2026`) into a canonical sortable `target_date` (window end) and normalized
-/// display `date_label`.
 pub fn resolve_catalyst_date(
     precision: DatePrecision,
     target_date: Option<NaiveDate>,
     date_label: Option<&str>,
 ) -> Result<(NaiveDate, String), String> {
     let label = date_label.map(str::trim).filter(|s| !s.is_empty());
-
+    let from_parts = |parsed: Option<(i32, u32)>,
+                      err_msg: String,
+                      from_d: fn(NaiveDate) -> u32|
+     -> Result<(i32, u32), String> {
+        if label.is_some() {
+            parsed.ok_or(err_msg)
+        } else if let Some(d) = target_date {
+            Ok((validate_year_bounds(d.year())?, from_d(d)))
+        } else {
+            Err(err_msg)
+        }
+    };
     match precision {
         DatePrecision::Exact => {
             let date = match (target_date, label) {
@@ -1231,41 +1058,48 @@ pub fn resolve_catalyst_date(
                 );
             };
             let end = month_end(y, m).ok_or_else(|| format!("invalid month {y}-{m:02}"))?;
-            Ok((end, format!("{} {y}", month_abbrev(m))))
+            Ok((
+                end,
+                format!(
+                    "{} {y}",
+                    MONTHS
+                        .get(m.saturating_sub(1) as usize)
+                        .copied()
+                        .unwrap_or("???")
+                ),
+            ))
         }
         DatePrecision::Quarter => {
-            let (y, q) = if let Some(raw) = label {
-                parse_quarter(raw).ok_or_else(|| {
-                    format!("invalid quarter window '{raw}' (expected 'Q1 2026' .. 'Q4 2026')")
-                })?
-            } else if let Some(d) = target_date {
-                (validate_year_bounds(d.year())?, ((d.month() - 1) / 3) + 1)
-            } else {
-                return Err(
-                    "quarter catalyst requires date_label (e.g. 'Q3 2026') or target_date".into(),
-                );
-            };
-            let end_month = q * 3;
-            let end = month_end(y, end_month).ok_or_else(|| format!("invalid quarter Q{q} {y}"))?;
+            let (y, q) = from_parts(
+                label.and_then(parse_quarter),
+                label
+                    .map(|r| {
+                        format!("invalid quarter window '{r}' (expected 'Q1 2026' .. 'Q4 2026')")
+                    })
+                    .unwrap_or_else(|| {
+                        "quarter catalyst requires date_label (e.g. 'Q3 2026') or target_date"
+                            .into()
+                    }),
+                |d| ((d.month() - 1) / 3) + 1,
+            )?;
+            let end = month_end(y, q * 3).ok_or_else(|| format!("invalid quarter Q{q} {y}"))?;
             Ok((end, format!("Q{q} {y}")))
         }
         DatePrecision::Half => {
-            let (y, h) = if let Some(raw) = label {
-                parse_half(raw).ok_or_else(|| {
-                    format!("invalid half-year window '{raw}' (expected '1H 2026' or '2H 2026')")
-                })?
-            } else if let Some(d) = target_date {
-                (
-                    validate_year_bounds(d.year())?,
-                    if d.month() <= 6 { 1 } else { 2 },
-                )
-            } else {
-                return Err(
-                    "half-year catalyst requires date_label (e.g. '2H 2026') or target_date".into(),
-                );
-            };
-            let end_month = if h == 1 { 6 } else { 12 };
-            let end = month_end(y, end_month).ok_or_else(|| format!("invalid half {h}H {y}"))?;
+            let (y, h) = from_parts(
+                label.and_then(parse_half),
+                label
+                    .map(|r| {
+                        format!("invalid half-year window '{r}' (expected '1H 2026' or '2H 2026')")
+                    })
+                    .unwrap_or_else(|| {
+                        "half-year catalyst requires date_label (e.g. '2H 2026') or target_date"
+                            .into()
+                    }),
+                |d| if d.month() <= 6 { 1 } else { 2 },
+            )?;
+            let end = month_end(y, if h == 1 { 6 } else { 12 })
+                .ok_or_else(|| format!("invalid half {h}H {y}"))?;
             Ok((end, format!("{h}H {y}")))
         }
         DatePrecision::Year => {
@@ -1288,94 +1122,66 @@ pub fn resolve_catalyst_date(
 
 fn parse_year_month(raw: &str) -> Option<(i32, u32)> {
     let trimmed = raw.trim();
-    // YYYY-MM or YYYY-MM-DD
     if trimmed.contains('-') {
         let parts: Vec<&str> = trimmed.split('-').collect();
-        match parts.as_slice() {
-            [y_str, m_str] => {
-                let y = parse_year_4(y_str)?;
-                if !(1..=2).contains(&m_str.len()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let m = m_str.parse::<u32>().ok()?;
-                if (1..=12).contains(&m) {
-                    return Some((y, m));
-                }
-                return None;
+        return match parts.as_slice() {
+            [y_str, m_str]
+                if (1..=2).contains(&m_str.len()) && m_str.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let (y, m) = (parse_year_4(y_str)?, m_str.parse::<u32>().ok()?);
+                (1..=12).contains(&m).then_some((y, m))
             }
-            [y_str, m_str, d_str] => {
-                let _ = parse_year_4(y_str)?;
-                if !(1..=2).contains(&m_str.len())
-                    || !m_str.bytes().all(|b| b.is_ascii_digit())
-                    || !(1..=2).contains(&d_str.len())
-                    || !d_str.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return None;
-                }
+            [y_str, m_str, d_str]
+                if parse_year_4(y_str).is_some()
+                    && [m_str, d_str].iter().all(|s| {
+                        (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+            {
                 let d = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()?;
-                return Some((d.year(), d.month()));
+                Some((d.year(), d.month()))
             }
-            _ => return None,
-        }
+            _ => None,
+        };
     }
-    // "Aug 2026" or "2026 Aug"
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() == 2 {
-        if let (Some(m), Some(y)) = (parse_month_name(parts[0]), parse_year_4(parts[1])) {
-            return Some((y, m));
-        }
-        if let (Some(y), Some(m)) = (parse_year_4(parts[0]), parse_month_name(parts[1])) {
-            return Some((y, m));
-        }
+    match parts.as_slice() {
+        [a, b] => parse_month_name(a)
+            .zip(parse_year_4(b))
+            .map(|(m, y)| (y, m))
+            .or_else(|| parse_year_4(a).zip(parse_month_name(b))),
+        _ => None,
     }
-    None
+}
+
+fn parse_period_pair(raw: &str, parse_tok: fn(&str) -> Option<u32>) -> Option<(i32, u32)> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let parts: Vec<&str> = upper
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [a, b] => parse_tok(a)
+            .zip(parse_year_4(b))
+            .map(|(p, y)| (y, p))
+            .or_else(|| parse_year_4(a).zip(parse_tok(b))),
+        _ => None,
+    }
 }
 
 fn parse_quarter(raw: &str) -> Option<(i32, u32)> {
-    let upper = raw.trim().to_ascii_uppercase();
-    let parts: Vec<&str> = upper
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let parse_q = |tok: &str| -> Option<u32> {
-        let q_str = tok.strip_prefix('Q')?;
-        if q_str.len() != 1 || !q_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let q = q_str.parse::<u32>().ok()?;
-        (1..=4).contains(&q).then_some(q)
-    };
-    if parts.len() == 2 {
-        if let (Some(q), Some(y)) = (parse_q(parts[0]), parse_year_4(parts[1])) {
-            return Some((y, q));
-        }
-        if let (Some(y), Some(q)) = (parse_year_4(parts[0]), parse_q(parts[1])) {
-            return Some((y, q));
-        }
-    }
-    None
+    parse_period_pair(raw, |t| {
+        t.strip_prefix('Q')
+            .filter(|s| s.len() == 1)?
+            .parse::<u32>()
+            .ok()
+            .filter(|q| (1..=4).contains(q))
+    })
 }
 
 fn parse_half(raw: &str) -> Option<(i32, u32)> {
-    let upper = raw.trim().to_ascii_uppercase();
-    let parts: Vec<&str> = upper
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() == 2 {
-        let parse_h = |tok: &str| -> Option<u32> {
-            match tok {
-                "1H" | "H1" => Some(1),
-                "2H" | "H2" => Some(2),
-                _ => None,
-            }
-        };
-        if let (Some(h), Some(y)) = (parse_h(parts[0]), parse_year_4(parts[1])) {
-            return Some((y, h));
-        }
-        if let (Some(y), Some(h)) = (parse_year_4(parts[0]), parse_h(parts[1])) {
-            return Some((y, h));
-        }
-    }
-    None
+    parse_period_pair(raw, |t| match t {
+        "1H" | "H1" => Some(1),
+        "2H" | "H2" => Some(2),
+        _ => None,
+    })
 }

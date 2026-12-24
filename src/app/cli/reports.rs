@@ -144,20 +144,17 @@ pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
         .collect::<Result<_, _>>()?;
 
     let base_currency = portfolio.base_currency();
-    let mut fx_pairs: HashSet<(Currency, Currency)> = HashSet::new();
-    for asset in &open_assets {
-        if asset.currency() != base_currency {
-            fx_pairs.insert((asset.currency(), base_currency));
-        }
-    }
-    for tx in &txs {
-        if tx.fx_rate().is_none()
-            && let Some(asset) = assets.get(&tx.asset_id())
-            && asset.currency() != base_currency
-        {
-            fx_pairs.insert((asset.currency(), base_currency));
-        }
-    }
+    let fx_pairs: HashSet<(Currency, Currency)> = open_assets
+        .iter()
+        .map(|a| a.currency())
+        .chain(
+            txs.iter()
+                .filter(|tx| tx.fx_rate().is_none())
+                .filter_map(|tx| assets.get(&tx.asset_id()).map(|a| a.currency())),
+        )
+        .filter(|&ccy| ccy != base_currency)
+        .map(|ccy| (ccy, base_currency))
+        .collect();
     let fx_pair_list: Vec<(Currency, Currency)> = fx_pairs.into_iter().collect();
 
     let cache =
@@ -166,13 +163,10 @@ pub(super) async fn handle_snapshot<P: MarketDataProvider, W: Write>(
     let fx_rates = cache.fx_rates(&fx_pair_list).await?;
 
     let snapshot = generate_snapshot(base_currency, &txs, &assets, &market_data, &fx_rates)?;
-
     if json {
         return output.write_json(out, &snapshot);
     }
-
-    render_snapshot(&portfolio, &snapshot, &assets, offline, out)?;
-    Ok(())
+    render_snapshot(&portfolio, &snapshot, &assets, offline, out)
 }
 
 fn render_snapshot<W: Write>(
@@ -202,11 +196,8 @@ fn render_snapshot<W: Write>(
     } else {
         let mut valuations: Vec<_> = snapshot.positions().iter().collect();
         valuations.sort_by(|a, b| {
-            let a_asset = assets.get(&a.position().asset_id());
-            let b_asset = assets.get(&b.position().asset_id());
-            let a_key = a_asset.map(|x| (x.ticker().as_str(), x.exchange()));
-            let b_key = b_asset.map(|x| (x.ticker().as_str(), x.exchange()));
-            a_key.cmp(&b_key)
+            let key = |id| assets.get(&id).map(|x| (x.ticker().as_str(), x.exchange()));
+            key(a.position().asset_id()).cmp(&key(b.position().asset_id()))
         });
 
         let rows: Vec<Vec<String>> = valuations
@@ -232,12 +223,13 @@ fn render_snapshot<W: Write>(
             })
             .collect();
 
-        let base_val_hdr = format!("Value ({base})");
-        let base_cost_hdr = format!("Cost ({base})");
-        let base_pnl_hdr = format!("Unrealized ({base})");
-        let base_div_hdr = format!("Net Divs ({base})");
-        let base_ret_hdr = format!("Total Ret ({base})");
-
+        let (h_val, h_cost, h_pnl, h_div, h_ret) = (
+            format!("Value ({base})"),
+            format!("Cost ({base})"),
+            format!("Unrealized ({base})"),
+            format!("Net Divs ({base})"),
+            format!("Total Ret ({base})"),
+        );
         write!(
             out,
             "{}",
@@ -248,12 +240,12 @@ fn render_snapshot<W: Write>(
                     "Qty",
                     "Price",
                     "Native Val",
-                    &base_val_hdr,
-                    &base_cost_hdr,
-                    &base_pnl_hdr,
+                    &h_val,
+                    &h_cost,
+                    &h_pnl,
                     "P&L %",
-                    &base_div_hdr,
-                    &base_ret_hdr,
+                    &h_div,
+                    &h_ret,
                 ],
                 &[
                     Align::Left,
@@ -273,45 +265,18 @@ fn render_snapshot<W: Write>(
         )?;
     }
 
-    writeln!(out)?;
     writeln!(
         out,
-        "Market Value:    {} {}",
+        "\nMarket Value:    {} {base}\nCost Basis:      {} {base}\nUnrealized P&L:  {} {base} ({})\nRealized P&L:    {} {base}\nNet Dividends:   {} {base} (gross {}, tax {})\nTotal Return:    {} {base}",
         format_money(snapshot.total_market_value()),
-        base
-    )?;
-    writeln!(
-        out,
-        "Cost Basis:      {} {}",
         format_money(snapshot.total_cost_basis()),
-        base
-    )?;
-    writeln!(
-        out,
-        "Unrealized P&L:  {} {} ({})",
         format_signed_money(snapshot.total_unrealized_pnl()),
-        base,
         format_pct(snapshot.total_unrealized_pnl(), snapshot.total_cost_basis()),
-    )?;
-    writeln!(
-        out,
-        "Realized P&L:    {} {}",
         format_signed_money(snapshot.total_realized_pnl()),
-        base
-    )?;
-    writeln!(
-        out,
-        "Net Dividends:   {} {} (gross {}, tax {})",
         format_money(snapshot.total_net_dividends()),
-        base,
         format_money(snapshot.total_gross_dividends()),
         format_money(snapshot.total_dividend_tax()),
-    )?;
-    writeln!(
-        out,
-        "Total Return:    {} {}",
         format_signed_money(snapshot.total_return()),
-        base
     )?;
     Ok(())
 }

@@ -12,8 +12,6 @@ use crate::domain::target_biology::TargetActionType;
 use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId};
 
 string_enum! {
-    /// Structured MoA differentiation tag indicating a specific class flaw that a
-    /// second-wave program is engineered to fix.
     #[derive(PartialOrd, Ord)]
     pub enum EngineeredFixTag {
         NarrowTherapeuticIndex => ("narrow_therapeutic_index", "Narrow Therapeutic Index"),
@@ -29,7 +27,6 @@ string_enum! {
     from_str: "unknown engineered fix tag";
 }
 
-/// Persisted MoA differentiation attributes for a [`crate::domain::research::DrugProgram`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramMoaAttributes {
     pub program_id: DrugProgramId,
@@ -41,7 +38,6 @@ pub struct ProgramMoaAttributes {
 }
 
 string_enum! {
-    /// Root-cause classification of a rival clinical failure or trial halt.
     #[derive(Default)]
     pub enum RivalFailureAttribution {
         BiologyRefuted => ("biology_refuted", "Biology Refuted"),
@@ -54,7 +50,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Signed read-through verdict for a peer program sharing a target or 1-hop pathway edge.
     #[derive(Default)]
     pub enum SignedReadThroughKind {
         ValidationTailwind => "validation_tailwind" | "tailwind",
@@ -78,7 +73,6 @@ impl SignedReadThroughKind {
 }
 
 string_enum! {
-    /// Class of rival event being simulated or propagated across peers.
     #[derive(Default)]
     pub enum ReadThroughEventKind {
         #[default]
@@ -90,7 +84,6 @@ string_enum! {
     from_str: "unknown read-through event kind";
 }
 
-/// Normalized rival clinical event input to the pure signed read-through engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadThroughEvent {
     pub kind: ReadThroughEventKind,
@@ -112,7 +105,6 @@ pub struct ReadThroughEvent {
     pub summary: String,
 }
 
-/// Pure engine output evaluating a rival event's signed read-through onto one peer program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedReadThroughAssessment {
     pub peer_program_id: DrugProgramId,
@@ -139,7 +131,6 @@ pub struct SignedReadThroughAssessment {
     pub rationale: String,
 }
 
-/// API response envelope for `GET /api/programs/{id}/read-through-sim`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadThroughSimResponse {
     pub program_id: DrugProgramId,
@@ -148,7 +139,6 @@ pub struct ReadThroughSimResponse {
     pub assessments: Vec<SignedReadThroughAssessment>,
 }
 
-/// Compact drug warning record fetched from EBI ChEMBL `/drug_warning.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChEmblDrugWarning {
     pub molecule_chembl_id: String,
@@ -159,7 +149,6 @@ pub struct ChEmblDrugWarning {
     pub description: Option<String>,
 }
 
-/// Target-level class precedent & tool-compound potency benchmark cached from EBI ChEMBL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChEmblTargetBenchmark {
     pub target_chembl_id: String,

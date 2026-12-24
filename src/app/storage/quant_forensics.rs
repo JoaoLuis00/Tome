@@ -1,10 +1,4 @@
-//! Phase 9A SQLite persistence (v18):
-//! - `readout_endpoints`: 1-to-N structured trial readout endpoints for adversarial stat forensics
-//! - `trial_baseline_vectors`: Table-1 baseline confounder vectors keyed by `nct_id`
-//! - `competitive_matrix_sets`: saved head-to-head competitive matrices
-//! - `program_commercial_models`: deterministic rNPV commercial model inputs per program
-//! - `program_ip_exclusivity`: patent & FDA statutory exclusivity dates per program
-
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
@@ -18,11 +12,10 @@ use crate::domain::competitive_matrix::{
     CompetitiveProgramEntry, TherapeuticAreaWeighting, TrialBaselineVector,
 };
 use crate::domain::safety_forensics::TrialSafetyProfile;
-use crate::ids::ClinicalTrialId;
+use crate::ids::{ClinicalTrialId, DrugProgramId};
 
-use super::{StorageError, Store, from_json, invalid, parse_dt};
+use super::{StorageError, Store, col_dt, col_json, col_parse, from_json, to_json};
 
-/// Persisted `ReadoutEndpoint` row enriched with `nct_id`, optional `program_id`, and timestamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredReadoutEndpoint {
     pub nct_id: String,
@@ -34,7 +27,6 @@ pub struct StoredReadoutEndpoint {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Persisted `TrialBaselineVector` keyed by `nct_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredTrialBaselineVector {
     pub nct_id: String,
@@ -46,7 +38,6 @@ pub struct StoredTrialBaselineVector {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Persisted competitive matrix comparison set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompetitiveMatrixSet {
     pub id: Uuid,
@@ -65,29 +56,6 @@ fn normalize_nct(nct_id: &str) -> String {
     nct_id.trim().to_ascii_uppercase()
 }
 
-fn parse_matrix_set_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<CompetitiveMatrixSet, StorageError>> {
-    let id_str: String = row.get(0)?;
-    let name: String = row.get(1)?;
-    let target_or_indication: String = row.get(2)?;
-    let ta_raw: String = row.get(3)?;
-    let entries_json: String = row.get(4)?;
-    let created_raw: String = row.get(5)?;
-    let updated_raw: String = row.get(6)?;
-    Ok((|| {
-        Ok(CompetitiveMatrixSet {
-            id: Uuid::from_str(&id_str).map_err(invalid)?,
-            name,
-            target_or_indication,
-            therapeutic_area: parse_ta(&ta_raw),
-            entries: from_json(&entries_json)?,
-            created_at: parse_dt(&created_raw)?,
-            updated_at: parse_dt(&updated_raw)?,
-        })
-    })())
-}
-
 fn ta_as_str(ta: TherapeuticAreaWeighting) -> &'static str {
     match ta {
         TherapeuticAreaWeighting::Oncology => "oncology",
@@ -104,56 +72,43 @@ fn parse_ta(raw: &str) -> TherapeuticAreaWeighting {
     }
 }
 
-impl Store {
-    // -----------------------------------------------------------------------
-    // Readout Endpoints (Stat Forensics)
-    // -----------------------------------------------------------------------
+fn parse_matrix_set_row(r: &rusqlite::Row<'_>) -> Result<CompetitiveMatrixSet, StorageError> {
+    let ta_raw: String = r.get(3)?;
+    Ok(CompetitiveMatrixSet {
+        id: col_parse(r, 0)?,
+        name: r.get(1)?,
+        target_or_indication: r.get(2)?,
+        therapeutic_area: parse_ta(&ta_raw),
+        entries: col_json(r, 4)?,
+        created_at: col_dt(r, 5)?,
+        updated_at: col_dt(r, 6)?,
+    })
+}
 
+impl Store {
     pub fn upsert_readout_endpoint(
         &self,
         nct_id: &str,
         program_id: Option<&str>,
         endpoint: &ReadoutEndpoint,
     ) -> Result<StoredReadoutEndpoint, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let payload_json = serde_json::to_string(endpoint).map_err(invalid)?;
-
+        let (nct, now) = (normalize_nct(nct_id), Utc::now());
+        let (now_str, payload_json) = (now.to_rfc3339(), to_json(endpoint)?);
         let created_raw: String = self.conn.query_row(
-            "INSERT INTO readout_endpoints (
-                id, nct_id, program_id, endpoint_name, hierarchy, endpoint_type,
-                payload_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-                nct_id = excluded.nct_id,
-                program_id = excluded.program_id,
-                endpoint_name = excluded.endpoint_name,
-                hierarchy = excluded.hierarchy,
-                endpoint_type = excluded.endpoint_type,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at
+            "INSERT INTO readout_endpoints (id, nct_id, program_id, endpoint_name, hierarchy, endpoint_type, payload_json, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET nct_id = excluded.nct_id, program_id = excluded.program_id,
+                endpoint_name = excluded.endpoint_name, hierarchy = excluded.hierarchy, endpoint_type = excluded.endpoint_type,
+                payload_json = excluded.payload_json, updated_at = excluded.updated_at
              RETURNING created_at",
-            params![
-                endpoint.id.to_string(),
-                nct,
-                program_id,
-                endpoint.endpoint_name,
-                endpoint.hierarchy.as_str(),
-                endpoint.endpoint_type.as_str(),
-                payload_json,
-                now_str,
-                now_str,
-            ],
-            |row| row.get(0),
+            params![endpoint.id.to_string(), nct, program_id, endpoint.endpoint_name, endpoint.hierarchy.as_str(), endpoint.endpoint_type.as_str(), payload_json, now_str, now_str],
+            |r| r.get(0),
         )?;
-        let created_at = parse_dt(&created_raw)?;
-
         Ok(StoredReadoutEndpoint {
             nct_id: nct,
             program_id: program_id.map(str::to_string),
             endpoint: endpoint.clone(),
-            created_at,
+            created_at: super::parse_dt(&created_raw)?,
             updated_at: now,
         })
     }
@@ -162,36 +117,11 @@ impl Store {
         &self,
         nct_id: &str,
     ) -> Result<Vec<StoredReadoutEndpoint>, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let mut stmt = self.conn.prepare(
-            "SELECT nct_id, program_id, payload_json, created_at, updated_at
-               FROM readout_endpoints
-              WHERE UPPER(nct_id) = ?1
-              ORDER BY created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![nct], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        })?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            let (nct_val, program_id, payload_json, created_raw, updated_raw) = r?;
-            let endpoint: ReadoutEndpoint = serde_json::from_str(&payload_json).map_err(invalid)?;
-            out.push(StoredReadoutEndpoint {
-                nct_id: nct_val,
-                program_id,
-                endpoint,
-                created_at: parse_dt(&created_raw)?,
-                updated_at: parse_dt(&updated_raw)?,
-            });
-        }
-        Ok(out)
+        self.query_all(
+            "SELECT nct_id, program_id, payload_json, created_at, updated_at FROM readout_endpoints WHERE UPPER(nct_id) = ?1 ORDER BY created_at ASC",
+            params![normalize_nct(nct_id)],
+            |r| Ok(StoredReadoutEndpoint { nct_id: r.get(0)?, program_id: r.get(1)?, endpoint: col_json(r, 2)?, created_at: col_dt(r, 3)?, updated_at: col_dt(r, 4)? }),
+        )
     }
 
     pub fn delete_readout_endpoint(
@@ -199,17 +129,11 @@ impl Store {
         nct_id: &str,
         endpoint_id: Uuid,
     ) -> Result<bool, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let affected = self.conn.execute(
+        Ok(self.conn.execute(
             "DELETE FROM readout_endpoints WHERE UPPER(nct_id) = ?1 AND id = ?2",
-            params![nct, endpoint_id.to_string()],
-        )?;
-        Ok(affected > 0)
+            params![normalize_nct(nct_id), endpoint_id.to_string()],
+        )? > 0)
     }
-
-    // -----------------------------------------------------------------------
-    // Trial Baseline Vectors (Cross-Trial De-Biasing)
-    // -----------------------------------------------------------------------
 
     pub fn upsert_trial_baseline_vector(
         &self,
@@ -218,26 +142,17 @@ impl Store {
         label: &str,
         vector: &TrialBaselineVector,
     ) -> Result<StoredTrialBaselineVector, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let now = Utc::now();
-        let vector_json = serde_json::to_string(vector).map_err(invalid)?;
-
+        let (nct, now) = (normalize_nct(nct_id), Utc::now());
+        let vector_json = to_json(vector)?;
         self.conn.execute(
-            "INSERT INTO trial_baseline_vectors (
-                nct_id, program_id, label, vector_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(nct_id) DO UPDATE SET
-                program_id = excluded.program_id,
-                label = excluded.label,
-                vector_json = excluded.vector_json,
-                updated_at = excluded.updated_at",
+            "INSERT INTO trial_baseline_vectors (nct_id, program_id, label, vector_json, updated_at) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(nct_id) DO UPDATE SET program_id = excluded.program_id, label = excluded.label, vector_json = excluded.vector_json, updated_at = excluded.updated_at",
             params![nct, program_id, label, vector_json, now.to_rfc3339()],
         )?;
-
         Ok(StoredTrialBaselineVector {
             nct_id: nct,
             program_id: program_id.map(str::to_string),
-            label: label.to_string(),
+            label: label.into(),
             vector: vector.clone(),
             updated_at: now,
         })
@@ -247,54 +162,19 @@ impl Store {
         &self,
         nct_id: &str,
     ) -> Result<Option<StoredTrialBaselineVector>, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let raw = self
-            .conn
-            .query_row(
-                "SELECT nct_id, program_id, label, vector_json, updated_at
-                   FROM trial_baseline_vectors
-                  WHERE UPPER(nct_id) = ?1",
-                params![nct],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        match raw {
-            Some((nct_val, program_id, label, vector_json, updated_raw)) => {
-                let vector: TrialBaselineVector =
-                    serde_json::from_str(&vector_json).map_err(invalid)?;
-                Ok(Some(StoredTrialBaselineVector {
-                    nct_id: nct_val,
-                    program_id,
-                    label,
-                    vector,
-                    updated_at: parse_dt(&updated_raw)?,
-                }))
-            }
-            None => Ok(None),
-        }
+        self.query_opt(
+            "SELECT nct_id, program_id, label, vector_json, updated_at FROM trial_baseline_vectors WHERE UPPER(nct_id) = ?1",
+            params![normalize_nct(nct_id)],
+            |r| Ok(StoredTrialBaselineVector { nct_id: r.get(0)?, program_id: r.get(1)?, label: r.get(2)?, vector: col_json(r, 3)?, updated_at: col_dt(r, 4)? }),
+        )
     }
 
     pub fn delete_trial_baseline_vector(&self, nct_id: &str) -> Result<bool, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let affected = self.conn.execute(
+        Ok(self.conn.execute(
             "DELETE FROM trial_baseline_vectors WHERE UPPER(nct_id) = ?1",
-            params![nct],
-        )?;
-        Ok(affected > 0)
+            params![normalize_nct(nct_id)],
+        )? > 0)
     }
-
-    // -----------------------------------------------------------------------
-    // Competitive Matrix Sets
-    // -----------------------------------------------------------------------
 
     pub fn upsert_competitive_matrix_set(
         &self,
@@ -304,83 +184,42 @@ impl Store {
         therapeutic_area: TherapeuticAreaWeighting,
         entries: &[CompetitiveProgramEntry],
     ) -> Result<CompetitiveMatrixSet, StorageError> {
-        let set_id = id.unwrap_or_else(Uuid::now_v7);
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let entries_json = serde_json::to_string(entries).map_err(invalid)?;
-
+        let (set_id, now) = (id.unwrap_or_else(Uuid::now_v7), Utc::now());
+        let (now_str, entries_json) = (now.to_rfc3339(), to_json(entries)?);
         let created_raw: String = self.conn.query_row(
-            "INSERT INTO competitive_matrix_sets (
-                id, name, target_or_indication, therapeutic_area, entries_json,
-                created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                target_or_indication = excluded.target_or_indication,
-                therapeutic_area = excluded.therapeutic_area,
-                entries_json = excluded.entries_json,
-                updated_at = excluded.updated_at
+            "INSERT INTO competitive_matrix_sets (id, name, target_or_indication, therapeutic_area, entries_json, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, target_or_indication = excluded.target_or_indication,
+                therapeutic_area = excluded.therapeutic_area, entries_json = excluded.entries_json, updated_at = excluded.updated_at
              RETURNING created_at",
-            params![
-                set_id.to_string(),
-                name,
-                target_or_indication,
-                ta_as_str(therapeutic_area),
-                entries_json,
-                now_str,
-                now_str,
-            ],
-            |row| row.get(0),
+            params![set_id.to_string(), name, target_or_indication, ta_as_str(therapeutic_area), entries_json, now_str, now_str],
+            |r| r.get(0),
         )?;
-        let created_at = parse_dt(&created_raw)?;
-
         Ok(CompetitiveMatrixSet {
             id: set_id,
-            name: name.to_string(),
-            target_or_indication: target_or_indication.to_string(),
+            name: name.into(),
+            target_or_indication: target_or_indication.into(),
             therapeutic_area,
             entries: entries.to_vec(),
-            created_at,
+            created_at: super::parse_dt(&created_raw)?,
             updated_at: now,
         })
     }
 
     pub fn list_competitive_matrix_sets(&self) -> Result<Vec<CompetitiveMatrixSet>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, target_or_indication, therapeutic_area, entries_json,
-                    created_at, updated_at
-               FROM competitive_matrix_sets
-              ORDER BY updated_at DESC",
-        )?;
-        stmt.query_map([], parse_matrix_set_row)?
-            .map(|r| r?)
-            .collect()
+        self.query_all("SELECT id, name, target_or_indication, therapeutic_area, entries_json, created_at, updated_at FROM competitive_matrix_sets ORDER BY updated_at DESC", [], parse_matrix_set_row)
     }
 
     pub fn get_competitive_matrix_set(
         &self,
         id: Uuid,
     ) -> Result<Option<CompetitiveMatrixSet>, StorageError> {
-        self.conn
-            .query_row(
-                "SELECT id, name, target_or_indication, therapeutic_area, entries_json,
-                        created_at, updated_at
-                   FROM competitive_matrix_sets
-                  WHERE id = ?1",
-                params![id.to_string()],
-                parse_matrix_set_row,
-            )
-            .optional()?
-            .transpose()
+        self.query_opt("SELECT id, name, target_or_indication, therapeutic_area, entries_json, created_at, updated_at FROM competitive_matrix_sets WHERE id = ?1", params![id.to_string()], parse_matrix_set_row)
     }
 
     pub fn delete_competitive_matrix_set(&self, id: Uuid) -> Result<bool, StorageError> {
         self.delete_by_key("competitive_matrix_sets", "id", &id.to_string())
     }
-
-    // -----------------------------------------------------------------------
-    // Program Commercial Models & IP Exclusivity
-    // -----------------------------------------------------------------------
 
     pub fn upsert_program_commercial_model(
         &self,
@@ -441,27 +280,23 @@ impl Store {
     fn list_all_program_json_map<T: serde::de::DeserializeOwned>(
         &self,
         sql: &str,
-    ) -> Result<std::collections::HashMap<crate::ids::DrugProgramId, T>, StorageError> {
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    ) -> Result<HashMap<DrugProgramId, T>, StorageError> {
+        let rows = self.query_all(sql, [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-        let mut out = std::collections::HashMap::new();
-        for row in rows {
-            let (pid_raw, json) = row?;
-            if let Ok(pid) = crate::ids::DrugProgramId::from_str(&pid_raw)
-                && let Ok(val) = serde_json::from_str::<T>(&json)
-            {
-                out.insert(pid, val);
-            }
-        }
-        Ok(out)
+        Ok(rows
+            .into_iter()
+            .filter_map(|(pid, json)| {
+                DrugProgramId::from_str(&pid)
+                    .ok()
+                    .zip(serde_json::from_str(&json).ok())
+            })
+            .collect())
     }
 
     pub fn list_all_program_commercial_models(
         &self,
-    ) -> Result<std::collections::HashMap<crate::ids::DrugProgramId, CommercialModel>, StorageError>
-    {
+    ) -> Result<HashMap<DrugProgramId, CommercialModel>, StorageError> {
         self.list_all_program_json_map(
             "SELECT program_id, model_json FROM program_commercial_models",
         )
@@ -469,55 +304,34 @@ impl Store {
 
     pub fn list_all_program_ip_exclusivities(
         &self,
-    ) -> Result<
-        std::collections::HashMap<crate::ids::DrugProgramId, IpExclusivityProfile>,
-        StorageError,
-    > {
+    ) -> Result<HashMap<DrugProgramId, IpExclusivityProfile>, StorageError> {
         self.list_all_program_json_map("SELECT program_id, ip_json FROM program_ip_exclusivity")
     }
-
-    // -----------------------------------------------------------------------
-    // Safety Maturity Lookup Helpers (by NCT ID)
-    // -----------------------------------------------------------------------
 
     pub fn get_trial_safety_profile_by_nct(
         &self,
         nct_id: &str,
     ) -> Result<Option<TrialSafetyProfile>, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT profile_json
-                   FROM trial_safety_profiles
-                  WHERE UPPER(nct_id) = ?1
-                  ORDER BY fetched_at DESC
-                  LIMIT 1",
-                params![nct],
-                |row| row.get(0),
-            )
+        let raw: Option<String> = self.conn
+            .query_row("SELECT profile_json FROM trial_safety_profiles WHERE UPPER(nct_id) = ?1 ORDER BY fetched_at DESC LIMIT 1", params![normalize_nct(nct_id)], |r| r.get(0))
             .optional()?;
-        raw.map(|s| serde_json::from_str(&s).map_err(invalid))
-            .transpose()
+        raw.as_deref().map(from_json).transpose()
     }
 
     pub fn list_trial_readouts_by_nct(
         &self,
         nct_id: &str,
     ) -> Result<Vec<TrialReadout>, StorageError> {
-        let nct = normalize_nct(nct_id);
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM clinical_trials WHERE UPPER(nct_id) = ?1")?;
-        let trial_ids: Vec<ClinicalTrialId> = stmt
-            .query_map(params![nct], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
+        let raw_ids = self.query_all(
+            "SELECT id FROM clinical_trials WHERE UPPER(nct_id) = ?1",
+            params![normalize_nct(nct_id)],
+            |r| Ok(r.get::<_, String>(0)?),
+        )?;
+        let mut out = Vec::new();
+        for tid in raw_ids
             .into_iter()
             .filter_map(|s| ClinicalTrialId::from_str(&s).ok())
-            .collect();
-
-        let mut out = Vec::new();
-        for tid in trial_ids {
+        {
             out.extend(self.list_trial_readouts(tid)?);
         }
         Ok(out)
@@ -526,9 +340,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
-    use rust_decimal::dec;
-
+    use super::*;
     use crate::domain::clinical_evidence::{EndpointHierarchy, EndpointType, ReadoutEndpoint};
     use crate::domain::commercial_ip::{
         AnnualRdSpend, CommercialModel, ExclusivityType, IpExclusivityProfile, RampCurve,
@@ -539,19 +351,18 @@ mod tests {
         TherapeuticAreaWeighting, TrialBaselineVector,
     };
     use crate::ids::TrialReadoutId;
-
-    use super::*;
+    use chrono::NaiveDate;
+    use rust_decimal::dec;
 
     #[test]
     fn quant_forensics_migration_v18_and_crud_roundtrip() {
         let store = Store::open_in_memory().unwrap();
         let version: i64 = store
             .conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert!(version >= 18);
 
-        // 1. ReadoutEndpoint CRUD
         let ep = ReadoutEndpoint {
             id: Uuid::now_v7(),
             readout_id: TrialReadoutId::new(),
@@ -569,12 +380,15 @@ mod tests {
             .upsert_readout_endpoint("nct04917874", Some("prog-1"), &ep)
             .unwrap();
         assert_eq!(saved.nct_id, "NCT04917874");
-
         let list = store.list_readout_endpoints_by_nct("NCT04917874").unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].endpoint.endpoint_name, "ORR (BICR)");
-        assert_eq!(list[0].program_id.as_deref(), Some("prog-1"));
-
+        assert_eq!(
+            (
+                list.len(),
+                list[0].endpoint.endpoint_name.as_str(),
+                list[0].program_id.as_deref()
+            ),
+            (1, "ORR (BICR)", Some("prog-1"))
+        );
         assert!(store.delete_readout_endpoint("NCT04917874", ep.id).unwrap());
         assert!(
             store
@@ -583,7 +397,6 @@ mod tests {
                 .is_empty()
         );
 
-        // 2. TrialBaselineVector CRUD
         let vec = TrialBaselineVector {
             median_prior_lines: Some(dec!(2.0)),
             ecog_0_pct: Some(dec!(45)),
@@ -596,12 +409,14 @@ mod tests {
         store
             .upsert_trial_baseline_vector("NCT04917874", Some("prog-1"), "Phase 2b", &vec)
             .unwrap();
-        let fetched_vec = store
+        let fetched = store
             .get_trial_baseline_vector("nct04917874")
             .unwrap()
             .unwrap();
-        assert_eq!(fetched_vec.label, "Phase 2b");
-        assert_eq!(fetched_vec.vector.biologic_naive_pct, Some(dec!(70)));
+        assert_eq!(
+            (fetched.label.as_str(), fetched.vector.biologic_naive_pct),
+            ("Phase 2b", Some(dec!(70)))
+        );
         assert!(store.delete_trial_baseline_vector("NCT04917874").unwrap());
         assert!(
             store
@@ -610,7 +425,6 @@ mod tests {
                 .is_none()
         );
 
-        // 3. CompetitiveMatrixSet CRUD
         let entry = CompetitiveProgramEntry {
             program_name: "Candidate-A".into(),
             sponsor: "BioCo".into(),
@@ -639,11 +453,9 @@ mod tests {
             )
             .unwrap();
         let all_sets = store.list_competitive_matrix_sets().unwrap();
-        assert_eq!(all_sets.len(), 1);
-        assert_eq!(all_sets[0].id, matrix.id);
         assert_eq!(
-            all_sets[0].therapeutic_area,
-            TherapeuticAreaWeighting::Immunology
+            (all_sets.len(), all_sets[0].id, all_sets[0].therapeutic_area),
+            (1, matrix.id, TherapeuticAreaWeighting::Immunology)
         );
         assert!(store.delete_competitive_matrix_set(matrix.id).unwrap());
         assert!(
@@ -653,7 +465,6 @@ mod tests {
                 .is_none()
         );
 
-        // 4. CommercialModel & IpExclusivityProfile CRUD
         let model = CommercialModel {
             launch_year: 2029,
             peak_sales_usd: dec!(1500000000),
@@ -686,21 +497,31 @@ mod tests {
             .upsert_program_commercial_model("prog-1", &model)
             .unwrap();
         store.upsert_program_ip_exclusivity("prog-1", &ip).unwrap();
-
-        let (got_model, _) = store
-            .get_program_commercial_model("prog-1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(got_model.peak_sales_usd, dec!(1500000000));
-        let (got_ip, _) = store.get_program_ip_exclusivity("prog-1").unwrap().unwrap();
-        assert_eq!(got_ip.exclusivity_type, Some(ExclusivityType::Biologic12Yr));
+        assert_eq!(
+            store
+                .get_program_commercial_model("prog-1")
+                .unwrap()
+                .unwrap()
+                .0
+                .peak_sales_usd,
+            dec!(1500000000)
+        );
+        assert_eq!(
+            store
+                .get_program_ip_exclusivity("prog-1")
+                .unwrap()
+                .unwrap()
+                .0
+                .exclusivity_type,
+            Some(ExclusivityType::Biologic12Yr)
+        );
     }
 
     #[test]
     fn quant_forensics_upserts_preserve_original_created_at() {
         let store = Store::open_in_memory().unwrap();
         let mut ep = ReadoutEndpoint {
-            readout_id: crate::ids::TrialReadoutId::new(),
+            readout_id: TrialReadoutId::new(),
             endpoint_name: "Initial Endpoint".into(),
             ..Default::default()
         };

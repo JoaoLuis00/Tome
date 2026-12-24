@@ -1,807 +1,689 @@
 //! Pure Markdown renderer for full single-asset research dossiers.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use chrono::Datelike;
 use rust_decimal::{Decimal, dec};
 
 use crate::domain::alerts::AssetDossier;
-use crate::domain::research::RunwayStatus;
+use crate::domain::funds::PutCall::*;
+use crate::domain::research::RunwayStatus::*;
+use crate::engine::math::pick;
 
-/// Render a complete [`AssetDossier`] into a clean, portable Markdown document
-/// suitable for local archival or LLM-assisted investment review.
-pub fn render_dossier_markdown(dossier: &AssetDossier) -> String {
-    let mut out = String::new();
-    let asset = &dossier.asset;
+macro_rules! wl {
+    ($o:expr) => {{ let _ = writeln!($o); }};
+    ($o:expr, $($a:tt)*) => {{ let _ = writeln!($o, $($a)*); }};
+}
 
-    let _ = writeln!(
-        out,
-        "# {} — {} ({})",
-        asset.ticker(),
-        asset.name(),
-        asset.exchange()
+fn ws_clean(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn md_cell(raw: &str) -> String {
+    let c = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
+    let t = c.trim();
+    pick(t.is_empty(), "—".into(), t.replace('|', "\\|"))
+}
+
+fn fmt_amt(v: Decimal, ccy: &str) -> String {
+    let (a, sg) = (v.abs(), pick(v.is_sign_negative(), "-", ""));
+    let is_u = ccy.eq_ignore_ascii_case("USD");
+    let (pre, suf) = (
+        pick(is_u, "$", ""),
+        pick(is_u, String::new(), format!(" {ccy}")),
     );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "- **Asset Type:** {:?} | **Currency:** {} | **Yahoo Symbol:** `{}`",
-        asset.asset_type(),
-        asset.currency(),
-        asset.yahoo_symbol().unwrap_or(asset.ticker().as_str())
-    );
-    if let Some(ref cik) = dossier.sec_cik {
-        let _ = writeln!(out, "- **SEC CIK:** `{cik}`");
+    if a >= dec!(1_000_000_000) {
+        let x = a / dec!(1_000_000_000);
+        format!("{sg}{pre}{x:.2}B{suf}")
+    } else if a >= dec!(1_000_000) {
+        let x = a / dec!(1_000_000);
+        format!("{sg}{pre}{x:.1}M{suf}")
+    } else if a >= dec!(1_000) {
+        let x = a / dec!(1_000);
+        format!("{sg}{pre}{x:.1}K{suf}")
+    } else {
+        format!("{sg}{pre}{a:.2}{suf}")
     }
-    if let Some(ref ir) = dossier.ir_rss_url {
-        let _ = writeln!(out, "- **Company IR RSS:** {ir}");
-    }
-    let _ = writeln!(
-        out,
-        "- **Exported:** {}",
-        dossier.generated_at.format("%Y-%m-%d %H:%M UTC")
-    );
-    let _ = writeln!(out);
+}
 
-    // Market & Wall Street Consensus
-    if let Some(ref m) = dossier.market {
-        let _ = writeln!(out, "## Market Snapshot & Wall Street Consensus");
-        if let Some(price) = m.price {
-            let chg = m
-                .day_change_pct
-                .map(|c| {
-                    let sign = if c.is_sign_negative() { "" } else { "+" };
-                    format!(" ({sign}{:.2}%)", c)
-                })
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "- **Last Price:** {} {}{chg}",
-                price.round_dp(2),
-                m.currency.unwrap_or(asset.currency())
-            );
+fn fmt_usd(v: Decimal) -> String {
+    fmt_amt(v, "USD")
+}
+
+pub fn render_dossier_markdown(d: &AssetDossier) -> String {
+    let mut o = String::new();
+    let a = &d.asset;
+    let (tk, nm, ex) = (a.ticker(), a.name(), a.exchange());
+    let (at, cy, ys) = (
+        a.asset_type(),
+        a.currency(),
+        a.yahoo_symbol().unwrap_or(tk.as_str()),
+    );
+    wl!(o, "# {tk} — {nm} ({ex})\n");
+    wl!(
+        o,
+        "- **Asset Type:** {at:?} | **Currency:** {cy} | **Yahoo Symbol:** `{ys}`"
+    );
+    if let Some(ref cik) = d.sec_cik {
+        wl!(o, "- **SEC CIK:** `{cik}`");
+    }
+    if let Some(ref ir) = d.ir_rss_url {
+        wl!(o, "- **Company IR RSS:** {ir}");
+    }
+    wl!(
+        o,
+        "- **Exported:** {}\n",
+        d.generated_at.format("%Y-%m-%d %H:%M UTC")
+    );
+
+    if let Some(ref m) = d.market {
+        wl!(o, "## Market Snapshot & Wall Street Consensus");
+        let mc = m.currency.unwrap_or(cy);
+        if let Some(p) = m.price {
+            let chg = m.day_change_pct.map_or_else(String::new, |c| {
+                let sg = pick(c.is_sign_negative(), "", "+");
+                format!(" ({sg}{c:.2}%)")
+            });
+            wl!(o, "- **Last Price:** {} {mc}{chg}", p.round_dp(2));
         }
-        if let Some(mcap) = m.market_cap {
-            let mcap_ccy = m.currency.unwrap_or(asset.currency());
-            let _ = writeln!(
-                out,
-                "- **Market Cap:** {}",
-                fmt_compact_amount(mcap, &mcap_ccy.to_string())
-            );
+        if let Some(mc_v) = m.market_cap {
+            wl!(o, "- **Market Cap:** {}", fmt_amt(mc_v, &mc.to_string()));
         }
         if m.recommendation_key.is_some() || m.target_mean.is_some() {
-            let rec = m.recommendation_key.as_deref().unwrap_or("—");
             let cnt = m
                 .analyst_count
-                .map(|n| format!(" ({n} analysts)"))
-                .unwrap_or_default();
-            let _ = writeln!(out, "- **Consensus Rating:** {rec}{cnt}");
-            if let Some(mean) = m.target_mean {
-                let range = match (m.target_low, m.target_high) {
-                    (Some(lo), Some(hi)) => {
-                        format!(" (Range: {} – {})", lo.round_dp(2), hi.round_dp(2))
-                    }
-                    _ => String::new(),
-                };
-                let _ = writeln!(
-                    out,
-                    "- **Consensus Price Target:** {}{range}",
-                    mean.round_dp(2)
-                );
+                .map_or_else(String::new, |n| format!(" ({n} analysts)"));
+            let rk = m.recommendation_key.as_deref().unwrap_or("—");
+            wl!(o, "- **Consensus Rating:** {rk}{cnt}");
+            if let Some(mn) = m.target_mean {
+                let rng = m
+                    .target_low
+                    .zip(m.target_high)
+                    .map_or_else(String::new, |(l, h)| {
+                        format!(" (Range: {} – {})", l.round_dp(2), h.round_dp(2))
+                    });
+                wl!(o, "- **Consensus Price Target:** {}{rng}", mn.round_dp(2));
             }
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Living Thesis
-    let _ = writeln!(out, "## Living Thesis");
-    if let Some(ref thesis) = dossier.thesis {
-        let fv = thesis
+    wl!(o, "## Living Thesis");
+    if let Some(ref th) = d.thesis {
+        let fv = th
             .fair_value
-            .map(|v| format!("{} {}", v.round_dp(2), asset.currency()))
-            .unwrap_or_else(|| "—".into());
-        let _ = writeln!(
-            out,
-            "- **Stance:** `{}` | **Conviction:** `{}` | **Personal Fair Value:** {}",
-            thesis.stance, thesis.conviction, fv
+            .map_or_else(|| "—".into(), |v| format!("{} {cy}", v.round_dp(2)));
+        let (st, cv, bd) = (th.stance, th.conviction, th.body_md.trim());
+        wl!(
+            o,
+            "- **Stance:** `{st}` | **Conviction:** `{cv}` | **Personal Fair Value:** {fv}"
         );
-        let _ = writeln!(
-            out,
-            "- **Last Updated:** {}",
-            thesis.updated_at.format("%Y-%m-%d")
+        wl!(
+            o,
+            "- **Last Updated:** {}\n",
+            th.updated_at.format("%Y-%m-%d")
         );
-        let _ = writeln!(out);
-        if !thesis.body_md.trim().is_empty() {
-            let _ = writeln!(out, "{}", thesis.body_md.trim());
-            let _ = writeln!(out);
+        if !bd.is_empty() {
+            wl!(o, "{bd}\n");
         }
     } else {
-        let _ = writeln!(out, "_No living thesis recorded yet._\n");
+        wl!(o, "_No living thesis recorded yet._\n");
     }
 
-    // Per-Bank Analyst Ratings
-    if !dossier.analyst_ratings.is_empty() {
-        let _ = writeln!(out, "## Investment Bank Ratings & Price Targets");
-        let _ = writeln!(out, "| Date | Firm | Rating | Action | Target | Prior |");
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | ---: | ---: |");
-        for r in &dossier.analyst_ratings {
-            let pt = r
-                .price_target
-                .map(|v| v.round_dp(2).to_string())
-                .unwrap_or_else(|| "—".into());
-            let prior = r
-                .prior_price_target
-                .map(|v| v.round_dp(2).to_string())
-                .unwrap_or_else(|| "—".into());
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} |",
+    if !d.analyst_ratings.is_empty() {
+        wl!(
+            o,
+            "## Investment Bank Ratings & Price Targets\n| Date | Firm | Rating | Action | Target | Prior |\n| :--- | :--- | :--- | :--- | ---: | ---: |"
+        );
+        let fp = |v: Option<Decimal>| v.map_or_else(|| "—".into(), |x| x.round_dp(2).to_string());
+        for r in &d.analyst_ratings {
+            let (dt, fm, rt, ac) = (
                 r.rating_date,
                 md_cell(&r.firm),
                 md_cell(&r.rating),
                 r.action,
-                pt,
-                prior
+            );
+            wl!(
+                o,
+                "| {dt} | {fm} | {rt} | {ac} | {} | {} |",
+                fp(r.price_target),
+                fp(r.prior_price_target)
             );
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Cash Runway & Dilution
-    if let Some(ref runway) = dossier.runway {
-        let _ = writeln!(out, "## Cash Runway & Dilution");
-        let cash = runway
-            .total_cash
-            .map(|c| fmt_compact_amount(c, &runway.reporting_currency))
-            .unwrap_or_else(|| "—".into());
-        let burn = runway
-            .monthly_burn
-            .map(|m| {
-                format!(
-                    "{}/mo ({}/Q)",
-                    fmt_compact_amount(m, &runway.reporting_currency),
-                    fmt_compact_amount(m * dec!(3), &runway.reporting_currency)
-                )
-            })
-            .unwrap_or_else(|| "—".into());
-        let months = match runway.status {
-            RunwayStatus::CashFlowPositive => "Cash-flow positive".into(),
-            RunwayStatus::Burning => match (
-                runway.runway_months,
-                runway.reported_runway_months,
-                runway.anchor_date,
-                runway.elapsed_months,
+    if let Some(ref rw) = d.runway {
+        let rc = &rw.reporting_currency;
+        let fc = |v: Option<Decimal>| v.map_or_else(|| "—".into(), |c| fmt_amt(c, rc));
+        let burn = rw.monthly_burn.map_or_else(
+            || "—".into(),
+            |m| format!("{}/mo ({}/Q)", fmt_amt(m, rc), fmt_amt(m * dec!(3), rc)),
+        );
+        let months = match rw.status {
+            CashFlowPositive => "Cash-flow positive".into(),
+            Burning => match (
+                rw.runway_months,
+                rw.reported_runway_months,
+                rw.anchor_date,
+                rw.elapsed_months,
             ) {
-                (Some(rem), Some(rep), Some(anchor), Some(_)) if rem != rep => {
-                    format!("{rem:.1} months est. ({rep:.1}m as of {anchor})")
+                (Some(rm), Some(rp), Some(ad), Some(_)) if rm != rp => {
+                    format!("{rm:.1} months est. ({rp:.1}m as of {ad})")
                 }
-                (Some(rem), _, _, _) => format!("{rem:.1} months"),
-                (None, _, _, _) => "—".into(),
+                (Some(rm), _, _, _) => format!("{rm:.1} months"),
+                _ => "—".into(),
             },
-            RunwayStatus::Unknown => "Unknown".into(),
+            Unknown => "Unknown".into(),
         };
-        let _ = writeln!(out, "- **Total Cash:** {cash}");
-        if let Some(debt) = runway.total_debt {
-            let debt_str = format!(
-                "{}{}",
-                fmt_compact_amount(debt, &runway.reporting_currency),
-                if runway.debt_is_override {
-                    " (override)"
-                } else {
-                    ""
-                }
-            );
-            let _ = writeln!(out, "- **Total Debt:** {debt_str}");
-            if let Some(net) = runway.net_cash {
-                let _ = writeln!(
-                    out,
-                    "- **Net Cash:** {}",
-                    fmt_compact_amount(net, &runway.reporting_currency)
-                );
+        wl!(
+            o,
+            "## Cash Runway & Dilution\n- **Total Cash:** {}",
+            fc(rw.total_cash)
+        );
+        if let Some(dt) = rw.total_debt {
+            let ov = pick(rw.debt_is_override, " (override)", "");
+            wl!(o, "- **Total Debt:** {}{ov}", fmt_amt(dt, rc));
+            if let Some(net) = rw.net_cash {
+                wl!(o, "- **Net Cash:** {}", fmt_amt(net, rc));
             }
         }
-        let _ = writeln!(out, "- **Operating Burn:** {burn}");
-        let _ = writeln!(out, "- **Runway:** {months} (`{:?}`)", runway.tier);
-        if let Some(d) = runway.cash_out_date {
-            let _ = writeln!(out, "- **Projected Cash-Out Date:** {d}");
+        wl!(
+            o,
+            "- **Operating Burn:** {burn}\n- **Runway:** {months} (`{:?}`)",
+            rw.tier
+        );
+        if let Some(dt) = rw.cash_out_date {
+            wl!(o, "- **Projected Cash-Out Date:** {dt}");
         }
-        if let Some(d1) = runway.dilution_1y_pct {
-            let _ = writeln!(out, "- **1Y Share Dilution:** {:.1}%", d1);
+        if let Some(d1) = rw.dilution_1y_pct {
+            wl!(o, "- **1Y Share Dilution:** {d1:.1}%");
         }
-        if let Some(d3) = runway.dilution_3y_pct {
-            let _ = writeln!(out, "- **3Y Share Dilution:** {:.1}%", d3);
+        if let Some(d3) = rw.dilution_3y_pct {
+            wl!(o, "- **3Y Share Dilution:** {d3:.1}%");
         }
-        if let Some(ref fin) = dossier.biotech_financials {
-            if let Some(ref note) = fin.stated_runway_note {
-                let _ = writeln!(out, "- **Management Stated Runway:** {note}");
+        if let Some(ref fin) = d.biotech_financials {
+            if let Some(ref n) = fin.stated_runway_note {
+                wl!(o, "- **Management Stated Runway:** {n}");
             }
-            if let Some(ref shelf) = fin.shelf_atm_notes {
-                let _ = writeln!(out, "- **Shelf / ATM Notes:** {shelf}");
+            if let Some(ref s) = fin.shelf_atm_notes {
+                wl!(o, "- **Shelf / ATM Notes:** {s}");
             }
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Drug Pipeline & rNPV-lite
-    if !dossier.programs.is_empty() {
-        let val_by_prog: std::collections::HashMap<_, _> = dossier
+    if !d.programs.is_empty() {
+        let vmap: HashMap<_, _> = d
             .pipeline_valuation
             .as_ref()
             .map(|pv| pv.programs.iter().map(|v| (v.program_id, v)).collect())
             .unwrap_or_default();
-        let _ = writeln!(out, "## Drug Pipeline & rNPV-lite");
-        let _ = writeln!(
-            out,
-            "| Program | Stage | Modality | Indication | Partner | Peak Sales ($) | Manual PoS | Evidence PoS |"
+        wl!(
+            o,
+            "## Drug Pipeline & rNPV-lite\n| Program | Stage | Modality | Indication | Partner | Peak Sales ($) | Manual PoS | Evidence PoS |\n| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |"
         );
-        let _ = writeln!(
-            out,
-            "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |"
-        );
-        for p in &dossier.programs {
-            let lead = if p.is_lead { " (Lead)" } else { "" };
-            let ps = p
-                .peak_sales_usd
-                .map(fmt_compact_money)
-                .unwrap_or_else(|| "—".into());
-            let pos = p
-                .probability_of_success
-                .map(|v| format!("{}%", v.round_dp(0)))
-                .unwrap_or_else(|| "—".into());
-            let ev_pos = val_by_prog
+        for p in &d.programs {
+            let ep = vmap
                 .get(&p.id)
                 .and_then(|v| v.evidence_pos_pct)
-                .map(|v| format!("{}%", v.round_dp(1)))
-                .unwrap_or_else(|| "—".into());
-            let _ = writeln!(
-                out,
-                "| {}{} | {} | {} | {} | {} | {} | {} | {} |",
+                .map_or_else(|| "—".into(), |v| format!("{}%", v.round_dp(1)));
+            let (nm, ld, st, mo) = (
                 md_cell(&p.name),
-                lead,
+                pick(p.is_lead, " (Lead)", ""),
                 p.stage,
                 p.modality,
+            );
+            let (ind, pt) = (
                 md_cell(&p.indication),
                 md_cell(p.partner_name.as_deref().unwrap_or("")),
-                ps,
-                pos,
-                ev_pos
+            );
+            let (pk, ps) = (
+                p.peak_sales_usd.map_or_else(|| "—".into(), fmt_usd),
+                p.probability_of_success
+                    .map_or_else(|| "—".into(), |v| format!("{}%", v.round_dp(0))),
+            );
+            wl!(
+                o,
+                "| {nm}{ld} | {st} | {mo} | {ind} | {pt} | {pk} | {ps} | {ep} |"
             );
         }
-        if let Some(ref pv) = dossier.pipeline_valuation {
-            let _ = writeln!(out);
-            if let Some(peak) = pv.total_risk_adjusted_peak_sales_usd {
-                let _ = writeln!(
-                    out,
+        if let Some(ref pv) = d.pipeline_valuation {
+            wl!(o);
+            if let Some(pk) = pv.total_risk_adjusted_peak_sales_usd {
+                wl!(
+                    o,
                     "- **Total Risk-Adjusted Peak Sales (Manual PoS):** {}",
-                    fmt_compact_money(peak)
+                    fmt_usd(pk)
                 );
             }
-            if let Some(val) = pv.total_pipeline_value_usd {
-                let _ = writeln!(
-                    out,
+            if let Some(v) = pv.total_pipeline_value_usd {
+                wl!(
+                    o,
                     "- **Estimated Pipeline Value (Manual rNPV-lite):** {}",
-                    fmt_compact_money(val)
+                    fmt_usd(v)
                 );
             }
-            if let Some(ratio) = pv.pipeline_to_ev_ratio {
-                let _ = writeln!(out, "- **Pipeline Value / EV (Manual):** {:.2}x", ratio);
+            if let Some(r) = pv.pipeline_to_ev_ratio {
+                wl!(o, "- **Pipeline Value / EV (Manual):** {r:.2}x");
             }
-            if let Some(ev_peak) = pv.evidence_total_risk_adjusted_peak_sales_usd {
-                let _ = writeln!(
-                    out,
+            if let Some(pk) = pv.evidence_total_risk_adjusted_peak_sales_usd {
+                wl!(
+                    o,
                     "- **Total Risk-Adjusted Peak Sales (Evidence PoS):** {}",
-                    fmt_compact_money(ev_peak)
+                    fmt_usd(pk)
                 );
             }
-            if let Some(ev_val) = pv.evidence_total_pipeline_value_usd {
-                let ratio_str = pv
+            if let Some(v) = pv.evidence_total_pipeline_value_usd {
+                let rs = pv
                     .evidence_pipeline_to_ev_ratio
-                    .map(|r| format!(" ({:.2}x EV)", r))
-                    .unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "- **Evidence-Anchored Pipeline Value:** {}{}",
-                    fmt_compact_money(ev_val),
-                    ratio_str
+                    .map_or_else(String::new, |r| format!(" ({r:.2}x EV)"));
+                wl!(
+                    o,
+                    "- **Evidence-Anchored Pipeline Value:** {}{rs}",
+                    fmt_usd(v)
                 );
             }
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Clinical Readouts & Statistical Audit (Phase 7C)
-    if !dossier.readouts.is_empty() {
-        let _ = writeln!(out, "## Clinical Readouts & Statistical Audit");
-        let _ = writeln!(
-            out,
-            "| NCT | Readout | Endpoint | p-value | Verdict | Audit Grade | Flags |"
+    if !d.readouts.is_empty() {
+        wl!(
+            o,
+            "## Clinical Readouts & Statistical Audit\n| NCT | Readout | Endpoint | p-value | Verdict | Audit Grade | Flags |\n| :--- | :--- | :--- | ---: | :--- | :---: | :--- |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | ---: | :--- | :---: | :--- |");
-        for item in &dossier.readouts {
-            let r = &item.readout;
-            let a = &item.audit;
-            let p_str = match r.p_value {
-                Some(p) if r.p_value_is_nominal => format!("{p} (nominal)"),
-                Some(p) => p.to_string(),
-                None => "—".into(),
-            };
-            let flags_str = if a.flags.is_empty() {
-                "None".to_string()
-            } else {
-                a.flags
+        for item in &d.readouts {
+            let (r, au) = (&item.readout, &item.audit);
+            let ps = r.p_value.map_or_else(
+                || "—".into(),
+                |p| {
+                    pick(
+                        r.p_value_is_nominal,
+                        format!("{p} (nominal)"),
+                        p.to_string(),
+                    )
+                },
+            );
+            let fl = pick(
+                au.flags.is_empty(),
+                "None".into(),
+                au.flags
                     .iter()
                     .map(|f| f.title.as_str())
                     .collect::<Vec<_>>()
-                    .join("; ")
-            };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} ({}/100) | {} |",
+                    .join("; "),
+            );
+            let (nc, ti, ep, pms) = (
                 md_cell(&item.nct_id),
                 md_cell(&r.title),
                 md_cell(&r.primary_endpoint_name),
-                md_cell(&p_str),
-                md_cell(&a.statistical_verdict),
-                a.grade,
-                a.credibility_score.round_dp(0),
-                md_cell(&flags_str)
+                md_cell(&ps),
+            );
+            let (vd, gr, cs, flc) = (
+                md_cell(&au.statistical_verdict),
+                &au.grade,
+                au.credibility_score.round_dp(0),
+                md_cell(&fl),
+            );
+            wl!(
+                o,
+                "| {nc} | {ti} | {ep} | {pms} | {vd} | {gr} ({cs}/100) | {flc} |"
             );
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Translational Fidelity Matrix (Phase 7C)
-    if !dossier.translational_assessments.is_empty() {
-        let _ = writeln!(out, "## Translational Fidelity Matrix");
-        for tr in &dossier.translational_assessments {
-            let score_label = tr
-                .summary
-                .total_score
-                .map(|s| {
-                    format!(
-                        "{s}/100 (Grade {})",
-                        tr.summary.grade.as_deref().unwrap_or("—")
-                    )
-                })
-                .unwrap_or_else(|| "Unscored".into());
-            let heading_name = tr
-                .program_name
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let _ = writeln!(
-                out,
-                "### {} — {} ({}/5 pillars)",
-                heading_name, score_label, tr.summary.assessed_pillars
+    if !d.translational_assessments.is_empty() {
+        wl!(o, "## Translational Fidelity Matrix");
+        for tr in &d.translational_assessments {
+            let sm = &tr.summary;
+            let sc = sm.total_score.map_or_else(
+                || "Unscored".into(),
+                |s| format!("{s}/100 (Grade {})", sm.grade.as_deref().unwrap_or("—")),
             );
-            for pillar in &tr.summary.pillars {
-                let s = pillar
+            wl!(
+                o,
+                "### {} — {sc} ({}/5 pillars)",
+                ws_clean(&tr.program_name),
+                sm.assessed_pillars
+            );
+            for p in &sm.pillars {
+                let s = p
                     .score
-                    .map(|v| format!("{v}/{}", pillar.max_score))
-                    .unwrap_or_else(|| "—".into());
-                let auto_tag = if pillar.is_auto_suggested {
-                    " *(auto)*"
-                } else {
-                    ""
-                };
-                let cleaned_note = pillar
-                    .notes
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let note = if cleaned_note.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {cleaned_note}")
-                };
-                let _ = writeln!(out, "- **{}:** {}{}{}", pillar.label, s, auto_tag, note);
+                    .map_or_else(|| "—".into(), |v| format!("{v}/{}", p.max_score));
+                let cn = ws_clean(&p.notes);
+                let (au, nt, lb) = (
+                    pick(p.is_auto_suggested, " *(auto)*", ""),
+                    pick(cn.is_empty(), String::new(), format!(" — {cn}")),
+                    &p.label,
+                );
+                wl!(o, "- **{lb}:** {s}{au}{nt}");
             }
-            if !tr.summary.flags.is_empty() {
-                let _ = writeln!(out, "- **Flags:** {}", tr.summary.flags.join("; "));
+            if !sm.flags.is_empty() {
+                wl!(o, "- **Flags:** {}", sm.flags.join("; "));
             }
-            let _ = writeln!(out);
+            wl!(o);
         }
     }
 
-    // FDA Class Safety & Standard of Care Labels (Phase 7C)
-    if !dossier.fda_labels.is_empty() {
-        let _ = writeln!(out, "## FDA Class Safety & Standard of Care Labels");
-        let _ = writeln!(
-            out,
-            "| Drug | Application | Role | Boxed Warning | Pharm Class |"
+    if !d.fda_labels.is_empty() {
+        wl!(
+            o,
+            "## FDA Class Safety & Standard of Care Labels\n| Drug | Application | Role | Boxed Warning | Pharm Class |\n| :--- | :--- | :--- | :--- | :--- |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
-        for l in &dossier.fda_labels {
-            let role = if l.is_soc_benchmark {
-                "SoC Benchmark"
+        for l in &d.fda_labels {
+            let (b, g) = (l.brand_name.trim(), l.generic_name.trim());
+            let disp = if g.is_empty() || g.eq_ignore_ascii_case(b) {
+                b.into()
+            } else if b.is_empty() {
+                g.into()
             } else {
-                "Class Comparator"
+                format!("{b} ({g})")
             };
-            let box_str = if l.has_boxed_warning {
-                "YES — Boxed Warning"
-            } else {
-                "None"
-            };
-            let brand = l.brand_name.trim();
-            let generic = l.generic_name.trim();
-            let drug_display = if generic.is_empty() || generic.eq_ignore_ascii_case(brand) {
-                brand.to_string()
-            } else if brand.is_empty() {
-                generic.to_string()
-            } else {
-                format!("{brand} ({generic})")
-            };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
-                md_cell(&drug_display),
+            let (dc, ap) = (
+                md_cell(&disp),
                 md_cell(l.application_number.as_deref().unwrap_or("")),
-                role,
-                box_str,
-                md_cell(&l.pharm_class.join(", "))
             );
+            let (rl, bw, pc) = (
+                pick(l.is_soc_benchmark, "SoC Benchmark", "Class Comparator"),
+                pick(l.has_boxed_warning, "YES — Boxed Warning", "None"),
+                md_cell(&l.pharm_class.join(", ")),
+            );
+            wl!(o, "| {dc} | {ap} | {rl} | {bw} | {pc} |");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Operational Distress Convergence (Phase 8A)
-    if !dossier.operational_convergence.is_empty() {
-        let _ = writeln!(out, "## Operational Distress Convergence");
-        for cluster in &dossier.operational_convergence {
-            let _ = writeln!(
-                out,
-                "- **[{}]** {} ({} to {}): {}",
-                cluster.severity.as_str().to_uppercase(),
-                cluster.title,
-                cluster.window_start,
-                cluster.window_end,
-                cluster.summary
+    if !d.operational_convergence.is_empty() {
+        wl!(o, "## Operational Distress Convergence");
+        for cl in &d.operational_convergence {
+            let (sv, ti, ws, we, sm) = (
+                cl.severity.as_str().to_uppercase(),
+                &cl.title,
+                cl.window_start,
+                cl.window_end,
+                &cl.summary,
             );
-            for sig in &cluster.signals {
-                let _ = writeln!(out, "  - `{}` ({}): {}", sig.source, sig.date, sig.summary);
+            wl!(o, "- **[{sv}]** {ti} ({ws} to {we}): {sm}");
+            for s in &cl.signals {
+                wl!(o, "  - `{}` ({}): {}", s.source, s.date, s.summary);
             }
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Pre-Catalyst Kill-Switch TPP Rubrics (Phase 8A)
-    if !dossier.catalyst_rubrics.is_empty() {
-        let _ = writeln!(out, "## Pre-Catalyst Kill-Switch TPP Rubrics");
-        let _ = writeln!(
-            out,
-            "| Catalyst | Verdict | Hurdles | Locked PoS (Man / Ev) | Goalpost Drift |"
+    if !d.catalyst_rubrics.is_empty() {
+        wl!(
+            o,
+            "## Pre-Catalyst Kill-Switch TPP Rubrics\n| Catalyst | Verdict | Hurdles | Locked PoS (Man / Ev) | Goalpost Drift |\n| :--- | :--- | :--- | :--- | :--- |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
-        for item in &dossier.catalyst_rubrics {
-            let r = &item.rubric;
-            let mut hurdles = Vec::new();
+        for item in &d.catalyst_rubrics {
+            let (r, ev) = (&item.rubric, &item.evaluation);
+            let mut h = Vec::new();
             if let Some(v) = r.min_delta_pp {
-                hurdles.push(format!("Δ>={v}"));
+                h.push(format!("Δ>={v}"));
             }
             if let Some(v) = r.max_hr {
-                hurdles.push(format!("HR<={v}"));
+                h.push(format!("HR<={v}"));
             }
             if let Some(v) = r.max_p_value {
-                hurdles.push(format!("p<={v}"));
+                h.push(format!("p<={v}"));
             }
             if r.require_itt {
-                hurdles.push("ITT".into());
+                h.push("ITT".into());
             }
             if let Some(v) = r.max_sae_rate_pct {
-                hurdles.push(format!("SAE<={v}%"));
+                h.push(format!("SAE<={v}%"));
             }
             if let Some(v) = r.max_ae_discontinuation_pct {
-                hurdles.push(format!("AE-disc<={v}%"));
+                h.push(format!("AE-disc<={v}%"));
             }
-            let pos_str = format!(
-                "{} / {}",
-                r.locked_manual_pos_pct
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into()),
-                r.locked_evidence_pos_pct
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into()),
+            let fp = |v: Option<Decimal>| v.map_or_else(|| "—".into(), |x| format!("{x}%"));
+            let drift = pick(
+                ev.goalpost_drift_detected,
+                format!("DRIFT ({})", ev.drift_reasons.len()),
+                "Clean".into(),
             );
-            let drift_str = if item.evaluation.goalpost_drift_detected {
-                format!("DRIFT ({})", item.evaluation.drift_reasons.len())
-            } else {
-                "Clean".into()
-            };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
+            let (ct, vr, hc) = (
                 md_cell(&item.catalyst_title),
-                item.evaluation.verdict.label(),
-                md_cell(&hurdles.join(", ")),
-                pos_str,
-                drift_str
+                ev.verdict.label(),
+                md_cell(&h.join(", ")),
+            );
+            wl!(
+                o,
+                "| {ct} | {vr} | {hc} | {} / {} | {drift} |",
+                fp(r.locked_manual_pos_pct),
+                fp(r.locked_evidence_pos_pct)
             );
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Biological Targets & Validation
-    if !dossier.targets.is_empty() {
-        let _ = writeln!(out, "## Biological Targets & Validation");
-        let _ = writeln!(
-            out,
-            "| Target | Ensembl / UniProt | Pathway | Linked Programs | Genetic Validation | Safety Liabilities |"
+    if !d.targets.is_empty() {
+        wl!(
+            o,
+            "## Biological Targets & Validation\n| Target | Ensembl / UniProt | Pathway | Linked Programs | Genetic Validation | Safety Liabilities |\n| :--- | :--- | :--- | :--- | :--- | ---: |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | ---: |");
-        for tgt in &dossier.targets {
-            let id_parts: Vec<&str> = [tgt.ensembl_id.as_deref(), tgt.uniprot_id.as_deref()]
+        for t in &d.targets {
+            let ids: Vec<_> = [t.ensembl_id.as_deref(), t.uniprot_id.as_deref()]
                 .into_iter()
                 .flatten()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            let ids = if id_parts.is_empty() {
-                "—".into()
-            } else {
-                id_parts.join(" / ")
-            };
-            let gen_str = tgt
+            let gv = t.biology_summary.as_ref().map_or_else(
+                || "Unsynced".into(),
+                |s| {
+                    s.genetic_validation_score.map_or_else(
+                        || s.genetic_validation_tier.to_string(),
+                        |sc| {
+                            format!(
+                                "{} ({})",
+                                s.genetic_validation_tier,
+                                crate::engine::target_biology::format_genetic_score(sc)
+                            )
+                        },
+                    )
+                },
+            );
+            let sf = t
                 .biology_summary
                 .as_ref()
-                .map(|s| match s.genetic_validation_score {
-                    Some(sc) => format!(
-                        "{} ({})",
-                        s.genetic_validation_tier,
-                        crate::engine::target_biology::format_genetic_score(sc)
-                    ),
-                    None => s.genetic_validation_tier.to_string(),
-                })
-                .unwrap_or_else(|| "Unsynced".into());
-            let safety_str = tgt
-                .biology_summary
-                .as_ref()
-                .map(|s| s.safety_liability_count.to_string())
-                .unwrap_or_else(|| "—".into());
-            let _ = writeln!(
-                out,
-                "| **{}** ({}) | {} | {} | {} | {} | {} |",
-                md_cell(&tgt.hgnc_symbol),
-                md_cell(&tgt.name),
-                md_cell(&ids),
-                md_cell(tgt.pathway.as_deref().unwrap_or("—")),
-                md_cell(&tgt.linked_programs.join(", ")),
-                md_cell(&gen_str),
-                safety_str,
+                .map_or_else(|| "—".into(), |s| s.safety_liability_count.to_string());
+            let (hg, nm) = (md_cell(&t.hgnc_symbol), md_cell(&t.name));
+            let (idc, pw, lp, gvc) = (
+                md_cell(&pick(ids.is_empty(), "—".into(), ids.join(" / "))),
+                md_cell(t.pathway.as_deref().unwrap_or("—")),
+                md_cell(&t.linked_programs.join(", ")),
+                md_cell(&gv),
+            );
+            wl!(
+                o,
+                "| **{hg}** ({nm}) | {idc} | {pw} | {lp} | {gvc} | {sf} |"
             );
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Literature & Preclinical Evidence
-    if !dossier.literature.is_empty() {
-        let _ = writeln!(out, "## Literature & Preclinical Evidence");
-        let _ = writeln!(
-            out,
-            "| Year | Source | Title | Citations | Preclinical Rigor |"
+    if !d.literature.is_empty() {
+        wl!(
+            o,
+            "## Literature & Preclinical Evidence\n| Year | Source | Title | Citations | Preclinical Rigor |\n| ---: | :--- | :--- | ---: | :--- |"
         );
-        let _ = writeln!(out, "| ---: | :--- | :--- | ---: | :--- |");
-        for paper in &dossier.literature {
-            let year = paper
+        for p in &d.literature {
+            let yr = p
                 .pub_year
-                .or_else(|| paper.published_date.map(|d| chrono::Datelike::year(&d)))
-                .map(|y| y.to_string())
-                .unwrap_or_else(|| "—".into());
-            let rigor = paper
+                .or_else(|| p.published_date.map(|dt| dt.year()))
+                .map_or_else(|| "—".into(), |y| y.to_string());
+            let rig = p
                 .preclinical_rigor
                 .as_ref()
                 .and_then(|c| {
                     crate::engine::target_biology::score_preclinical_rigor(
                         c,
-                        paper.effective_is_preprint(),
+                        p.effective_is_preprint(),
                     )
                 })
-                .map(|r| {
-                    format!(
-                        "{} ({:.1}/100, {}/{})",
-                        r.grade, r.score, r.evaluated_count, r.total_criteria
-                    )
-                })
-                .unwrap_or_else(|| "—".into());
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
-                year,
-                paper.source.label(),
-                md_cell(&paper.title),
-                paper.cited_by_count,
-                md_cell(&rigor),
+                .map_or_else(
+                    || "—".into(),
+                    |r| {
+                        format!(
+                            "{} ({:.1}/100, {}/{})",
+                            r.grade, r.score, r.evaluated_count, r.total_criteria
+                        )
+                    },
+                );
+            wl!(
+                o,
+                "| {yr} | {} | {} | {} | {} |",
+                p.source.label(),
+                md_cell(&p.title),
+                p.cited_by_count,
+                md_cell(&rig)
             );
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Clinical Trials
-    if !dossier.trials.is_empty() {
-        let _ = writeln!(out, "## Tracked Clinical Trials");
-        let _ = writeln!(
-            out,
-            "| NCT ID | Phase | Status | Rigor | Primary Completion | Primary Endpoint / Title |"
+    if !d.trials.is_empty() {
+        wl!(
+            o,
+            "## Tracked Clinical Trials\n| NCT ID | Phase | Status | Rigor | Primary Completion | Primary Endpoint / Title |\n| :--- | :--- | :--- | :--- | :--- | :--- |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- | :--- |");
-        for t in &dossier.trials {
+        for t in &d.trials {
             let pc = t
                 .primary_completion_date
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "—".into());
-            let rigor_str = crate::engine::trial_analysis::score_trial_design(t)
-                .map(|r| format!("{} ({}/100)", r.grade, r.total.round_dp(0)))
-                .unwrap_or_else(|| "—".into());
+                .map_or_else(|| "—".into(), |dt| dt.to_string());
+            let rig = crate::engine::trial_analysis::score_trial_design(t).map_or_else(
+                || "—".into(),
+                |r| format!("{} ({}/100)", r.grade, r.total.round_dp(0)),
+            );
             let mut desc = t.brief_title.clone();
-            if let Some(proto) = &t.protocol {
-                if let Some(first_ep) = proto.primary_outcomes.first() {
-                    desc.push_str(&format!(" — Primary: {}", first_ep.measure));
+            if let Some(pr) = &t.protocol {
+                if let Some(ep) = pr.primary_outcomes.first() {
+                    desc.push_str(&format!(" — Primary: {}", ep.measure));
                 }
-                if let Some(why) = &proto.why_stopped {
+                if let Some(why) = &pr.why_stopped {
                     desc.push_str(&format!(" [STOPPED: {why}]"));
                 }
-                if proto.has_results {
+                if pr.has_results {
                     desc.push_str(" [Results Posted]");
                 }
             }
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} |",
+            let (nc, ph, st, rg, ds) = (
                 md_cell(&t.nct_id),
                 md_cell(&t.phase),
                 md_cell(&t.overall_status),
-                md_cell(&rigor_str),
-                pc,
-                md_cell(&desc)
+                md_cell(&rig),
+                md_cell(&desc),
             );
+            wl!(o, "| {nc} | {ph} | {st} | {rg} | {pc} | {ds} |");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Catalysts
-    if !dossier.catalysts.is_empty() {
-        let _ = writeln!(out, "## Catalysts");
-        let _ = writeln!(out, "| Date | Title | Type | Impact | Outcome |");
-        let _ = writeln!(out, "| :--- | :--- | :--- | :--- | :--- |");
-        for c in &dossier.catalysts {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
+    if !d.catalysts.is_empty() {
+        wl!(
+            o,
+            "## Catalysts\n| Date | Title | Type | Impact | Outcome |\n| :--- | :--- | :--- | :--- | :--- |"
+        );
+        for c in &d.catalysts {
+            let (dl, ti, ct, im, oc) = (
                 md_cell(&c.date_label),
                 md_cell(&c.title),
                 c.catalyst_type,
                 c.impact,
-                c.outcome
+                c.outcome,
             );
+            wl!(o, "| {dl} | {ti} | {ct} | {im} | {oc} |");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Tracked Hedge Fund Ownership
-    if let Some(ref fo) = dossier.fund_ownership
+    if let Some(ref fo) = d.fund_ownership
         && !fo.rows.is_empty()
     {
-        let _ = writeln!(out, "## Tracked Specialist Hedge Fund Ownership");
-        let _ = writeln!(
-            out,
-            "- **Consensus:** {} tracked fund(s) holding ({} new/added last quarter)",
-            fo.holders_count, fo.added_or_new_count
+        wl!(
+            o,
+            "## Tracked Specialist Hedge Fund Ownership\n- **Consensus:** {} tracked fund(s) holding ({} new/added last quarter)\n",
+            fo.holders_count,
+            fo.added_or_new_count
         );
-        let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "| Fund | Type | Period | Shares | Value ($) | % of Fund | Action |"
+        wl!(
+            o,
+            "| Fund | Type | Period | Shares | Value ($) | % of Fund | Action |\n| :--- | :--- | :--- | ---: | ---: | ---: | :--- |"
         );
-        let _ = writeln!(out, "| :--- | :--- | :--- | ---: | ---: | ---: | :--- |");
         for h in &fo.rows {
-            let fund_label = if h.fund_short_name.trim().is_empty() {
-                h.fund_name.as_str()
-            } else {
-                h.fund_short_name.as_str()
-            };
+            let lbl = pick(
+                h.fund_short_name.trim().is_empty(),
+                &h.fund_name,
+                &h.fund_short_name,
+            );
             let leg = match h.put_call {
-                crate::domain::funds::PutCall::Equity => "Equity",
-                crate::domain::funds::PutCall::Call => "CALL",
-                crate::domain::funds::PutCall::Put => "PUT",
+                Equity => "Equity",
+                Call => "CALL",
+                Put => "PUT",
             };
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {:.2}% | {} |",
-                md_cell(fund_label),
-                leg,
+            let (fc, pr, sh, vu, pw, ac) = (
+                md_cell(lbl),
                 h.period_of_report,
                 h.shares,
-                fmt_compact_money(h.value_usd),
+                fmt_usd(h.value_usd),
                 h.portfolio_weight_pct,
-                h.action
+                h.action,
             );
+            wl!(o, "| {fc} | {leg} | {pr} | {sh} | {vu} | {pw:.2}% | {ac} |");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Recent SEC Filings
-    if !dossier.filings.is_empty() {
-        let _ = writeln!(out, "## Recent SEC Filings");
-        for f in dossier.filings.iter().take(15) {
-            let desc = f.description.as_deref().unwrap_or("");
-            let _ = writeln!(
-                out,
-                "- **{}** `{}` ({}) — {} [SEC]({})",
-                f.filing_date, f.form_type, f.category, desc, f.sec_url
+    if !d.filings.is_empty() {
+        wl!(o, "## Recent SEC Filings");
+        for f in d.filings.iter().take(15) {
+            let (fd, ft, ct, ds, su) = (
+                f.filing_date,
+                &f.form_type,
+                &f.category,
+                f.description.as_deref().unwrap_or(""),
+                &f.sec_url,
             );
+            wl!(o, "- **{fd}** `{ft}` ({ct}) — {ds} [SEC]({su})");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Recent Press Releases
-    if !dossier.press_releases.is_empty() {
-        let _ = writeln!(out, "## Recent Press Releases");
-        for pr in dossier.press_releases.iter().take(15) {
-            let badge = if pr.is_material_pr {
-                " **[MATERIAL]**"
-            } else {
-                ""
-            };
-            let link = pr
+    if !d.press_releases.is_empty() {
+        wl!(o, "## Recent Press Releases");
+        for pr in d.press_releases.iter().take(15) {
+            let lnk = pr
                 .url
                 .as_deref()
-                .map(|u| format!(" ([link]({u}))"))
-                .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "- **{}** ({}){} — {}{link}",
+                .map_or_else(String::new, |u| format!(" ([link]({u}))"));
+            let (dt, sr, mt, ti) = (
                 pr.published_at.format("%Y-%m-%d"),
-                pr.source,
-                badge,
-                pr.title
+                &pr.source,
+                pick(pr.is_material_pr, " **[MATERIAL]**", ""),
+                &pr.title,
             );
+            wl!(o, "- **{dt}** ({sr}){mt} — {ti}{lnk}");
         }
-        let _ = writeln!(out);
+        wl!(o);
     }
 
-    // Research Journal Notes
-    if !dossier.notes.is_empty() {
-        let _ = writeln!(out, "## Research Journal");
-        for n in &dossier.notes {
-            let _ = writeln!(out, "### {} — {} (`{}`)", n.note_date, n.title, n.category);
+    if !d.notes.is_empty() {
+        wl!(o, "## Research Journal");
+        for n in &d.notes {
+            wl!(o, "### {} — {} (`{}`)", n.note_date, n.title, n.category);
             if !n.body_md.trim().is_empty() {
-                let _ = writeln!(out, "\n{}", n.body_md.trim());
+                wl!(o, "\n{}", n.body_md.trim());
             }
-            let _ = writeln!(out);
+            wl!(o);
         }
     }
 
-    out
-}
-
-fn md_cell(raw: &str) -> String {
-    let cleaned = raw.replace("\r\n", " ").replace(['\n', '\r'], " ");
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "—".to_string()
-    } else {
-        trimmed.replace('|', "\\|")
-    }
-}
-
-fn fmt_compact_amount(v: Decimal, currency: &str) -> String {
-    let abs = v.abs();
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    let (prefix, suffix) = if currency.eq_ignore_ascii_case("USD") {
-        ("$", String::new())
-    } else {
-        ("", format!(" {currency}"))
-    };
-    if abs >= dec!(1_000_000_000) {
-        format!("{sign}{prefix}{:.2}B{suffix}", abs / dec!(1_000_000_000))
-    } else if abs >= dec!(1_000_000) {
-        format!("{sign}{prefix}{:.1}M{suffix}", abs / dec!(1_000_000))
-    } else if abs >= dec!(1_000) {
-        format!("{sign}{prefix}{:.1}K{suffix}", abs / dec!(1_000))
-    } else {
-        format!("{sign}{prefix}{:.2}{suffix}", abs)
-    }
-}
-
-fn fmt_compact_money(v: Decimal) -> String {
-    fmt_compact_amount(v, "USD")
+    o
 }
 
 #[cfg(test)]
@@ -809,17 +691,33 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::domain::alerts::DossierMarketSnapshot;
+    use crate::domain::alerts::{DossierMarketSnapshot, PressRelease};
     use crate::domain::asset::Currency;
-    use crate::domain::clinical_evidence::FdaDrugLabel;
-    use crate::domain::research::{AssetThesis, Catalyst, Conviction, ThesisStance};
+    use crate::domain::clinical_evidence::{
+        DossierReadoutSummary, DossierTranslationalSummary, FdaDrugLabel,
+        ReadoutAnalysisPopulation, ReadoutAuditReport, ReadoutEndpointType, ReadoutSource,
+        TranslationalPillarDetail, TranslationalPillarKey, TranslationalScoreSummary, TrialReadout,
+    };
+    use crate::domain::funds::{
+        FundCategory, FundPositionAction, TickerFundOwnershipRow, TickerFundOwnershipSummary,
+    };
+    use crate::domain::research::{
+        AssetThesis, Catalyst, CatalystImpact, Conviction, RunwaySummary, RunwayTier, ThesisStance,
+    };
+    use crate::domain::target_biology::{
+        DossierTargetSummary, GeneticValidationTier, LiteraturePaper, PreclinicalRigorChecklist,
+        PublicationSource, TargetBiologySummary,
+    };
     use crate::engine::test_fixtures::{asset, asset_ccy, base_dossier, catalyst, fda_label, ymd};
+    use crate::ids::{
+        BiologicalTargetId, ClinicalTrialId, DrugProgramId, LiteraturePaperId, TrackedFundId,
+        TrialReadoutId,
+    };
 
     #[test]
     fn renders_complete_markdown_dossier() {
-        let asset = asset("VKTX");
-        let now = Utc::now();
-        let dossier = AssetDossier {
+        let (a, now) = (asset("VKTX"), Utc::now());
+        let d = AssetDossier {
             sec_cik: Some("0001607678".into()),
             ir_rss_url: Some("https://ir.vikingtherapeutics.com/rss".into()),
             market: Some(DossierMarketSnapshot {
@@ -836,88 +734,74 @@ mod tests {
                 analyst_count: Some(14),
             }),
             thesis: Some(AssetThesis {
-                asset_id: asset.id(),
+                asset_id: a.id(),
                 stance: ThesisStance::Bullish,
                 conviction: Conviction::High,
                 fair_value: Some(dec!(110)),
                 body_md: "Oral + SC GLP-1/GIP dual agonist.".into(),
                 updated_at: now,
             }),
-            ..base_dossier(asset, now)
+            ..base_dossier(a, now)
         };
-
-        let md = render_dossier_markdown(&dossier);
-        assert!(md.contains("# VKTX — VKTX Therapeutics (NASDAQ)"));
-        assert!(md.contains("0001607678"));
-        assert!(md.contains("$4.70B"));
-        assert!(md.contains("Oral + SC GLP-1/GIP dual agonist."));
+        let md = render_dossier_markdown(&d);
+        for s in [
+            "# VKTX — VKTX Therapeutics (NASDAQ)",
+            "0001607678",
+            "$4.70B",
+            "Oral + SC GLP-1/GIP dual agonist.",
+        ] {
+            assert!(md.contains(s));
+        }
     }
 
     #[test]
     fn markdown_dossier_handles_non_usd_currency_table_escaping_and_13f_options() {
-        use crate::domain::alerts::PressRelease;
-        use crate::domain::funds::{
-            FundCategory, FundPositionAction, PutCall, TickerFundOwnershipRow,
-            TickerFundOwnershipSummary,
+        let (a, now, dt) = (
+            asset_ccy("ARGX", Currency::Eur),
+            Utc::now(),
+            ymd(2026, 9, 30),
+        );
+        let row = |sh: &str, pc, qty: i64, val: i64, wt: Decimal, act| TickerFundOwnershipRow {
+            fund_id: TrackedFundId::new(),
+            fund_name: sh.into(),
+            fund_short_name: sh.into(),
+            fund_category: FundCategory::BiotechSpecialist,
+            period_of_report: dt,
+            filing_date: dt,
+            cusip: "04016X101".into(),
+            put_call: pc,
+            shares: Decimal::from(qty),
+            value_usd: Decimal::from(val),
+            portfolio_weight_pct: wt,
+            pct_of_shares_outstanding: None,
+            share_delta: dec!(0),
+            share_delta_pct: None,
+            action: act,
         };
-        use crate::domain::research::{CatalystImpact, RunwaySummary, RunwayTier};
-        use crate::ids::TrackedFundId;
-
-        let asset = asset_ccy("ARGX", Currency::Eur);
-        let now = Utc::now();
-        let d = ymd(2026, 9, 30);
-        let row =
-            |short: &str, put_call, shares, value_usd, weight, action| TickerFundOwnershipRow {
-                fund_id: TrackedFundId::new(),
-                fund_name: short.into(),
-                fund_short_name: short.into(),
-                fund_category: FundCategory::BiotechSpecialist,
-                period_of_report: d,
-                filing_date: d,
-                cusip: "04016X101".into(),
-                put_call,
-                shares,
-                value_usd,
-                portfolio_weight_pct: weight,
-                pct_of_shares_outstanding: None,
-                share_delta: dec!(0),
-                share_delta_pct: None,
-                action,
-            };
-        let dossier = AssetDossier {
+        let mut dossier = AssetDossier {
             market: Some(DossierMarketSnapshot {
                 price: Some(dec!(510.25)),
                 currency: Some(Currency::Eur),
                 market_cap: Some(dec!(30_500_000_000)),
-                ..DossierMarketSnapshot::default()
+                ..Default::default()
             }),
             runway: Some(RunwaySummary {
                 reporting_currency: "EUR".into(),
                 total_cash: Some(dec!(3_200_000_000)),
-                cash_is_override: false,
-                total_debt: None,
-                debt_is_override: false,
                 net_cash: Some(dec!(3_200_000_000)),
                 effective_quarterly_burn: Some(dec!(180_000_000)),
-                burn_is_override: false,
                 monthly_burn: Some(dec!(60_000_000)),
                 runway_months: Some(dec!(53.3)),
                 reported_runway_months: Some(dec!(53.3)),
-                anchor_date: Some(d),
-                elapsed_months: None,
-                cash_out_date: None,
-                status: RunwayStatus::Burning,
+                anchor_date: Some(dt),
+                status: Burning,
                 tier: RunwayTier::Healthy,
-                dilution_1y_pct: None,
-                dilution_3y_pct: None,
-                period_end_date: Some(d),
-                rd_expense_ttm: None,
-                shares_outstanding: None,
-                ..RunwaySummary::default()
+                period_end_date: Some(dt),
+                ..Default::default()
             }),
             catalysts: vec![Catalyst {
                 impact: CatalystImpact::High,
-                ..catalyst(asset.id(), "Phase 3 | CIDP\nReadout", d)
+                ..catalyst(a.id(), "Phase 3 | CIDP\nReadout", dt)
             }],
             fund_ownership: Some(TickerFundOwnershipSummary {
                 holders_count: 2,
@@ -930,24 +814,24 @@ mod tests {
                 rows: vec![
                     row(
                         "Baker | Bros",
-                        PutCall::Call,
-                        dec!(50000),
-                        dec!(25_000_000),
+                        Call,
+                        50000,
+                        25_000_000,
                         dec!(2.5),
                         FundPositionAction::New,
                     ),
                     row(
                         "RA Cap",
-                        PutCall::Put,
-                        dec!(10000),
-                        dec!(5_000_000),
+                        Put,
+                        10000,
+                        5_000_000,
                         dec!(0.5),
                         FundPositionAction::Unchanged,
                     ),
                 ],
             }),
             press_releases: vec![PressRelease {
-                asset_id: asset.id(),
+                asset_id: a.id(),
                 guid: "pr-pipe".into(),
                 source: "Wire | EU".into(),
                 title: "Q3 Results |\nUpdate".into(),
@@ -956,47 +840,36 @@ mod tests {
                 is_material_pr: true,
                 fetched_at: now,
             }],
-            ..base_dossier(asset, now)
+            ..base_dossier(a, now)
         };
-
         let md = render_dossier_markdown(&dossier);
-        // Non-USD amounts use currency code instead of "$"
-        assert!(md.contains("30.50B EUR"));
-        assert!(!md.contains("$30.50B"));
-        assert!(md.contains("3.20B EUR"));
-        assert!(md.contains("60.0M EUR/mo (180.0M EUR/Q)"));
-        // Pipe and newline characters inside Markdown table cells are escaped
-        assert!(md.contains("Phase 3 \\| CIDP Readout"));
-        assert!(md.contains("Baker \\| Bros"));
-        // Net Cash is omitted when total_debt is None to avoid duplicating Total Cash
-        assert!(!md.contains("- **Net Cash:**"));
-        // 13F options Type column renders CALL and PUT
-        assert!(md.contains("| Fund | Type | Period |"));
-        assert!(md.contains("| Baker \\| Bros | CALL |"));
-        assert!(md.contains("| RA Cap | PUT |"));
-
-        // When total_debt is present, Net Cash is rendered right beneath Total Debt
-        let mut with_debt = dossier;
-        if let Some(ref mut r) = with_debt.runway {
-            r.total_debt = Some(dec!(200_000_000));
-            r.net_cash = Some(dec!(3_000_000_000));
+        for s in [
+            "30.50B EUR",
+            "3.20B EUR",
+            "60.0M EUR/mo (180.0M EUR/Q)",
+            "Phase 3 \\| CIDP Readout",
+            "Baker \\| Bros",
+            "| Fund | Type | Period |",
+            "| Baker \\| Bros | CALL |",
+            "| RA Cap | PUT |",
+        ] {
+            assert!(md.contains(s));
         }
-        let md_with_debt = render_dossier_markdown(&with_debt);
-        assert!(md_with_debt.contains("- **Total Debt:** 200.0M EUR"));
-        assert!(md_with_debt.contains("- **Net Cash:** 3.00B EUR"));
+        assert!(!md.contains("$30.50B") && !md.contains("- **Net Cash:**"));
+        if let Some(ref mut r) = dossier.runway {
+            (r.total_debt, r.net_cash) = (Some(dec!(200_000_000)), Some(dec!(3_000_000_000)));
+        }
+        let md_d = render_dossier_markdown(&dossier);
+        assert!(
+            md_d.contains("- **Total Debt:** 200.0M EUR")
+                && md_d.contains("- **Net Cash:** 3.00B EUR")
+        );
     }
 
     #[test]
     fn renders_targets_and_literature_with_preprint_and_date_fallbacks() {
-        use crate::domain::target_biology::{
-            DossierTargetSummary, GeneticValidationTier, LiteraturePaper,
-            PreclinicalRigorChecklist, PublicationSource, TargetBiologySummary,
-        };
-        use crate::ids::{BiologicalTargetId, LiteraturePaperId};
-
-        let now = Utc::now();
-        let asset = asset("KRSB");
-        let dossier = AssetDossier {
+        let (now, a) = (Utc::now(), asset("KRSB"));
+        let d = AssetDossier {
             targets: vec![DossierTargetSummary {
                 target_id: BiologicalTargetId::new(),
                 hgnc_symbol: "KRAS".into(),
@@ -1019,7 +892,7 @@ mod tests {
             literature: vec![LiteraturePaper {
                 id: LiteraturePaperId::new(),
                 external_key: "doi:10.1101/2026.01.01".into(),
-                asset_id: Some(asset.id()),
+                asset_id: Some(a.id()),
                 program_id: None,
                 target_id: None,
                 nct_id: None,
@@ -1035,7 +908,6 @@ mod tests {
                 abstract_text: None,
                 cited_by_count: 4,
                 is_open_access: true,
-                // Deliberately false to verify effective_is_preprint() catches BioRxiv
                 is_preprint: false,
                 url: None,
                 query_tag: None,
@@ -1052,41 +924,31 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             }],
-            ..base_dossier(asset, now)
+            ..base_dossier(a, now)
         };
-
-        let md = render_dossier_markdown(&dossier);
-        // Blank ensembl_id omitted (no leading " / ")
-        assert!(md.contains("| **KRAS** (KRAS proto-oncogene) | P01116 |"));
-        // Moderate 0.4960 does not round up to 0.50
-        assert!(md.contains("moderate (0.49)"));
-        // pub_year falls back to published_date year (2026)
-        assert!(md.contains("| 2026 | bioRxiv | KRAS Preprint | 4 |"));
-        // BioRxiv inferred peer_reviewed = false -> 80/90 = 88.9 -> A (88.9/100, 6/7)
-        assert!(md.contains("A (88.9/100, 6/7)"));
+        let md = render_dossier_markdown(&d);
+        for s in [
+            "| **KRAS** (KRAS proto-oncogene) | P01116 |",
+            "moderate (0.49)",
+            "| 2026 | bioRxiv | KRAS Preprint | 4 |",
+            "A (88.9/100, 6/7)",
+        ] {
+            assert!(md.contains(s));
+        }
     }
 
     #[test]
     fn renders_phase_7c_readouts_translational_flags_and_fda_labels_cleanly() {
-        use crate::domain::clinical_evidence::{
-            DossierReadoutSummary, DossierTranslationalSummary, ReadoutAnalysisPopulation,
-            ReadoutAuditReport, ReadoutEndpointType, ReadoutSource, TranslationalPillarDetail,
-            TranslationalPillarKey, TranslationalScoreSummary, TrialReadout,
-        };
-        use crate::ids::{ClinicalTrialId, DrugProgramId, TrialReadoutId};
-
-        let now = Utc::now();
-        let asset = asset("EVID");
-        let prog_id = DrugProgramId::new();
-        let dossier = AssetDossier {
+        let (now, a, pid) = (Utc::now(), asset("EVID"), DrugProgramId::new());
+        let d = AssetDossier {
             readouts: vec![DossierReadoutSummary {
                 nct_id: "NCT05550001".into(),
                 program_name: Some("EV-101 | Lead".into()),
                 readout: TrialReadout {
                     id: TrialReadoutId::new(),
                     trial_id: ClinicalTrialId::new(),
-                    asset_id: asset.id(),
-                    program_id: Some(prog_id),
+                    asset_id: a.id(),
+                    program_id: Some(pid),
                     title: "Phase 2 Top-Line".into(),
                     readout_date: Some(ymd(2026, 4, 10)),
                     source: ReadoutSource::PressRelease,
@@ -1120,7 +982,7 @@ mod tests {
                 },
             }],
             translational_assessments: vec![DossierTranslationalSummary {
-                program_id: prog_id,
+                program_id: pid,
                 program_name: "EV-101 | Lead".into(),
                 summary: TranslationalScoreSummary {
                     total_score: Some(dec!(72.0)),
@@ -1147,27 +1009,25 @@ mod tests {
                     boxed_warning: Some("SERIOUS INFECTIONS".into()),
                     has_boxed_warning: true,
                     is_soc_benchmark: true,
-                    ..fda_label(asset.id(), prog_id, "RINVOQ")
+                    ..fda_label(a.id(), pid, "RINVOQ")
                 },
                 FdaDrugLabel {
                     set_id: "s2".into(),
-                    ..fda_label(asset.id(), prog_id, "Methotrexate")
+                    ..fda_label(a.id(), pid, "Methotrexate")
                 },
             ],
-            ..base_dossier(asset, now)
+            ..base_dossier(a, now)
         };
-
-        let md = render_dossier_markdown(&dossier);
-        // Heading must NOT escape '|' as '\|'
-        assert!(md.contains("### EV-101 | Lead — 72.0/100 (Grade B) (2/5 pillars)"));
-        // Multi-line note collapsed to single line
-        assert!(md.contains("- **PK/PD & Target Engagement:** 2/5 — Line one Line two"));
-        // Translational flags included
-        assert!(md.contains("- **Flags:** Weak PK/PD target engagement (≤2/5)"));
-        // FDA drug column omits empty "(—)" and duplicate "(methotrexate)"
-        assert!(md.contains("| RINVOQ | NDA211675 |"));
-        assert!(md.contains("| Methotrexate | — |"));
-        assert!(!md.contains("RINVOQ (—)"));
-        assert!(!md.contains("Methotrexate (methotrexate)"));
+        let md = render_dossier_markdown(&d);
+        for s in [
+            "### EV-101 | Lead — 72.0/100 (Grade B) (2/5 pillars)",
+            "- **PK/PD & Target Engagement:** 2/5 — Line one Line two",
+            "- **Flags:** Weak PK/PD target engagement (≤2/5)",
+            "| RINVOQ | NDA211675 |",
+            "| Methotrexate | — |",
+        ] {
+            assert!(md.contains(s));
+        }
+        assert!(!md.contains("RINVOQ (—)") && !md.contains("Methotrexate (methotrexate)"));
     }
 }

@@ -25,40 +25,40 @@ fn tx(portfolio: PortfolioId, asset: AssetId, d: u32, kind: TransactionType) -> 
 fn prices(entries: &[(AssetId, Decimal)]) -> HashMap<AssetId, MarketData> {
     entries
         .iter()
-        .map(|(id, price)| (*id, MarketData::new(*id, *price, Utc::now())))
+        .map(|(id, p)| (*id, MarketData::new(*id, *p, Utc::now())))
         .collect()
 }
 
-#[tokio::test]
-async fn multi_currency_portfolio_lifecycle_with_store_cache_fees_dividends_and_splits() {
-    let store = Store::open_in_memory().unwrap();
-    let portfolio = store.get_or_create_default_portfolio().unwrap(); // USD base
-
-    let nvda = Asset::new(
+fn nvda_asset() -> Asset {
+    Asset::new(
         Ticker::new("NVDA"),
         "NVIDIA Corp.",
         "NASDAQ",
         Currency::Usd,
         AssetType::Stock,
-    );
-    let vwce = Asset::new(
+    )
+}
+
+fn vwce_asset() -> Asset {
+    Asset::new(
         Ticker::new("VWCE"),
         "Vanguard FTSE All-World",
         "XETRA",
         Currency::Eur,
         AssetType::Etf,
     )
-    .with_yahoo_symbol("VWCE.DE");
+    .with_yahoo_symbol("VWCE.DE")
+}
+
+#[tokio::test]
+async fn multi_currency_portfolio_lifecycle_with_store_cache_fees_dividends_and_splits() {
+    let store = Store::open_in_memory().unwrap();
+    let portfolio = store.get_or_create_default_portfolio().unwrap();
+    let (nvda, vwce) = (nvda_asset(), vwce_asset());
     store.upsert_asset(&nvda).unwrap();
     store.upsert_asset(&vwce).unwrap();
 
-    // NVDA (USD): Buy 1 @ $1000 + $5 fee -> 10:1 split -> 10 shares, basis $1005
-    //             Sell 4 @ $120 - $2 fee -> proceeds $478, cost of sold $402 -> realized +$76
-    //             Dividend $10 gross, $1.50 tax -> net +$8.50
-    //             Remaining 6 shares, cost basis $603; spot $130 -> market value $780, unrealized +$177
-    // VWCE (EUR): Buy 10 @ €100 + €0 fee with historical EUR/USD = 1.10 -> basis €1000 / $1100
-    //             Spot €110 @ EUR/USD = 1.20 -> value €1100 / $1320, unrealized +$220
-    let txs = [
+    for t in [
         tx(
             portfolio.id(),
             nvda.id(),
@@ -91,9 +91,8 @@ async fn multi_currency_portfolio_lifecycle_with_store_cache_fees_dividends_and_
         )
         .with_fx_rate(dec!(1.10))
         .unwrap(),
-    ];
-    for t in &txs {
-        store.upsert_transaction(t).unwrap();
+    ] {
+        store.upsert_transaction(&t).unwrap();
     }
 
     let provider = MockProvider::new()
@@ -108,7 +107,6 @@ async fn multi_currency_portfolio_lifecycle_with_store_cache_fees_dividends_and_
         .fx_rates(&[(Currency::Eur, Currency::Usd)])
         .await
         .unwrap();
-
     let snapshot = generate_snapshot(
         portfolio.base_currency(),
         &history,
@@ -120,12 +118,12 @@ async fn multi_currency_portfolio_lifecycle_with_store_cache_fees_dividends_and_
 
     assert_eq!(snapshot.base_currency(), Currency::Usd);
     assert_eq!(snapshot.positions().len(), 2);
-    assert_eq!(snapshot.total_cost_basis(), dec!(1703)); // 603 + 1100
-    assert_eq!(snapshot.total_market_value(), dec!(2100)); // 780 + 1320
+    assert_eq!(snapshot.total_cost_basis(), dec!(1703));
+    assert_eq!(snapshot.total_market_value(), dec!(2100));
     assert_eq!(snapshot.total_realized_pnl(), dec!(76));
-    assert_eq!(snapshot.total_unrealized_pnl(), dec!(397)); // 177 + 220
+    assert_eq!(snapshot.total_unrealized_pnl(), dec!(397));
     assert_eq!(snapshot.total_net_dividends(), dec!(8.50));
-    assert_eq!(snapshot.total_return(), dec!(481.50)); // 76 + 397 + 8.50
+    assert_eq!(snapshot.total_return(), dec!(481.50));
 }
 
 #[test]
@@ -172,13 +170,11 @@ fn closing_a_position_keeps_realized_pnl_and_dividends_but_drops_holding() {
             TransactionType::buy(dec!(5), dec!(200)).unwrap(),
         ),
     ];
-
-    let market = prices(&[(msft.id(), dec!(220))]);
     let snapshot = generate_snapshot(
         Currency::Usd,
         &history,
         &asset_map(&[apple, msft.clone()]),
-        &market,
+        &prices(&[(msft.id(), dec!(220))]),
         &FxRates::new(),
     )
     .unwrap();
@@ -187,7 +183,7 @@ fn closing_a_position_keeps_realized_pnl_and_dividends_but_drops_holding() {
     assert_eq!(snapshot.positions()[0].position().asset_id(), msft.id());
     assert_eq!(snapshot.total_realized_pnl(), dec!(500));
     assert_eq!(snapshot.total_net_dividends(), dec!(25.5));
-    assert_eq!(snapshot.total_return(), dec!(625.5)); // 500 + 100 + 25.5
+    assert_eq!(snapshot.total_return(), dec!(625.5));
 }
 
 #[test]
@@ -246,31 +242,18 @@ fn missing_price_and_oversell_fail_loud() {
 async fn multi_currency_historical_performance_end_to_end() {
     let store = Store::open_in_memory().unwrap();
     let portfolio = store.get_or_create_default_portfolio().unwrap();
-
-    let nvda = Asset::new(
-        Ticker::new("NVDA"),
-        "NVIDIA Corp.",
-        "NASDAQ",
-        Currency::Usd,
-        AssetType::Stock,
-    );
-    let vwce = Asset::new(
-        Ticker::new("VWCE"),
-        "Vanguard FTSE All-World",
-        "XETRA",
-        Currency::Eur,
-        AssetType::Etf,
-    )
-    .with_yahoo_symbol("VWCE.DE");
+    let (nvda, vwce) = (nvda_asset(), vwce_asset());
     store.upsert_asset(&nvda).unwrap();
     store.upsert_asset(&vwce).unwrap();
 
-    let d1 = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
-    let d2 = NaiveDate::from_ymd_opt(2024, 2, 1).unwrap();
-    let d3 = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
-    let d4 = NaiveDate::from_ymd_opt(2024, 4, 1).unwrap();
+    let (d1, d2, d3, d4) = (
+        NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(),
+        NaiveDate::from_ymd_opt(2024, 2, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2024, 3, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2024, 4, 1).unwrap(),
+    );
 
-    let txs = [
+    for t in [
         tx(
             portfolio.id(),
             nvda.id(),
@@ -297,9 +280,8 @@ async fn multi_currency_historical_performance_end_to_end() {
         )
         .with_fx_rate(dec!(1.10))
         .unwrap(),
-    ];
-    for t in &txs {
-        store.upsert_transaction(t).unwrap();
+    ] {
+        store.upsert_transaction(&t).unwrap();
     }
 
     let provider = MockProvider::new()
@@ -351,8 +333,6 @@ async fn multi_currency_historical_performance_end_to_end() {
     )
     .unwrap();
 
-    // End: NVDA 10 @ $130 = $1300; VWCE 10 @ €110 * 1.20 = $1320 -> $2620 total MV
-    // Cost basis: $1005 + $1100 = $2105; Net divs: $8.50; Total return = $515 + $8.50 = $523.50
     let last = perf.series.last().unwrap();
     assert_eq!(last.market_value, dec!(2620.00));
     assert_eq!(last.cost_basis, dec!(2105.00));
@@ -364,7 +344,6 @@ async fn multi_currency_historical_performance_end_to_end() {
         "unexpected TWR: {twr}"
     );
     let xirr = perf.xirr_pct.expect("xirr");
-    // ~24.9% gain over 90 days annualizes to ~(1.2487)^(365/90) - 1 ≈ 146%
     assert!(
         xirr > twr && xirr > dec!(140.00) && xirr < dec!(155.00),
         "unexpected XIRR: {xirr}"

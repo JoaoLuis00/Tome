@@ -13,7 +13,7 @@ use crate::ids::{AssetId, WatchlistId};
 use crate::market_data::{MarketDataProvider, QuoteSummary};
 
 use super::market::QuoteQuery;
-use super::{ApiError, AppState, resolve_asset_for_tx};
+use super::{ApiError, AppState, require_asset, require_row, resolve_asset_for_tx};
 
 #[derive(Deserialize)]
 pub(super) struct CreateWatchlistRequest {
@@ -61,7 +61,20 @@ pub(super) struct WatchlistItemResponse {
     quote: Option<QuoteSummary>,
 }
 
-// ---- Multi-Watchlist Endpoints ----
+fn validate_watchlist_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest(
+            "watchlist name cannot be empty".into(),
+        ));
+    }
+    if name.chars().count() > 64 {
+        return Err(ApiError::BadRequest(
+            "watchlist name must be 64 characters or fewer".into(),
+        ));
+    }
+    Ok(name.to_string())
+}
 
 pub(super) async fn list_watchlists<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
@@ -72,36 +85,29 @@ pub(super) async fn list_watchlists<P: MarketDataProvider>(
         watchlists.push(store.get_or_create_default_watchlist()?);
     }
     let counts = store.count_watchlist_members()?;
-    let out = watchlists
-        .into_iter()
-        .map(|wl| {
-            let count = counts.get(&wl.id).copied().unwrap_or(0);
-            WatchlistSummary::from_watchlist(wl, count)
-        })
-        .collect();
-    Ok(Json(out))
+    Ok(Json(
+        watchlists
+            .into_iter()
+            .map(|wl| {
+                let c = counts.get(&wl.id).copied().unwrap_or(0);
+                WatchlistSummary::from_watchlist(wl, c)
+            })
+            .collect(),
+    ))
 }
 
 pub(super) async fn create_watchlist<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<CreateWatchlistRequest>,
 ) -> Result<(StatusCode, Json<WatchlistSummary>), ApiError> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "watchlist name cannot be empty".into(),
-        ));
-    }
-    if name.chars().count() > 64 {
-        return Err(ApiError::BadRequest(
-            "watchlist name must be 64 characters or fewer".into(),
-        ));
-    }
+    let name = validate_watchlist_name(&req.name)?;
     let store = state.lock_store()?;
-    let wl = store.create_watchlist(name)?;
     Ok((
         StatusCode::CREATED,
-        Json(WatchlistSummary::from_watchlist(wl, 0)),
+        Json(WatchlistSummary::from_watchlist(
+            store.create_watchlist(&name)?,
+            0,
+        )),
     ))
 }
 
@@ -110,27 +116,18 @@ pub(super) async fn rename_watchlist<P: MarketDataProvider>(
     Path(id): Path<WatchlistId>,
     Json(req): Json<RenameWatchlistRequest>,
 ) -> Result<Json<WatchlistSummary>, ApiError> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "watchlist name cannot be empty".into(),
-        ));
-    }
-    if name.chars().count() > 64 {
-        return Err(ApiError::BadRequest(
-            "watchlist name must be 64 characters or fewer".into(),
-        ));
-    }
+    let name = validate_watchlist_name(&req.name)?;
     let store = state.lock_store()?;
-    if !store.rename_watchlist(id, name)? {
+    if !store.rename_watchlist(id, &name)? {
         return Err(ApiError::NotFound(format!("watchlist {id} not found")));
     }
-    let wl = store
-        .get_watchlist(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("watchlist {id} not found")))?;
-    let counts = store.count_watchlist_members()?;
-    let count = counts.get(&wl.id).copied().unwrap_or(0);
-    Ok(Json(WatchlistSummary::from_watchlist(wl, count)))
+    let wl = require_row(store.get_watchlist(id)?, "watchlist", id)?;
+    let c = store
+        .count_watchlist_members()?
+        .get(&wl.id)
+        .copied()
+        .unwrap_or(0);
+    Ok(Json(WatchlistSummary::from_watchlist(wl, c)))
 }
 
 pub(super) async fn delete_watchlist<P: MarketDataProvider>(
@@ -156,15 +153,11 @@ pub(super) async fn list_watchlist_items<P: MarketDataProvider>(
     Path(id): Path<WatchlistId>,
     Query(query): Query<QuoteQuery>,
 ) -> Result<Json<Vec<WatchlistItemResponse>>, ApiError> {
-    let assets = {
-        let store = state.lock_store()?;
-        if store.get_watchlist(id)?.is_none() {
-            return Err(ApiError::NotFound(format!("watchlist {id} not found")));
-        }
-        store.list_watchlist_members(id)?
-    };
-    let items = hydrate_watchlist_items(&state, assets, &query).await?;
-    Ok(Json(items))
+    let assets = state.with_store(|s| {
+        require_row(s.get_watchlist(id)?, "watchlist", id)?;
+        Ok(s.list_watchlist_members(id)?)
+    })?;
+    Ok(Json(hydrate_watchlist_items(&state, assets, &query).await?))
 }
 
 pub(super) async fn add_watchlist_member<P: MarketDataProvider>(
@@ -172,13 +165,10 @@ pub(super) async fn add_watchlist_member<P: MarketDataProvider>(
     Path(id): Path<WatchlistId>,
     Json(req): Json<AddWatchlistRequest>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
-    {
-        let store = state.lock_store()?;
-        if store.get_watchlist(id)?.is_none() {
-            return Err(ApiError::NotFound(format!("watchlist {id} not found")));
-        }
-    }
-
+    state.with_store(|s| {
+        require_row(s.get_watchlist(id)?, "watchlist", id)?;
+        Ok(())
+    })?;
     let asset = resolve_asset_for_tx(
         &state,
         req.asset_id,
@@ -187,27 +177,24 @@ pub(super) async fn add_watchlist_member<P: MarketDataProvider>(
         !req.no_lookup,
     )
     .await?;
-
-    let item = attach_and_quote(&state, id, asset).await?;
-    Ok((StatusCode::CREATED, Json(item)))
+    Ok((
+        StatusCode::CREATED,
+        Json(attach_and_quote(&state, id, asset).await?),
+    ))
 }
 
 pub(super) async fn add_watchlist_member_by_path<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path((id, asset_id)): Path<(WatchlistId, AssetId)>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
-    let asset = {
-        let store = state.lock_store()?;
-        if store.get_watchlist(id)?.is_none() {
-            return Err(ApiError::NotFound(format!("watchlist {id} not found")));
-        }
-        store
-            .get_asset(asset_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?
-    };
-
-    let item = attach_and_quote(&state, id, asset).await?;
-    Ok((StatusCode::CREATED, Json(item)))
+    let asset = state.with_store(|s| {
+        require_row(s.get_watchlist(id)?, "watchlist", id)?;
+        require_asset(s, asset_id)
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(attach_and_quote(&state, id, asset).await?),
+    ))
 }
 
 pub(super) async fn remove_watchlist_member<P: MarketDataProvider>(
@@ -215,9 +202,7 @@ pub(super) async fn remove_watchlist_member<P: MarketDataProvider>(
     Path((id, asset_id)): Path<(WatchlistId, AssetId)>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if store.get_watchlist(id)?.is_none() {
-        return Err(ApiError::NotFound(format!("watchlist {id} not found")));
-    }
+    require_row(store.get_watchlist(id)?, "watchlist", id)?;
     if !store.remove_watchlist_member(id, asset_id)? {
         return Err(ApiError::NotFound(format!(
             "asset {asset_id} is not on watchlist {id}"
@@ -226,28 +211,19 @@ pub(super) async fn remove_watchlist_member<P: MarketDataProvider>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---- Legacy Default-Watchlist Endpoints (`/api/watchlist`) ----
-
 pub(super) async fn list_watchlist<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(query): Query<QuoteQuery>,
 ) -> Result<Json<Vec<WatchlistItemResponse>>, ApiError> {
-    let assets = {
-        let store = state.lock_store()?;
-        store.list_watchlist()?
-    };
-    let items = hydrate_watchlist_items(&state, assets, &query).await?;
-    Ok(Json(items))
+    let assets = state.with_store(|s| Ok(s.list_watchlist()?))?;
+    Ok(Json(hydrate_watchlist_items(&state, assets, &query).await?))
 }
 
 pub(super) async fn add_watchlist_item<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<AddWatchlistRequest>,
 ) -> Result<(StatusCode, Json<WatchlistItemResponse>), ApiError> {
-    let wl_id = {
-        let store = state.lock_store()?;
-        store.get_or_create_default_watchlist()?.id
-    };
+    let wl_id = state.with_store(|s| Ok(s.get_or_create_default_watchlist()?.id))?;
     let asset = resolve_asset_for_tx(
         &state,
         req.asset_id,
@@ -256,9 +232,10 @@ pub(super) async fn add_watchlist_item<P: MarketDataProvider>(
         !req.no_lookup,
     )
     .await?;
-
-    let item = attach_and_quote(&state, wl_id, asset).await?;
-    Ok((StatusCode::CREATED, Json(item)))
+    Ok((
+        StatusCode::CREATED,
+        Json(attach_and_quote(&state, wl_id, asset).await?),
+    ))
 }
 
 pub(super) async fn remove_watchlist_item<P: MarketDataProvider>(
@@ -274,8 +251,6 @@ pub(super) async fn remove_watchlist_item<P: MarketDataProvider>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---- Helpers ----
-
 async fn hydrate_watchlist_items<P: MarketDataProvider>(
     state: &AppState<P>,
     assets: Vec<Asset>,
@@ -283,9 +258,7 @@ async fn hydrate_watchlist_items<P: MarketDataProvider>(
 ) -> Result<Vec<WatchlistItemResponse>, ApiError> {
     let ttl = Duration::seconds(query.ttl_secs.unwrap_or(60));
     let now = Utc::now();
-
-    let (mut quotes, misses) = {
-        let store = state.lock_store()?;
+    let (mut quotes, misses) = state.with_store(|store| {
         let mut quotes = HashMap::new();
         let mut misses = Vec::new();
         for asset in &assets {
@@ -300,16 +273,17 @@ async fn hydrate_watchlist_items<P: MarketDataProvider>(
                 misses.push(asset.clone());
             }
         }
-        (quotes, misses)
-    };
+        Ok((quotes, misses))
+    })?;
 
     if !misses.is_empty() {
         let provider = &state.provider;
-        let futures = misses.iter().map(|asset| async move {
-            let res = provider.quote_summary(asset).await;
-            (asset.clone(), res)
-        });
-        let fetched = join_all(futures).await;
+        let fetched = join_all(
+            misses
+                .iter()
+                .map(|a| async move { (a.clone(), provider.quote_summary(a).await) }),
+        )
+        .await;
         let store = state.lock_store()?;
         for (asset, result) in fetched {
             if let Ok(summary) = result {
@@ -333,13 +307,11 @@ async fn attach_and_quote<P: MarketDataProvider>(
     watchlist_id: WatchlistId,
     asset: Asset,
 ) -> Result<WatchlistItemResponse, ApiError> {
-    let cached_quote = {
-        let store = state.lock_store()?;
+    let cached = state.with_store(|store| {
         store.add_watchlist_member(watchlist_id, asset.id())?;
-        store.get_cached_quote(asset.market_symbol())?
-    };
-
-    let quote = match cached_quote {
+        Ok(store.get_cached_quote(asset.market_symbol())?)
+    })?;
+    let quote = match cached {
         Some(q) if Utc::now() - q.as_of <= Duration::seconds(60) => Some(q),
         fallback => match state.provider.quote_summary(&asset).await {
             Ok(fresh) => {
@@ -351,6 +323,5 @@ async fn attach_and_quote<P: MarketDataProvider>(
             Err(_) => fallback,
         },
     };
-
     Ok(WatchlistItemResponse { asset, quote })
 }

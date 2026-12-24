@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use rust_decimal::dec;
 
@@ -15,15 +16,13 @@ use crate::research_data::{
     PressReleaseProvider,
 };
 
-use super::{AppState, ResearchServices, router, sample_provider, send_json};
+use super::{AppState, ResearchServices, get_json, post_empty, router, sample_provider};
 
 #[tokio::test]
 async fn market_catalyst_calendar_syncs_merges_and_filters_by_stage_timeframe_and_specialists() {
     let store = Store::open_in_memory().unwrap();
-    let today = Utc::now().date_naive();
-    let now = Utc::now();
+    let (today, now) = (Utc::now().date_naive(), Utc::now());
 
-    // Seed a specialist biotech fund holding CYTK (unheld in portfolio)
     let fund = match store.get_tracked_fund_by_cik("0001263508").unwrap() {
         Some(existing) => existing,
         None => {
@@ -40,7 +39,6 @@ async fn market_catalyst_calendar_syncs_merges_and_filters_by_stage_timeframe_an
             f
         }
     };
-    use std::collections::HashMap;
     let cusip_mapping = CusipTickerMapping {
         cusip: "23282W605".into(),
         ticker: Some("CYTK".into()),
@@ -133,14 +131,12 @@ async fn market_catalyst_calendar_syncs_merges_and_filters_by_stage_timeframe_an
         press_releases: mock as Arc<dyn PressReleaseProvider>,
         ..ResearchServices::default()
     };
+    let app = router(
+        AppState::new(store, sample_provider(), Duration::minutes(15))
+            .with_research_services(services),
+    );
 
-    let state = AppState::new(store, sample_provider(), Duration::minutes(15))
-        .with_research_services(services);
-    let app = router(state);
-
-    // 1. Sync market catalyst feeds
-    let (status, sync_body) =
-        send_json(&app, Method::POST, "/api/catalysts/market/sync", None).await;
+    let (status, sync_body) = post_empty(&app, "/api/catalysts/market/sync").await;
     assert_eq!(status, StatusCode::OK, "sync failed: {sync_body}");
     assert_eq!(sync_body["synced_pdufa_count"].as_u64(), Some(1));
     assert_eq!(sync_body["synced_trials_count"].as_u64(), Some(1));
@@ -151,14 +147,7 @@ async fn market_catalyst_calendar_syncs_merges_and_filters_by_stage_timeframe_an
         Some(2)
     );
 
-    // 2. Filter by specialist_only=true + days=60 -> only CYTK PDUFA (30d)
-    let (status, body) = send_json(
-        &app,
-        Method::GET,
-        "/api/catalysts/market?specialist_only=true&days=60",
-        None,
-    )
-    .await;
+    let (status, body) = get_json(&app, "/api/catalysts/market?specialist_only=true&days=60").await;
     assert_eq!(status, StatusCode::OK);
     let events = body["events"].as_array().unwrap();
     assert_eq!(events.len(), 1);
@@ -170,14 +159,7 @@ async fn market_catalyst_calendar_syncs_merges_and_filters_by_stage_timeframe_an
         Some("Baker Bros")
     );
 
-    // 3. Filter by stage=conference -> NUVL ASCO
-    let (status, conf_body) = send_json(
-        &app,
-        Method::GET,
-        "/api/catalysts/market?stage=conference",
-        None,
-    )
-    .await;
+    let (status, conf_body) = get_json(&app, "/api/catalysts/market?stage=conference").await;
     assert_eq!(status, StatusCode::OK);
     let conf_events = conf_body["events"].as_array().unwrap();
     assert_eq!(conf_events.len(), 1);

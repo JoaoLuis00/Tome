@@ -1,17 +1,3 @@
-//! Translational & Modality-Fit Forensics REST handlers:
-//! - Modality PK/PD Window Simulator:
-//!   `POST /api/research/pkpd/simulate`
-//!   `GET/PUT /api/research/programs/{id}/pkpd-spec`
-//! - Surrogate Biomarker Registry & 4-Link Translational Chain Auditor:
-//!   `GET /api/research/surrogates`
-//!   `POST /api/research/surrogacy/evaluate`
-//!   `GET/PUT /api/research/programs/{id}/translational-chain`
-//! - Preclinical Study Trap Rubric:
-//!   `GET/PUT /api/research/programs/{id}/preclinical-audit`
-//! - Modality-Fit Kill-Switch & Oncology Escape-Pathway Stress Tester:
-//!   `POST /api/research/modality-fit/evaluate`
-//!   `GET/PUT /api/research/programs/{id}/modality-audit`
-
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -36,15 +22,12 @@ use crate::engine::surrogacy::{
 use crate::engine::translational_forensics::simulate_modality_pk_pd;
 use crate::market_data::MarketDataProvider;
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, opt_trimmed};
 
 const PATHWAY_CACHE_TTL_HOURS: i64 = 24;
 const PATHWAY_FETCH_LIMIT: usize = 50;
 
-pub(super) fn routes<P>() -> Router<AppState<P>>
-where
-    P: MarketDataProvider + Send + Sync + 'static,
-{
+pub(super) fn routes<P: MarketDataProvider + Send + Sync + 'static>() -> Router<AppState<P>> {
     Router::new()
         .route("/api/research/pkpd/simulate", post(simulate_pkpd_inline))
         .route(
@@ -74,10 +57,6 @@ where
         )
 }
 
-// ---------------------------------------------------------------------------
-// 1. Modality PK/PD Simulator
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct PutProgramPkPdSpecRequest {
     spec: ModalityPkPdSpec,
@@ -100,19 +79,16 @@ struct ProgramPkPdSpecResponse {
 async fn simulate_pkpd_inline(
     Json(spec): Json<ModalityPkPdSpec>,
 ) -> Result<Json<PkPdSimulationResult>, ApiError> {
-    let result = simulate_modality_pk_pd(&spec).map_err(ApiError::BadRequest)?;
-    Ok(Json(result))
+    Ok(Json(
+        simulate_modality_pk_pd(&spec).map_err(ApiError::BadRequest)?,
+    ))
 }
 
 async fn get_program_pkpd_spec<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(program_id): Path<String>,
 ) -> Result<Json<ProgramPkPdSpecResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_program_pkpd_spec(&program_id)?
-    };
-    let Some(saved) = saved else {
+    let Some(saved) = state.with_store(|s| Ok(s.get_program_pkpd_spec(&program_id)?))? else {
         return Ok(Json(ProgramPkPdSpecResponse {
             program_id,
             spec: None,
@@ -139,15 +115,14 @@ async fn put_program_pkpd_spec<P: MarketDataProvider>(
     Json(body): Json<PutProgramPkPdSpecRequest>,
 ) -> Result<Json<ProgramPkPdSpecResponse>, ApiError> {
     let simulation = simulate_modality_pk_pd(&body.spec).map_err(ApiError::BadRequest)?;
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_program_pkpd_spec(
+    let saved = state.with_store(|s| {
+        Ok(s.upsert_program_pkpd_spec(
             &program_id,
             &body.spec,
             body.pubchem.as_ref(),
             body.chembl_split.as_ref(),
-        )?
-    };
+        )?)
+    })?;
     Ok(Json(ProgramPkPdSpecResponse {
         program_id: saved.program_id,
         spec: Some(saved.spec),
@@ -157,10 +132,6 @@ async fn put_program_pkpd_spec<P: MarketDataProvider>(
         updated_at: Some(saved.updated_at),
     }))
 }
-
-// ---------------------------------------------------------------------------
-// 2. Surrogate Registry & 4-Link Translational Chain Auditor
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
 struct SurrogatesQuery {
@@ -195,45 +166,30 @@ fn parse_surrogate_ta(raw: &str) -> Result<SurrogateTherapeuticArea, ApiError> {
 async fn list_surrogates(
     Query(query): Query<SurrogatesQuery>,
 ) -> Result<Json<SurrogatesListResponse>, ApiError> {
-    let ta_filter = query
-        .ta
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(parse_surrogate_ta)
+    let ta_filter = opt_trimmed(query.ta.as_deref())
+        .map(|s| parse_surrogate_ta(&s))
         .transpose()?;
-    let q_filter = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-
-    let surrogates: Vec<SurrogateCalibrationEntry> = seeded_surrogate_registry()
+    let q_filter = opt_trimmed(query.q.as_deref()).map(|s| s.to_ascii_lowercase());
+    let surrogates: Vec<_> = seeded_surrogate_registry()
         .into_iter()
-        .filter(|entry| ta_filter.is_none_or(|ta| entry.therapeutic_area == ta))
-        .filter(|entry| {
-            let Some(ref needle) = q_filter else {
-                return true;
-            };
-            entry.id.to_ascii_lowercase().contains(needle)
-                || entry.biomarker_name.to_ascii_lowercase().contains(needle)
-                || entry
-                    .aliases
-                    .iter()
-                    .any(|a| a.to_ascii_lowercase().contains(needle))
-                || entry
-                    .indication_context
-                    .to_ascii_lowercase()
-                    .contains(needle)
-                || entry
-                    .clinical_endpoint
-                    .to_ascii_lowercase()
-                    .contains(needle)
-                || entry.rationale.to_ascii_lowercase().contains(needle)
+        .filter(|e| ta_filter.is_none_or(|ta| e.therapeutic_area == ta))
+        .filter(|e| {
+            q_filter.as_ref().is_none_or(|needle| {
+                [
+                    &e.id,
+                    &e.biomarker_name,
+                    &e.indication_context,
+                    &e.clinical_endpoint,
+                    &e.rationale,
+                ]
+                .into_iter()
+                .any(|s| s.to_ascii_lowercase().contains(needle))
+                    || e.aliases
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(needle))
+            })
         })
         .collect();
-
     Ok(Json(SurrogatesListResponse {
         count: surrogates.len(),
         surrogates,
@@ -260,10 +216,6 @@ eval_saved_handlers! {
     eval: evaluate_translational_chain,
 }
 
-// ---------------------------------------------------------------------------
-// 3. Preclinical Study Trap Rubric
-// ---------------------------------------------------------------------------
-
 eval_saved_handlers! {
     resp: ProgramPreclinicalAuditResponse,
     key: program_id,
@@ -277,10 +229,6 @@ eval_saved_handlers! {
     store_put: upsert_preclinical_study_audit,
     eval: audit_preclinical_study,
 }
-
-// ---------------------------------------------------------------------------
-// 4. Modality-Fit Kill-Switch & Oncology Escape-Pathway Stress Tester
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct EvaluateModalityFitRequest {
@@ -305,9 +253,6 @@ struct ProgramModalityAuditResponse {
     updated_at: Option<DateTime<Utc>>,
 }
 
-/// Resolves pathway edges for an escape stress test when the caller did not supply
-/// explicit edges: checks `target_pathway_edges_cache` first (24h TTL), then falls
-/// back to `state.research.pathway_provider` without holding the store mutex across `.await`.
 async fn resolve_escape_edges<P: MarketDataProvider>(
     state: &AppState<P>,
     mut input: EscapeStressTestInput,
@@ -316,51 +261,48 @@ async fn resolve_escape_edges<P: MarketDataProvider>(
     if !input.edges.is_empty() || symbol.is_empty() {
         return Ok(input);
     }
-
-    let cached: Option<Vec<PathwayInteractionEdge>> = {
-        let store = state.lock_store()?;
-        store
+    let cached: Option<Vec<PathwayInteractionEdge>> = state.with_store(|store| {
+        Ok(store
             .get_target_pathway_edges_cache(&symbol)?
-            .filter(|entry| {
-                Utc::now() - entry.fetched_at < Duration::hours(PATHWAY_CACHE_TTL_HOURS)
-            })
-            .map(|entry| entry.edges)
-    };
-
+            .filter(|e| Utc::now() - e.fetched_at < Duration::hours(PATHWAY_CACHE_TTL_HOURS))
+            .map(|e| e.edges))
+    })?;
     if let Some(edges) = cached {
         input.edges = edges;
         return Ok(input);
     }
-
-    let provider = state.research.pathway_provider.clone();
-    if let Ok(fetched) = provider
+    if let Ok(fetched) = state
+        .research
+        .pathway_provider
         .fetch_pathway_interactions(&symbol, PATHWAY_FETCH_LIMIT)
         .await
         && !fetched.is_empty()
     {
-        let store = state.lock_store()?;
-        let _ = store.upsert_target_pathway_edges_cache(&symbol, &fetched);
+        let _ = state.with_store(|s| Ok(s.upsert_target_pathway_edges_cache(&symbol, &fetched)?));
         input.edges = fetched;
     }
-
     Ok(input)
+}
+
+async fn eval_escape<P: MarketDataProvider>(
+    state: &AppState<P>,
+    escape: Option<EscapeStressTestInput>,
+) -> Result<Option<EscapePathwayStressTest>, ApiError> {
+    match escape {
+        Some(e) => Ok(Some(stress_test_escape_pathways(
+            &resolve_escape_edges(state, e).await?,
+        ))),
+        None => Ok(None),
+    }
 }
 
 async fn evaluate_modality_fit_inline<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(body): Json<EvaluateModalityFitRequest>,
 ) -> Result<Json<EvaluateModalityFitResponse>, ApiError> {
-    let assessment = evaluate_modality_fit(&body.modality_fit);
-    let escape_stress_test = match body.escape_stress_test {
-        Some(escape_input) => {
-            let resolved = resolve_escape_edges(&state, escape_input).await?;
-            Some(stress_test_escape_pathways(&resolved))
-        }
-        None => None,
-    };
     Ok(Json(EvaluateModalityFitResponse {
-        assessment,
-        escape_stress_test,
+        assessment: evaluate_modality_fit(&body.modality_fit),
+        escape_stress_test: eval_escape(&state, body.escape_stress_test).await?,
     }))
 }
 
@@ -368,11 +310,7 @@ async fn get_program_modality_audit<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(program_id): Path<String>,
 ) -> Result<Json<ProgramModalityAuditResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.get_program_modality_audit(&program_id)?
-    };
-    let Some(saved) = saved else {
+    let Some(saved) = state.with_store(|s| Ok(s.get_program_modality_audit(&program_id)?))? else {
         return Ok(Json(ProgramModalityAuditResponse {
             program_id,
             modality_fit: None,
@@ -383,13 +321,7 @@ async fn get_program_modality_audit<P: MarketDataProvider>(
         }));
     };
     let assessment = evaluate_modality_fit(&saved.input);
-    let escape_stress_test = match saved.escape_input.clone() {
-        Some(escape_input) => {
-            let resolved = resolve_escape_edges(&state, escape_input).await?;
-            Some(stress_test_escape_pathways(&resolved))
-        }
-        None => None,
-    };
+    let escape_stress_test = eval_escape(&state, saved.escape_input.clone()).await?;
     Ok(Json(ProgramModalityAuditResponse {
         program_id: saved.program_id,
         modality_fit: Some(saved.input),
@@ -405,22 +337,15 @@ async fn put_program_modality_audit<P: MarketDataProvider>(
     Path(program_id): Path<String>,
     Json(body): Json<EvaluateModalityFitRequest>,
 ) -> Result<Json<ProgramModalityAuditResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_program_modality_audit(
+    let saved = state.with_store(|s| {
+        Ok(s.upsert_program_modality_audit(
             &program_id,
             &body.modality_fit,
             body.escape_stress_test.as_ref(),
-        )?
-    };
+        )?)
+    })?;
     let assessment = evaluate_modality_fit(&saved.input);
-    let escape_stress_test = match saved.escape_input.clone() {
-        Some(escape_input) => {
-            let resolved = resolve_escape_edges(&state, escape_input).await?;
-            Some(stress_test_escape_pathways(&resolved))
-        }
-        None => None,
-    };
+    let escape_stress_test = eval_escape(&state, saved.escape_input.clone()).await?;
     Ok(Json(ProgramModalityAuditResponse {
         program_id: saved.program_id,
         modality_fit: Some(saved.input),
@@ -436,10 +361,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::http::{Method, StatusCode};
+    use axum::http::StatusCode;
     use rust_decimal::dec;
     use serde_json::json;
 
+    use crate::app::server::test_support::{get_json, post_json, put_json, test_state};
     use crate::app::server::{ResearchServices, router};
     use crate::domain::clinical_evidence::TherapeuticArea;
     use crate::domain::modality_fit::{
@@ -480,8 +406,6 @@ mod tests {
         }
     }
 
-    use crate::app::server::test_support::{send_json, test_state};
-
     #[tokio::test]
     async fn pkpd_simulate_and_program_spec_roundtrip() {
         let app = router(test_state());
@@ -499,90 +423,72 @@ mod tests {
             herg_ic50_nm: Some(dec!(2000)),
         };
 
-        // Stateless simulation
-        let (status, sim) = send_json(
+        let (st, sim) = post_json(
             &app,
-            Method::POST,
             "/api/research/pkpd/simulate",
-            Some(serde_json::to_value(&spec).unwrap()),
+            serde_json::to_value(&spec).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(sim["modality"], "small_molecule");
+        assert_eq!(
+            (st, sim["modality"].as_str()),
+            (StatusCode::OK, Some("small_molecule"))
+        );
         assert!(sim["curve"].as_array().unwrap().len() >= 10);
 
-        // GET before PUT returns null fields
-        let (status, empty) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-1/pkpd-spec",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(empty["spec"].is_null());
-        assert!(empty["simulation"].is_null());
+        let (st, empty) = get_json(&app, "/api/research/programs/prog-1/pkpd-spec").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(empty["spec"].is_null() && empty["simulation"].is_null());
 
-        // PUT persists and returns live simulation
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/programs/prog-1/pkpd-spec",
-            Some(json!({ "spec": spec })),
+            json!({ "spec": spec }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["program_id"], "prog-1");
-        assert_eq!(saved["simulation"]["modality"], "small_molecule");
+        assert_eq!(
+            (
+                st,
+                saved["program_id"].as_str(),
+                saved["simulation"]["modality"].as_str()
+            ),
+            (StatusCode::OK, Some("prog-1"), Some("small_molecule"))
+        );
 
-        // GET reloads persisted spec + live simulation
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-1/pkpd-spec",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["spec"]["modality"], "small_molecule");
-        assert_eq!(loaded["simulation"]["modality"], "small_molecule");
+        let (st, loaded) = get_json(&app, "/api/research/programs/prog-1/pkpd-spec").await;
+        assert_eq!(
+            (
+                st,
+                loaded["spec"]["modality"].as_str(),
+                loaded["simulation"]["modality"].as_str()
+            ),
+            (
+                StatusCode::OK,
+                Some("small_molecule"),
+                Some("small_molecule")
+            )
+        );
     }
 
     #[tokio::test]
     async fn surrogates_list_filter_and_translational_chain_roundtrip() {
         let app = router(test_state());
+        let (st, all) = get_json(&app, "/api/research/surrogates").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(all["count"].as_u64().unwrap() >= 15);
 
-        // Unfiltered list
-        let (status, all) = send_json(&app, Method::GET, "/api/research/surrogates", None).await;
-        assert_eq!(status, StatusCode::OK);
-        let total = all["count"].as_u64().unwrap();
-        assert!(total >= 15);
-
-        // Filter by TA + query
-        let (status, filtered) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/surrogates?ta=oncology&q=pfs",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+        let (st, filtered) = get_json(&app, "/api/research/surrogates?ta=oncology&q=pfs").await;
+        assert_eq!(st, StatusCode::OK);
         assert!(filtered["count"].as_u64().unwrap() >= 1);
         for item in filtered["surrogates"].as_array().unwrap() {
             assert_eq!(item["therapeutic_area"], "oncology");
         }
+        assert_eq!(
+            get_json(&app, "/api/research/surrogates?ta=invalid_ta")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
 
-        // Invalid TA -> 400
-        let (status, _) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/surrogates?ta=invalid_ta",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        // Stateless evaluate + program PUT/GET
         let chain = TranslationalChainInput {
             program_name: "PROG-SURR".into(),
             link1_exposure: Link1ExposureInput::default(),
@@ -590,37 +496,38 @@ mod tests {
             link3_pd_biomarker: Link3PdBiomarkerInput::default(),
             link4_surrogacy: Link4SurrogacyInput::default(),
         };
-
-        let (status, eval) = send_json(
+        let (st, eval) = post_json(
             &app,
-            Method::POST,
             "/api/research/surrogacy/evaluate",
-            Some(serde_json::to_value(&chain).unwrap()),
+            serde_json::to_value(&chain).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(eval["program_name"], "PROG-SURR");
-        assert_eq!(eval["links"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            (
+                st,
+                eval["program_name"].as_str(),
+                eval["links"].as_array().unwrap().len()
+            ),
+            (StatusCode::OK, Some("PROG-SURR"), 4)
+        );
 
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/programs/prog-2/translational-chain",
-            Some(serde_json::to_value(&chain).unwrap()),
+            serde_json::to_value(&chain).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["audit"]["program_name"], "PROG-SURR");
+        assert_eq!(
+            (st, saved["audit"]["program_name"].as_str()),
+            (StatusCode::OK, Some("PROG-SURR"))
+        );
 
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-2/translational-chain",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["input"]["program_name"], "PROG-SURR");
+        let (st, loaded) =
+            get_json(&app, "/api/research/programs/prog-2/translational-chain").await;
+        assert_eq!(
+            (st, loaded["input"]["program_name"].as_str()),
+            (StatusCode::OK, Some("PROG-SURR"))
+        );
     }
 
     #[tokio::test]
@@ -640,28 +547,31 @@ mod tests {
             vehicle_or_formulation_artifact: true,
             vehicle_notes: "DMSO 50%".into(),
         };
-
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/programs/prog-3/preclinical-audit",
-            Some(serde_json::to_value(&preclin).unwrap()),
+            serde_json::to_value(&preclin).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["audit"]["translatability_tier"], "high_trap_risk");
+        assert_eq!(
+            (st, saved["audit"]["translatability_tier"].as_str()),
+            (StatusCode::OK, Some("high_trap_risk"))
+        );
         assert!(!saved["audit"]["red_flags"].as_array().unwrap().is_empty());
 
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-3/preclinical-audit",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["input"]["study_label"], "Prophylactic xenograft");
-        assert_eq!(loaded["audit"]["translatability_tier"], "high_trap_risk");
+        let (st, loaded) = get_json(&app, "/api/research/programs/prog-3/preclinical-audit").await;
+        assert_eq!(
+            (
+                st,
+                loaded["input"]["study_label"].as_str(),
+                loaded["audit"]["translatability_tier"].as_str()
+            ),
+            (
+                StatusCode::OK,
+                Some("Prophylactic xenograft"),
+                Some("high_trap_risk")
+            )
+        );
     }
 
     #[tokio::test]
@@ -690,13 +600,10 @@ mod tests {
                 },
             ],
         });
-
-        let state = test_state().with_research_services(ResearchServices {
+        let app = router(test_state().with_research_services(ResearchServices {
             pathway_provider: provider,
             ..ResearchServices::default()
-        });
-        let app = router(state);
-
+        }));
         let modality_fit = ModalityFitInput {
             target_symbol: "EGFR".into(),
             modality: DrugModality::SmallMolecule,
@@ -721,48 +628,39 @@ mod tests {
             combination_targets: vec!["MET".into()],
             excluded_biomarkers: vec![],
         };
+        let body = json!({ "modality_fit": modality_fit, "escape_stress_test": escape_input });
 
-        // First call: cache miss -> calls provider once & populates SQLite cache
-        let (status, resp1) = send_json(
-            &app,
-            Method::POST,
-            "/api/research/modality-fit/evaluate",
-            Some(json!({
-                "modality_fit": modality_fit,
-                "escape_stress_test": escape_input,
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(resp1["assessment"]["target_symbol"], "EGFR");
-        assert_eq!(resp1["escape_stress_test"]["status"], "evaluated");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (st, r1) = post_json(&app, "/api/research/modality-fit/evaluate", body.clone()).await;
+        assert_eq!(
+            (
+                st,
+                r1["assessment"]["target_symbol"].as_str(),
+                r1["escape_stress_test"]["status"].as_str(),
+                calls.load(Ordering::SeqCst)
+            ),
+            (StatusCode::OK, Some("EGFR"), Some("evaluated"), 1)
+        );
 
-        // Second call via PUT + GET on program: should hit SQLite cache (provider still called once)
-        let (status, saved) = send_json(
-            &app,
-            Method::PUT,
-            "/api/research/programs/prog-4/modality-audit",
-            Some(json!({
-                "modality_fit": modality_fit,
-                "escape_stress_test": escape_input,
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["escape_stress_test"]["status"], "evaluated");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (st, saved) =
+            put_json(&app, "/api/research/programs/prog-4/modality-audit", body).await;
+        assert_eq!(
+            (
+                st,
+                saved["escape_stress_test"]["status"].as_str(),
+                calls.load(Ordering::SeqCst)
+            ),
+            (StatusCode::OK, Some("evaluated"), 1)
+        );
 
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-4/modality-audit",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["modality_fit"]["target_symbol"], "EGFR");
-        assert_eq!(loaded["escape_stress_test"]["status"], "evaluated");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (st, loaded) = get_json(&app, "/api/research/programs/prog-4/modality-audit").await;
+        assert_eq!(
+            (
+                st,
+                loaded["modality_fit"]["target_symbol"].as_str(),
+                loaded["escape_stress_test"]["status"].as_str(),
+                calls.load(Ordering::SeqCst)
+            ),
+            (StatusCode::OK, Some("EGFR"), Some("evaluated"), 1)
+        );
     }
 }

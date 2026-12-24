@@ -131,37 +131,25 @@ impl Notifier {
     ) -> Result<(), String> {
         match channel.kind {
             NotificationChannelKind::Ntfy => {
-                let cfg: NtfyConfig = serde_json::from_str(&channel.config_json)
-                    .map_err(|e| format!("invalid ntfy config: {e}"))?;
-                let base = cfg
-                    .server_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let cfg: NtfyConfig = parse_cfg(&channel.config_json, "ntfy")?;
+                let base = non_empty(&cfg.server_url)
                     .unwrap_or(DEFAULT_NTFY_SERVER)
                     .trim_end_matches('/');
-                let topic = cfg.topic.trim().trim_start_matches('/');
-
-                // Use ntfy's JSON publish API so UTF-8 titles (em-dashes, quotes, ®, ™)
-                // and control characters never break HTTP/1.1 header serialization.
                 let payload = NtfyJsonPayload {
-                    topic,
+                    topic: cfg.topic.trim().trim_start_matches('/'),
                     title: truncate_chars(&strip_controls(title), 200),
                     message: body,
                     priority: ntfy_prio,
                     tags: ntfy_tags,
                 };
                 let mut req = self.client.post(base).json(&payload);
-                if let Some(ref token) = cfg.token
-                    && !token.trim().is_empty()
-                {
-                    req = req.bearer_auth(token.trim());
+                if let Some(token) = non_empty(&cfg.token) {
+                    req = req.bearer_auth(token);
                 }
                 send_and_check(req, "ntfy").await
             }
             NotificationChannelKind::Discord => {
-                let cfg: DiscordConfig = serde_json::from_str(&channel.config_json)
-                    .map_err(|e| format!("invalid discord config: {e}"))?;
+                let cfg: DiscordConfig = parse_cfg(&channel.config_json, "discord")?;
                 let content = truncate_chars(&format!("**{title}**\n{body}"), 1950);
                 let req = self
                     .client
@@ -170,8 +158,7 @@ impl Notifier {
                 send_and_check(req, "discord").await
             }
             NotificationChannelKind::Telegram => {
-                let cfg: TelegramConfig = serde_json::from_str(&channel.config_json)
-                    .map_err(|e| format!("invalid telegram config: {e}"))?;
+                let cfg: TelegramConfig = parse_cfg(&channel.config_json, "telegram")?;
                 let url = format!(
                     "https://api.telegram.org/bot{}/sendMessage",
                     cfg.bot_token.trim()
@@ -185,23 +172,26 @@ impl Notifier {
                 send_and_check(req, "telegram").await
             }
             NotificationChannelKind::Webhook => {
-                let cfg: WebhookConfig = serde_json::from_str(&channel.config_json)
-                    .map_err(|e| format!("invalid webhook config: {e}"))?;
+                let cfg: WebhookConfig = parse_cfg(&channel.config_json, "webhook")?;
                 let mut req = self.client.post(cfg.url.trim()).json(webhook_payload);
                 if let (Some(name), Some(val)) = (
-                    cfg.secret_header_name
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty()),
-                    cfg.secret_header_value
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty()),
+                    non_empty(&cfg.secret_header_name),
+                    non_empty(&cfg.secret_header_value),
                 ) {
-                    req = req.header(name.trim(), val.trim());
+                    req = req.header(name, val);
                 }
                 send_and_check(req, "webhook").await
             }
         }
     }
+}
+
+fn non_empty(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_cfg<'a, T: serde::Deserialize<'a>>(raw: &'a str, label: &str) -> Result<T, String> {
+    serde_json::from_str(raw).map_err(|e| format!("invalid {label} config: {e}"))
 }
 
 #[derive(Serialize)]

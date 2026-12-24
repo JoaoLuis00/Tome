@@ -1,38 +1,40 @@
-use super::{sample_asset, store};
-use chrono::{NaiveDate, Utc};
+use super::{d, sample_asset, store};
+use crate::domain::discovery::{
+    Discovery13dgFiling, DiscoveryCandidateState, DiscoveryStateKind, DiscoveryTrialInflection,
+    TrialInflectionKind,
+};
+use crate::domain::funds::{FundCategory, TrackedFund};
+use crate::domain::scorecard::{RuleStatus, ScorecardRuleKey, ScorecardRuleOverride};
+use crate::ids::TrackedFundId;
+use chrono::Utc;
 use rust_decimal::dec;
 
 #[test]
 fn scorecard_overrides_round_trip_and_delete() {
-    use crate::domain::scorecard::{RuleStatus, ScorecardRuleKey, ScorecardRuleOverride};
-
     let store = store();
     let asset = sample_asset("VKTX", "NASDAQ");
     store.upsert_asset(&asset).unwrap();
-
-    let now = Utc::now();
-    let ov = ScorecardRuleOverride {
-        asset_id: asset.id(),
-        rule_key: ScorecardRuleKey::Rule2AcquirerValue,
-        status_override: Some(RuleStatus::Pass),
-        rationale: "Obesity bolt-on".into(),
-        named_competitors: None,
-        cross_moa_note: None,
-        acquirer_fit_note: Some("LLY / NVO".into()),
-        competing_p23_trial_count: None,
-        updated_at: now,
-    };
-    store.upsert_scorecard_override(&ov).unwrap();
-
+    store
+        .upsert_scorecard_override(&ScorecardRuleOverride {
+            asset_id: asset.id(),
+            rule_key: ScorecardRuleKey::Rule2AcquirerValue,
+            status_override: Some(RuleStatus::Pass),
+            rationale: "Obesity bolt-on".into(),
+            named_competitors: None,
+            cross_moa_note: None,
+            acquirer_fit_note: Some("LLY / NVO".into()),
+            competing_p23_trial_count: None,
+            updated_at: Utc::now(),
+        })
+        .unwrap();
     let map = store.list_scorecard_overrides(asset.id()).unwrap();
-    assert_eq!(map.len(), 1);
     assert_eq!(
-        map[&ScorecardRuleKey::Rule2AcquirerValue].status_override,
-        Some(RuleStatus::Pass)
-    );
-    assert_eq!(
-        store.list_all_scorecard_overrides_grouped().unwrap().len(),
-        1
+        (
+            map.len(),
+            map[&ScorecardRuleKey::Rule2AcquirerValue].status_override,
+            store.list_all_scorecard_overrides_grouped().unwrap().len()
+        ),
+        (1, Some(RuleStatus::Pass), 1)
     );
     assert!(
         store
@@ -49,15 +51,7 @@ fn scorecard_overrides_round_trip_and_delete() {
 
 #[test]
 fn discovery_state_13dg_and_trial_inflections_round_trip() {
-    use crate::domain::discovery::{
-        Discovery13dgFiling, DiscoveryCandidateState, DiscoveryStateKind, DiscoveryTrialInflection,
-        TrialInflectionKind,
-    };
-    use crate::domain::funds::{FundCategory, TrackedFund};
-    use crate::ids::TrackedFundId;
-
-    let store = store();
-    let now = Utc::now();
+    let (store, now) = (store(), Utc::now());
     let fund = match store.get_tracked_fund_by_cik("0001346824").unwrap() {
         Some(existing) => existing,
         None => {
@@ -75,31 +69,32 @@ fn discovery_state_13dg_and_trial_inflections_round_trip() {
         }
     };
 
-    // Candidate state
-    let state = DiscoveryCandidateState {
-        candidate_key: "ticker:GPCR".into(),
-        ticker: Some("GPCR".into()),
-        state: DiscoveryStateKind::Snoozed,
-        snooze_until: Some(NaiveDate::from_ymd_opt(2027, 1, 15).unwrap()),
-        reason: "Waiting for Phase 2b start".into(),
-        updated_at: now,
-    };
-    store.upsert_discovery_candidate_state(&state).unwrap();
+    store
+        .upsert_discovery_candidate_state(&DiscoveryCandidateState {
+            candidate_key: "ticker:GPCR".into(),
+            ticker: Some("GPCR".into()),
+            state: DiscoveryStateKind::Snoozed,
+            snooze_until: Some(d(2027, 1, 15)),
+            reason: "Waiting for Phase 2b start".into(),
+            updated_at: now,
+        })
+        .unwrap();
     let states = store.list_discovery_candidate_states().unwrap();
-    assert_eq!(states.len(), 1);
-    assert_eq!(states[0].candidate_key, "ticker:GPCR");
     assert_eq!(
-        states[0].snooze_until,
-        Some(NaiveDate::from_ymd_opt(2027, 1, 15).unwrap())
+        (
+            states.len(),
+            states[0].candidate_key.as_str(),
+            states[0].snooze_until
+        ),
+        (1, "ticker:GPCR", Some(d(2027, 1, 15)))
     );
 
-    // 13D/13G filings cache
     let f = Discovery13dgFiling {
         accession_number: "0001346824-26-000123".into(),
         fund_id: fund.id,
-        fund_short_name: fund.short_name.clone(),
+        fund_short_name: fund.short_name,
         form_type: "SC 13G".into(),
-        filing_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
+        filing_date: d(2026, 12, 12),
         subject_company: "Structure Therapeutics Inc.".into(),
         subject_cik: Some("0001888888".into()),
         cusip: Some("86366E106".into()),
@@ -118,13 +113,12 @@ fn discovery_state_13dg_and_trial_inflections_round_trip() {
     );
     assert_eq!(
         store
-            .list_discovery_13dg_filings(Some(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()))
+            .list_discovery_13dg_filings(Some(d(2026, 12, 1)))
             .unwrap()
             .len(),
         1
     );
 
-    // Trial inflections cache
     let inf = DiscoveryTrialInflection {
         nct_id: "NCT06412345".into(),
         brief_title: "ORIGIN-3 Phase 3 Atacicept".into(),
@@ -136,8 +130,8 @@ fn discovery_state_13dg_and_trial_inflections_round_trip() {
         conditions: vec!["IgAN".into()],
         interventions: vec!["atacicept".into()],
         enrollment: Some(250),
-        start_date: Some(NaiveDate::from_ymd_opt(2025, 3, 1).unwrap()),
-        primary_completion_date: Some(NaiveDate::from_ymd_opt(2027, 6, 15).unwrap()),
+        start_date: Some(d(2025, 3, 1)),
+        primary_completion_date: Some(d(2027, 6, 15)),
         allocation: Some("RANDOMIZED".into()),
         fetched_at: now,
     };
@@ -146,13 +140,14 @@ fn discovery_state_13dg_and_trial_inflections_round_trip() {
         1
     );
     let trials = store.list_discovery_trial_inflections().unwrap();
-    assert_eq!(trials.len(), 1);
-    assert_eq!(trials[0].nct_id, "NCT06412345");
-
+    assert_eq!(
+        (trials.len(), trials[0].nct_id.as_str()),
+        (1, "NCT06412345")
+    );
     assert!(
         store
             .delete_discovery_candidate_state("ticker:GPCR")
             .unwrap()
+            && store.list_discovery_candidate_states().unwrap().is_empty()
     );
-    assert!(store.list_discovery_candidate_states().unwrap().is_empty());
 }

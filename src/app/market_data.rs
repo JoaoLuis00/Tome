@@ -598,25 +598,14 @@ impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
 
         for &asset in assets {
             let sym = asset.market_symbol();
-            let cached_rows = self.store.get_daily_prices(sym, buffered_start, end)?;
-            if self.offline {
-                if !cached_rows.is_empty() {
-                    result.insert(asset.id(), cached_rows);
-                    continue;
-                }
+            let cached = self.try_cached_daily(sym, buffered_start, end, now)?;
+            if let Some(rows) = cached {
+                result.insert(asset.id(), rows);
+            } else if self.offline {
                 return Err(MarketDataError::NotFound(asset.id()).into());
+            } else {
+                misses.push(asset);
             }
-
-            if let Some(meta) = self.store.get_daily_price_meta(sym)?
-                && meta.earliest_date <= buffered_start
-                && meta.latest_date >= end
-                && now - meta.as_of <= self.ttl
-                && !cached_rows.is_empty()
-            {
-                result.insert(asset.id(), cached_rows);
-                continue;
-            }
-            misses.push(asset);
         }
 
         if !misses.is_empty() {
@@ -661,6 +650,28 @@ impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
         Ok(result)
     }
 
+    fn try_cached_daily(
+        &self,
+        sym: &str,
+        buffered_start: NaiveDate,
+        end: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Option<BTreeMap<NaiveDate, Decimal>>, Error> {
+        let cached_rows = self.store.get_daily_prices(sym, buffered_start, end)?;
+        if self.offline {
+            return Ok((!cached_rows.is_empty()).then_some(cached_rows));
+        }
+        if let Some(meta) = self.store.get_daily_price_meta(sym)?
+            && meta.earliest_date <= buffered_start
+            && meta.latest_date >= end
+            && now - meta.as_of <= self.ttl
+            && !cached_rows.is_empty()
+        {
+            return Ok(Some(cached_rows));
+        }
+        Ok(None)
+    }
+
     fn overlay_today_spot(
         store: &Store,
         symbol: &str,
@@ -700,25 +711,13 @@ impl<'a, P: MarketDataProvider> CachedMarketData<'a, P> {
 
         for &(from, to) in &unique {
             let symbol = FxRates::yahoo_symbol(from, to);
-            let cached_rows = self.store.get_daily_prices(&symbol, buffered_start, end)?;
-            if self.offline {
-                if !cached_rows.is_empty() {
-                    fx_map.insert((from, to), cached_rows);
-                    continue;
-                }
+            if let Some(rows) = self.try_cached_daily(&symbol, buffered_start, end, now)? {
+                fx_map.insert((from, to), rows);
+            } else if self.offline {
                 return Err(MarketDataError::FxNotFound { from, to }.into());
+            } else {
+                misses.push((from, to));
             }
-
-            if let Some(meta) = self.store.get_daily_price_meta(&symbol)?
-                && meta.earliest_date <= buffered_start
-                && meta.latest_date >= end
-                && now - meta.as_of <= self.ttl
-                && !cached_rows.is_empty()
-            {
-                fx_map.insert((from, to), cached_rows);
-                continue;
-            }
-            misses.push((from, to));
         }
 
         if !misses.is_empty() {

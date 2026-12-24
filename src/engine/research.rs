@@ -1,9 +1,3 @@
-//! Pure quantitative research calculations (zero I/O, exact `Decimal`).
-//!
-//! Currently covers Phase 6B cash runway, projected cash-out dates, and
-//! 1Y/3Y share dilution. Phase 6C (rNPV-lite), 6D (13F QoQ diff), and 6E
-//! (alert evaluation) will extend this module.
-
 use std::collections::HashMap;
 
 use chrono::{Duration, NaiveDate};
@@ -14,9 +8,10 @@ use crate::domain::asset::Currency;
 use crate::domain::clinical_evidence::PosCalibration;
 use crate::domain::research::{
     BiotechFinancials, ClinicalTrial, ClinicalTrialSearchHit, DrugProgram,
-    PipelineValuationSummary, ProgramStage, ProgramValuation, RunwayStatus, RunwaySummary,
-    RunwayTier, TrialDiff,
+    PipelineValuationSummary, ProgramStage, ProgramValuation, RunwayStatus as RS, RunwaySummary,
+    RunwayTier as RT, TrialDiff,
 };
+use crate::engine::math::{checked_pct_dp, pick, select_lead_program};
 use crate::ids::DrugProgramId;
 use crate::market_data::FxRates;
 
@@ -25,185 +20,120 @@ pub use crate::engine::pro_forma::{
     compute_runway_with_pro_forma, resolve_pro_forma_market_cap,
 };
 
-const MONTHS_PER_QUARTER: Decimal = dec!(3);
-const AVG_DAYS_PER_MONTH: Decimal = dec!(30.4375);
-const CRITICAL_RUNWAY_MONTHS: Decimal = dec!(12);
-const WATCH_RUNWAY_MONTHS: Decimal = dec!(18);
-const MAX_PROJECTED_MONTHS: Decimal = dec!(600);
+const M_PER_Q: Decimal = dec!(3);
+const DAYS_PER_M: Decimal = dec!(30.4375);
+const Z: Decimal = Decimal::ZERO;
 
 pub const DEFAULT_OWNERSHIP_PCT: Decimal = dec!(100);
 pub const DEFAULT_PEAK_SALES_MULTIPLE: Decimal = dec!(3.0);
 
-/// Computes effective cash, net cash, burn rate, time-adjusted remaining runway months
-/// (rolled forward from `anchor_date` to `today`), reported runway months, projected
-/// cash-out date, runway health tier, and 1Y/3Y share dilution.
+fn rnd(v: Decimal, dp: u32) -> Decimal {
+    let mut r = v.round_dp(dp);
+    r.rescale(dp);
+    r
+}
+
+/// Computes effective cash, net cash, burn rate, time-adjusted remaining runway months, and dilution.
 pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummary {
-    let (total_cash, cash_is_override) = match fin.override_cash {
-        Some(override_val) => (Some(override_val), true),
+    let (total_cash, cash_ov) = match fin.override_cash {
+        Some(ov) => (Some(ov), true),
         None => match (fin.cash_and_equivalents, fin.marketable_securities) {
             (Some(c), Some(m)) => (c.checked_add(m), false),
-            (Some(c), None) => (Some(c), false),
-            (None, Some(m)) => (Some(m), false),
-            (None, None) => (None, false),
+            (c, m) => (c.or(m), false),
         },
     };
-
-    let (total_debt, debt_is_override) = match fin.override_debt {
-        Some(override_val) => (Some(override_val), true),
-        None => (fin.total_debt, false),
-    };
-
-    let net_cash = total_cash.and_then(|c| c.checked_sub(total_debt.unwrap_or(Decimal::ZERO)));
-
-    let (effective_quarterly_burn, burn_is_override) = match fin.override_quarterly_burn {
-        Some(override_val) => (Some(override_val), true),
-        None => (fin.quarterly_operating_burn, false),
-    };
-
-    let anchor_date = if cash_is_override {
+    let (total_debt, debt_ov) = (
+        fin.override_debt.or(fin.total_debt),
+        fin.override_debt.is_some(),
+    );
+    let net_cash = total_cash.and_then(|c| c.checked_sub(total_debt.unwrap_or(Z)));
+    let (eff_burn, burn_ov) = (
+        fin.override_quarterly_burn.or(fin.quarterly_operating_burn),
+        fin.override_quarterly_burn.is_some(),
+    );
+    let anchor = if cash_ov {
         fin.override_updated_at.map(|ts| ts.date_naive())
     } else {
         fin.period_end_date
     };
 
-    let (
-        status,
-        tier,
-        monthly_burn,
-        runway_months,
-        reported_runway_months,
-        elapsed_months,
-        cash_out_date,
-    ) = match effective_quarterly_burn {
-        Some(burn) if burn <= Decimal::ZERO => (
-            RunwayStatus::CashFlowPositive,
-            RunwayTier::CashFlowPositive,
+    let (status, tier, m_burn, r_mo, rep_mo, el_mo, out_dt) = match eff_burn {
+        Some(b) if b <= Z => (
+            RS::CashFlowPositive,
+            RT::CashFlowPositive,
             None,
             None,
             None,
             None,
             None,
         ),
-        Some(burn) => {
-            let monthly = burn.checked_div(MONTHS_PER_QUARTER).map(|v| v.round_dp(2));
-            match total_cash {
-                Some(cash) => {
-                    let effective_anchor = anchor_date.unwrap_or(today);
-                    let elapsed_days = (today - effective_anchor).num_days().max(0);
-                    let raw_elapsed_months = Decimal::from(elapsed_days)
-                        .checked_div(AVG_DAYS_PER_MONTH)
-                        .unwrap_or(Decimal::ZERO);
-                    let elapsed_opt = if elapsed_days > 0 {
-                        let mut em = raw_elapsed_months.round_dp(1);
-                        em.rescale(1);
-                        Some(em)
+        Some(b) => {
+            let mb = b.checked_div(M_PER_Q).map(|v| v.round_dp(2));
+            if let Some(cash) = total_cash {
+                let eff_a = anchor.unwrap_or(today);
+                let ed = (today - eff_a).num_days().max(0);
+                let raw_el = Decimal::from(ed).checked_div(DAYS_PER_M).unwrap_or(Z);
+                let el_opt = (ed > 0).then(|| rnd(raw_el, 1));
+                let raw_rep = pick(
+                    cash <= Z,
+                    Some(Z),
+                    cash.checked_mul(M_PER_Q).and_then(|n| n.checked_div(b)),
+                );
+                if let Some(rr) = raw_rep {
+                    let (rep, rem) = (
+                        rnd(rr, 1),
+                        rnd(rr.checked_sub(raw_el).unwrap_or(Z).max(Z), 1),
+                    );
+                    let t = if rem < dec!(12) {
+                        RT::Critical
+                    } else if rem < dec!(18) {
+                        RT::Watch
                     } else {
-                        None
+                        RT::Healthy
                     };
-
-                    let raw_reported_opt = if cash <= Decimal::ZERO {
-                        Some(Decimal::ZERO)
-                    } else {
-                        cash.checked_mul(MONTHS_PER_QUARTER)
-                            .and_then(|num| num.checked_div(burn))
-                    };
-
-                    match raw_reported_opt {
-                        Some(raw_reported) => {
-                            let mut reported = raw_reported.round_dp(1);
-                            reported.rescale(1);
-
-                            let raw_remaining = raw_reported
-                                .checked_sub(raw_elapsed_months)
-                                .unwrap_or(Decimal::ZERO)
-                                .max(Decimal::ZERO);
-                            let mut remaining = raw_remaining.round_dp(1);
-                            remaining.rescale(1);
-
-                            let tier = if remaining < CRITICAL_RUNWAY_MONTHS {
-                                RunwayTier::Critical
-                            } else if remaining < WATCH_RUNWAY_MONTHS {
-                                RunwayTier::Watch
-                            } else {
-                                RunwayTier::Healthy
-                            };
-
-                            let cash_out_date = if reported <= MAX_PROJECTED_MONTHS {
-                                reported
-                                    .checked_mul(AVG_DAYS_PER_MONTH)
-                                    .and_then(|d| d.round().to_i64())
-                                    .and_then(|days| {
-                                        effective_anchor.checked_add_signed(Duration::days(days))
-                                    })
-                            } else {
-                                None
-                            };
-
-                            (
-                                RunwayStatus::Burning,
-                                tier,
-                                monthly,
-                                Some(remaining),
-                                Some(reported),
-                                elapsed_opt,
-                                cash_out_date,
-                            )
-                        }
-                        None => (
-                            RunwayStatus::Burning,
-                            RunwayTier::Healthy,
-                            monthly,
-                            None,
-                            None,
-                            elapsed_opt,
-                            None,
-                        ),
-                    }
+                    let co = (rep <= dec!(600))
+                        .then(|| {
+                            rep.checked_mul(DAYS_PER_M)
+                                .and_then(|d| d.round().to_i64())
+                                .and_then(|d| eff_a.checked_add_signed(Duration::days(d)))
+                        })
+                        .flatten();
+                    (RS::Burning, t, mb, Some(rem), Some(rep), el_opt, co)
+                } else {
+                    (RS::Burning, RT::Healthy, mb, None, None, el_opt, None)
                 }
-                None => (
-                    RunwayStatus::Burning,
-                    RunwayTier::Unknown,
-                    monthly,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+            } else {
+                (RS::Burning, RT::Unknown, mb, None, None, None, None)
             }
         }
-        None => (
-            RunwayStatus::Unknown,
-            RunwayTier::Unknown,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
+        None => (RS::Unknown, RT::Unknown, None, None, None, None, None),
     };
 
-    let dilution_1y_pct = compute_dilution_pct(fin.shares_outstanding, fin.shares_1y_ago);
-    let dilution_3y_pct = compute_dilution_pct(fin.shares_outstanding, fin.shares_3y_ago);
-
+    let dil = |prior: Option<Decimal>| -> Option<Decimal> {
+        let (now, bef) = (fin.shares_outstanding?, prior?);
+        (bef > Z && now >= Z)
+            .then(|| checked_pct_dp(now.checked_sub(bef)?, bef, 2).map(|v| rnd(v, 2)))
+            .flatten()
+    };
     RunwaySummary {
         reporting_currency: fin.reporting_currency.clone(),
         total_cash,
-        cash_is_override,
+        cash_is_override: cash_ov,
         total_debt,
-        debt_is_override,
+        debt_is_override: debt_ov,
         net_cash,
-        effective_quarterly_burn,
-        burn_is_override,
-        monthly_burn,
-        runway_months,
-        reported_runway_months,
-        anchor_date,
-        elapsed_months,
-        cash_out_date,
+        effective_quarterly_burn: eff_burn,
+        burn_is_override: burn_ov,
+        monthly_burn: m_burn,
+        runway_months: r_mo,
+        reported_runway_months: rep_mo,
+        anchor_date: anchor,
+        elapsed_months: el_mo,
+        cash_out_date: out_dt,
         status,
         tier,
-        dilution_1y_pct,
-        dilution_3y_pct,
+        dilution_1y_pct: dil(fin.shares_1y_ago),
+        dilution_3y_pct: dil(fin.shares_3y_ago),
         rd_expense_ttm: fin.rd_expense_ttm,
         shares_outstanding: fin.shares_outstanding,
         period_end_date: fin.period_end_date,
@@ -211,281 +141,163 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
     }
 }
 
-fn compute_dilution_pct(current: Option<Decimal>, prior: Option<Decimal>) -> Option<Decimal> {
-    let (now, before) = (current?, prior?);
-    if before <= Decimal::ZERO || now < Decimal::ZERO {
-        return None;
-    }
-    let diff = now.checked_sub(before)?;
-    let ratio = diff.checked_div(before)?;
-    let mut pct = ratio.checked_mul(dec!(100))?.round_dp(2);
-    pct.rescale(2);
-    Some(pct)
-}
-
-/// Converts a value in `from` currency into `Currency::Usd` using cached FX rates.
-fn to_usd(amount: Decimal, from: Currency, fx: &FxRates) -> Option<Decimal> {
-    if from == Currency::Usd {
-        return Some(amount);
-    }
-    let rate = fx.rate(from, Currency::Usd)?;
-    if rate <= Decimal::ZERO {
-        return None;
-    }
-    amount.checked_mul(rate)
-}
-
-/// Converts a value in any 3-letter ISO currency code into USD using cached FX rates.
-fn to_usd_code(amount: Decimal, from_code: &str, fx: &FxRates) -> Option<Decimal> {
-    let rate = fx.rate_code(from_code, "USD")?;
-    if rate <= Decimal::ZERO {
-        return None;
-    }
-    amount.checked_mul(rate)
-}
-
-/// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd + total_debt_usd`) after
-/// aligning currencies via cached FX rates. Returns `None` if market cap, reporting currency
-/// support, or a needed FX rate is missing.
+/// Computes Enterprise Value in USD (`market_cap_usd - total_cash_usd + total_debt_usd`).
 pub fn compute_enterprise_value_usd(
     market_cap: Option<Decimal>,
-    market_cap_currency: Currency,
+    mc_ccy: Currency,
     total_cash: Option<Decimal>,
     total_debt: Option<Decimal>,
-    reporting_currency_code: Option<&str>,
+    rep_ccy: Option<&str>,
     fx: &FxRates,
 ) -> Option<Decimal> {
-    let mc = market_cap?;
-    if mc <= Decimal::ZERO {
-        return None;
-    }
-    let mc_usd = to_usd(mc, market_cap_currency, fx)?;
-
-    let reporting_code = reporting_currency_code
+    let mc = market_cap.filter(|&v| v > Z)?;
+    let mc_usd = if mc_ccy == Currency::Usd {
+        mc
+    } else {
+        mc.checked_mul(fx.rate(mc_ccy, Currency::Usd).filter(|&r| r > Z)?)?
+    };
+    let rc = rep_ccy
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("USD");
-
-    let cash_usd = match total_cash {
-        Some(cash) => {
-            if cash < Decimal::ZERO {
-                return None;
-            }
-            to_usd_code(cash, reporting_code, fx)?
-        }
-        None => Decimal::ZERO,
+    let conv = |opt: Option<Decimal>| -> Option<Decimal> {
+        let Some(v) = opt else { return Some(Z) };
+        (v >= Z)
+            .then(|| v.checked_mul(fx.rate_code(rc, "USD").filter(|&r| r > Z)?))
+            .flatten()
     };
-
-    let debt_usd = match total_debt {
-        Some(debt) => {
-            if debt < Decimal::ZERO {
-                return None;
-            }
-            to_usd_code(debt, reporting_code, fx)?
-        }
-        None => Decimal::ZERO,
-    };
-
-    let mut ev = mc_usd
-        .checked_sub(cash_usd)?
-        .checked_add(debt_usd)?
-        .round_dp(2);
-    ev.rescale(2);
-    Some(ev)
+    mc_usd
+        .checked_sub(conv(total_cash)?)?
+        .checked_add(conv(total_debt)?)
+        .map(|v| rnd(v, 2))
 }
 
-/// Computes pure `Decimal` rNPV-lite pipeline valuations for each program and the asset-level
-/// aggregate compared against Enterprise Value (USD).
-///
-/// Discontinued programs are excluded from the active count and valuation totals.
+/// Computes pure `Decimal` rNPV-lite pipeline valuations vs. Enterprise Value (USD).
 pub fn compute_pipeline_valuation(
     programs: &[DrugProgram],
-    enterprise_value_usd: Option<Decimal>,
+    ev_usd: Option<Decimal>,
 ) -> PipelineValuationSummary {
-    compute_pipeline_valuation_with_evidence(programs, enterprise_value_usd, &HashMap::new())
+    compute_pipeline_valuation_with_evidence(programs, ev_usd, &HashMap::new())
 }
 
-/// Computes both analyst-manual rNPV-lite and Evidence-Anchored rNPV-lite side-by-side
-/// using optional per-program [`PosCalibration`] inputs from Phase 7A/7B/7C evidence.
+/// Computes both analyst-manual rNPV-lite and Evidence-Anchored rNPV-lite side-by-side.
 pub fn compute_pipeline_valuation_with_evidence(
     programs: &[DrugProgram],
-    enterprise_value_usd: Option<Decimal>,
+    ev_usd: Option<Decimal>,
     calibrations: &HashMap<DrugProgramId, PosCalibration>,
 ) -> PipelineValuationSummary {
-    let mut active_program_count = 0usize;
-    let mut valued_program_count = 0usize;
-    let mut total_risk_adj = Decimal::ZERO;
-    let mut total_value = Decimal::ZERO;
-    let mut any_valued = false;
-    let mut overflowed = false;
+    let (mut act_c, mut val_c, mut tot_ra, mut tot_v, mut any_v, mut ovf) =
+        (0usize, 0usize, Z, Z, false, false);
+    let (mut ev_ra, mut ev_v, mut ev_any, mut ev_ovf) = (Z, Z, false, false);
+    let (mut vals, lead_stage) = (
+        Vec::with_capacity(programs.len()),
+        select_lead_program(programs).map(|p| p.stage),
+    );
 
-    let mut ev_total_risk_adj = Decimal::ZERO;
-    let mut ev_total_value = Decimal::ZERO;
-    let mut ev_any_valued = false;
-    let mut ev_overflowed = false;
-
-    let mut valuations = Vec::with_capacity(programs.len());
-
-    // Prefer an explicitly flagged active lead program; otherwise fall back to highest active stage.
-    let lead_stage = programs
-        .iter()
-        .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
-        .max_by_key(|p| p.stage.rank())
-        .or_else(|| {
-            programs
-                .iter()
-                .filter(|p| p.stage != ProgramStage::Discontinued)
-                .max_by_key(|p| p.stage.rank())
-        })
-        .map(|p| p.stage);
-
-    let compute_val = |peak: Decimal, pos: Decimal, ownership: Decimal, multiple: Decimal| {
-        if peak < Decimal::ZERO
-            || !(Decimal::ZERO..=dec!(100)).contains(&pos)
-            || !(Decimal::ZERO..=dec!(100)).contains(&ownership)
-            || multiple < Decimal::ZERO
-        {
+    let comp_val = |pk: Decimal, ps: Decimal, own: Decimal, mult: Decimal| {
+        if pk < Z || !(Z..=dec!(100)).contains(&ps) || !(Z..=dec!(100)).contains(&own) || mult < Z {
             return (None, None);
         }
-        let calc = peak
-            .checked_mul(pos)
+        let Some(ra) = pk
+            .checked_mul(ps)
             .and_then(|v| v.checked_div(dec!(100)))
-            .and_then(|v| v.checked_mul(ownership))
-            .and_then(|v| v.checked_div(dec!(100)));
-        match calc {
-            Some(ra_raw) => {
-                let mut ra = ra_raw.round_dp(2);
-                ra.rescale(2);
-                let val_opt = ra_raw.checked_mul(multiple).map(|v| {
-                    let mut r = v.round_dp(2);
-                    r.rescale(2);
-                    r
-                });
-                (Some(ra), val_opt)
-            }
-            None => (None, None),
+            .and_then(|v| v.checked_mul(own))
+            .and_then(|v| v.checked_div(dec!(100)))
+        else {
+            return (None, None);
+        };
+        (Some(rnd(ra, 2)), ra.checked_mul(mult).map(|v| rnd(v, 2)))
+    };
+    let acc = |ra: Decimal,
+               v: Decimal,
+               s_ra: &mut Decimal,
+               s_v: &mut Decimal,
+               any: &mut bool,
+               bad: &mut bool| {
+        *any = true;
+        match (s_ra.checked_add(ra), s_v.checked_add(v)) {
+            (Some(nr), Some(nv)) => (*s_ra, *s_v) = (nr, nv),
+            _ => *bad = true,
         }
     };
 
     for p in programs {
         let active = p.stage != ProgramStage::Discontinued;
-        if active {
-            active_program_count += 1;
-        }
-
-        let ownership = p.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT);
-        let multiple = p.peak_sales_multiple.unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE);
-        let valid_params =
-            (Decimal::ZERO..=dec!(100)).contains(&ownership) && multiple >= Decimal::ZERO;
-
-        let (risk_adj, est_val) = match (p.peak_sales_usd, p.probability_of_success) {
-            (Some(peak), Some(pos))
-                if peak >= Decimal::ZERO
-                    && (Decimal::ZERO..=dec!(100)).contains(&pos)
-                    && valid_params =>
-            {
-                compute_val(peak, pos, ownership, multiple)
+        act_c += usize::from(active);
+        let (own, mult) = (
+            p.ownership_pct.unwrap_or(DEFAULT_OWNERSHIP_PCT),
+            p.peak_sales_multiple.unwrap_or(DEFAULT_PEAK_SALES_MULTIPLE),
+        );
+        let ok_p = (Z..=dec!(100)).contains(&own) && mult >= Z;
+        let (ra, est) = match (p.peak_sales_usd, p.probability_of_success) {
+            (Some(pk), Some(ps)) if pk >= Z && (Z..=dec!(100)).contains(&ps) && ok_p => {
+                comp_val(pk, ps, own, mult)
             }
             _ => (None, None),
         };
-
-        let calibration = calibrations.get(&p.id).cloned();
-        let evidence_pos_pct = calibration.as_ref().map(|c| c.evidence_pos_pct);
-        let (ev_risk_adj, ev_est_val) = match (p.peak_sales_usd, evidence_pos_pct) {
-            (Some(peak), Some(pos)) if peak >= Decimal::ZERO && valid_params => {
-                compute_val(peak, pos, ownership, multiple)
-            }
+        let cal = calibrations.get(&p.id).cloned();
+        let ev_pos = cal.as_ref().map(|c| c.evidence_pos_pct);
+        let (e_ra, e_est) = match (p.peak_sales_usd, ev_pos) {
+            (Some(pk), Some(ps)) if pk >= Z && ok_p => comp_val(pk, ps, own, mult),
             _ => (None, None),
         };
-
-        let (eff_own, eff_mult) = if valid_params && (est_val.is_some() || ev_est_val.is_some()) {
-            (Some(ownership), Some(multiple))
-        } else {
-            (None, None)
-        };
-
-        let included = active && est_val.is_some();
-        if included {
-            valued_program_count += 1;
-            any_valued = true;
-            if let (Some(ra), Some(val)) = (risk_adj, est_val) {
-                match (total_risk_adj.checked_add(ra), total_value.checked_add(val)) {
-                    (Some(next_ra), Some(next_val)) => {
-                        total_risk_adj = next_ra;
-                        total_value = next_val;
-                    }
-                    _ => overflowed = true,
-                }
+        let (eo, em) = pick(
+            ok_p && (est.is_some() || e_est.is_some()),
+            (Some(own), Some(mult)),
+            (None, None),
+        );
+        let inc = active && est.is_some();
+        if inc {
+            val_c += 1;
+            if let (Some(r), Some(v)) = (ra, est) {
+                acc(r, v, &mut tot_ra, &mut tot_v, &mut any_v, &mut ovf);
             }
         }
-
-        if active && let (Some(ra), Some(val)) = (ev_risk_adj, ev_est_val) {
-            ev_any_valued = true;
-            match (
-                ev_total_risk_adj.checked_add(ra),
-                ev_total_value.checked_add(val),
-            ) {
-                (Some(next_ra), Some(next_val)) => {
-                    ev_total_risk_adj = next_ra;
-                    ev_total_value = next_val;
-                }
-                _ => ev_overflowed = true,
-            }
+        if active && let (Some(r), Some(v)) = (e_ra, e_est) {
+            acc(r, v, &mut ev_ra, &mut ev_v, &mut ev_any, &mut ev_ovf);
         }
-
-        valuations.push(ProgramValuation {
+        vals.push(ProgramValuation {
             program_id: p.id,
-            included_in_total: included,
-            effective_ownership_pct: eff_own,
-            effective_multiple: eff_mult,
-            risk_adjusted_peak_sales_usd: risk_adj,
-            estimated_value_usd: est_val,
-            evidence_pos_pct,
-            evidence_risk_adjusted_peak_sales_usd: ev_risk_adj,
-            evidence_estimated_value_usd: ev_est_val,
-            pos_calibration: calibration,
+            included_in_total: inc,
+            effective_ownership_pct: eo,
+            effective_multiple: em,
+            risk_adjusted_peak_sales_usd: ra,
+            estimated_value_usd: est,
+            evidence_pos_pct: ev_pos,
+            evidence_risk_adjusted_peak_sales_usd: e_ra,
+            evidence_estimated_value_usd: e_est,
+            pos_calibration: cal,
         });
     }
-
-    let (total_risk_adjusted_peak_sales_usd, total_pipeline_value_usd) =
-        if any_valued && !overflowed {
-            total_risk_adj.rescale(2);
-            total_value.rescale(2);
-            (Some(total_risk_adj), Some(total_value))
-        } else {
-            (None, None)
-        };
-
-    let (evidence_total_risk_adjusted_peak_sales_usd, evidence_total_pipeline_value_usd) =
-        if ev_any_valued && !ev_overflowed {
-            ev_total_risk_adj.rescale(2);
-            ev_total_value.rescale(2);
-            (Some(ev_total_risk_adj), Some(ev_total_value))
-        } else {
-            (None, None)
-        };
-
-    let ratio_for = |pipe_opt: Option<Decimal>| match (pipe_opt, enterprise_value_usd) {
-        (Some(pipe), Some(ev)) if ev > Decimal::ZERO => pipe.checked_div(ev).map(|v| {
-            let mut r = v.round_dp(2);
-            r.rescale(2);
-            r
-        }),
-        _ => None,
+    let fin = |any: bool, bad: bool, ra, v| {
+        pick(
+            any && !bad,
+            (Some(rnd(ra, 2)), Some(rnd(v, 2))),
+            (None, None),
+        )
     };
-
+    let ((total_ra, total_pv), (ev_tot_ra, ev_tot_pv)) = (
+        fin(any_v, ovf, tot_ra, tot_v),
+        fin(ev_any, ev_ovf, ev_ra, ev_v),
+    );
+    let r4 = |pv: Option<Decimal>| {
+        pv.zip(ev_usd)
+            .filter(|&(_, ev)| ev > Z)
+            .and_then(|(p, ev)| p.checked_div(ev))
+            .map(|v| rnd(v, 2))
+    };
     PipelineValuationSummary {
-        active_program_count,
-        valued_program_count,
+        active_program_count: act_c,
+        valued_program_count: val_c,
         lead_stage,
-        total_risk_adjusted_peak_sales_usd,
-        total_pipeline_value_usd,
-        evidence_total_risk_adjusted_peak_sales_usd,
-        evidence_total_pipeline_value_usd,
-        enterprise_value_usd,
-        pipeline_to_ev_ratio: ratio_for(total_pipeline_value_usd),
-        evidence_pipeline_to_ev_ratio: ratio_for(evidence_total_pipeline_value_usd),
-        programs: valuations,
+        total_risk_adjusted_peak_sales_usd: total_ra,
+        total_pipeline_value_usd: total_pv,
+        evidence_total_risk_adjusted_peak_sales_usd: ev_tot_ra,
+        evidence_total_pipeline_value_usd: ev_tot_pv,
+        enterprise_value_usd: ev_usd,
+        pipeline_to_ev_ratio: r4(total_pv),
+        evidence_pipeline_to_ev_ratio: r4(ev_tot_pv),
+        programs: vals,
     }
 }
 
@@ -499,173 +311,236 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
+    use crate::domain::research::{
+        DatePrecision, DrugModality, DrugProgram, normalize_nct_id, resolve_catalyst_date,
+    };
+    use crate::engine::test_fixtures::{program, trial, trial_hit, ymd};
     use crate::ids::AssetId;
 
-    fn base_fin() -> BiotechFinancials {
-        BiotechFinancials::empty(AssetId::new(), "USD")
+    fn mk_fin(
+        cash: Option<Decimal>,
+        burn: Option<Decimal>,
+        pe: Option<NaiveDate>,
+    ) -> BiotechFinancials {
+        let mut f = BiotechFinancials::empty(AssetId::new(), "USD");
+        (
+            f.cash_and_equivalents,
+            f.quarterly_operating_burn,
+            f.period_end_date,
+        ) = (cash, burn, pe);
+        f
     }
 
     #[test]
     fn burning_biotech_computes_cash_runway_tiers_and_dilution() {
-        let mut fin = base_fin();
-        fin.cash_and_equivalents = Some(dec!(120_000_000));
-        fin.marketable_securities = Some(dec!(240_000_000));
-        fin.total_debt = Some(dec!(40_000_000));
-        fin.quarterly_operating_burn = Some(dec!(60_000_000));
-        fin.shares_outstanding = Some(dec!(110_000_000));
-        fin.shares_1y_ago = Some(dec!(100_000_000));
-        fin.shares_3y_ago = Some(dec!(80_000_000));
-        fin.period_end_date = NaiveDate::from_ymd_opt(2026, 3, 31);
-
-        let today = NaiveDate::from_ymd_opt(2026, 5, 15).unwrap();
-        let summary = compute_runway(&fin, today);
-
-        assert_eq!(summary.total_cash, Some(dec!(360_000_000)));
-        assert_eq!(summary.net_cash, Some(dec!(320_000_000)));
-        assert!(!summary.cash_is_override);
-        assert_eq!(summary.effective_quarterly_burn, Some(dec!(60_000_000)));
-        assert_eq!(summary.monthly_burn, Some(dec!(20_000_000)));
-        // 18.0m as of 2026-03-31 minus 45 days (~1.5m elapsed) => 16.5m remaining as of 2026-05-15
-        assert_eq!(summary.reported_runway_months, Some(dec!(18.0)));
-        assert_eq!(summary.runway_months, Some(dec!(16.5)));
-        assert_eq!(summary.elapsed_months, Some(dec!(1.5)));
-        assert_eq!(summary.anchor_date, NaiveDate::from_ymd_opt(2026, 3, 31));
-        assert_eq!(summary.status, RunwayStatus::Burning);
-        assert_eq!(summary.tier, RunwayTier::Watch);
-        assert_eq!(summary.dilution_1y_pct, Some(dec!(10.00)));
-        assert_eq!(summary.dilution_3y_pct, Some(dec!(37.50)));
-        // Projected from period_end_date (2026-03-31 + ~548 days -> 2027-09-30)
-        assert_eq!(summary.cash_out_date, NaiveDate::from_ymd_opt(2027, 9, 30));
+        let mut f = mk_fin(
+            Some(dec!(120_000_000)),
+            Some(dec!(60_000_000)),
+            Some(ymd(2026, 3, 31)),
+        );
+        (
+            f.marketable_securities,
+            f.total_debt,
+            f.shares_outstanding,
+            f.shares_1y_ago,
+            f.shares_3y_ago,
+        ) = (
+            Some(dec!(240_000_000)),
+            Some(dec!(40_000_000)),
+            Some(dec!(110_000_000)),
+            Some(dec!(100_000_000)),
+            Some(dec!(80_000_000)),
+        );
+        let s = compute_runway(&f, ymd(2026, 5, 15));
+        assert!(
+            (
+                s.total_cash,
+                s.net_cash,
+                s.cash_is_override,
+                s.effective_quarterly_burn,
+                s.monthly_burn
+            ) == (
+                Some(dec!(360_000_000)),
+                Some(dec!(320_000_000)),
+                false,
+                Some(dec!(60_000_000)),
+                Some(dec!(20_000_000))
+            )
+        );
+        assert!(
+            (
+                s.reported_runway_months,
+                s.runway_months,
+                s.elapsed_months,
+                s.anchor_date,
+                s.status,
+                s.tier,
+                s.dilution_1y_pct,
+                s.dilution_3y_pct,
+                s.cash_out_date
+            ) == (
+                Some(dec!(18.0)),
+                Some(dec!(16.5)),
+                Some(dec!(1.5)),
+                Some(ymd(2026, 3, 31)),
+                RS::Burning,
+                RT::Watch,
+                Some(dec!(10.00)),
+                Some(dec!(37.50)),
+                Some(ymd(2027, 9, 30))
+            )
+        );
     }
 
     #[test]
     fn stale_filing_rolls_runway_into_critical_tier_as_of_today() {
-        let mut fin = base_fin();
-        fin.cash_and_equivalents = Some(dec!(130_000_000));
-        fin.quarterly_operating_burn = Some(dec!(30_000_000)); // 13.0m as of period end (Watch)
-        fin.period_end_date = NaiveDate::from_ymd_opt(2026, 1, 1);
-
-        let today = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap(); // 120 days (~3.9m) later
-        let summary = compute_runway(&fin, today);
-        assert_eq!(summary.reported_runway_months, Some(dec!(13.0)));
-        assert_eq!(summary.runway_months, Some(dec!(9.1)));
-        assert_eq!(summary.tier, RunwayTier::Critical);
+        let s = compute_runway(
+            &mk_fin(
+                Some(dec!(130_000_000)),
+                Some(dec!(30_000_000)),
+                Some(ymd(2026, 1, 1)),
+            ),
+            ymd(2026, 5, 1),
+        );
+        assert_eq!(
+            (s.reported_runway_months, s.runway_months, s.tier),
+            (Some(dec!(13.0)), Some(dec!(9.1)), RT::Critical)
+        );
     }
 
     #[test]
     fn enterprise_value_supports_non_core_reporting_currencies_via_dynamic_fx() {
         let mut fx = FxRates::new();
         fx.insert_code("DKK", "USD", dec!(0.145));
-
-        let ev = compute_enterprise_value_usd(
-            Some(dec!(1_000_000_000)),
-            Currency::Usd,
-            Some(dec!(1_000_000_000)), // 1B DKK = $145M USD
-            Some(dec!(200_000_000)),   // 200M DKK = $29M USD
-            Some("DKK"),
-            &fx,
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(1_000_000_000)),
+                Currency::Usd,
+                Some(dec!(1_000_000_000)),
+                Some(dec!(200_000_000)),
+                Some("DKK"),
+                &fx
+            ),
+            Some(dec!(884_000_000.00))
         );
-        // 1_000M - 145M + 29M = 884M USD
-        assert_eq!(ev, Some(dec!(884_000_000.00)));
     }
 
     #[test]
     fn runway_tiers_classify_critical_watch_and_healthy() {
-        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-
-        let mut critical = base_fin();
-        critical.cash_and_equivalents = Some(dec!(100_000_000));
-        critical.quarterly_operating_burn = Some(dec!(30_000_000)); // 10.0 months
-        assert_eq!(compute_runway(&critical, today).tier, RunwayTier::Critical);
-
-        let mut watch = base_fin();
-        watch.cash_and_equivalents = Some(dec!(150_000_000));
-        watch.quarterly_operating_burn = Some(dec!(30_000_000)); // 15.0 months
-        assert_eq!(compute_runway(&watch, today).tier, RunwayTier::Watch);
-
-        let mut healthy = base_fin();
-        healthy.cash_and_equivalents = Some(dec!(210_000_000));
-        healthy.quarterly_operating_burn = Some(dec!(30_000_000)); // 21.0 months
-        assert_eq!(compute_runway(&healthy, today).tier, RunwayTier::Healthy);
+        let t = ymd(2026, 6, 1);
+        for (c, exp) in [
+            (100_000_000, RT::Critical),
+            (150_000_000, RT::Watch),
+            (210_000_000, RT::Healthy),
+        ] {
+            assert_eq!(
+                compute_runway(
+                    &mk_fin(Some(Decimal::from(c)), Some(dec!(30_000_000)), None),
+                    t
+                )
+                .tier,
+                exp
+            );
+        }
     }
 
     #[test]
     fn cash_flow_positive_company_reports_positive_status_without_runway_months() {
-        let mut fin = base_fin();
-        fin.cash_and_equivalents = Some(dec!(500_000_000));
-        fin.quarterly_operating_burn = Some(dec!(-45_000_000)); // cash-generating
-        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-
-        let summary = compute_runway(&fin, today);
-        assert_eq!(summary.status, RunwayStatus::CashFlowPositive);
-        assert_eq!(summary.tier, RunwayTier::CashFlowPositive);
-        assert_eq!(summary.monthly_burn, None);
-        assert_eq!(summary.runway_months, None);
-        assert_eq!(summary.cash_out_date, None);
+        let s = compute_runway(
+            &mk_fin(Some(dec!(500_000_000)), Some(dec!(-45_000_000)), None),
+            ymd(2026, 6, 1),
+        );
+        assert_eq!(
+            (
+                s.status,
+                s.tier,
+                s.monthly_burn,
+                s.runway_months,
+                s.cash_out_date
+            ),
+            (RS::CashFlowPositive, RT::CashFlowPositive, None, None, None)
+        );
     }
 
     #[test]
     fn pro_forma_overrides_take_precedence_over_xbrl_values() {
-        let mut fin = base_fin();
-        fin.cash_and_equivalents = Some(dec!(50_000_000));
-        fin.quarterly_operating_burn = Some(dec!(30_000_000)); // 5m critical in XBRL
-        fin.period_end_date = NaiveDate::from_ymd_opt(2025, 12, 31);
-        // Post-quarter secondary raise adds $250M pro-forma cash
-        fin.override_cash = Some(dec!(300_000_000));
-        fin.override_quarterly_burn = Some(dec!(36_000_000));
-        fin.override_updated_at = Some(Utc::now());
-
-        let today = NaiveDate::from_ymd_opt(2026, 4, 1).unwrap();
-        let summary = compute_runway(&fin, today);
-
-        assert!(summary.cash_is_override);
-        assert!(summary.burn_is_override);
-        assert_eq!(summary.total_cash, Some(dec!(300_000_000)));
-        assert_eq!(summary.effective_quarterly_burn, Some(dec!(36_000_000)));
-        assert_eq!(summary.monthly_burn, Some(dec!(12_000_000)));
-        assert_eq!(summary.runway_months, Some(dec!(25.0)));
-        assert_eq!(summary.tier, RunwayTier::Healthy);
+        let mut f = mk_fin(
+            Some(dec!(50_000_000)),
+            Some(dec!(30_000_000)),
+            Some(ymd(2025, 12, 31)),
+        );
+        (
+            f.override_cash,
+            f.override_quarterly_burn,
+            f.override_updated_at,
+        ) = (
+            Some(dec!(300_000_000)),
+            Some(dec!(36_000_000)),
+            Some(Utc::now()),
+        );
+        let s = compute_runway(&f, ymd(2026, 4, 1));
+        assert!(
+            s.cash_is_override
+                && s.burn_is_override
+                && (
+                    s.total_cash,
+                    s.effective_quarterly_burn,
+                    s.monthly_burn,
+                    s.runway_months,
+                    s.tier
+                ) == (
+                    Some(dec!(300_000_000)),
+                    Some(dec!(36_000_000)),
+                    Some(dec!(12_000_000)),
+                    Some(dec!(25.0)),
+                    RT::Healthy
+                )
+        );
     }
 
     #[test]
     fn missing_or_zero_fields_do_not_panic_or_divide_by_zero() {
-        let mut fin = base_fin();
-        fin.shares_outstanding = Some(dec!(100));
-        fin.shares_1y_ago = Some(dec!(0));
-        let today = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-
-        let summary = compute_runway(&fin, today);
-        assert_eq!(summary.status, RunwayStatus::Unknown);
-        assert_eq!(summary.tier, RunwayTier::Unknown);
-        assert_eq!(summary.dilution_1y_pct, None);
-
-        // Huge runway (> 600 months) gracefully omits cash_out_date instead of overflowing NaiveDate.
-        fin.cash_and_equivalents = Some(dec!(10_000_000_000));
-        fin.quarterly_operating_burn = Some(dec!(1));
-        let huge = compute_runway(&fin, today);
-        assert_eq!(huge.tier, RunwayTier::Healthy);
-        assert_eq!(huge.cash_out_date, None);
-
-        // Extreme Decimal values never panic on checked arithmetic overflow.
-        let mut extreme = base_fin();
-        extreme.override_cash = Some(Decimal::MAX);
-        extreme.override_quarterly_burn = Some(dec!(0.00000000000000000001));
-        extreme.shares_outstanding = Some(Decimal::MAX);
-        extreme.shares_1y_ago = Some(dec!(0.00000000000000000001));
-        let overflowed = compute_runway(&extreme, today);
-        assert_eq!(overflowed.status, RunwayStatus::Burning);
-        assert_eq!(overflowed.tier, RunwayTier::Healthy);
-        assert_eq!(overflowed.runway_months, None);
-        assert_eq!(overflowed.cash_out_date, None);
-        assert_eq!(overflowed.dilution_1y_pct, None);
+        let today = ymd(2026, 6, 1);
+        let mut f = mk_fin(None, None, None);
+        (f.shares_outstanding, f.shares_1y_ago) = (Some(dec!(100)), Some(dec!(0)));
+        let s = compute_runway(&f, today);
+        assert_eq!(
+            (s.status, s.tier, s.dilution_1y_pct),
+            (RS::Unknown, RT::Unknown, None)
+        );
+        let h = compute_runway(
+            &mk_fin(Some(dec!(10_000_000_000)), Some(dec!(1)), None),
+            today,
+        );
+        assert_eq!((h.tier, h.cash_out_date), (RT::Healthy, None));
+        let mut ex = mk_fin(None, None, None);
+        (
+            ex.override_cash,
+            ex.override_quarterly_burn,
+            ex.shares_outstanding,
+            ex.shares_1y_ago,
+        ) = (
+            Some(Decimal::MAX),
+            Some(dec!(0.00000000000000000001)),
+            Some(Decimal::MAX),
+            Some(dec!(0.00000000000000000001)),
+        );
+        let ov = compute_runway(&ex, today);
+        assert_eq!(
+            (
+                ov.status,
+                ov.tier,
+                ov.runway_months,
+                ov.cash_out_date,
+                ov.dilution_1y_pct
+            ),
+            (RS::Burning, RT::Healthy, None, None, None)
+        );
     }
 
     #[test]
     fn pipeline_valuation_computes_rnpv_lite_and_excludes_discontinued() {
-        use crate::domain::research::{DrugModality, DrugProgram};
-        use crate::engine::test_fixtures::program;
-
-        let asset_id = AssetId::new();
+        let aid = AssetId::new();
         let lead = DrugProgram {
             modality: DrugModality::Peptide,
             mechanism_of_action: "GLP-1/GIP dual agonist".into(),
@@ -673,7 +548,7 @@ mod tests {
             peak_sales_usd: Some(dec!(4_000_000_000)),
             probability_of_success: Some(dec!(45)),
             peak_sales_multiple: Some(dec!(3.0)),
-            ..program(asset_id, "VK2735", ProgramStage::Phase2)
+            ..program(aid, "VK2735", ProgramStage::Phase2)
         };
         let partner = DrugProgram {
             mechanism_of_action: "TR-beta agonist".into(),
@@ -684,70 +559,70 @@ mod tests {
             probability_of_success: Some(dec!(50)),
             ownership_pct: Some(dec!(20)),
             position: 1,
-            ..program(asset_id, "VK2809", ProgramStage::Phase2_3)
+            ..program(aid, "VK2809", ProgramStage::Phase2_3)
         };
-        let discontinued = DrugProgram {
+        let disc = DrugProgram {
             indication: "Legacy".into(),
             is_lead: false,
             peak_sales_usd: Some(dec!(2_000_000_000)),
             probability_of_success: Some(dec!(80)),
             peak_sales_multiple: Some(dec!(4.0)),
             position: 2,
-            ..program(asset_id, "OLD-01", ProgramStage::Discontinued)
+            ..program(aid, "OLD-01", ProgramStage::Discontinued)
         };
-
-        // EV = $3.8B -> Lead risk-adj = $1.8B * 3 = $5.4B; Partner risk-adj = $100M * 3 = $300M -> Total = $5.7B
-        let summary =
-            compute_pipeline_valuation(&[lead, partner, discontinued], Some(dec!(3_800_000_000)));
-        assert_eq!(summary.active_program_count, 2);
-        assert_eq!(summary.valued_program_count, 2);
-        assert_eq!(summary.lead_stage, Some(ProgramStage::Phase2));
-        assert_eq!(
-            summary.total_risk_adjusted_peak_sales_usd,
-            Some(dec!(1_900_000_000.00))
+        let s = compute_pipeline_valuation(&[lead, partner, disc], Some(dec!(3_800_000_000)));
+        assert!(
+            (
+                s.active_program_count,
+                s.valued_program_count,
+                s.lead_stage,
+                s.total_risk_adjusted_peak_sales_usd,
+                s.total_pipeline_value_usd,
+                s.pipeline_to_ev_ratio,
+                s.programs[2].included_in_total
+            ) == (
+                2,
+                2,
+                Some(ProgramStage::Phase2),
+                Some(dec!(1_900_000_000.00)),
+                Some(dec!(5_700_000_000.00)),
+                Some(dec!(1.50)),
+                false
+            )
         );
-        assert_eq!(
-            summary.total_pipeline_value_usd,
-            Some(dec!(5_700_000_000.00))
-        );
-        assert_eq!(summary.pipeline_to_ev_ratio, Some(dec!(1.50)));
-        assert!(!summary.programs[2].included_in_total);
     }
 
     #[test]
     fn enterprise_value_converts_eur_cash_and_market_cap_to_usd() {
         let mut fx = FxRates::new();
         fx.insert(Currency::Eur, Currency::Usd, dec!(1.10));
-
-        // 1B EUR market cap ($1.1B) - 200M EUR cash ($220M) + 50M EUR debt ($55M) = $935M EV
-        let ev = compute_enterprise_value_usd(
-            Some(dec!(1_000_000_000)),
-            Currency::Eur,
-            Some(dec!(200_000_000)),
-            Some(dec!(50_000_000)),
-            Some("EUR"),
-            &fx,
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(1_000_000_000)),
+                Currency::Eur,
+                Some(dec!(200_000_000)),
+                Some(dec!(50_000_000)),
+                Some("EUR"),
+                &fx
+            ),
+            Some(dec!(935_000_000.00))
         );
-        assert_eq!(ev, Some(dec!(935_000_000.00)));
-
-        // Missing FX rate returns None rather than mixing currencies.
-        let missing = compute_enterprise_value_usd(
-            Some(dec!(1_000_000_000)),
-            Currency::Gbp,
-            Some(dec!(100_000_000)),
-            None,
-            Some("USD"),
-            &fx,
+        assert_eq!(
+            compute_enterprise_value_usd(
+                Some(dec!(1_000_000_000)),
+                Currency::Gbp,
+                Some(dec!(100_000_000)),
+                None,
+                Some("USD"),
+                &fx
+            ),
+            None
         );
-        assert_eq!(missing, None);
     }
 
     #[test]
     fn trial_diff_detects_status_and_date_shifts() {
-        use crate::domain::research::DatePrecision;
-        use crate::engine::test_fixtures::{trial, trial_hit, ymd};
-
-        let existing = ClinicalTrial {
+        let ex = ClinicalTrial {
             brief_title: "VENTURE Phase 2".into(),
             conditions: vec!["Obesity".into()],
             interventions: vec!["VK2735".into()],
@@ -757,7 +632,7 @@ mod tests {
             completion_date: Some(ymd(2026, 12, 31)),
             ..trial(AssetId::new(), "NCT06068946", "Phase 2", "RECRUITING")
         };
-        let fresh = ClinicalTrialSearchHit {
+        let fr = ClinicalTrialSearchHit {
             brief_title: "VENTURE Phase 2".into(),
             sponsor: "Viking Therapeutics".into(),
             conditions: vec!["Obesity".into()],
@@ -768,131 +643,100 @@ mod tests {
             completion_date: Some(ymd(2027, 3, 31)),
             ..trial_hit("NCT06068946", "Phase 2", "ACTIVE_NOT_RECRUITING")
         };
-
-        let diff = diff_clinical_trial(&existing, &fresh);
-        assert!(diff.has_changes());
-        assert!(diff.status_changed);
-        assert_eq!(diff.old_status.as_deref(), Some("RECRUITING"));
-        assert_eq!(diff.new_status, "ACTIVE_NOT_RECRUITING");
-        assert!(diff.primary_completion_changed);
-        assert_eq!(diff.old_primary_completion_date, Some(ymd(2026, 6, 30)));
-        assert_eq!(diff.new_primary_completion_date, Some(ymd(2026, 9, 30)));
+        let d = diff_clinical_trial(&ex, &fr);
+        assert!(
+            d.has_changes()
+                && d.status_changed
+                && d.primary_completion_changed
+                && (
+                    d.old_status.as_deref(),
+                    d.new_status.as_str(),
+                    d.old_primary_completion_date,
+                    d.new_primary_completion_date
+                ) == (
+                    Some("RECRUITING"),
+                    "ACTIVE_NOT_RECRUITING",
+                    Some(ymd(2026, 6, 30)),
+                    Some(ymd(2026, 9, 30))
+                )
+        );
     }
 
     #[test]
     fn catalyst_fuzzy_date_resolution_and_nct_normalization() {
-        use crate::domain::research::{DatePrecision, normalize_nct_id, resolve_catalyst_date};
-
         assert_eq!(normalize_nct_id(" nct06068946 ").unwrap(), "NCT06068946");
-        assert!(normalize_nct_id("NCT123").is_err());
-
-        let (d_q, l_q) =
-            resolve_catalyst_date(DatePrecision::Quarter, None, Some("q3 2026")).unwrap();
-        assert_eq!(d_q, NaiveDate::from_ymd_opt(2026, 9, 30).unwrap());
-        assert_eq!(l_q, "Q3 2026");
-
-        let (d_h, l_h) = resolve_catalyst_date(DatePrecision::Half, None, Some("H2 2026")).unwrap();
-        assert_eq!(d_h, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
-        assert_eq!(l_h, "2H 2026");
-
-        let (d_m, l_m) =
-            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02")).unwrap();
-        assert_eq!(d_m, NaiveDate::from_ymd_opt(2026, 2, 28).unwrap());
-        assert_eq!(l_m, "Feb 2026");
-
-        let (d_y, l_y) = resolve_catalyst_date(DatePrecision::Year, None, Some("2027")).unwrap();
-        assert_eq!(d_y, NaiveDate::from_ymd_opt(2027, 12, 31).unwrap());
-        assert_eq!(l_y, "2027");
-
-        // All-zero NCT IDs and malformed/invalid catalyst date labels are rejected.
-        assert!(normalize_nct_id("NCT00000000").is_err());
-        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-99")).is_err());
-        assert!(
-            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02-garbage")).is_err()
+        for bad in ["NCT123", "NCT00000000"] {
+            assert!(normalize_nct_id(bad).is_err());
+        }
+        assert_eq!(
+            resolve_catalyst_date(DatePrecision::Quarter, None, Some("q3 2026")).unwrap(),
+            (ymd(2026, 9, 30), "Q3 2026".into())
         );
-        assert!(resolve_catalyst_date(DatePrecision::Month, None, Some("+2026-+02")).is_err());
-        assert!(
-            resolve_catalyst_date(
+        assert_eq!(
+            resolve_catalyst_date(DatePrecision::Half, None, Some("H2 2026")).unwrap(),
+            (ymd(2026, 12, 31), "2H 2026".into())
+        );
+        assert_eq!(
+            resolve_catalyst_date(DatePrecision::Month, None, Some("2026-02")).unwrap(),
+            (ymd(2026, 2, 28), "Feb 2026".into())
+        );
+        assert_eq!(
+            resolve_catalyst_date(DatePrecision::Year, None, Some("2027")).unwrap(),
+            (ymd(2027, 12, 31), "2027".into())
+        );
+        for (p, d, l) in [
+            (DatePrecision::Month, None, Some("2026-02-99")),
+            (DatePrecision::Month, None, Some("2026-02-garbage")),
+            (DatePrecision::Month, None, Some("+2026-+02")),
+            (
                 DatePrecision::Quarter,
-                Some(NaiveDate::from_ymd_opt(2026, 5, 1).unwrap()),
+                Some(ymd(2026, 5, 1)),
                 Some("Q5 2026"),
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_catalyst_date(
-                DatePrecision::Exact,
-                Some(NaiveDate::from_ymd_opt(2500, 1, 1).unwrap()),
-                None,
-            )
-            .is_err()
-        );
+            ),
+            (DatePrecision::Exact, Some(ymd(2500, 1, 1)), None),
+        ] {
+            assert!(resolve_catalyst_date(p, d, l).is_err());
+        }
     }
 
     #[test]
     fn enterprise_value_rejects_unsupported_currency_negative_cash_and_non_positive_fx() {
         let mut fx = FxRates::new();
         fx.insert(Currency::Eur, Currency::Usd, dec!(0));
-
-        // Unsupported XBRL currency (e.g. DKK / CNY) must return None instead of 1:1 USD.
-        assert_eq!(
-            compute_enterprise_value_usd(
-                Some(dec!(1_000_000_000)),
+        for (mc, ccy, cash, debt, rep) in [
+            (
+                dec!(1_000_000_000),
                 Currency::Usd,
                 Some(dec!(5_000_000_000)),
                 None,
                 Some("CNY"),
-                &fx,
             ),
-            None
-        );
-
-        // Negative cash must not inflate EV.
-        assert_eq!(
-            compute_enterprise_value_usd(
-                Some(dec!(500_000_000)),
+            (
+                dec!(500_000_000),
                 Currency::Usd,
                 Some(dec!(-50_000_000)),
                 None,
                 Some("USD"),
-                &fx,
             ),
-            None
-        );
-
-        // Negative debt must not deflate EV.
-        assert_eq!(
-            compute_enterprise_value_usd(
-                Some(dec!(500_000_000)),
+            (
+                dec!(500_000_000),
                 Currency::Usd,
                 Some(dec!(50_000_000)),
                 Some(dec!(-10_000_000)),
                 Some("USD"),
-                &fx,
             ),
-            None
-        );
-
-        // Zero/non-positive FX rate must return None.
-        assert_eq!(
-            compute_enterprise_value_usd(
-                Some(dec!(500_000_000)),
-                Currency::Eur,
-                None,
-                None,
-                None,
-                &fx,
-            ),
-            None
-        );
+            (dec!(500_000_000), Currency::Eur, None, None, None),
+        ] {
+            assert_eq!(
+                compute_enterprise_value_usd(Some(mc), ccy, cash, debt, rep, &fx),
+                None
+            );
+        }
     }
 
     #[test]
     fn trial_diff_is_case_insensitive_and_does_not_leak_stale_prev_fields() {
-        use crate::domain::research::{ClinicalTrial, ClinicalTrialSearchHit, DatePrecision};
-        use crate::engine::test_fixtures::{trial, trial_hit, ymd};
-
-        let existing = ClinicalTrial {
+        let ex = ClinicalTrial {
             brief_title: "VENTURE".into(),
             enrollment: Some(180),
             primary_completion_date: Some(ymd(2026, 6, 30)),
@@ -901,7 +745,7 @@ mod tests {
             prev_primary_completion_date: Some(ymd(2026, 3, 31)),
             ..trial(AssetId::new(), "NCT06068946", "Phase 2", "recruiting")
         };
-        let fresh = ClinicalTrialSearchHit {
+        let fr = ClinicalTrialSearchHit {
             brief_title: "VENTURE".into(),
             sponsor: "Viking".into(),
             enrollment: Some(180),
@@ -909,11 +753,12 @@ mod tests {
             primary_completion_precision: Some(DatePrecision::Month),
             ..trial_hit("NCT06068946", "Phase 2", "RECRUITING")
         };
-
-        let diff = diff_clinical_trial(&existing, &fresh);
-        assert!(!diff.status_changed);
-        assert_eq!(diff.old_status, None);
-        assert!(diff.primary_completion_changed);
-        assert_eq!(diff.old_primary_completion_date, Some(ymd(2026, 6, 30)));
+        let d = diff_clinical_trial(&ex, &fr);
+        assert!(
+            !d.status_changed
+                && d.old_status.is_none()
+                && d.primary_completion_changed
+                && d.old_primary_completion_date == Some(ymd(2026, 6, 30))
+        );
     }
 }

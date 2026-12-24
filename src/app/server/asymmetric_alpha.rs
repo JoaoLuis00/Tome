@@ -1,19 +1,3 @@
-//! Asymmetric Biotech Alpha REST handlers:
-//! - Silent Conviction Engine (Operational/Academic/Hiring/Patent Exhaust):
-//!   `POST /api/research/silent-conviction/evaluate`
-//!   `GET/PUT /api/research/programs/{id}/silent-conviction`
-//! - Apex Specialist Cap-Table Cornering Forensics:
-//!   `GET /api/research/captable/apex-specialists`
-//!   `POST /api/research/captable/evaluate`
-//!   `GET/PUT /api/research/companies/{ticker}/captable-forensics`
-//! - Catalyst Readout Shockwave Scanner:
-//!   `POST /api/research/shockwave/scan`
-//!   `GET/POST /api/research/shockwave/scans`
-//!   `DELETE /api/research/shockwave/scans/{id}`
-//! - Big Pharma Shelf-Arbitrage Provenance Auditor:
-//!   `POST /api/research/shelf-arbitrage/evaluate`
-//!   `GET/PUT /api/research/programs/{id}/shelf-provenance`
-
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -34,12 +18,9 @@ use crate::engine::shockwave_arbitrage::{evaluate_shelf_arbitrage, scan_readout_
 use crate::engine::silent_conviction::evaluate_silent_conviction;
 use crate::market_data::MarketDataProvider;
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, deleted_or_404, opt_trimmed};
 
-pub(super) fn routes<P>() -> Router<AppState<P>>
-where
-    P: MarketDataProvider + Send + Sync + 'static,
-{
+pub(super) fn routes<P: MarketDataProvider + Send + Sync + 'static>() -> Router<AppState<P>> {
     Router::new()
         .route(
             "/api/research/silent-conviction/evaluate",
@@ -80,10 +61,6 @@ where
         )
 }
 
-// ---------------------------------------------------------------------------
-// 1. Silent Conviction Engine
-// ---------------------------------------------------------------------------
-
 async fn evaluate_silent_conviction_inline(
     Json(input): Json<SilentConvictionInput>,
 ) -> Result<Json<SilentConvictionReport>, ApiError> {
@@ -103,10 +80,6 @@ eval_saved_handlers! {
     store_put: upsert_program_silent_conviction,
     eval: evaluate_silent_conviction,
 }
-
-// ---------------------------------------------------------------------------
-// 2. Apex Specialist Cap-Table Cornering Forensics
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Deserialize)]
 struct ApexSpecialistsQuery {
@@ -135,37 +108,24 @@ fn parse_apex_tier(raw: &str) -> Result<ApexTier, ApiError> {
 async fn list_apex_specialists(
     Query(query): Query<ApexSpecialistsQuery>,
 ) -> Result<Json<ApexSpecialistsListResponse>, ApiError> {
-    let tier_filter = query
-        .tier
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(parse_apex_tier)
+    let tier_filter = opt_trimmed(query.tier.as_deref())
+        .map(|s| parse_apex_tier(&s))
         .transpose()?;
-    let q_filter = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-
-    let specialists: Vec<ApexSpecialistFund> = seeded_apex_specialists()
+    let q_filter = opt_trimmed(query.q.as_deref()).map(|s| s.to_ascii_lowercase());
+    let specialists: Vec<_> = seeded_apex_specialists()
         .into_iter()
-        .filter(|fund| tier_filter.is_none_or(|t| fund.tier == t))
-        .filter(|fund| {
-            let Some(ref needle) = q_filter else {
-                return true;
-            };
-            fund.name.to_ascii_lowercase().contains(needle)
-                || fund.short_name.to_ascii_lowercase().contains(needle)
-                || fund.cik.to_ascii_lowercase().contains(needle)
-                || fund
-                    .aliases
-                    .iter()
-                    .any(|a| a.to_ascii_lowercase().contains(needle))
+        .filter(|f| tier_filter.is_none_or(|t| f.tier == t))
+        .filter(|f| {
+            q_filter.as_ref().is_none_or(|needle| {
+                [&f.name, &f.short_name, &f.cik]
+                    .into_iter()
+                    .any(|s| s.to_ascii_lowercase().contains(needle))
+                    || f.aliases
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(needle))
+            })
         })
         .collect();
-
     Ok(Json(ApexSpecialistsListResponse {
         count: specialists.len(),
         specialists,
@@ -191,10 +151,6 @@ eval_saved_handlers! {
     store_put: upsert_company_captable_forensics,
     eval: evaluate_captable_cornering,
 }
-
-// ---------------------------------------------------------------------------
-// 3. Catalyst Readout Shockwave Scanner
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct SaveShockwaveScanRequest {
@@ -229,21 +185,15 @@ async fn scan_shockwave_inline(
 async fn list_shockwave_scans<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<ShockwaveScansListResponse>, ApiError> {
-    let saved = {
-        let store = state.lock_store()?;
-        store.list_shockwave_event_scans()?
-    };
-    let scans: Vec<SavedShockwaveScanResponse> = saved
+    let saved = state.with_store(|s| Ok(s.list_shockwave_event_scans()?))?;
+    let scans: Vec<_> = saved
         .into_iter()
-        .map(|row| {
-            let report = scan_readout_shockwave(&row.input);
-            SavedShockwaveScanResponse {
-                id: row.id,
-                label: row.label,
-                input: row.input,
-                report,
-                updated_at: row.updated_at,
-            }
+        .map(|row| SavedShockwaveScanResponse {
+            report: scan_readout_shockwave(&row.input),
+            id: row.id,
+            label: row.label,
+            input: row.input,
+            updated_at: row.updated_at,
         })
         .collect();
     Ok(Json(ShockwaveScansListResponse {
@@ -256,31 +206,16 @@ async fn save_shockwave_scan<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(body): Json<SaveShockwaveScanRequest>,
 ) -> Result<Json<SavedShockwaveScanResponse>, ApiError> {
-    let id = body
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| Uuid::now_v7().to_string());
-    let label = body
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "{} — {} ({})",
-                body.input.event_ticker, body.input.event_program, body.input.target
-            )
-        });
-
+    let id = opt_trimmed(body.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
+    let label = opt_trimmed(body.label.as_deref()).unwrap_or_else(|| {
+        format!(
+            "{} — {} ({})",
+            body.input.event_ticker, body.input.event_program, body.input.target
+        )
+    });
     let report = scan_readout_shockwave(&body.input);
-    let saved = {
-        let store = state.lock_store()?;
-        store.upsert_shockwave_event_scan(&id, &label, &body.input)?
-    };
+    let saved =
+        state.with_store(|s| Ok(s.upsert_shockwave_event_scan(&id, &label, &body.input)?))?;
     Ok(Json(SavedShockwaveScanResponse {
         id: saved.id,
         label: saved.label,
@@ -294,22 +229,13 @@ async fn delete_shockwave_scan<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let deleted = {
-        let store = state.lock_store()?;
-        store.delete_shockwave_event_scan(&id)?
-    };
-    if deleted {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(ApiError::NotFound(format!(
-            "shockwave event scan '{id}' not found"
-        )))
-    }
+    let store = state.lock_store()?;
+    deleted_or_404(
+        store.delete_shockwave_event_scan(&id)?,
+        "shockwave event scan",
+        format!("'{id}'"),
+    )
 }
-
-// ---------------------------------------------------------------------------
-// 4. Big Pharma Shelf-Arbitrage Provenance Auditor
-// ---------------------------------------------------------------------------
 
 async fn evaluate_shelf_arbitrage_inline(
     Json(input): Json<ShelfProvenanceInput>,
@@ -333,12 +259,15 @@ eval_saved_handlers! {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{Method, StatusCode};
+    use axum::http::StatusCode;
     use chrono::NaiveDate;
     use rust_decimal::dec;
     use serde_json::json;
 
     use crate::app::server::router;
+    use crate::app::server::test_support::{
+        delete_json, get_json, post_json, put_json, test_state,
+    };
     use crate::domain::captable_forensics::{
         BlockerCap, CapTableForensicsInput, ExecutiveRole, InsiderBuyInput, SpecialistHoldingInput,
     };
@@ -348,8 +277,6 @@ mod tests {
         ShockwavePeerInput, TargetPathwayOverlap,
     };
     use crate::domain::silent_conviction::SilentConvictionInput;
-
-    use crate::app::server::test_support::{send_json, test_state};
 
     #[tokio::test]
     async fn silent_conviction_evaluate_and_program_roundtrip() {
@@ -365,93 +292,72 @@ mod tests {
             job_postings: vec![],
             patents: vec![],
         };
-
-        // Stateless evaluate
-        let (status, report) = send_json(
+        let (st, report) = post_json(
             &app,
-            Method::POST,
             "/api/research/silent-conviction/evaluate",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(report["program_name"], "SIG-202");
+        assert_eq!(
+            (st, report["program_name"].as_str()),
+            (StatusCode::OK, Some("SIG-202"))
+        );
 
-        // GET before PUT returns null fields
-        let (status, empty) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-sc-1/silent-conviction",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(empty["input"].is_null());
-        assert!(empty["report"].is_null());
+        let (st, empty) =
+            get_json(&app, "/api/research/programs/prog-sc-1/silent-conviction").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(empty["input"].is_null() && empty["report"].is_null());
 
-        // PUT persists and returns live report
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/programs/prog-sc-1/silent-conviction",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["program_id"], "prog-sc-1");
-        assert_eq!(saved["report"]["program_name"], "SIG-202");
+        assert_eq!(
+            (
+                st,
+                saved["program_id"].as_str(),
+                saved["report"]["program_name"].as_str()
+            ),
+            (StatusCode::OK, Some("prog-sc-1"), Some("SIG-202"))
+        );
 
-        // GET reloads persisted input + live report
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-sc-1/silent-conviction",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["input"]["program_name"], "SIG-202");
-        assert_eq!(loaded["report"]["program_name"], "SIG-202");
+        let (st, loaded) =
+            get_json(&app, "/api/research/programs/prog-sc-1/silent-conviction").await;
+        assert_eq!(
+            (
+                st,
+                loaded["input"]["program_name"].as_str(),
+                loaded["report"]["program_name"].as_str()
+            ),
+            (StatusCode::OK, Some("SIG-202"), Some("SIG-202"))
+        );
     }
 
     #[tokio::test]
     async fn captable_specialists_evaluate_and_company_roundtrip() {
         let app = router(test_state());
-
-        // List apex specialists
-        let (status, all) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/captable/apex-specialists",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+        let (st, all) = get_json(&app, "/api/research/captable/apex-specialists").await;
+        assert_eq!(st, StatusCode::OK);
         assert!(all["count"].as_u64().unwrap() >= 10);
 
-        // Filter by tier
-        let (status, tier1) = send_json(
+        let (st, tier1) = get_json(
             &app,
-            Method::GET,
             "/api/research/captable/apex-specialists?tier=tier1_apex",
-            None,
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(st, StatusCode::OK);
         assert!(tier1["count"].as_u64().unwrap() >= 1);
         for item in tier1["specialists"].as_array().unwrap() {
             assert_eq!(item["tier"], "tier1_apex");
         }
-
-        // Invalid tier -> 400
-        let (status, _) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/captable/apex-specialists?tier=invalid",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            get_json(&app, "/api/research/captable/apex-specialists?tier=invalid")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
 
         let input = CapTableForensicsInput {
             ticker: "APEX".into(),
@@ -482,41 +388,45 @@ mod tests {
             }],
             cic_8k_events: vec![],
         };
-
-        // Stateless evaluate
-        let (status, report) = send_json(
+        let (st, report) = post_json(
             &app,
-            Method::POST,
             "/api/research/captable/evaluate",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(report["ticker"], "APEX");
-        assert_eq!(report["tier1_apex_count"], 1);
+        assert_eq!(
+            (
+                st,
+                report["ticker"].as_str(),
+                report["tier1_apex_count"].as_u64()
+            ),
+            (StatusCode::OK, Some("APEX"), Some(1))
+        );
 
-        // Company PUT/GET (case-insensitive ticker normalization)
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/companies/apex/captable-forensics",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["ticker"], "APEX");
-        assert_eq!(saved["report"]["tier1_apex_count"], 1);
+        assert_eq!(
+            (
+                st,
+                saved["ticker"].as_str(),
+                saved["report"]["tier1_apex_count"].as_u64()
+            ),
+            (StatusCode::OK, Some("APEX"), Some(1))
+        );
 
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/companies/APEX/captable-forensics",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["input"]["ticker"], "APEX");
-        assert_eq!(loaded["report"]["tier1_apex_count"], 1);
+        let (st, loaded) = get_json(&app, "/api/research/companies/APEX/captable-forensics").await;
+        assert_eq!(
+            (
+                st,
+                loaded["input"]["ticker"].as_str(),
+                loaded["report"]["tier1_apex_count"].as_u64()
+            ),
+            (StatusCode::OK, Some("APEX"), Some(1))
+        );
     }
 
     #[tokio::test]
@@ -549,56 +459,54 @@ mod tests {
             }],
         };
 
-        // Stateless scan
-        let (status, report) = send_json(
+        let (st, report) = post_json(
             &app,
-            Method::POST,
             "/api/research/shockwave/scan",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(report["event_ticker"], "BOOM");
-        assert_eq!(report["sympathy_crash_count"], 1);
+        assert_eq!(
+            (
+                st,
+                report["event_ticker"].as_str(),
+                report["sympathy_crash_count"].as_u64()
+            ),
+            (StatusCode::OK, Some("BOOM"), Some(1))
+        );
 
-        // Save scan (auto-generated id + default label)
-        let (status, created) = send_json(
+        let (st, created) = post_json(
             &app,
-            Method::POST,
             "/api/research/shockwave/scans",
-            Some(json!({ "input": input })),
+            json!({ "input": input }),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(st, StatusCode::OK);
         let scan_id = created["id"].as_str().unwrap().to_string();
         assert!(!scan_id.is_empty());
         assert_eq!(created["report"]["sympathy_crash_count"], 1);
 
-        // List scans
-        let (status, listed) =
-            send_json(&app, Method::GET, "/api/research/shockwave/scans", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(listed["count"], 1);
-        assert_eq!(listed["scans"][0]["id"], scan_id);
+        let (st, listed) = get_json(&app, "/api/research/shockwave/scans").await;
+        assert_eq!(
+            (
+                st,
+                listed["count"].as_u64(),
+                listed["scans"][0]["id"].as_str()
+            ),
+            (StatusCode::OK, Some(1), Some(scan_id.as_str()))
+        );
 
-        // Delete scan -> 204, second delete -> 404
-        let (status, _) = send_json(
-            &app,
-            Method::DELETE,
-            &format!("/api/research/shockwave/scans/{scan_id}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-
-        let (status, _) = send_json(
-            &app,
-            Method::DELETE,
-            &format!("/api/research/shockwave/scans/{scan_id}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            delete_json(&app, &format!("/api/research/shockwave/scans/{scan_id}"))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            delete_json(&app, &format!("/api/research/shockwave/scans/{scan_id}"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -619,51 +527,46 @@ mod tests {
             upfront_deal_value_usd_m: Some(dec!(30)),
         };
 
-        // Stateless evaluate
-        let (status, report) = send_json(
+        let (st, report) = post_json(
             &app,
-            Method::POST,
             "/api/research/shelf-arbitrage/evaluate",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(report["big_pharma_origin_detected"], true);
+        assert_eq!(
+            (st, report["big_pharma_origin_detected"].as_bool()),
+            (StatusCode::OK, Some(true))
+        );
 
-        // GET before PUT returns null fields
-        let (status, empty) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-shelf-1/shelf-provenance",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(empty["input"].is_null());
-        assert!(empty["report"].is_null());
+        let (st, empty) =
+            get_json(&app, "/api/research/programs/prog-shelf-1/shelf-provenance").await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(empty["input"].is_null() && empty["report"].is_null());
 
-        // PUT persists and returns live report
-        let (status, saved) = send_json(
+        let (st, saved) = put_json(
             &app,
-            Method::PUT,
             "/api/research/programs/prog-shelf-1/shelf-provenance",
-            Some(serde_json::to_value(&input).unwrap()),
+            serde_json::to_value(&input).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(saved["program_id"], "prog-shelf-1");
-        assert_eq!(saved["report"]["big_pharma_origin_detected"], true);
+        assert_eq!(
+            (
+                st,
+                saved["program_id"].as_str(),
+                saved["report"]["big_pharma_origin_detected"].as_bool()
+            ),
+            (StatusCode::OK, Some("prog-shelf-1"), Some(true))
+        );
 
-        // GET reloads persisted input + live report
-        let (status, loaded) = send_json(
-            &app,
-            Method::GET,
-            "/api/research/programs/prog-shelf-1/shelf-provenance",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(loaded["input"]["program_name"], "GEM-77");
-        assert_eq!(loaded["report"]["big_pharma_origin_detected"], true);
+        let (st, loaded) =
+            get_json(&app, "/api/research/programs/prog-shelf-1/shelf-provenance").await;
+        assert_eq!(
+            (
+                st,
+                loaded["input"]["program_name"].as_str(),
+                loaded["report"]["big_pharma_origin_detected"].as_bool()
+            ),
+            (StatusCode::OK, Some("GEM-77"), Some(true))
+        );
     }
 }

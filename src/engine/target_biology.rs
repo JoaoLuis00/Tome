@@ -1,533 +1,366 @@
-//! Pure, zero-I/O scientific analysis for target biology (Open Targets),
-//! preclinical literature rigor checklists, and Europe PMC query generation.
-
 use std::collections::BTreeSet;
 
 use rust_decimal::{Decimal, dec};
 
 use crate::domain::research::DrugProgram;
 use crate::domain::target_biology::{
-    BiologicalTarget, GeneticValidationTier, ModalityTractabilitySummary,
-    PreclinicalRigorChecklist, PreclinicalRigorGrade, PreclinicalRigorSummary,
+    BiologicalTarget, GeneticValidationTier as GVT, ModalityTractabilitySummary,
+    PreclinicalRigorChecklist, PreclinicalRigorGrade as PRG, PreclinicalRigorSummary,
     TargetBiologyProfile, TargetBiologySummary,
 };
+use crate::engine::math::{has_pipe, pick};
 
-#[rustfmt::skip]
-const CRITICAL_ORGANS: &[(&str, &str, bool)] = &[
-    // (needle, label, require_word_start)
-    ("heart", "Heart", true), ("myocard", "Heart", true), ("cardiac", "Heart", true),
-    ("brain", "Brain / CNS", true), ("cerebral", "Brain / CNS", true),
-    ("frontal cortex", "Brain / CNS", true), ("prefrontal cortex", "Brain / CNS", true),
-    ("cingulate cortex", "Brain / CNS", true), ("temporal cortex", "Brain / CNS", true),
-    ("parietal cortex", "Brain / CNS", true), ("occipital cortex", "Brain / CNS", true),
-    ("motor cortex", "Brain / CNS", true), ("hippocampus", "Brain / CNS", true),
-    ("cerebellum", "Brain / CNS", true),
-    ("liver", "Liver", true), ("hepat", "Liver", true),
-    ("kidney", "Kidney", true), ("renal", "Kidney", true),
-    ("bone marrow", "Bone Marrow", true), ("hematopoiet", "Bone Marrow", true),
-    ("lung", "Lung", true), ("pulmon", "Lung", true),
+const CRITICAL_ORGANS: &[(&str, &str)] = &[
+    ("Heart", "heart|myocard|cardiac"),
+    (
+        "Brain / CNS",
+        "brain|cerebral|frontal cortex|prefrontal cortex|cingulate cortex|temporal cortex|parietal cortex|occipital cortex|motor cortex|hippocampus|cerebellum",
+    ),
+    ("Liver", "liver|hepat"),
+    ("Kidney", "kidney|renal"),
+    ("Bone Marrow", "bone marrow|hematopoiet"),
+    ("Lung", "lung|pulmon"),
 ];
+const STOP: &str = "|the|and|for|with|from|non|cell|cells|cancer|carcinoma|tumor|tumour|neoplasm|disease|disorder|syndrome|acute|chronic|advanced|metastatic|locally|relapsed|refractory|solid|stage|type|line|adult|pediatric|primary|secondary|";
 
-#[rustfmt::skip]
-const INDICATION_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "from", "non", "cell", "cells", "cancer", "carcinoma",
-    "tumor", "tumour", "neoplasm", "disease", "disorder", "syndrome", "acute", "chronic",
-    "advanced", "metastatic", "locally", "relapsed", "refractory", "solid", "stage", "type",
-    "line", "adult", "pediatric", "primary", "secondary",
-];
-
-const MODALITY_ORDER: &[(&str, &str)] = &[
-    ("SM", "Small Molecule"),
-    ("AB", "Antibody"),
-    ("PR", "PROTAC / Degrader"),
-    ("OC", "Other Clinical"),
-];
-
-/// Format a `[0, 1]` genetic validation score consistently without rounding
-/// upward across tier thresholds (`0.50` Strong, `0.20` Moderate).
-#[must_use]
-pub fn format_genetic_score(score: Decimal) -> String {
-    let clamped = score.clamp(Decimal::ZERO, Decimal::ONE);
-    let floored = clamped.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero);
-    if clamped > Decimal::ZERO && floored.is_zero() {
-        "<0.01".to_string()
-    } else {
-        format!("{floored:.2}")
-    }
+fn is_stop(w: &str) -> bool {
+    STOP.contains(&format!("|{w}|"))
 }
 
-/// Summarize an Open Targets [`TargetBiologyProfile`] into genetic validation
-/// score/tier, modality tractability, safety liabilities, and critical organ flags.
-///
-/// If `indication_hint` is provided and matches one of the associated diseases
-/// (token match prioritizing specific non-stopword terms), genetic validation is
-/// scored against the best matching disease first before falling back to the
-/// strongest overall human genetic signal across all associated diseases.
+/// Format a `[0, 1]` genetic validation score without rounding upward across tier thresholds.
+#[must_use]
+pub fn format_genetic_score(score: Decimal) -> String {
+    let cl = score.clamp(Decimal::ZERO, Decimal::ONE);
+    let fl = cl.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero);
+    pick(
+        cl > Decimal::ZERO && fl.is_zero(),
+        "<0.01".into(),
+        format!("{fl:.2}"),
+    )
+}
+
+/// Summarize an Open Targets [`TargetBiologyProfile`].
 pub fn summarize_target_biology(
     profile: &TargetBiologyProfile,
-    indication_hint: Option<&str>,
+    ind_hint: Option<&str>,
 ) -> TargetBiologySummary {
-    let hint_tokens: Vec<String> = indication_hint
+    let htoks: Vec<String> = ind_hint
         .map(|s| {
-            let all_tokens: Vec<String> = s
+            let all: Vec<String> = s
                 .to_ascii_lowercase()
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|w| w.len() >= 3)
                 .map(str::to_string)
                 .collect();
-            let specific: Vec<String> = all_tokens
-                .iter()
-                .filter(|w| !INDICATION_STOPWORDS.contains(&w.as_str()))
-                .cloned()
-                .collect();
-            if specific.is_empty() {
-                all_tokens
-            } else {
-                specific
-            }
+            let sp: Vec<String> = all.iter().filter(|w| !is_stop(w)).cloned().collect();
+            pick(sp.is_empty(), all, sp)
         })
         .unwrap_or_default();
 
-    let best_genetic =
-        |d: &crate::domain::target_biology::TargetDiseaseAssociation| -> Option<Decimal> {
-            match (d.genetic_association, d.somatic_mutation) {
-                (Some(g), Some(s)) => Some(g.max(s)),
-                (Some(g), None) => Some(g),
-                (None, Some(s)) => Some(s),
-                (None, None) => None,
-            }
-        };
-
-    let mut matched_best: Option<(usize, Decimal, String)> = None;
-    let mut global_best: Option<(Decimal, String)> = None;
-
-    for assoc in &profile.associated_diseases {
-        let Some(raw_score) = best_genetic(assoc) else {
+    let (mut mb, mut gb) = (None::<(usize, Decimal, String)>, None::<(Decimal, String)>);
+    for a in &profile.associated_diseases {
+        let Some(raw) = [a.genetic_association, a.somatic_mutation]
+            .into_iter()
+            .flatten()
+            .max()
+        else {
             continue;
         };
-        let gen_score = raw_score.clamp(Decimal::ZERO, Decimal::ONE).round_dp(4);
-        if gen_score <= Decimal::ZERO {
+        let gs = raw.clamp(Decimal::ZERO, Decimal::ONE).round_dp(4);
+        if gs <= Decimal::ZERO {
             continue;
         }
-        if global_best
-            .as_ref()
-            .is_none_or(|(best, _)| gen_score > *best)
-        {
-            global_best = Some((gen_score, assoc.disease_name.clone()));
+        if gb.as_ref().is_none_or(|(b, _)| gs > *b) {
+            gb = Some((gs, a.disease_name.clone()));
         }
-
-        if !hint_tokens.is_empty() {
-            let disease_tokens: Vec<String> = assoc
+        if !htoks.is_empty() {
+            let dt: Vec<_> = a
                 .disease_name
                 .to_ascii_lowercase()
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|w| !w.is_empty())
                 .map(str::to_string)
                 .collect();
-            let match_count = hint_tokens
+            let mc = htoks
                 .iter()
-                .filter(|tok| {
-                    disease_tokens.iter().any(|dt| {
-                        dt == *tok
-                            || (tok.len() >= 4
-                                && (dt.starts_with(tok.as_str()) || tok.starts_with(dt.as_str())))
+                .filter(|t| {
+                    dt.iter().any(|d| {
+                        d == *t
+                            || (t.len() >= 4
+                                && (d.starts_with(t.as_str()) || t.starts_with(d.as_str())))
                     })
                 })
                 .count();
-            if match_count > 0
-                && matched_best.as_ref().is_none_or(|(best_cnt, best_sc, _)| {
-                    (match_count, gen_score) > (*best_cnt, *best_sc)
-                })
-            {
-                matched_best = Some((match_count, gen_score, assoc.disease_name.clone()));
+            if mc > 0 && mb.as_ref().is_none_or(|(bc, bs, _)| (mc, gs) > (*bc, *bs)) {
+                mb = Some((mc, gs, a.disease_name.clone()));
             }
         }
     }
 
-    let chosen = matched_best
-        .map(|(_, score, disease)| (score, disease))
-        .or(global_best);
-    let (genetic_validation_score, matched_disease) = match chosen {
-        Some((score, disease)) => (Some(score), Some(disease)),
-        None => (None, None),
+    let (gvs, md) = mb
+        .map(|(_, s, d)| (s, d))
+        .or(gb)
+        .map_or((None, None), |(s, d)| (Some(s), Some(d)));
+    let gvt = match gvs {
+        Some(s) if s >= dec!(0.50) => GVT::Strong,
+        Some(s) if s >= dec!(0.20) => GVT::Moderate,
+        Some(s) if s > Decimal::ZERO => GVT::Weak,
+        _ => GVT::None,
     };
 
-    let genetic_validation_tier = match genetic_validation_score {
-        Some(s) if s >= dec!(0.50) => GeneticValidationTier::Strong,
-        Some(s) if s >= dec!(0.20) => GeneticValidationTier::Moderate,
-        Some(s) if s > Decimal::ZERO => GeneticValidationTier::Weak,
-        _ => GeneticValidationTier::None,
-    };
-
-    // Modality tractability breakdown
-    let mut tractability_summary = Vec::new();
-    for (code, label) in MODALITY_ORDER {
-        let positives: Vec<String> = profile
-            .tractability
-            .iter()
-            .filter(|b| b.modality.eq_ignore_ascii_case(code) && b.value)
-            .map(|b| b.label.clone())
-            .collect();
+    let mut ts = Vec::new();
+    for (c, lbl) in [
+        ("SM", "Small Molecule"),
+        ("AB", "Antibody"),
+        ("PR", "PROTAC / Degrader"),
+        ("OC", "Other Clinical"),
+    ] {
         if profile
             .tractability
             .iter()
-            .any(|b| b.modality.eq_ignore_ascii_case(code))
+            .any(|b| b.modality.eq_ignore_ascii_case(c))
         {
-            let highest = pick_highest_tractability_label(&positives);
-            tractability_summary.push(ModalityTractabilitySummary {
-                modality: (*code).to_string(),
-                modality_label: (*label).to_string(),
-                is_tractable: !positives.is_empty(),
-                highest_evidence: highest,
-                positive_buckets: positives,
+            let pos: Vec<_> = profile
+                .tractability
+                .iter()
+                .filter(|b| b.modality.eq_ignore_ascii_case(c) && b.value)
+                .map(|b| b.label.clone())
+                .collect();
+            let hi = "approved drug|advanced clinical|phase 1 clinical|structure with ligand|high-quality ligand|high-quality pocket|druggable family|uniport loc high conf|uniprot loc high conf|go cc high conf|literature"
+                .split('|').find_map(|n| pos.iter().find(|p| p.to_ascii_lowercase().contains(n)).cloned()).or_else(|| pos.first().cloned());
+            ts.push(ModalityTractabilitySummary {
+                modality: c.into(),
+                modality_label: lbl.into(),
+                is_tractable: !pos.is_empty(),
+                highest_evidence: hi,
+                positive_buckets: pos,
             });
         }
     }
 
-    // Critical organ safety / on-target-off-tumor risks
-    let mut organ_set = BTreeSet::new();
-    for liab in &profile.safety_liabilities {
-        for organ in match_critical_organs(&liab.event) {
-            organ_set.insert(organ.to_string());
-        }
-        for tissue in &liab.tissues {
-            for organ in match_critical_organs(tissue) {
-                organ_set.insert(organ.to_string());
-            }
+    let mut organs = BTreeSet::new();
+    for l in &profile.safety_liabilities {
+        for txt in std::iter::once(l.event.as_str()).chain(l.tissues.iter().map(String::as_str)) {
+            organs.extend(match_organs(txt).into_iter().map(str::to_string));
         }
     }
-    for expr in &profile.baseline_expressions {
-        // Flag high GTEx bulk RNA-seq (>= 25 TPM) in vital organs as on-target risk context
-        let is_tpm = expr.unit.trim().is_empty() || expr.unit.trim().eq_ignore_ascii_case("tpm");
-        let is_high_gtex = expr.datasource.eq_ignore_ascii_case("gtex")
-            && is_tpm
-            && expr.median.is_some_and(|m| m >= dec!(25));
-        if is_high_gtex {
-            for organ in match_critical_organs(&expr.tissue_name) {
-                organ_set.insert(organ.to_string());
-            }
-        }
-    }
-    let critical_organ_risks: Vec<String> = organ_set.into_iter().collect();
-
-    // Synthesize human-readable analyst flags
-    let mut flags = Vec::new();
-    match (genetic_validation_tier, genetic_validation_score) {
-        (GeneticValidationTier::Strong, Some(s)) => {
-            flags.push(format!(
-                "Strong human genetic validation ({})",
-                format_genetic_score(s)
-            ));
-        }
-        (GeneticValidationTier::Moderate, Some(s)) => {
-            flags.push(format!(
-                "Moderate human genetic evidence ({})",
-                format_genetic_score(s)
-            ));
-        }
-        (GeneticValidationTier::Weak | GeneticValidationTier::None, _) => {
-            flags.push("Limited human genetic validation in Open Targets".into());
-        }
-        _ => {}
-    }
-
-    for tr in &tractability_summary {
-        if let Some(ref best) = tr.highest_evidence
-            && (best.to_ascii_lowercase().contains("approved")
-                || best.to_ascii_lowercase().contains("clinical"))
+    for e in &profile.baseline_expressions {
+        if e.datasource.eq_ignore_ascii_case("gtex")
+            && (e.unit.trim().is_empty() || e.unit.trim().eq_ignore_ascii_case("tpm"))
+            && e.median.is_some_and(|m| m >= dec!(25))
         {
-            flags.push(format!("{}: {}", tr.modality_label, best));
+            organs.extend(match_organs(&e.tissue_name).into_iter().map(str::to_string));
         }
     }
 
+    let mut flags = Vec::new();
+    match (gvt, gvs) {
+        (GVT::Strong, Some(s)) => flags.push(format!(
+            "Strong human genetic validation ({})",
+            format_genetic_score(s)
+        )),
+        (GVT::Moderate, Some(s)) => flags.push(format!(
+            "Moderate human genetic evidence ({})",
+            format_genetic_score(s)
+        )),
+        _ => flags.push("Limited human genetic validation in Open Targets".into()),
+    }
+    for tr in &ts {
+        if let Some(ref b) = tr.highest_evidence
+            && has_pipe(&b.to_ascii_lowercase(), "approved|clinical")
+        {
+            flags.push(format!("{}: {b}", tr.modality_label));
+        }
+    }
     if !profile.safety_liabilities.is_empty() {
+        let n = profile.safety_liabilities.len();
         flags.push(format!(
-            "{} target safety liabilit{} flagged",
-            profile.safety_liabilities.len(),
-            if profile.safety_liabilities.len() == 1 {
-                "y"
-            } else {
-                "ies"
-            }
+            "{n} target safety liabilit{} flagged",
+            pick(n == 1, "y", "ies")
         ));
     }
-
     TargetBiologySummary {
-        genetic_validation_score,
-        genetic_validation_tier,
-        matched_disease,
+        genetic_validation_score: gvs,
+        genetic_validation_tier: gvt,
+        matched_disease: md,
         associated_disease_count: profile.associated_diseases.len(),
-        tractability_summary,
+        tractability_summary: ts,
         safety_liability_count: profile.safety_liabilities.len(),
-        critical_organ_risks,
+        critical_organ_risks: organs.into_iter().collect(),
         flags,
     }
 }
 
-fn pick_highest_tractability_label(positives: &[String]) -> Option<String> {
-    const PRIORITY: &[&str] = &[
-        "approved drug",
-        "advanced clinical",
-        "phase 1 clinical",
-        "structure with ligand",
-        "high-quality ligand",
-        "high-quality pocket",
-        "druggable family",
-        "uniport loc high conf",
-        "uniprot loc high conf",
-        "go cc high conf",
-        "literature",
-    ];
-    for needle in PRIORITY {
-        if let Some(found) = positives
-            .iter()
-            .find(|p| p.to_ascii_lowercase().contains(needle))
-        {
-            return Some(found.clone());
-        }
-    }
-    positives.first().cloned()
-}
-
-fn contains_at_word_start(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = haystack[offset..].find(needle) {
-        let abs = offset + pos;
-        let boundary_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-        if boundary_ok {
+fn word_start(hay: &str, needle: &str) -> bool {
+    let (bs, mut off) = (hay.as_bytes(), 0);
+    while let Some(pos) = hay[off..].find(needle) {
+        let abs = off + pos;
+        if abs == 0 || !bs[abs - 1].is_ascii_alphanumeric() {
             return true;
         }
-        offset = abs + 1;
+        off = abs + 1;
     }
     false
 }
 
-fn match_critical_organs(text: &str) -> Vec<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    let mut hits = Vec::new();
-    for (needle, label, word_start) in CRITICAL_ORGANS {
-        let matched = if *word_start {
-            contains_at_word_start(&lower, needle)
-        } else {
-            lower.contains(needle)
-        };
-        if matched && !hits.contains(label) {
-            hits.push(*label);
-        }
-    }
-    hits
+fn match_organs(text: &str) -> Vec<&'static str> {
+    let lo = text.to_ascii_lowercase();
+    CRITICAL_ORGANS
+        .iter()
+        .filter(|(_, pats)| pats.split('|').any(|p| word_start(&lo, p)))
+        .map(|(lbl, _)| *lbl)
+        .collect()
 }
 
-/// Score a 7-criterion [`PreclinicalRigorChecklist`] into a 0–100 [`Decimal`]
-/// score, A–F grade, and red-flag callouts. Returns `None` if no criteria have
-/// been evaluated yet (unless the paper is a preprint, which still yields a
-/// checklist score only once at least one criterion is evaluated).
+/// Score a 7-criterion [`PreclinicalRigorChecklist`] into a 0–100 score, A–F grade, and red flags.
 pub fn score_preclinical_rigor(
-    checklist: &PreclinicalRigorChecklist,
+    cl: &PreclinicalRigorChecklist,
     is_preprint: bool,
 ) -> Option<PreclinicalRigorSummary> {
-    // Weighted rubric totaling 100 points when all 7 items are evaluated:
-    // - Independent replication: 20
-    // - Randomized: 15
-    // - Blinded assessment: 15
-    // - Sample size justified: 15
-    // - Human primary cells / PDX: 15
-    // - Dose-response & PK/PD: 10
-    // - Peer reviewed: 10
-    let peer_reviewed = checklist
-        .peer_reviewed
-        .or(if is_preprint { Some(false) } else { None });
-
-    let items: [(&str, Option<bool>, Decimal, &str); 7] = [
+    if !cl.has_any_assessment() {
+        return None;
+    }
+    let pr = cl.peer_reviewed.or(is_preprint.then_some(false));
+    let items: [(Option<bool>, Decimal, &str); 7] = [
         (
-            "Independent replication",
-            checklist.independent_replication,
+            cl.independent_replication,
             dec!(20),
             "Not independently replicated by an external lab",
         ),
+        (cl.randomized, dec!(15), "Preclinical arms not randomized"),
         (
-            "Randomization",
-            checklist.randomized,
-            dec!(15),
-            "Preclinical arms not randomized",
-        ),
-        (
-            "Blinded assessment",
-            checklist.blinded_assessment,
+            cl.blinded_assessment,
             dec!(15),
             "Outcome assessment not blinded",
         ),
         (
-            "Sample size justified",
-            checklist.sample_size_justified,
+            cl.sample_size_justified,
             dec!(15),
             "Sample size / statistical power not justified",
         ),
         (
-            "Human primary cells / PDX",
-            checklist.human_primary_cells_or_pdx,
+            cl.human_primary_cells_or_pdx,
             dec!(15),
             "Relies only on immortalized cell lines / non-human models",
         ),
         (
-            "Dose-response & PK/PD",
-            checklist.dose_response_and_pk_pd,
+            cl.dose_response_and_pk_pd,
             dec!(10),
             "Missing dose-response or PK/PD target engagement bridge",
         ),
-        (
-            "Peer reviewed",
-            peer_reviewed,
-            dec!(10),
-            "Preprint or not yet peer-reviewed",
-        ),
+        (pr, dec!(10), "Preprint or not yet peer-reviewed"),
     ];
-
-    if !checklist.has_any_assessment() {
-        return None;
-    }
-
-    let mut evaluated_weight = Decimal::ZERO;
-    let mut earned_weight = Decimal::ZERO;
-    let mut evaluated_count: u8 = 0;
-    let mut passed_count: u8 = 0;
-    let mut red_flags = Vec::new();
-
-    for (_name, value, weight, flag_msg) in items {
-        if let Some(passed) = value {
-            evaluated_count += 1;
-            evaluated_weight += weight;
-            if passed {
-                passed_count += 1;
-                earned_weight += weight;
+    let (mut ew, mut pw, mut ec, mut pc, mut rf) =
+        (Decimal::ZERO, Decimal::ZERO, 0u8, 0u8, Vec::new());
+    for (val, w, msg) in items {
+        if let Some(ok) = val {
+            ec += 1;
+            ew += w;
+            if ok {
+                pc += 1;
+                pw += w;
             } else {
-                red_flags.push(flag_msg.to_string());
+                rf.push(msg.into());
             }
         }
     }
-
-    if evaluated_weight.is_zero() {
+    if ew.is_zero() {
         return None;
     }
-
-    let score = ((earned_weight * dec!(100)) / evaluated_weight).round_dp(1);
-    let grade = if score >= dec!(85) {
-        PreclinicalRigorGrade::A
-    } else if score >= dec!(70) {
-        PreclinicalRigorGrade::B
-    } else if score >= dec!(55) {
-        PreclinicalRigorGrade::C
-    } else if score >= dec!(40) {
-        PreclinicalRigorGrade::D
+    let sc = ((pw * dec!(100)) / ew).round_dp(1);
+    let gr = if sc >= dec!(85) {
+        PRG::A
+    } else if sc >= dec!(70) {
+        PRG::B
+    } else if sc >= dec!(55) {
+        PRG::C
+    } else if sc >= dec!(40) {
+        PRG::D
     } else {
-        PreclinicalRigorGrade::F
+        PRG::F
     };
-
     Some(PreclinicalRigorSummary {
-        score,
-        grade,
-        evaluated_count,
-        passed_count,
+        score: sc,
+        grade: gr,
+        evaluated_count: ec,
+        passed_count: pc,
         total_criteria: 7,
-        red_flags,
+        red_flags: rf,
     })
 }
 
-fn sanitize_lucene_phrase(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c == '"' || c == '\\' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+fn clean_ph(raw: &str) -> String {
+    raw.chars()
+        .map(|c| pick(c == '"' || c == '\\' || c.is_control(), ' ', c))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-fn is_valid_nct_id(raw: &str) -> bool {
-    raw.len() == 11 && raw.starts_with("NCT") && raw[3..].bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Build deduplicated `(query_tag, europe_pmc_query)` tuples for syncing
-/// literature for a drug program, its linked targets, and its NCT trial IDs.
+/// Build deduplicated `(query_tag, europe_pmc_query)` tuples for syncing literature.
 pub fn build_literature_search_queries(
     program: Option<&DrugProgram>,
     targets: &[BiologicalTarget],
     nct_ids: &[String],
 ) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-
-    if let Some(prog) = program {
-        let name = sanitize_lucene_phrase(&prog.name);
-        if name.len() >= 3 {
-            let q = format!("\"{name}\"");
-            if seen.insert(q.to_ascii_lowercase()) {
-                out.push((format!("drug:{name}"), q));
-            }
+    let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
+    let mut push = |tag: String, q: String| {
+        if seen.insert(q.to_ascii_lowercase()) {
+            out.push((tag, q));
+        }
+    };
+    if let Some(p) = program {
+        let nm = clean_ph(&p.name);
+        if nm.len() >= 3 {
+            push(format!("drug:{nm}"), format!("\"{nm}\""));
         }
     }
-
     for nct in nct_ids {
-        let trimmed = nct.trim().to_ascii_uppercase();
-        if is_valid_nct_id(&trimmed) {
-            let q = format!("\"{trimmed}\"");
-            if seen.insert(q.to_ascii_lowercase()) {
-                out.push((format!("nct:{trimmed}"), q));
-            }
+        let t = nct.trim().to_ascii_uppercase();
+        if t.len() == 11 && t.starts_with("NCT") && t[3..].bytes().all(|b| b.is_ascii_digit()) {
+            push(format!("nct:{t}"), format!("\"{t}\""));
         }
     }
-
-    for target in targets {
-        let sym = sanitize_lucene_phrase(&target.hgnc_symbol);
-        if sym.len() >= 2 {
-            // Pair short gene symbols with therapeutic/clinical context or indication to cut noise.
-            let q = if let Some(ind_clean) = program
-                .map(|p| sanitize_lucene_phrase(&p.indication))
-                .filter(|s| s.len() >= 3)
-            {
-                let words: Vec<&str> = ind_clean.split_whitespace().collect();
-                if words.len() <= 3 && ind_clean.len() <= 32 {
-                    format!("\"{sym}\" AND \"{ind_clean}\"")
-                } else {
-                    let key_terms: Vec<String> = words
-                        .into_iter()
-                        .map(|w| {
-                            w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                                .to_string()
-                        })
-                        .filter(|w| {
-                            w.len() >= 3
-                                && !INDICATION_STOPWORDS.contains(&w.to_ascii_lowercase().as_str())
-                        })
-                        .take(3)
-                        .collect();
-                    if key_terms.is_empty() {
-                        format!("\"{sym}\" AND (therapeutic OR inhibitor OR clinical OR target)")
-                    } else if key_terms.len() == 1 {
-                        format!("\"{sym}\" AND \"{}\"", key_terms[0])
-                    } else {
-                        let clause = key_terms
-                            .iter()
-                            .map(|t| format!("\"{t}\""))
-                            .collect::<Vec<_>>()
-                            .join(" OR ");
-                        format!("\"{sym}\" AND ({clause})")
-                    }
-                }
+    for t in targets {
+        let sym = clean_ph(&t.hgnc_symbol);
+        if sym.len() < 2 {
+            continue;
+        }
+        let q = if let Some(ind) = program
+            .map(|p| clean_ph(&p.indication))
+            .filter(|s| s.len() >= 3)
+        {
+            let ws: Vec<_> = ind.split_whitespace().collect();
+            if ws.len() <= 3 && ind.len() <= 32 {
+                format!("\"{sym}\" AND \"{ind}\"")
             } else {
-                format!("\"{sym}\" AND (therapeutic OR inhibitor OR clinical OR target)")
-            };
-            if seen.insert(q.to_ascii_lowercase()) {
-                out.push((format!("target:{sym}"), q));
+                let kws: Vec<_> = ws
+                    .into_iter()
+                    .map(|w| {
+                        w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                            .to_string()
+                    })
+                    .filter(|w| w.len() >= 3 && !is_stop(&w.to_ascii_lowercase()))
+                    .take(3)
+                    .collect();
+                match kws.len() {
+                    0 => format!("\"{sym}\" AND (therapeutic OR inhibitor OR clinical OR target)"),
+                    1 => format!("\"{sym}\" AND \"{}\"", kws[0]),
+                    _ => format!(
+                        "\"{sym}\" AND ({})",
+                        kws.iter()
+                            .map(|k| format!("\"{k}\""))
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    ),
+                }
             }
-        }
+        } else {
+            format!("\"{sym}\" AND (therapeutic OR inhibitor OR clinical OR target)")
+        };
+        push(format!("target:{sym}"), q);
     }
-
     out
 }
 
@@ -536,42 +369,50 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
+    use crate::domain::research::ProgramStage;
     use crate::domain::target_biology::{
         TargetBaselineExpression, TargetDiseaseAssociation, TargetSafetyEffect,
         TargetSafetyLiability, TargetTractabilityBucket,
     };
     use crate::engine::test_fixtures::{program, target_profile};
+    use crate::ids::{AssetId, BiologicalTargetId};
 
-    #[rustfmt::skip]
-    fn disease(id: &str, name: &str, overall: Decimal, genetic: Option<Decimal>, som: Option<Decimal>, drug: Option<Decimal>, lit: Option<Decimal>) -> TargetDiseaseAssociation {
+    fn dis(
+        id_nm: (&str, &str),
+        ov: Decimal,
+        gs: (Option<Decimal>, Option<Decimal>),
+        dl: (Option<Decimal>, Option<Decimal>),
+    ) -> TargetDiseaseAssociation {
         TargetDiseaseAssociation {
-            disease_id: id.into(), disease_name: name.into(), overall_score: overall,
-            genetic_association: genetic, somatic_mutation: som, known_drug: drug,
-            animal_model: None, literature: lit, affected_pathway: None,
+            disease_id: id_nm.0.into(),
+            disease_name: id_nm.1.into(),
+            overall_score: ov,
+            genetic_association: gs.0,
+            somatic_mutation: gs.1,
+            known_drug: dl.0,
+            animal_model: None,
+            literature: dl.1,
+            affected_pathway: None,
         }
     }
-
-    fn expr(
-        id: &str,
-        name: &str,
-        datatype: &str,
-        unit: &str,
-        median: Decimal,
-        max: Option<Decimal>,
-    ) -> TargetBaselineExpression {
+    fn exp(id: &str, nm: &str, u: &str, med: Decimal) -> TargetBaselineExpression {
         TargetBaselineExpression {
             tissue_id: Some(id.into()),
-            tissue_name: name.into(),
-            datatype: datatype.into(),
+            tissue_name: nm.into(),
+            datatype: "bulk rna-seq".into(),
             datasource: "gtex".into(),
-            unit: unit.into(),
-            median: Some(median),
-            max,
+            unit: u.into(),
+            median: Some(med),
+            max: Some(dec!(55.0)),
             specificity_score: None,
         }
     }
-
-    fn sample_profile() -> TargetBiologyProfile {
+    fn sample_prof() -> TargetBiologyProfile {
+        let tb = |m: &str, l: &str, v| TargetTractabilityBucket {
+            modality: m.into(),
+            label: l.into(),
+            value: v,
+        };
         TargetBiologyProfile {
             ensembl_id: "ENSG00000133703".into(),
             approved_name: "KRAS proto-oncogene, GTPase".into(),
@@ -579,50 +420,25 @@ mod tests {
             uniprot_id: Some("P01116".into()),
             function_descriptions: vec!["Ras GTPase".into()],
             associated_diseases: vec![
-                disease(
-                    "EFO_0003060",
-                    "non-small cell lung carcinoma",
+                dis(
+                    ("EFO_0003060", "non-small cell lung carcinoma"),
                     dec!(0.85),
-                    Some(dec!(0.35)),
-                    Some(dec!(0.88)),
-                    Some(dec!(0.90)),
-                    Some(dec!(0.75)),
+                    (Some(dec!(0.35)), Some(dec!(0.88))),
+                    (Some(dec!(0.90)), Some(dec!(0.75))),
                 ),
-                disease(
-                    "EFO_0002618",
-                    "pancreatic carcinoma",
+                dis(
+                    ("EFO_0002618", "pancreatic carcinoma"),
                     dec!(0.91),
-                    Some(dec!(0.40)),
-                    Some(dec!(0.95)),
-                    None,
-                    None,
+                    (Some(dec!(0.40)), Some(dec!(0.95))),
+                    (None, None),
                 ),
             ],
             tractability: vec![
-                TargetTractabilityBucket {
-                    modality: "SM".into(),
-                    label: "Approved Drug".into(),
-                    value: true,
-                },
-                TargetTractabilityBucket {
-                    modality: "SM".into(),
-                    label: "Structure with Ligand".into(),
-                    value: true,
-                },
-                TargetTractabilityBucket {
-                    modality: "AB".into(),
-                    label: "Approved Drug".into(),
-                    value: false,
-                },
+                tb("SM", "Approved Drug", true),
+                tb("SM", "Structure with Ligand", true),
+                tb("AB", "Approved Drug", false),
             ],
-            baseline_expressions: vec![expr(
-                "UBERON_0002107",
-                "liver",
-                "bulk rna-seq",
-                "TPM",
-                dec!(32.5),
-                Some(dec!(55.0)),
-            )],
+            baseline_expressions: vec![exp("UBERON_0002107", "liver", "TPM", dec!(32.5))],
             safety_liabilities: vec![TargetSafetyLiability {
                 event: "cardiac arrhythmia".into(),
                 event_id: Some("EFO_0004269".into()),
@@ -641,33 +457,35 @@ mod tests {
 
     #[test]
     fn summarizes_target_biology_with_indication_hint() {
-        let profile = sample_profile();
-        let summary = summarize_target_biology(&profile, Some("NSCLC lung cancer"));
-        assert_eq!(
-            summary.genetic_validation_tier,
-            GeneticValidationTier::Strong
+        let s = summarize_target_biology(&sample_prof(), Some("NSCLC lung cancer"));
+        assert!(
+            (
+                s.genetic_validation_tier,
+                s.genetic_validation_score,
+                s.matched_disease.as_deref(),
+                s.safety_liability_count,
+                s.tractability_summary.len()
+            ) == (
+                GVT::Strong,
+                Some(dec!(0.8800)),
+                Some("non-small cell lung carcinoma"),
+                1,
+                2
+            )
         );
-        assert_eq!(summary.genetic_validation_score, Some(dec!(0.8800)));
-        assert_eq!(
-            summary.matched_disease.as_deref(),
-            Some("non-small cell lung carcinoma")
+        assert!(
+            s.critical_organ_risks.contains(&"Heart".into())
+                && s.critical_organ_risks.contains(&"Liver".into())
         );
-        assert_eq!(summary.safety_liability_count, 1);
-        assert!(summary.critical_organ_risks.contains(&"Heart".to_string()));
-        assert!(summary.critical_organ_risks.contains(&"Liver".to_string()));
-        assert_eq!(summary.tractability_summary.len(), 2);
-        assert!(summary.tractability_summary[0].is_tractable);
-        assert_eq!(
-            summary.tractability_summary[0].highest_evidence.as_deref(),
-            Some("Approved Drug")
+        assert!(
+            s.tractability_summary[0].is_tractable
+                && s.tractability_summary[0].highest_evidence.as_deref() == Some("Approved Drug")
         );
     }
 
     #[test]
     fn scores_preclinical_rigor_and_flags_weaknesses() {
-        let empty = PreclinicalRigorChecklist::default();
-        assert!(score_preclinical_rigor(&empty, false).is_none());
-
+        assert!(score_preclinical_rigor(&PreclinicalRigorChecklist::default(), false).is_none());
         let strong = PreclinicalRigorChecklist {
             sample_size_justified: Some(true),
             randomized: Some(true),
@@ -679,99 +497,68 @@ mod tests {
             notes: String::new(),
         };
         let res = score_preclinical_rigor(&strong, false).unwrap();
-        assert_eq!(res.score, dec!(100.0));
-        assert_eq!(res.grade, PreclinicalRigorGrade::A);
-        assert!(res.red_flags.is_empty());
-
-        let weak_preprint = PreclinicalRigorChecklist {
-            independent_replication: Some(false),
-            blinded_assessment: Some(false),
-            randomized: Some(true),
-            ..Default::default()
-        };
-        let weak_res = score_preclinical_rigor(&weak_preprint, true).unwrap();
-        // Earned: 15 (randomized) out of 20+15+15+10 = 60 -> 25.0 -> F
-        assert_eq!(weak_res.score, dec!(25.0));
-        assert_eq!(weak_res.grade, PreclinicalRigorGrade::F);
-        assert_eq!(weak_res.red_flags.len(), 3);
+        let wr = score_preclinical_rigor(
+            &PreclinicalRigorChecklist {
+                independent_replication: Some(false),
+                blinded_assessment: Some(false),
+                randomized: Some(true),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            (res.score, res.grade, res.red_flags.is_empty()) == (dec!(100.0), PRG::A, true)
+                && (wr.score, wr.grade, wr.red_flags.len()) == (dec!(25.0), PRG::F, 3)
+        );
     }
 
     #[test]
     fn critical_organ_and_indication_matching_avoid_false_positives() {
-        let mut profile = sample_profile();
-        profile.safety_liabilities.clear();
-        profile.baseline_expressions = vec![
-            expr(
-                "UBERON_0002369",
-                "adrenal gland",
-                "bulk rna-seq",
-                "TPM",
-                dec!(80.0),
-                None,
-            ),
-            expr(
-                "UBERON_0001225",
-                "kidney - cortex",
-                "bulk rna-seq",
-                "TPM",
-                dec!(40.0),
-                None,
-            ),
-            expr(
-                "UBERON_0002107",
-                "liver",
-                "proteomics",
-                "PPB",
-                dec!(500.0),
-                None,
-            ),
+        let mut p = sample_prof();
+        p.safety_liabilities.clear();
+        p.baseline_expressions = vec![
+            exp("UBERON_0002369", "adrenal gland", "TPM", dec!(80.0)),
+            exp("UBERON_0001225", "kidney - cortex", "TPM", dec!(40.0)),
+            TargetBaselineExpression {
+                datatype: "proteomics".into(),
+                ..exp("UBERON_0002107", "liver", "PPB", dec!(500.0))
+            },
         ];
-        profile.associated_diseases = vec![
-            disease(
-                "EFO_0000305",
-                "breast carcinoma",
+        p.associated_diseases = vec![
+            dis(
+                ("EFO_0000305", "breast carcinoma"),
                 dec!(0.60),
-                Some(dec!(0.4960)),
-                None,
-                None,
-                None,
+                (Some(dec!(0.4960)), None),
+                (None, None),
             ),
-            disease(
-                "EFO_0003060",
-                "non-small cell lung cancer",
+            dis(
+                ("EFO_0003060", "non-small cell lung cancer"),
                 dec!(0.95),
-                Some(dec!(0.95)),
-                None,
-                None,
-                None,
+                (Some(dec!(0.95)), None),
+                (None, None),
             ),
         ];
-
-        let summary = summarize_target_biology(&profile, Some("Breast cancer"));
-        assert_eq!(summary.matched_disease.as_deref(), Some("breast carcinoma"));
-        assert_eq!(
-            summary.genetic_validation_tier,
-            GeneticValidationTier::Moderate
+        let s = summarize_target_biology(&p, Some("Breast cancer"));
+        assert!(
+            (s.matched_disease.as_deref(), s.genetic_validation_tier)
+                == (Some("breast carcinoma"), GVT::Moderate)
         );
-        // 0.4960 must NOT round upward to "(0.50)" while tier is Moderate
-        assert!(summary.flags.iter().any(|f| f.contains("(0.49)")));
-        // adrenal gland must NOT flag Kidney; kidney - cortex flags Kidney but NOT Brain / CNS;
-        // non-TPM liver PPB must NOT flag Liver
-        assert_eq!(summary.critical_organ_risks, vec!["Kidney".to_string()]);
+        assert!(
+            s.flags.iter().any(|f| f.contains("(0.49)"))
+                && s.critical_organ_risks == vec!["Kidney".to_string()]
+        );
     }
 
     #[test]
     fn literature_queries_sanitize_lucene_and_validate_nct() {
-        use crate::domain::research::ProgramStage;
-        use crate::ids::{AssetId, BiologicalTargetId};
-
         let now = Utc::now();
-        let prog = DrugProgram {
+        let p = DrugProgram {
             indication: "2L+ locally advanced or metastatic NSCLC\\lung".into(),
             ownership_pct: None,
             ..program(AssetId::new(), "  \"\"\" ", ProgramStage::Phase2)
         };
-        let target = BiologicalTarget {
+        let t = BiologicalTarget {
             id: BiologicalTargetId::new(),
             hgnc_symbol: "KRAS\"\\".into(),
             name: "KRAS".into(),
@@ -786,28 +573,22 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-
-        let queries = build_literature_search_queries(
-            Some(&prog),
-            &[target],
+        let qs = build_literature_search_queries(
+            Some(&p),
+            &[t],
             &["NCT\" OR *".into(), "NCT05551234".into()],
         );
-        // Garbage drug name and malformed NCT rejected
-        assert!(!queries.iter().any(|(tag, _)| tag.starts_with("drug:")));
-        assert_eq!(
-            queries
-                .iter()
-                .filter(|(tag, _)| tag.starts_with("nct:"))
-                .count(),
-            1
-        );
-        let target_q = &queries
+        let tq = &qs
             .iter()
             .find(|(tag, _)| tag.starts_with("target:"))
             .unwrap()
             .1;
-        assert!(!target_q.contains('\\'));
-        assert!(target_q.contains("\"KRAS\""));
-        assert!(target_q.contains("NSCLC"));
+        assert!(
+            !qs.iter().any(|(tag, _)| tag.starts_with("drug:"))
+                && qs.iter().filter(|(tag, _)| tag.starts_with("nct:")).count() == 1
+                && !tq.contains('\\')
+                && tq.contains("\"KRAS\"")
+                && tq.contains("NSCLC")
+        );
     }
 }

@@ -1,128 +1,81 @@
-//! Pure, zero-I/O Head-to-Head Competitive Matrix & Cross-Trial De-Biaser
-//! (Phase 9A Feature #3).
-//!
-//! - Builds a structured multi-program competitive matrix across efficacy,
-//!   safety, dosing convenience, timeline, and study design.
-//! - Computes a therapeutic-area-weighted **Confounder Ledger** &
-//!   **Cherry-Pick Index** (0–100) for every candidate-vs-comparator pair.
-//! - Applies transparent empirical translation haircuts (e.g., INV→BICR
-//!   5–12 pt ORR drop, Single-Arm→RCT 4–10 pt compression, biologic-naive
-//!   enrichment in I&I, and oncology prognostic imbalances) so both headline
-//!   delta and de-biased head-to-head ranges are surfaced deterministically.
-
 use rust_decimal::{Decimal, dec};
 
 use crate::domain::competitive_matrix::{
-    AssessmentMethod, CompetitiveMatrixReport, CompetitiveMatrixRow, CompetitiveProgramEntry,
-    ConfounderLedgerItem, ConfounderTilt, DebiasedComparisonResult, GeographyMix, StudyDesignType,
-    TherapeuticAreaWeighting, TranslationHaircut,
+    AssessmentMethod as AM, CompetitiveMatrixReport, CompetitiveMatrixRow, CompetitiveProgramEntry,
+    ConfounderLedgerItem, ConfounderTilt::*, DebiasedComparisonResult, GeographyMix as GM,
+    StudyDesignType as SD, TherapeuticAreaWeighting as TAW, TranslationHaircut,
 };
+use crate::engine::math::{has_pipe, pick};
 
-struct TaWeights {
-    prior_lines: Decimal,
-    ecog_0: Decimal,
-    liver_mets: Decimal,
-    brain_mets: Decimal,
-    biologic_naive: Decimal,
-    baseline_severity: Decimal,
-    assessment_method: Decimal,
-    study_design: Decimal,
-    geography_mix: Decimal,
-    biomarker_cutoff: Decimal,
-}
+const Z: Decimal = Decimal::ZERO;
 
-fn weights_for_ta(ta: TherapeuticAreaWeighting) -> TaWeights {
-    let w = |prior_lines,
-             ecog_0,
-             liver_mets,
-             brain_mets,
-             biologic_naive,
-             baseline_severity,
-             assessment_method,
-             study_design,
-             geography_mix,
-             biomarker_cutoff| TaWeights {
-        prior_lines,
-        ecog_0,
-        liver_mets,
-        brain_mets,
-        biologic_naive,
-        baseline_severity,
-        assessment_method,
-        study_design,
-        geography_mix,
-        biomarker_cutoff,
-    };
+fn weights_for_ta(ta: TAW) -> [Decimal; 10] {
     match ta {
-        TherapeuticAreaWeighting::Oncology => w(
+        TAW::Oncology => [
             dec!(20),
             dec!(15),
             dec!(18),
             dec!(12),
-            dec!(0),
+            Z,
             dec!(5),
             dec!(12),
             dec!(10),
             dec!(3),
             dec!(5),
-        ),
-        TherapeuticAreaWeighting::Immunology => w(
+        ],
+        TAW::Immunology => [
             dec!(10),
-            dec!(0),
-            dec!(0),
-            dec!(0),
+            Z,
+            Z,
+            Z,
             dec!(40),
             dec!(20),
             dec!(5),
             dec!(15),
             dec!(5),
             dec!(5),
-        ),
-        TherapeuticAreaWeighting::CnsGeneral => w(
+        ],
+        TAW::CnsGeneral => [
             dec!(10),
             dec!(15),
-            dec!(0),
-            dec!(0),
-            dec!(0),
+            Z,
+            Z,
+            Z,
             dec!(30),
             dec!(10),
             dec!(20),
             dec!(10),
             dec!(5),
-        ),
+        ],
     }
 }
 
-/// Builds a multi-program competitive matrix and runs pairwise cross-trial
-/// de-biasing between the designated candidate (`is_candidate == true`, or the
-/// first entry if none is marked) and every other comparator program.
+/// Builds a multi-program competitive matrix and runs pairwise cross-trial de-biasing.
 #[must_use]
 pub fn compare_head_to_head(
     entries: &[CompetitiveProgramEntry],
-    therapeutic_area: TherapeuticAreaWeighting,
+    ta: TAW,
 ) -> CompetitiveMatrixReport {
     if entries.is_empty() {
         return CompetitiveMatrixReport {
-            therapeutic_area,
+            therapeutic_area: ta,
             candidate_name: String::new(),
             matrix_rows: Vec::new(),
             pairwise_comparisons: Vec::new(),
             summary: "No competitive programs supplied.".into(),
         };
     }
-
-    let candidate_idx = entries.iter().position(|e| e.is_candidate).unwrap_or(0);
-    let candidate = &entries[candidate_idx];
-
-    let matrix_rows: Vec<CompetitiveMatrixRow> = entries
+    let ci = entries.iter().position(|e| e.is_candidate).unwrap_or(0);
+    let cand = &entries[ci];
+    let matrix_rows = entries
         .iter()
         .enumerate()
-        .map(|(idx, e)| CompetitiveMatrixRow {
+        .map(|(i, e)| CompetitiveMatrixRow {
             program_name: e.program_name.clone(),
             sponsor: e.sponsor.clone(),
             trial_name: e.trial_name.clone(),
             phase: e.phase.clone(),
-            is_candidate: idx == candidate_idx,
+            is_candidate: i == ci,
             endpoint_name: e.endpoint_name.clone(),
             efficacy_value: e.efficacy_value,
             efficacy_unit: e.efficacy_unit.clone(),
@@ -138,45 +91,41 @@ pub fn compare_head_to_head(
             assessment_method: e.baseline.assessment_method,
         })
         .collect();
-
-    let pairwise_comparisons: Vec<DebiasedComparisonResult> = entries
+    let pairs: Vec<_> = entries
         .iter()
         .enumerate()
-        .filter(|&(idx, _)| idx != candidate_idx)
-        .map(|(_, comp)| compare_pair_debiased(candidate, comp, therapeutic_area))
+        .filter(|&(i, _)| i != ci)
+        .map(|(_, c)| compare_pair_debiased(cand, c, ta))
         .collect();
-
-    let surviving = pairwise_comparisons
-        .iter()
-        .filter(|c| c.advantage_survives_debiasing)
-        .count();
-    let max_cpi = pairwise_comparisons
-        .iter()
-        .map(|c| c.cherry_pick_index)
-        .max()
-        .unwrap_or(Decimal::ZERO);
-
-    let summary = if pairwise_comparisons.is_empty() {
+    let (surv, max_cpi, pn) = (
+        pairs
+            .iter()
+            .filter(|c| c.advantage_survives_debiasing)
+            .count(),
+        pairs
+            .iter()
+            .map(|c| c.cherry_pick_index)
+            .max()
+            .unwrap_or(Z)
+            .round_dp(1),
+        pairs.len(),
+    );
+    let summary = if pairs.is_empty() {
         format!(
             "{} listed without comparators; add >=1 SoC or rival program to compute de-biased deltas.",
-            candidate.program_name
+            cand.program_name
         )
     } else {
         format!(
-            "{} vs {} comparator(s): de-biased lead holds in {}/{} pair(s) (max Cherry-Pick Index {}).",
-            candidate.program_name,
-            pairwise_comparisons.len(),
-            surviving,
-            pairwise_comparisons.len(),
-            max_cpi.round_dp(1)
+            "{} vs {pn} comparator(s): de-biased lead holds in {surv}/{pn} pair(s) (max Cherry-Pick Index {max_cpi}).",
+            cand.program_name
         )
     };
-
     CompetitiveMatrixReport {
-        therapeutic_area,
-        candidate_name: candidate.program_name.clone(),
+        therapeutic_area: ta,
+        candidate_name: cand.program_name.clone(),
         matrix_rows,
-        pairwise_comparisons,
+        pairwise_comparisons: pairs,
         summary,
     }
 }
@@ -184,555 +133,467 @@ pub fn compare_head_to_head(
 /// Pairwise cross-trial de-biaser comparing `candidate` against `comparator`.
 #[must_use]
 pub fn compare_pair_debiased(
-    candidate: &CompetitiveProgramEntry,
-    comparator: &CompetitiveProgramEntry,
-    therapeutic_area: TherapeuticAreaWeighting,
+    cand: &CompetitiveProgramEntry,
+    comp: &CompetitiveProgramEntry,
+    ta: TAW,
 ) -> DebiasedComparisonResult {
-    let weights = weights_for_ta(therapeutic_area);
-    let is_pct = candidate.efficacy_unit.trim() == "%";
-    let scale = if is_pct { Decimal::ONE } else { dec!(0.15) };
+    let (w, sc) = (
+        weights_for_ta(ta),
+        pick(cand.efficacy_unit.trim() == "%", Decimal::ONE, dec!(0.15)),
+    );
+    let hd = (pick(
+        cand.higher_is_better,
+        cand.efficacy_value - comp.efficacy_value,
+        comp.efficacy_value - cand.efficacy_value,
+    ))
+    .round_dp(2);
+    let (mut ledger, mut haircuts, cb, rb) =
+        (Vec::new(), Vec::new(), &cand.baseline, &comp.baseline);
 
-    let headline_delta = if candidate.higher_is_better {
-        (candidate.efficacy_value - comparator.efficacy_value).round_dp(2)
-    } else {
-        (comparator.efficacy_value - candidate.efficacy_value).round_dp(2)
-    };
-
-    let mut ledger: Vec<ConfounderLedgerItem> = Vec::new();
-    let mut haircuts: Vec<TranslationHaircut> = Vec::new();
-
-    // 1. Assessment Method (INV vs BICR)
-    if weights.assessment_method > Decimal::ZERO
-        && (candidate.baseline.assessment_method != AssessmentMethod::Unknown
-            || comparator.baseline.assessment_method != AssessmentMethod::Unknown)
-    {
-        let (tilt, low, mid, high, rationale): (_, _, _, _, String) = match (
-            candidate.baseline.assessment_method,
-            comparator.baseline.assessment_method,
-        ) {
-            (AssessmentMethod::Inv, AssessmentMethod::Bicr) => (
-                ConfounderTilt::FavorsCandidate,
-                (dec!(5.0) * scale).round_dp(2),
-                (dec!(8.5) * scale).round_dp(2),
-                (dec!(12.0) * scale).round_dp(2),
-                "Investigator-assessed ORR historically inflates response rates by 5–12 pts vs BICR.".into(),
-            ),
-            (AssessmentMethod::Bicr, AssessmentMethod::Inv) => (
-                ConfounderTilt::FavorsComparator,
-                (dec!(-12.0) * scale).round_dp(2),
-                (dec!(-8.5) * scale).round_dp(2),
-                (dec!(-5.0) * scale).round_dp(2),
-                "Candidate uses stricter BICR against comparator's INV read (credits candidate).".into(),
-            ),
-            _ => (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                "Assessment methodology is matched or not directly discordant.".into(),
-            ),
-        };
+    let mut rec = |dim: &str,
+                   cv: String,
+                   rv: String,
+                   wt: Decimal,
+                   tilt,
+                   bias: Decimal,
+                   rat: String,
+                   cut: Option<(&str, Decimal, Decimal)>| {
         ledger.push(ConfounderLedgerItem {
-            dimension: "Assessment Method (INV vs BICR)".into(),
-            candidate_value: candidate.baseline.assessment_method.as_str().into(),
-            comparator_value: comparator.baseline.assessment_method.as_str().into(),
-            weight: weights.assessment_method,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "INV -> BICR Central Review Haircut".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
-    }
-
-    // 2. Study Design (Single-Arm vs RCT)
-    if weights.study_design > Decimal::ZERO
-        && (candidate.baseline.study_design != StudyDesignType::Unknown
-            || comparator.baseline.study_design != StudyDesignType::Unknown)
-    {
-        let cand_single = candidate.baseline.study_design == StudyDesignType::SingleArm;
-        let comp_rct = comparator.baseline.study_design.is_randomized();
-        let cand_rct = candidate.baseline.study_design.is_randomized();
-        let comp_single = comparator.baseline.study_design == StudyDesignType::SingleArm;
-
-        let (tilt, low, mid, high, rationale): (_, _, _, _, String) = if cand_single && comp_rct {
-            (
-                ConfounderTilt::FavorsCandidate,
-                (dec!(4.0) * scale).round_dp(2),
-                (dec!(7.0) * scale).round_dp(2),
-                (dec!(10.0) * scale).round_dp(2),
-                "Single-arm Phase 1b/2a trials suffer selection/regression-to-mean compression of 4–10 pts in Phase 3 RCTs.".into(),
-            )
-        } else if cand_rct && comp_single {
-            (
-                ConfounderTilt::FavorsComparator,
-                (dec!(-10.0) * scale).round_dp(2),
-                (dec!(-7.0) * scale).round_dp(2),
-                (dec!(-4.0) * scale).round_dp(2),
-                "Candidate already cleared randomized controlled rigor vs single-arm comparator."
-                    .into(),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                "Study randomization design is comparable.".into(),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Study Design (Single-Arm vs RCT)".into(),
-            candidate_value: candidate.baseline.study_design.as_str().into(),
-            comparator_value: comparator.baseline.study_design.as_str().into(),
-            weight: weights.study_design,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: "Single-Arm -> RCT Compression Haircut".into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
-    }
-
-    // 3–7. Numeric baseline confounders (positive `diff` => favors candidate)
-    let mut eval_numeric = |weight: Decimal,
-                            c_opt: Option<Decimal>,
-                            r_opt: Option<Decimal>,
-                            cand_minus_comp: bool,
-                            threshold: Decimal,
-                            rates: (Decimal, Decimal, Decimal),
-                            dimension: &str,
-                            haircut_label: &str,
-                            unit: &str,
-                            fav_cand_msg: String,
-                            fav_comp_msg: String,
-                            neutral_msg: String| {
-        if weight <= Decimal::ZERO {
-            return;
-        }
-        let (Some(c_val), Some(r_val)) = (c_opt, r_opt) else {
-            return;
-        };
-        let diff = if cand_minus_comp {
-            c_val - r_val
-        } else {
-            r_val - c_val
-        };
-        let (tilt, low, mid, high, rationale) = if diff >= threshold {
-            (
-                ConfounderTilt::FavorsCandidate,
-                (diff * rates.0 * scale).round_dp(2),
-                (diff * rates.1 * scale).round_dp(2),
-                (diff * rates.2 * scale).round_dp(2),
-                fav_cand_msg,
-            )
-        } else if diff <= -threshold {
-            let abs_d = diff.abs();
-            (
-                ConfounderTilt::FavorsComparator,
-                -(abs_d * rates.2 * scale).round_dp(2),
-                -(abs_d * rates.1 * scale).round_dp(2),
-                -(abs_d * rates.0 * scale).round_dp(2),
-                fav_comp_msg,
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                Decimal::ZERO,
-                neutral_msg,
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: dimension.into(),
-            candidate_value: format!("{c_val}{unit}"),
-            comparator_value: format!("{r_val}{unit}"),
-            weight,
-            tilt,
-            estimated_bias_pts: mid,
-            rationale: rationale.clone(),
-        });
-        if mid != Decimal::ZERO {
-            haircuts.push(TranslationHaircut {
-                label: haircut_label.into(),
-                low_pts: low,
-                mid_pts: mid,
-                high_pts: high,
-                rationale,
-            });
-        }
-    };
-
-    if let (Some(c_bn), Some(r_bn)) = (
-        candidate.baseline.biologic_naive_pct,
-        comparator.baseline.biologic_naive_pct,
-    ) {
-        let diff = c_bn - r_bn;
-        let l = (diff * dec!(0.25) * scale).round_dp(2);
-        let h = (diff * dec!(0.45) * scale).round_dp(2);
-        eval_numeric(
-            weights.biologic_naive,
-            Some(c_bn),
-            Some(r_bn),
-            true,
-            dec!(10),
-            (dec!(0.25), dec!(0.35), dec!(0.45)),
-            "Biologic-Naive Share",
-            "Biologic-Naive Enrichment Adjustment",
-            "%",
-            format!(
-                "Candidate enrolled +{} pp more biologic-naive patients ({c_bn}% vs {r_bn}%), inflating I&I response rates by ~{l}–{h} pts.",
-                diff.round_dp(1)
-            ),
-            format!(
-                "Candidate enrolled a more biologic-experienced cohort ({c_bn}% vs {r_bn}% biologic-naive), disadvantaging candidate headline efficacy."
-            ),
-            format!("Biologic-naive shares are balanced ({c_bn}% vs {r_bn}%)."),
-        );
-    }
-    if let (Some(c_pl), Some(r_pl)) = (
-        candidate.baseline.median_prior_lines,
-        comparator.baseline.median_prior_lines,
-    ) {
-        eval_numeric(
-            weights.prior_lines,
-            Some(c_pl),
-            Some(r_pl),
-            false,
-            dec!(0.8),
-            (dec!(3.0), dec!(5.0), dec!(7.0)),
-            "Median Prior Lines",
-            "Prior-Line Imbalance Adjustment",
-            "",
-            format!(
-                "Candidate treated an earlier-line population ({c_pl} vs {r_pl} median prior lines)."
-            ),
-            format!(
-                "Candidate treated a more heavily pre-treated cohort ({c_pl} vs {r_pl} median prior lines)."
-            ),
-            format!("Median prior lines are comparable ({c_pl} vs {r_pl})."),
-        );
-    }
-    if let (Some(c_lm), Some(r_lm)) = (
-        candidate.baseline.liver_mets_pct,
-        comparator.baseline.liver_mets_pct,
-    ) {
-        let diff = r_lm - c_lm;
-        eval_numeric(
-            weights.liver_mets,
-            Some(c_lm),
-            Some(r_lm),
-            false,
-            dec!(10),
-            (dec!(0.15), dec!(0.22), dec!(0.30)),
-            "Liver Metastases %",
-            "Liver Metastases Prognostic Adjustment",
-            "%",
-            format!(
-                "Candidate had {} pp fewer liver-metastasis patients ({c_lm}% vs {r_lm}%), a strong positive prognostic skew.",
-                diff.round_dp(1)
-            ),
-            format!("Candidate enrolled higher liver-metastasis burden ({c_lm}% vs {r_lm}%)."),
-            format!("Liver metastasis burden is balanced ({c_lm}% vs {r_lm}%)."),
-        );
-    }
-    if let (Some(c_bm), Some(r_bm)) = (
-        candidate.baseline.brain_mets_pct,
-        comparator.baseline.brain_mets_pct,
-    ) {
-        eval_numeric(
-            weights.brain_mets,
-            Some(c_bm),
-            Some(r_bm),
-            false,
-            dec!(8),
-            (dec!(0.12), dec!(0.18), dec!(0.25)),
-            "Brain Metastases %",
-            "Brain Metastases Prognostic Adjustment",
-            "%",
-            format!("Candidate excluded/under-enrolled brain metastases ({c_bm}% vs {r_bm}%)."),
-            format!("Candidate carried higher CNS/brain metastasis burden ({c_bm}% vs {r_bm}%)."),
-            format!("Brain metastasis share is balanced ({c_bm}% vs {r_bm}%)."),
-        );
-    }
-    if let (Some(c_ec), Some(r_ec)) = (
-        candidate.baseline.ecog_0_pct,
-        comparator.baseline.ecog_0_pct,
-    ) {
-        eval_numeric(
-            weights.ecog_0,
-            Some(c_ec),
-            Some(r_ec),
-            true,
-            dec!(10),
-            (dec!(0.10), dec!(0.15), dec!(0.22)),
-            "ECOG 0 Performance Status %",
-            "ECOG 0 Performance Status Adjustment",
-            "%",
-            format!("Candidate enrolled a healthier ECOG 0 cohort ({c_ec}% vs {r_ec}%)."),
-            format!("Candidate enrolled fewer ECOG 0 patients ({c_ec}% vs {r_ec}%)."),
-            format!("ECOG 0 share is balanced ({c_ec}% vs {r_ec}%)."),
-        );
-    }
-
-    // 8. Baseline Severity Score (lower = milder baseline disease)
-    if weights.baseline_severity > Decimal::ZERO
-        && let (Some(c_sev), Some(r_sev)) = (
-            candidate.baseline.baseline_severity_score,
-            comparator.baseline.baseline_severity_score,
-        )
-        && r_sev > Decimal::ZERO
-    {
-        let rel_diff_pct = (((r_sev - c_sev) / r_sev) * dec!(100)).round_dp(1);
-        let (tilt, bias, rationale) = if rel_diff_pct >= dec!(12) {
-            (
-                ConfounderTilt::FavorsCandidate,
-                (dec!(3.0) * scale).round_dp(2),
-                format!("Candidate enrolled milder baseline severity ({c_sev} vs {r_sev})."),
-            )
-        } else if rel_diff_pct <= dec!(-12) {
-            (
-                ConfounderTilt::FavorsComparator,
-                (dec!(-3.0) * scale).round_dp(2),
-                format!("Candidate enrolled more severe baseline disease ({c_sev} vs {r_sev})."),
-            )
-        } else {
-            (
-                ConfounderTilt::Neutral,
-                Decimal::ZERO,
-                format!("Baseline severity scores are comparable ({c_sev} vs {r_sev})."),
-            )
-        };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Baseline Disease Severity".into(),
-            candidate_value: format!("{c_sev}"),
-            comparator_value: format!("{r_sev}"),
-            weight: weights.baseline_severity,
+            dimension: dim.into(),
+            candidate_value: cv,
+            comparator_value: rv,
+            weight: wt,
             tilt,
             estimated_bias_pts: bias,
-            rationale,
+            rationale: rat.clone(),
         });
+        if let Some((lbl, lo, hi)) = cut
+            && bias != Z
+        {
+            haircuts.push(TranslationHaircut {
+                label: lbl.into(),
+                low_pts: lo,
+                mid_pts: bias,
+                high_pts: hi,
+                rationale: rat,
+            });
+        }
+    };
+
+    if w[6] > Z && (cb.assessment_method != AM::Unknown || rb.assessment_method != AM::Unknown) {
+        let s = |d: Decimal| (d * sc).round_dp(2);
+        let (tilt, lo, mid, hi, rat) = match (cb.assessment_method, rb.assessment_method) {
+            (AM::Inv, AM::Bicr) => (
+                FavorsCandidate,
+                s(dec!(5.0)),
+                s(dec!(8.5)),
+                s(dec!(12.0)),
+                "Investigator-assessed ORR historically inflates response rates by 5–12 pts vs BICR.",
+            ),
+            (AM::Bicr, AM::Inv) => (
+                FavorsComparator,
+                s(dec!(-12.0)),
+                s(dec!(-8.5)),
+                s(dec!(-5.0)),
+                "Candidate uses stricter BICR against comparator's INV read (credits candidate).",
+            ),
+            _ => (
+                Neutral,
+                Z,
+                Z,
+                Z,
+                "Assessment methodology is matched or not directly discordant.",
+            ),
+        };
+        rec(
+            "Assessment Method (INV vs BICR)",
+            cb.assessment_method.as_str().into(),
+            rb.assessment_method.as_str().into(),
+            w[6],
+            tilt,
+            mid,
+            rat.into(),
+            Some(("INV -> BICR Central Review Haircut", lo, hi)),
+        );
     }
 
-    // 9. Geography Mix (SingleRegion / AsiaMajority vs Global)
-    if weights.geography_mix > Decimal::ZERO
-        && (candidate.baseline.geography_mix != GeographyMix::Unknown
-            || comparator.baseline.geography_mix != GeographyMix::Unknown)
-    {
-        let cand_narrow = matches!(
-            candidate.baseline.geography_mix,
-            GeographyMix::SingleRegion | GeographyMix::AsiaMajority
-        );
-        let comp_global = matches!(
-            comparator.baseline.geography_mix,
-            GeographyMix::Global | GeographyMix::UsEuMajority
-        );
-        let (tilt, rationale) = if cand_narrow && comp_global {
+    if w[7] > Z && (cb.study_design != SD::Unknown || rb.study_design != SD::Unknown) {
+        let s = |d: Decimal| (d * sc).round_dp(2);
+        let (tilt, lo, mid, hi, rat) = if cb.study_design == SD::SingleArm
+            && rb.study_design.is_randomized()
+        {
             (
-                ConfounderTilt::FavorsCandidate,
-                "Single-region/Asia-only cohorts often show lower placebo noise and higher response rates than global multiregional Phase 3 studies.".into(),
+                FavorsCandidate,
+                s(dec!(4.0)),
+                s(dec!(7.0)),
+                s(dec!(10.0)),
+                "Single-arm Phase 1b/2a trials suffer selection/regression-to-mean compression of 4–10 pts in Phase 3 RCTs.",
+            )
+        } else if cb.study_design.is_randomized() && rb.study_design == SD::SingleArm {
+            (
+                FavorsComparator,
+                s(dec!(-10.0)),
+                s(dec!(-7.0)),
+                s(dec!(-4.0)),
+                "Candidate already cleared randomized controlled rigor vs single-arm comparator.",
             )
         } else {
             (
-                ConfounderTilt::Neutral,
-                "Geographic enrollment mix does not show a major single-region vs global skew."
-                    .into(),
+                Neutral,
+                Z,
+                Z,
+                Z,
+                "Study randomization design is comparable.",
             )
         };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Geography Mix".into(),
-            candidate_value: candidate.baseline.geography_mix.as_str().into(),
-            comparator_value: comparator.baseline.geography_mix.as_str().into(),
-            weight: weights.geography_mix,
+        rec(
+            "Study Design (Single-Arm vs RCT)",
+            cb.study_design.as_str().into(),
+            rb.study_design.as_str().into(),
+            w[7],
             tilt,
-            estimated_bias_pts: Decimal::ZERO,
-            rationale,
-        });
+            mid,
+            rat.into(),
+            Some(("Single-Arm -> RCT Compression Haircut", lo, hi)),
+        );
     }
 
-    // 10. Biomarker Cutoff Enrichment
-    if weights.biomarker_cutoff > Decimal::ZERO
-        && (candidate.baseline.biomarker_cutoff.is_some()
-            || comparator.baseline.biomarker_cutoff.is_some())
-    {
-        let c_bm = candidate
-            .baseline
-            .biomarker_cutoff
-            .as_deref()
-            .unwrap_or("All-comers");
-        let r_bm = comparator
-            .baseline
-            .biomarker_cutoff
-            .as_deref()
-            .unwrap_or("All-comers");
-        let c_enriched = !is_all_comers(c_bm);
-        let r_enriched = !is_all_comers(r_bm);
-        let (tilt, rationale) = if c_enriched && !r_enriched {
+    let mut nc = |wt: Decimal,
+                  vals: (Option<Decimal>, Option<Decimal>, bool, Decimal),
+                  rates: (Decimal, Decimal, Decimal),
+                  lbls: (&str, &str, &str),
+                  msgs: (String, String, String)| {
+        if wt <= Z {
+            return;
+        }
+        let (Some(cv), Some(rv)) = (vals.0, vals.1) else {
+            return;
+        };
+        let diff = pick(vals.2, cv - rv, rv - cv);
+        let r = |d: Decimal, k: Decimal| (d * k * sc).round_dp(2);
+        let (tilt, lo, mid, hi, rat) = if diff >= vals.3 {
             (
-                ConfounderTilt::FavorsCandidate,
-                format!(
-                    "Candidate selected biomarker-enriched patients ({c_bm}) vs comparator ({r_bm})."
-                ),
+                FavorsCandidate,
+                r(diff, rates.0),
+                r(diff, rates.1),
+                r(diff, rates.2),
+                msgs.0,
             )
-        } else if !c_enriched && r_enriched {
+        } else if diff <= -vals.3 {
+            let ad = diff.abs();
             (
-                ConfounderTilt::FavorsComparator,
+                FavorsComparator,
+                -r(ad, rates.2),
+                -r(ad, rates.1),
+                -r(ad, rates.0),
+                msgs.1,
+            )
+        } else {
+            (Neutral, Z, Z, Z, msgs.2)
+        };
+        rec(
+            lbls.0,
+            format!("{cv}{}", lbls.2),
+            format!("{rv}{}", lbls.2),
+            wt,
+            tilt,
+            mid,
+            rat,
+            Some((lbls.1, lo, hi)),
+        );
+    };
+
+    if let (Some(cbn), Some(rbn)) = (cb.biologic_naive_pct, rb.biologic_naive_pct) {
+        let diff = cbn - rbn;
+        let (l, h, dp1) = (
+            (diff * dec!(0.25) * sc).round_dp(2),
+            (diff * dec!(0.45) * sc).round_dp(2),
+            diff.round_dp(1),
+        );
+        nc(
+            w[4],
+            (Some(cbn), Some(rbn), true, dec!(10)),
+            (dec!(0.25), dec!(0.35), dec!(0.45)),
+            (
+                "Biologic-Naive Share",
+                "Biologic-Naive Enrichment Adjustment",
+                "%",
+            ),
+            (
                 format!(
-                    "Candidate tested all-comers ({c_bm}) vs comparator's biomarker-enriched cohort ({r_bm})."
+                    "Candidate enrolled +{dp1} pp more biologic-naive patients ({cbn}% vs {rbn}%), inflating I&I response rates by ~{l}–{h} pts."
                 ),
+                format!(
+                    "Candidate enrolled a more biologic-experienced cohort ({cbn}% vs {rbn}% biologic-naive), disadvantaging candidate headline efficacy."
+                ),
+                format!("Biologic-naive shares are balanced ({cbn}% vs {rbn}%)."),
+            ),
+        );
+    }
+    if let (Some(cpl), Some(rpl)) = (cb.median_prior_lines, rb.median_prior_lines) {
+        nc(
+            w[0],
+            (Some(cpl), Some(rpl), false, dec!(0.8)),
+            (dec!(3.0), dec!(5.0), dec!(7.0)),
+            ("Median Prior Lines", "Prior-Line Imbalance Adjustment", ""),
+            (
+                format!(
+                    "Candidate treated an earlier-line population ({cpl} vs {rpl} median prior lines)."
+                ),
+                format!(
+                    "Candidate treated a more heavily pre-treated cohort ({cpl} vs {rpl} median prior lines)."
+                ),
+                format!("Median prior lines are comparable ({cpl} vs {rpl})."),
+            ),
+        );
+    }
+    if let (Some(clm), Some(rlm)) = (cb.liver_mets_pct, rb.liver_mets_pct) {
+        let d1 = (rlm - clm).round_dp(1);
+        nc(
+            w[2],
+            (Some(clm), Some(rlm), false, dec!(10)),
+            (dec!(0.15), dec!(0.22), dec!(0.30)),
+            (
+                "Liver Metastases %",
+                "Liver Metastases Prognostic Adjustment",
+                "%",
+            ),
+            (
+                format!(
+                    "Candidate had {d1} pp fewer liver-metastasis patients ({clm}% vs {rlm}%), a strong positive prognostic skew."
+                ),
+                format!("Candidate enrolled higher liver-metastasis burden ({clm}% vs {rlm}%)."),
+                format!("Liver metastasis burden is balanced ({clm}% vs {rlm}%)."),
+            ),
+        );
+    }
+    if let (Some(cbm), Some(rbm)) = (cb.brain_mets_pct, rb.brain_mets_pct) {
+        nc(
+            w[3],
+            (Some(cbm), Some(rbm), false, dec!(8)),
+            (dec!(0.12), dec!(0.18), dec!(0.25)),
+            (
+                "Brain Metastases %",
+                "Brain Metastases Prognostic Adjustment",
+                "%",
+            ),
+            (
+                format!("Candidate excluded/under-enrolled brain metastases ({cbm}% vs {rbm}%)."),
+                format!("Candidate carried higher CNS/brain metastasis burden ({cbm}% vs {rbm}%)."),
+                format!("Brain metastasis share is balanced ({cbm}% vs {rbm}%)."),
+            ),
+        );
+    }
+    if let (Some(cec), Some(rv)) = (cb.ecog_0_pct, rb.ecog_0_pct) {
+        nc(
+            w[1],
+            (Some(cec), Some(rv), true, dec!(10)),
+            (dec!(0.10), dec!(0.15), dec!(0.22)),
+            (
+                "ECOG 0 Performance Status %",
+                "ECOG 0 Performance Status Adjustment",
+                "%",
+            ),
+            (
+                format!("Candidate enrolled a healthier ECOG 0 cohort ({cec}% vs {rv}%)."),
+                format!("Candidate enrolled fewer ECOG 0 patients ({cec}% vs {rv}%)."),
+                format!("ECOG 0 share is balanced ({cec}% vs {rv}%)."),
+            ),
+        );
+    }
+    if w[5] > Z
+        && let (Some(cs), Some(rs)) = (cb.baseline_severity_score, rb.baseline_severity_score)
+        && rs > Z
+    {
+        let rd = (((rs - cs) / rs) * dec!(100)).round_dp(1);
+        let (tilt, bias, rat) = if rd >= dec!(12) {
+            (
+                FavorsCandidate,
+                (dec!(3.0) * sc).round_dp(2),
+                format!("Candidate enrolled milder baseline severity ({cs} vs {rs})."),
+            )
+        } else if rd <= dec!(-12) {
+            (
+                FavorsComparator,
+                (dec!(-3.0) * sc).round_dp(2),
+                format!("Candidate enrolled more severe baseline disease ({cs} vs {rs})."),
             )
         } else {
             (
-                ConfounderTilt::Neutral,
-                format!("Biomarker selection is aligned ({c_bm} vs {r_bm})."),
+                Neutral,
+                Z,
+                format!("Baseline severity scores are comparable ({cs} vs {rs})."),
             )
         };
-        ledger.push(ConfounderLedgerItem {
-            dimension: "Biomarker Cutoff".into(),
-            candidate_value: c_bm.to_string(),
-            comparator_value: r_bm.to_string(),
-            weight: weights.biomarker_cutoff,
+        rec(
+            "Baseline Disease Severity",
+            format!("{cs}"),
+            format!("{rs}"),
+            w[5],
             tilt,
-            estimated_bias_pts: Decimal::ZERO,
-            rationale,
-        });
+            bias,
+            rat,
+            None,
+        );
+    }
+    if w[8] > Z && (cb.geography_mix != GM::Unknown || rb.geography_mix != GM::Unknown) {
+        let narrow = matches!(cb.geography_mix, GM::SingleRegion | GM::AsiaMajority)
+            && matches!(rb.geography_mix, GM::Global | GM::UsEuMajority);
+        let (tilt, rat) = pick(
+            narrow,
+            (
+                FavorsCandidate,
+                "Single-region/Asia-only cohorts often show lower placebo noise and higher response rates than global multiregional Phase 3 studies.",
+            ),
+            (
+                Neutral,
+                "Geographic enrollment mix does not show a major single-region vs global skew.",
+            ),
+        );
+        rec(
+            "Geography Mix",
+            cb.geography_mix.as_str().into(),
+            rb.geography_mix.as_str().into(),
+            w[8],
+            tilt,
+            Z,
+            rat.into(),
+            None,
+        );
+    }
+    if w[9] > Z && (cb.biomarker_cutoff.is_some() || rb.biomarker_cutoff.is_some()) {
+        let (cbm, rbm) = (
+            cb.biomarker_cutoff.as_deref().unwrap_or("All-comers"),
+            rb.biomarker_cutoff.as_deref().unwrap_or("All-comers"),
+        );
+        let (tilt, rat) = match (!is_all_comers(cbm), !is_all_comers(rbm)) {
+            (true, false) => (
+                FavorsCandidate,
+                format!(
+                    "Candidate selected biomarker-enriched patients ({cbm}) vs comparator ({rbm})."
+                ),
+            ),
+            (false, true) => (
+                FavorsComparator,
+                format!(
+                    "Candidate tested all-comers ({cbm}) vs comparator's biomarker-enriched cohort ({rbm})."
+                ),
+            ),
+            _ => (
+                Neutral,
+                format!("Biomarker selection is aligned ({cbm} vs {rbm})."),
+            ),
+        };
+        rec(
+            "Biomarker Cutoff",
+            cbm.into(),
+            rbm.into(),
+            w[9],
+            tilt,
+            Z,
+            rat,
+            None,
+        );
     }
 
-    // Aggregate haircuts
-    let total_low: Decimal = haircuts.iter().map(|h| h.low_pts).sum();
-    let total_mid: Decimal = haircuts.iter().map(|h| h.mid_pts).sum();
-    let total_high: Decimal = haircuts.iter().map(|h| h.high_pts).sum();
-
-    // Conservative bound subtracts max(total_low, total_high); optimistic subtracts min
-    let max_haircut = total_low.max(total_high);
-    let min_haircut = total_low.min(total_high);
-
-    let debiased_delta_low = (headline_delta - max_haircut).round_dp(2);
-    let debiased_delta_mid = (headline_delta - total_mid).round_dp(2);
-    let debiased_delta_high = (headline_delta - min_haircut).round_dp(2);
-
-    // Cherry-Pick Index (0–100): weighted share of evaluated confounder weight favoring candidate
-    let total_weight: Decimal = ledger.iter().map(|i| i.weight).sum();
-    let favors_cand_weight: Decimal = ledger
-        .iter()
-        .filter(|i| i.tilt == ConfounderTilt::FavorsCandidate)
-        .map(|i| i.weight)
-        .sum();
-    let favors_comp_weight: Decimal = ledger
-        .iter()
-        .filter(|i| i.tilt == ConfounderTilt::FavorsComparator)
-        .map(|i| i.weight)
-        .sum();
-
-    let cherry_pick_index = if total_weight > Decimal::ZERO {
-        ((favors_cand_weight * dec!(100)) / total_weight)
-            .round_dp(1)
-            .clamp(Decimal::ZERO, dec!(100))
-    } else {
-        Decimal::ZERO
+    let (t_lo, t_mid, t_hi): (Decimal, Decimal, Decimal) = (
+        haircuts.iter().map(|h| h.low_pts).sum(),
+        haircuts.iter().map(|h| h.mid_pts).sum(),
+        haircuts.iter().map(|h| h.high_pts).sum(),
+    );
+    let (d_lo, d_mid, d_hi) = (
+        (hd - t_lo.max(t_hi)).round_dp(2),
+        (hd - t_mid).round_dp(2),
+        (hd - t_lo.min(t_hi)).round_dp(2),
+    );
+    let w_sum = |t| {
+        ledger
+            .iter()
+            .filter(|i| i.tilt == t)
+            .map(|i| i.weight)
+            .sum::<Decimal>()
     };
-
-    let overall_tilt = if favors_cand_weight > favors_comp_weight + dec!(5) {
-        ConfounderTilt::FavorsCandidate
-    } else if favors_comp_weight > favors_cand_weight + dec!(5) {
-        ConfounderTilt::FavorsComparator
+    let (tot_w, fc_w, fr_w): (Decimal, _, _) = (
+        ledger.iter().map(|i| i.weight).sum(),
+        w_sum(FavorsCandidate),
+        w_sum(FavorsComparator),
+    );
+    let cpi = if tot_w > Z {
+        ((fc_w * dec!(100)) / tot_w).round_dp(1).clamp(Z, dec!(100))
     } else {
-        ConfounderTilt::Neutral
+        Z
     };
-
-    let advantage_survives_debiasing = debiased_delta_mid > Decimal::ZERO;
-
-    let verdict = if headline_delta > Decimal::ZERO && !advantage_survives_debiasing {
+    let overall_tilt = if fc_w > fr_w + dec!(5) {
+        FavorsCandidate
+    } else if fr_w > fc_w + dec!(5) {
+        FavorsComparator
+    } else {
+        Neutral
+    };
+    let (surv, u) = (d_mid > Z, &cand.efficacy_unit);
+    let verdict = if hd > Z && !surv {
         format!(
-            "Apparent +{headline_delta}{} headline lead evaporates after de-biasing ({debiased_delta_low} to {debiased_delta_high}, mid {debiased_delta_mid}; Cherry-Pick Index {cherry_pick_index}).",
-            candidate.efficacy_unit
+            "Apparent +{hd}{u} headline lead evaporates after de-biasing ({d_lo} to {d_hi}, mid {d_mid}; Cherry-Pick Index {cpi})."
         )
-    } else if advantage_survives_debiasing {
+    } else if surv {
         format!(
-            "Differentiation holds after de-biasing: headline {headline_delta}{} -> de-biased {debiased_delta_low} to {debiased_delta_high} (mid +{debiased_delta_mid}; Cherry-Pick Index {cherry_pick_index}).",
-            candidate.efficacy_unit
+            "Differentiation holds after de-biasing: headline {hd}{u} -> de-biased {d_lo} to {d_hi} (mid +{d_mid}; Cherry-Pick Index {cpi})."
         )
     } else {
         format!(
-            "Candidate trails comparator on both headline ({headline_delta}{}) and de-biased ({debiased_delta_mid}) efficacy.",
-            candidate.efficacy_unit
+            "Candidate trails comparator on both headline ({hd}{u}) and de-biased ({d_mid}) efficacy."
         )
     };
-
     DebiasedComparisonResult {
-        candidate_name: candidate.program_name.clone(),
-        comparator_name: comparator.program_name.clone(),
-        therapeutic_area,
-        endpoint_name: candidate.endpoint_name.clone(),
-        candidate_headline_efficacy: candidate.efficacy_value,
-        comparator_headline_efficacy: comparator.efficacy_value,
-        headline_delta,
-        debiased_delta_low,
-        debiased_delta_mid,
-        debiased_delta_high,
-        cherry_pick_index,
+        candidate_name: cand.program_name.clone(),
+        comparator_name: comp.program_name.clone(),
+        therapeutic_area: ta,
+        endpoint_name: cand.endpoint_name.clone(),
+        candidate_headline_efficacy: cand.efficacy_value,
+        comparator_headline_efficacy: comp.efficacy_value,
+        headline_delta: hd,
+        debiased_delta_low: d_lo,
+        debiased_delta_mid: d_mid,
+        debiased_delta_high: d_hi,
+        cherry_pick_index: cpi,
         overall_tilt,
         confounder_ledger: ledger,
         applied_haircuts: haircuts,
-        advantage_survives_debiasing,
+        advantage_survives_debiasing: surv,
         verdict,
     }
 }
 
 fn is_all_comers(cutoff: &str) -> bool {
-    let lower = cutoff.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || lower.contains("all-comer")
-        || lower.contains("all comer")
-        || lower.contains("unselected")
-        || lower == "none"
+    let lo = cutoff.trim().to_ascii_lowercase();
+    lo.is_empty() || lo == "none" || has_pipe(&lo, "all-comer|all comer|unselected")
 }
 
 /// Heuristic 0–100 dosing convenience score when an explicit score is not supplied.
 #[must_use]
 pub fn infer_dosing_convenience_score(schedule: &str) -> Decimal {
-    let lower = schedule.to_ascii_lowercase();
-    let route_base = if lower.contains("po") || lower.contains("oral") {
+    let lo = schedule.to_ascii_lowercase();
+    let base = if has_pipe(&lo, "po|oral") {
         dec!(85)
-    } else if lower.contains("sc") || lower.contains("subq") || lower.contains("subcutaneous") {
+    } else if has_pipe(&lo, "sc|subq|subcutaneous") {
         dec!(70)
-    } else if lower.contains("iv") || lower.contains("infusion") {
+    } else if has_pipe(&lo, "iv|infusion") {
         dec!(45)
     } else {
         dec!(60)
     };
-    let freq_adj = if lower.contains("q12w") || lower.contains("q8w") || lower.contains("q6m") {
+    let freq = if has_pipe(&lo, "q12w|q8w|q6m") {
         dec!(15)
-    } else if lower.contains("q4w") || lower.contains("monthly") {
+    } else if has_pipe(&lo, "q4w|monthly") {
         dec!(10)
-    } else if lower.contains("q2w")
-        || lower.contains("qw")
-        || lower.contains("weekly")
-        || lower.contains("qd")
-        || lower.contains("daily")
-    {
+    } else if has_pipe(&lo, "q2w|qw|weekly|qd|daily") {
         dec!(5)
-    } else if lower.contains("bid") || lower.contains("tid") {
+    } else if has_pipe(&lo, "bid|tid") {
         dec!(-10)
     } else {
-        Decimal::ZERO
+        Z
     };
-    (route_base + freq_adj).clamp(Decimal::ZERO, dec!(100))
+    (base + freq).clamp(Z, dec!(100))
 }
 
 #[cfg(test)]
@@ -740,145 +601,169 @@ mod tests {
     use super::*;
     use crate::domain::competitive_matrix::TrialBaselineVector;
 
-    #[allow(clippy::too_many_arguments)]
-    #[rustfmt::skip]
-    fn entry(
-        program_name: &str, sponsor: &str, trial_name: &str, phase: &str, is_candidate: bool,
-        endpoint_name: &str, efficacy_value: Decimal, sample_size_n: i64,
-        grade3_plus_ae_pct: Decimal, ae_discontinuation_pct: Decimal, dosing_schedule: &str,
-        estimated_launch_year: i32, baseline: TrialBaselineVector,
+    fn ent(
+        n: (&str, &str, &str, &str),
+        cand: bool,
+        ep: (&str, Decimal, i64),
+        ae: (Decimal, Decimal, &str, i32),
+        baseline: TrialBaselineVector,
     ) -> CompetitiveProgramEntry {
         CompetitiveProgramEntry {
-            program_name: program_name.into(), sponsor: sponsor.into(), trial_name: trial_name.into(),
-            phase: phase.into(), is_candidate, endpoint_name: endpoint_name.into(), efficacy_value,
-            efficacy_unit: "%".into(), higher_is_better: true, sample_size_n,
-            grade3_plus_ae_pct: Some(grade3_plus_ae_pct),
-            ae_discontinuation_pct: Some(ae_discontinuation_pct),
-            dosing_schedule: dosing_schedule.into(), dosing_convenience_score: None,
-            estimated_launch_year: Some(estimated_launch_year), baseline,
+            program_name: n.0.into(),
+            sponsor: n.1.into(),
+            trial_name: n.2.into(),
+            phase: n.3.into(),
+            is_candidate: cand,
+            endpoint_name: ep.0.into(),
+            efficacy_value: ep.1,
+            efficacy_unit: "%".into(),
+            higher_is_better: true,
+            sample_size_n: ep.2,
+            grade3_plus_ae_pct: Some(ae.0),
+            ae_discontinuation_pct: Some(ae.1),
+            dosing_schedule: ae.2.into(),
+            dosing_convenience_score: None,
+            estimated_launch_year: Some(ae.3),
+            baseline,
         }
     }
 
     #[test]
     fn pasi90_biologic_naive_enrichment_erases_apparent_55_vs_45_lead() {
-        // Classic I&I cross-trial illusion:
-        // Candidate reports 55% PASI-90 in a Phase 2a cohort that was 80% biologic-naive,
-        // compared against a Phase 3 RCT SoC benchmark of 45% PASI-90 in a 40% biologic-naive cohort.
-        #[rustfmt::skip]
-        let candidate = entry(
-            "IL23-Next", "BioUpstart", "P2a Open-Label", "Phase 2a", true, "PASI-90 at Week 16",
-            dec!(55.0), 45, dec!(4.4), dec!(2.2), "PO QD", 2029,
+        let cand = ent(
+            ("IL23-Next", "BioUpstart", "P2a Open-Label", "Phase 2a"),
+            true,
+            ("PASI-90 at Week 16", dec!(55.0), 45),
+            (dec!(4.4), dec!(2.2), "PO QD", 2029),
             TrialBaselineVector {
-                biologic_naive_pct: Some(dec!(80.0)), baseline_severity_score: Some(dec!(18.5)),
-                study_design: StudyDesignType::SingleArm, geography_mix: GeographyMix::SingleRegion,
+                biologic_naive_pct: Some(dec!(80.0)),
+                baseline_severity_score: Some(dec!(18.5)),
+                study_design: SD::SingleArm,
+                geography_mix: GM::SingleRegion,
                 ..Default::default()
             },
         );
-        #[rustfmt::skip]
-        let comparator = entry(
-            "SoC-mAb", "BigPharma", "PIVOTAL-3", "Phase 3", false, "PASI-90 at Week 16",
-            dec!(45.0), 320, dec!(5.1), dec!(3.0), "SC Q8W", 2022,
+        let comp = ent(
+            ("SoC-mAb", "BigPharma", "PIVOTAL-3", "Phase 3"),
+            false,
+            ("PASI-90 at Week 16", dec!(45.0), 320),
+            (dec!(5.1), dec!(3.0), "SC Q8W", 2022),
             TrialBaselineVector {
-                biologic_naive_pct: Some(dec!(40.0)), baseline_severity_score: Some(dec!(20.0)),
-                study_design: StudyDesignType::RandomizedDoubleBlind, geography_mix: GeographyMix::Global,
+                biologic_naive_pct: Some(dec!(40.0)),
+                baseline_severity_score: Some(dec!(20.0)),
+                study_design: SD::RandomizedDoubleBlind,
+                geography_mix: GM::Global,
                 ..Default::default()
             },
         );
-
-        let report = compare_head_to_head(
-            &[candidate, comparator],
-            TherapeuticAreaWeighting::Immunology,
-        );
-        assert_eq!(report.matrix_rows.len(), 2);
-        assert_eq!(report.pairwise_comparisons.len(), 1);
-
-        let cmp = &report.pairwise_comparisons[0];
-        assert_eq!(cmp.headline_delta, dec!(10.00));
-        assert!(!cmp.advantage_survives_debiasing);
-        assert!(cmp.debiased_delta_mid < Decimal::ZERO);
-        assert_eq!(cmp.overall_tilt, ConfounderTilt::FavorsCandidate);
-        assert!(cmp.cherry_pick_index >= dec!(60.0));
+        let r = compare_head_to_head(&[cand, comp], TAW::Immunology);
+        let c = &r.pairwise_comparisons[0];
         assert!(
-            cmp.applied_haircuts
+            (r.matrix_rows.len(), r.pairwise_comparisons.len()) == (2, 1)
+                && !c.advantage_survives_debiasing
+                && c.debiased_delta_mid < Z
+                && c.cherry_pick_index >= dec!(60.0)
+        );
+        assert!((c.headline_delta, c.overall_tilt) == (dec!(10.00), FavorsCandidate));
+        assert!(
+            c.applied_haircuts
                 .iter()
                 .any(|h| h.label.contains("Biologic-Naive"))
-        );
-        assert!(
-            cmp.applied_haircuts
-                .iter()
-                .any(|h| h.label.contains("Single-Arm"))
+                && c.applied_haircuts
+                    .iter()
+                    .any(|h| h.label.contains("Single-Arm"))
         );
     }
 
     #[test]
     fn oncology_single_arm_inv_vs_randomized_bicr_applies_transparent_haircuts() {
-        #[rustfmt::skip]
-        let candidate = entry(
-            "ONC-ADC", "BiotechA", "Phase 1b Expansion", "Phase 1b", true, "ORR",
-            dec!(52.0), 40, dec!(42.0), dec!(12.5), "IV Q3W", 2028,
+        let cand = ent(
+            ("ONC-ADC", "BiotechA", "Phase 1b Expansion", "Phase 1b"),
+            true,
+            ("ORR", dec!(52.0), 40),
+            (dec!(42.0), dec!(12.5), "IV Q3W", 2028),
             TrialBaselineVector {
-                median_prior_lines: Some(dec!(1.0)), ecog_0_pct: Some(dec!(65.0)),
-                liver_mets_pct: Some(dec!(15.0)), brain_mets_pct: Some(dec!(5.0)),
-                assessment_method: AssessmentMethod::Inv, study_design: StudyDesignType::SingleArm,
-                biomarker_cutoff: Some("IHC 3+ only".into()), ..Default::default()
+                median_prior_lines: Some(dec!(1.0)),
+                ecog_0_pct: Some(dec!(65.0)),
+                liver_mets_pct: Some(dec!(15.0)),
+                brain_mets_pct: Some(dec!(5.0)),
+                assessment_method: AM::Inv,
+                study_design: SD::SingleArm,
+                biomarker_cutoff: Some("IHC 3+ only".into()),
+                ..Default::default()
             },
         );
-        #[rustfmt::skip]
-        let soc = entry(
-            "SoC-ADC", "BigOnc", "DESTINY-P3", "Phase 3", false, "ORR",
-            dec!(40.0), 260, dec!(46.0), dec!(14.0), "IV Q3W", 2023,
+        let soc = ent(
+            ("SoC-ADC", "BigOnc", "DESTINY-P3", "Phase 3"),
+            false,
+            ("ORR", dec!(40.0), 260),
+            (dec!(46.0), dec!(14.0), "IV Q3W", 2023),
             TrialBaselineVector {
-                median_prior_lines: Some(dec!(2.0)), ecog_0_pct: Some(dec!(45.0)),
-                liver_mets_pct: Some(dec!(35.0)), brain_mets_pct: Some(dec!(18.0)),
-                assessment_method: AssessmentMethod::Bicr, study_design: StudyDesignType::RandomizedOpenLabel,
-                biomarker_cutoff: Some("All-comers".into()), ..Default::default()
+                median_prior_lines: Some(dec!(2.0)),
+                ecog_0_pct: Some(dec!(45.0)),
+                liver_mets_pct: Some(dec!(35.0)),
+                brain_mets_pct: Some(dec!(18.0)),
+                assessment_method: AM::Bicr,
+                study_design: SD::RandomizedOpenLabel,
+                biomarker_cutoff: Some("All-comers".into()),
+                ..Default::default()
             },
         );
-
-        let cmp = compare_pair_debiased(&candidate, &soc, TherapeuticAreaWeighting::Oncology);
-        assert_eq!(cmp.headline_delta, dec!(12.00));
-        assert!(!cmp.advantage_survives_debiasing);
-        assert!(cmp.debiased_delta_high < cmp.headline_delta);
-        assert!(cmp.debiased_delta_low < cmp.debiased_delta_mid);
-        assert_eq!(cmp.cherry_pick_index, dec!(100.0));
-
-        let inv_haircut = cmp
+        let c = compare_pair_debiased(&cand, &soc, TAW::Oncology);
+        let inv = c
             .applied_haircuts
             .iter()
             .find(|h| h.label.contains("INV -> BICR"))
-            .expect("expected INV -> BICR haircut");
-        assert_eq!(inv_haircut.low_pts, dec!(5.00));
-        assert_eq!(inv_haircut.high_pts, dec!(12.00));
+            .unwrap();
+        assert!(
+            !c.advantage_survives_debiasing
+                && c.debiased_delta_high < c.headline_delta
+                && c.debiased_delta_low < c.debiased_delta_mid
+        );
+        assert!(
+            (
+                c.headline_delta,
+                c.cherry_pick_index,
+                inv.low_pts,
+                inv.high_pts
+            ) == (dec!(12.00), dec!(100.0), dec!(5.00), dec!(12.00))
+        );
     }
 
     #[test]
     fn candidate_in_harder_population_receives_credit_and_zero_cherry_pick_index() {
-        #[rustfmt::skip]
-        let candidate = entry(
-            "ToughPop-Drug", "BiotechB", "Phase 3 Global", "Phase 3", true, "ORR",
-            dec!(42.0), 220, dec!(30.0), dec!(8.0), "PO QD", 2027,
+        let cand = ent(
+            ("ToughPop-Drug", "BiotechB", "Phase 3 Global", "Phase 3"),
+            true,
+            ("ORR", dec!(42.0), 220),
+            (dec!(30.0), dec!(8.0), "PO QD", 2027),
             TrialBaselineVector {
-                median_prior_lines: Some(dec!(3.0)), liver_mets_pct: Some(dec!(45.0)),
-                assessment_method: AssessmentMethod::Bicr, study_design: StudyDesignType::RandomizedDoubleBlind,
+                median_prior_lines: Some(dec!(3.0)),
+                liver_mets_pct: Some(dec!(45.0)),
+                assessment_method: AM::Bicr,
+                study_design: SD::RandomizedDoubleBlind,
                 ..Default::default()
             },
         );
-        #[rustfmt::skip]
-        let rival = entry(
-            "EasyPop-Rival", "RivalCo", "Phase 2 Single-Arm", "Phase 2", false, "ORR",
-            dec!(46.0), 55, dec!(35.0), dec!(11.0), "IV Q2W", 2028,
+        let riv = ent(
+            ("EasyPop-Rival", "RivalCo", "Phase 2 Single-Arm", "Phase 2"),
+            false,
+            ("ORR", dec!(46.0), 55),
+            (dec!(35.0), dec!(11.0), "IV Q2W", 2028),
             TrialBaselineVector {
-                median_prior_lines: Some(dec!(1.5)), liver_mets_pct: Some(dec!(20.0)),
-                assessment_method: AssessmentMethod::Inv, study_design: StudyDesignType::SingleArm,
+                median_prior_lines: Some(dec!(1.5)),
+                liver_mets_pct: Some(dec!(20.0)),
+                assessment_method: AM::Inv,
+                study_design: SD::SingleArm,
                 ..Default::default()
             },
         );
-
-        let cmp = compare_pair_debiased(&candidate, &rival, TherapeuticAreaWeighting::Oncology);
-        assert_eq!(cmp.headline_delta, dec!(-4.00));
-        assert!(cmp.advantage_survives_debiasing);
-        assert!(cmp.debiased_delta_mid > Decimal::ZERO);
-        assert_eq!(cmp.cherry_pick_index, dec!(0.0));
-        assert_eq!(cmp.overall_tilt, ConfounderTilt::FavorsComparator);
+        let c = compare_pair_debiased(&cand, &riv, TAW::Oncology);
+        assert!(
+            c.advantage_survives_debiasing
+                && c.debiased_delta_mid > Z
+                && (c.headline_delta, c.cherry_pick_index, c.overall_tilt)
+                    == (dec!(-4.00), dec!(0.0), FavorsComparator)
+        );
     }
 }

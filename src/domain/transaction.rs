@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::errors::TransactionError;
 use crate::ids::{AssetId, PortfolioId, TransactionId};
 
-/// Data-carrying enum so each event type carries only the fields it needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransactionType {
@@ -144,9 +143,6 @@ pub struct Transaction {
     asset_id: AssetId,
     date: NaiveDate,
     transaction_type: TransactionType,
-    /// Optional historical FX rate from the asset's native currency to the
-    /// portfolio's base currency on `date`. When absent, the engine falls back
-    /// to the spot FX rate provided at valuation time.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     fx_rate: Option<Decimal>,
     notes: Option<String>,
@@ -229,7 +225,6 @@ impl Transaction {
         self.notes.as_deref()
     }
 
-    /// Sort key giving deterministic replay order (date, then UUIDv7 creation order).
     pub fn ordering_key(&self) -> (NaiveDate, TransactionId) {
         (self.date, self.id)
     }

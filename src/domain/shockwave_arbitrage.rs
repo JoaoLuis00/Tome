@@ -8,12 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::research::{DrugModality, ProgramStage};
 
-// ---------------------------------------------------------------------------
 // Part A: Event-Driven Shockwave Hunter
-// ---------------------------------------------------------------------------
 
 string_enum! {
-    /// Outcome category of a catalyst clinical readout event.
     pub enum ReadoutOutcome {
         PositiveEfficacy => ("positive_efficacy", "Positive Efficacy"),
         EfficacyFailure => ("efficacy_failure", "Efficacy Failure"),
@@ -25,7 +22,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Route of administration and tissue-distribution / PK profile.
     #[derive(Default)]
     pub enum DeliveryPkProfile {
         OralSystemic => ("oral_systemic", "Oral Systemic"),
@@ -43,8 +39,6 @@ string_enum! {
 }
 
 impl DeliveryPkProfile {
-    /// True when the profile restricts exposure to a local compartment rather
-    /// than broad systemic circulation.
     pub fn is_tissue_restricted(self) -> bool {
         matches!(
             self,
@@ -54,7 +48,6 @@ impl DeliveryPkProfile {
 }
 
 string_enum! {
-    /// Degree of biological target/pathway overlap between the readout program and a peer.
     #[derive(Default)]
     pub enum TargetPathwayOverlap {
         #[default]
@@ -66,7 +59,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Classification of a peer program following a catalyst readout shockwave.
     #[derive(Default)]
     pub enum ShockwavePeerClassification {
         SympathyCrashOpportunity => ("sympathy_crash_opportunity", "Sympathy-Crash Opportunity"),
@@ -77,7 +69,6 @@ string_enum! {
     }
 }
 
-/// Peer program evaluated in response to a catalyst readout shockwave.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShockwavePeerInput {
     pub ticker: String,
@@ -89,16 +80,13 @@ pub struct ShockwavePeerInput {
     pub modality: DrugModality,
     pub delivery_pk: DeliveryPkProfile,
     pub target_overlap: TargetPathwayOverlap,
-    /// Post-readout stock price move in percent (negative = drawdown, e.g. `-22.5`).
     pub stock_drawdown_pct: Decimal,
-    /// Fold-selectivity ratio over the implicated off-target/paralogue (e.g. `100` for 100x).
     #[serde(default)]
     pub selectivity_ratio: Option<Decimal>,
     #[serde(default)]
     pub differentiation_notes: Vec<String>,
 }
 
-/// Input payload for [`crate::engine::shockwave_arbitrage::scan_readout_shockwave`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShockwaveEventInput {
     pub event_ticker: String,
@@ -109,7 +97,6 @@ pub struct ShockwaveEventInput {
     pub outcome: ReadoutOutcome,
     pub event_modality: DrugModality,
     pub event_delivery_pk: DeliveryPkProfile,
-    /// Baseline selectivity ratio of the readout drug over the implicated off-target.
     #[serde(default)]
     pub event_selectivity_ratio: Option<Decimal>,
     #[serde(default)]
@@ -118,7 +105,6 @@ pub struct ShockwaveEventInput {
     pub peers: Vec<ShockwavePeerInput>,
 }
 
-/// Per-peer shockwave classification and deterministic alpha scoring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShockwavePeerAssessment {
     pub ticker: String,
@@ -126,14 +112,11 @@ pub struct ShockwavePeerAssessment {
     pub program_name: String,
     pub classification: ShockwavePeerClassification,
     pub stock_drawdown_pct: Decimal,
-    /// 0–100 mechanistic insulation / selectivity mismatch score.
     pub selectivity_mismatch_score: Decimal,
-    /// 0–100 actionable long-alpha opportunity score.
     pub shockwave_alpha_score: Decimal,
     pub mechanistic_rationale: Vec<String>,
 }
 
-/// Output report from [`crate::engine::shockwave_arbitrage::scan_readout_shockwave`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShockwaveScanReport {
     pub event_ticker: String,
@@ -150,12 +133,9 @@ pub struct ShockwaveScanReport {
     pub assessments: Vec<ShockwavePeerAssessment>,
 }
 
-// ---------------------------------------------------------------------------
 // Part B: Big Pharma Shelf-Arbitrage Provenance Auditor
-// ---------------------------------------------------------------------------
 
 string_enum! {
-    /// Source channel that linked a clinical asset to an ancestral Big Pharma originator.
     #[derive(PartialOrd, Ord)]
     pub enum ProvenanceSignalSource {
         #[serde(rename = "pubchem_inchikey")]
@@ -168,7 +148,6 @@ string_enum! {
     }
 }
 
-/// Single provenance link tracing an asset to an ancestral Big Pharma sponsor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceEvidence {
     pub source: ProvenanceSignalSource,
@@ -179,7 +158,6 @@ pub struct ProvenanceEvidence {
 }
 
 string_enum! {
-    /// Primary reason an ancestral Big Pharma originator shelved or out-licensed an asset.
     #[derive(Default)]
     pub enum ShelvingReason {
         NonScientificShelving => ("non_scientific_shelving", "Non-Scientific Shelving"),
@@ -190,7 +168,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Specific non-scientific corporate driver behind Big Pharma shelving.
     #[derive(PartialOrd, Ord)]
     pub enum NonScientificDriver {
         MergerPortfolioOverlap => "merger_portfolio_overlap",
@@ -201,7 +178,6 @@ string_enum! {
     }
 }
 
-/// Patent assignment transfer hop extracted from USPTO Patent Assignment records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatentTransferHop {
     pub patent_or_application_id: String,
@@ -213,7 +189,6 @@ pub struct PatentTransferHop {
     pub conveyance_text: String,
 }
 
-/// Historical ClinicalTrials.gov trial record linked to the compound or its synonyms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriorClinicalTrialRecord {
     pub nct_id: String,
@@ -229,7 +204,6 @@ pub struct PriorClinicalTrialRecord {
     pub why_stopped: Option<String>,
 }
 
-/// Input payload for [`crate::engine::shockwave_arbitrage::evaluate_shelf_arbitrage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShelfProvenanceInput {
     pub current_ticker: String,
@@ -244,7 +218,6 @@ pub struct ShelfProvenanceInput {
     #[serde(default)]
     pub patent_transfers: Vec<PatentTransferHop>,
     pub current_stage: ProgramStage,
-    /// Optional explicit phase reached before shelving; otherwise inferred from `prior_trials`.
     #[serde(default)]
     pub highest_derisked_phase_at_shelving: Option<ProgramStage>,
     #[serde(default)]
@@ -254,7 +227,6 @@ pub struct ShelfProvenanceInput {
     pub upfront_deal_value_usd_m: Option<Decimal>,
 }
 
-/// Output report from [`crate::engine::shockwave_arbitrage::evaluate_shelf_arbitrage`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShelfArbitrageReport {
     pub current_ticker: String,
@@ -266,7 +238,6 @@ pub struct ShelfArbitrageReport {
     pub shelving_reason: ShelvingReason,
     pub non_scientific_drivers: Vec<NonScientificDriver>,
     pub highest_derisked_phase: ProgramStage,
-    /// 0–100 deterministic shelf-arbitrage attractiveness score.
     pub shelf_arbitrage_score: Decimal,
     pub rationale: Vec<String>,
 }

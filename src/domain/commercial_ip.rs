@@ -7,18 +7,14 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// Single tier in a progressive net-sales royalty schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoyaltyTier {
-    /// Upper net-sales ceiling (USD) for this tier. `None` denotes the unbounded top tier.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub up_to_sales_usd: Option<Decimal>,
-    /// Royalty percentage applied to net sales within this tier (e.g. `10` = 10%).
     #[serde(with = "rust_decimal::serde::str")]
     pub rate_pct: Decimal,
 }
 
-/// Planned annual R&D expenditure in a program's development schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnnualRdSpend {
     pub year: i32,
@@ -27,7 +23,6 @@ pub struct AnnualRdSpend {
 }
 
 string_enum! {
-    /// Commercial revenue ramp shape from launch year to peak sales.
     #[derive(Default)]
     pub enum RampCurve {
         #[default]
@@ -37,7 +32,6 @@ string_enum! {
     no_display;
 }
 
-/// Multi-year commercial and development assumptions for deterministic Decimal rNPV.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommercialModel {
     pub launch_year: i32,
@@ -45,35 +39,27 @@ pub struct CommercialModel {
     pub peak_sales_usd: Decimal,
     pub years_to_peak: u32,
     pub loe_year: i32,
-    /// Annual post-LOE revenue erosion percentage (e.g. `80` = 80% annual decline post-LOE).
     #[serde(with = "rust_decimal::serde::str")]
     pub post_loe_erosion_pct: Decimal,
-    /// Pre-tax, pre-royalty commercial operating margin percentage (e.g. `75` = 75%).
     #[serde(with = "rust_decimal::serde::str")]
     pub operating_margin_pct: Decimal,
-    /// Annual discount rate / WACC percentage (e.g. `12` = 12%).
     #[serde(with = "rust_decimal::serde::str")]
     pub wacc_pct: Decimal,
-    /// Effective corporate tax rate percentage on positive operating profit (e.g. `21` = 21%).
     #[serde(with = "rust_decimal::serde::str")]
     pub tax_rate_pct: Decimal,
-    /// Sponsor economic ownership percentage of commercial cash flows (e.g. `100` = 100%).
     #[serde(with = "rust_decimal::serde::str")]
     pub ownership_pct: Decimal,
     #[serde(default)]
     pub royalty_tiers: Vec<RoyaltyTier>,
     #[serde(default)]
     pub rd_spend_schedule: Vec<AnnualRdSpend>,
-    /// Probability of technical and regulatory success percentage (0–100).
     #[serde(with = "rust_decimal::serde::str")]
     pub pos_pct: Decimal,
-    /// Revenue ramp shape from launch to peak (defaults to S-curve).
     #[serde(default)]
     pub ramp_curve: RampCurve,
 }
 
 string_enum! {
-    /// Statutory FDA market exclusivity category (Orange Book / Purple Book).
     pub enum ExclusivityType {
         Nce => "nce",
         #[serde(rename = "biologic_12yr", alias = "biologic12_yr")]
@@ -86,7 +72,6 @@ string_enum! {
     no_display;
 }
 
-/// Patent and FDA statutory exclusivity dates governing effective Loss of Exclusivity (LOE).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpExclusivityProfile {
     pub earliest_patent_expiry: Option<NaiveDate>,
@@ -96,7 +81,6 @@ pub struct IpExclusivityProfile {
     pub orange_purple_book_source: Option<String>,
 }
 
-/// Single projected calendar year inside an rNPV DCF schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YearlyCashFlow {
     pub year: i32,
@@ -125,7 +109,6 @@ pub struct YearlyCashFlow {
     pub is_post_loe: bool,
 }
 
-/// Deterministic multi-year Decimal rNPV valuation output with WACC ±2% sensitivity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RnpvValuation {
     pub valuation_year: i32,
@@ -137,16 +120,13 @@ pub struct RnpvValuation {
     pub pv_rd_costs: Decimal,
     pub effective_loe_year: i32,
     pub yearly_cash_flows: Vec<YearlyCashFlow>,
-    /// Risk-adjusted NPV at `WACC - 2%` (lower discount rate → higher valuation).
     #[serde(with = "rust_decimal::serde::str")]
     pub sensitivity_wacc_low: Decimal,
-    /// Risk-adjusted NPV at `WACC + 2%` (higher discount rate → lower valuation).
     #[serde(with = "rust_decimal::serde::str")]
     pub sensitivity_wacc_high: Decimal,
 }
 
 string_enum! {
-    /// FDA CDER/CBER review division buckets for Accelerated Approval precedent matching.
     pub enum FdaReviewDivision {
         Oncology => "oncology",
         Neurology => "neurology",
@@ -159,7 +139,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// FDA expedited development and review designations.
     pub enum ExpeditedDesignation {
         Btd => "btd",
         Rmat => "rmat",
@@ -170,7 +149,6 @@ string_enum! {
     no_display;
 }
 
-/// Historical FDA Accelerated Approval precedent used for stealth-registrational scoring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FdaDivisionPrecedent {
     pub drug_name: String,
@@ -185,7 +163,6 @@ pub struct FdaDivisionPrecedent {
     pub notes: String,
 }
 
-/// Input parameters for evaluating FDA regulatory compression and PRV valuation floor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegulatoryCompressionInput {
     pub division: FdaReviewDivision,
@@ -195,22 +172,16 @@ pub struct RegulatoryCompressionInput {
     pub surrogate_endpoint: Option<String>,
     #[serde(default)]
     pub expedited_designations: Vec<ExpeditedDesignation>,
-    /// Live company Enterprise Value in USD (used for PRV / EV floor ratio).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub enterprise_value_usd: Option<Decimal>,
-    /// Optional override for estimated PRV transfer value (defaults to $100M).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub prv_estimated_value_usd: Option<Decimal>,
-    /// Projected BLA/NDA approval date (used to check statutory RPDD sunset cutoff).
     pub projected_approval_date: Option<NaiveDate>,
-    /// Whether RPDD designation was granted prior to the Dec 20, 2024 statutory lapse.
     pub rpdd_granted_before_sunset: Option<bool>,
 }
 
-/// Deterministic output of the FDA regulatory compression & PRV floor evaluator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegulatoryCompressionReport {
-    /// 0–100 score indicating likelihood a "Phase 1/2" or Phase 2 trial is stealth-registrational.
     pub stealth_registrational_score: u8,
     pub matched_precedents: Vec<FdaDivisionPrecedent>,
     pub prv_eligible: bool,
@@ -218,14 +189,12 @@ pub struct RegulatoryCompressionReport {
     pub prv_estimated_value_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub prv_to_ev_ratio: Option<Decimal>,
-    /// True when `prv_to_ev_ratio >= 0.70` (or PRV-eligible with non-positive EV).
     pub prv_floor_flag: bool,
     pub rpdd_sunset_warning: Option<String>,
     #[serde(default)]
     pub rationale: Vec<String>,
 }
 
-/// Normalized FDA Drugs@FDA application record parsed from openFDA `drug/drugsfda.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FdaApplicationRecord {
     pub application_number: String,

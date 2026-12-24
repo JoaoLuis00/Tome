@@ -42,8 +42,6 @@ impl MarketData {
     }
 }
 
-/// Spot FX rates table mapping `(from, to)` currency pairs to a conversion
-/// multiplier (`amount_in_to = amount_in_from * rate`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FxRates {
     rates: HashMap<(Currency, Currency), Decimal>,
@@ -68,12 +66,11 @@ impl FxRates {
         }
     }
 
-    /// Inserts a spot FX rate by 3-letter ISO currency code (e.g. `"DKK"`, `"USD"`),
-    /// allowing research valuation math to handle reporting currencies beyond the core
-    /// portfolio `Currency` enum.
     pub fn insert_code(&mut self, from: &str, to: &str, rate: Decimal) {
-        let f = from.trim().to_ascii_uppercase();
-        let t = to.trim().to_ascii_uppercase();
+        let (f, t) = (
+            from.trim().to_ascii_uppercase(),
+            to.trim().to_ascii_uppercase(),
+        );
         if f.is_empty() || t.is_empty() || f == t {
             return;
         }
@@ -83,30 +80,24 @@ impl FxRates {
         }
     }
 
-    /// Returns the multiplier converting `from` -> `to`:
-    /// - `1` when `from == to`
-    /// - direct `(from, to)` rate if present
-    /// - inverse `1 / rate(to, from)` if the reverse pair is present
     pub fn rate(&self, from: Currency, to: Currency) -> Option<Decimal> {
         if from == to {
             return Some(Decimal::ONE);
         }
-        if let Some(&direct) = self.rates.get(&(from, to)) {
-            return Some(direct);
-        }
-        if let Some(&inverse) = self.rates.get(&(to, from))
-            && inverse > Decimal::ZERO
-        {
-            return Some(Decimal::ONE / inverse);
-        }
-        None
+        self.rates.get(&(from, to)).copied().or_else(|| {
+            self.rates
+                .get(&(to, from))
+                .copied()
+                .filter(|&inv| inv > Decimal::ZERO)
+                .map(|inv| Decimal::ONE / inv)
+        })
     }
 
-    /// Returns the multiplier converting ISO currency code `from` -> `to`, checking both
-    /// typed `Currency` pairs and dynamic code pairs (direct and inverse).
     pub fn rate_code(&self, from: &str, to: &str) -> Option<Decimal> {
-        let f = from.trim().to_ascii_uppercase();
-        let t = to.trim().to_ascii_uppercase();
+        let (f, t) = (
+            from.trim().to_ascii_uppercase(),
+            to.trim().to_ascii_uppercase(),
+        );
         if f.is_empty() || t.is_empty() {
             return None;
         }
@@ -118,23 +109,22 @@ impl FxRates {
         {
             return Some(r);
         }
-        if let Some(&direct) = self.code_rates.get(&(f.clone(), t.clone())) {
-            return Some(direct);
-        }
-        if let Some(&inverse) = self.code_rates.get(&(t, f))
-            && inverse > Decimal::ZERO
-        {
-            return Some(Decimal::ONE / inverse);
-        }
-        None
+        self.code_rates
+            .get(&(f.clone(), t.clone()))
+            .copied()
+            .or_else(|| {
+                self.code_rates
+                    .get(&(t, f))
+                    .copied()
+                    .filter(|&inv| inv > Decimal::ZERO)
+                    .map(|inv| Decimal::ONE / inv)
+            })
     }
 
-    /// Yahoo Finance FX ticker convention (e.g. `EUR` -> `USD` is `"EURUSD=X"`).
     pub fn yahoo_symbol(from: Currency, to: Currency) -> String {
         format!("{}{}=X", from.code(), to.code())
     }
 
-    /// Yahoo Finance FX ticker convention for arbitrary ISO currency codes.
     pub fn yahoo_symbol_code(from: &str, to: &str) -> String {
         format!(
             "{}{}=X",
@@ -144,8 +134,6 @@ impl FxRates {
     }
 }
 
-/// Historical daily FX rates table mapping `(from, to)` currency pairs to
-/// date-ordered conversion multipliers (`amount_in_to = amount_in_from * rate`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoricalFxRates {
     series: HashMap<(Currency, Currency), BTreeMap<NaiveDate, Decimal>>,
@@ -179,9 +167,6 @@ impl HistoricalFxRates {
             .or_else(|| map.values().next().copied())
     }
 
-    /// Returns the FX multiplier converting `from` -> `to` on `date`,
-    /// forward-filling from the most recent prior bar (or falling back to the
-    /// earliest available bar if `date` predates history).
     pub fn rate_on_or_before(
         &self,
         from: Currency,
@@ -191,22 +176,21 @@ impl HistoricalFxRates {
         if from == to {
             return Some(Decimal::ONE);
         }
-        if let Some(direct) = self.series.get(&(from, to))
-            && let Some(rate) = Self::lookup_series(direct, date)
+        if let Some(rate) = self
+            .series
+            .get(&(from, to))
+            .and_then(|s| Self::lookup_series(s, date))
         {
             return Some(rate);
         }
-        if let Some(inverse) = self.series.get(&(to, from))
-            && let Some(rate) = Self::lookup_series(inverse, date)
-            && rate > Decimal::ZERO
-        {
-            return Some(Decimal::ONE / rate);
-        }
-        None
+        self.series
+            .get(&(to, from))
+            .and_then(|s| Self::lookup_series(s, date))
+            .filter(|&r| r > Decimal::ZERO)
+            .map(|r| Decimal::ONE / r)
     }
 }
 
-/// Lightweight search match returned by a market data provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub symbol: String,
@@ -215,7 +199,6 @@ pub struct SearchResult {
     pub quote_type: String,
 }
 
-/// Descriptive asset metadata resolved from a market data provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetMetadata {
     pub symbol: String,
@@ -226,9 +209,6 @@ pub struct AssetMetadata {
 }
 
 impl AssetMetadata {
-    /// Converts resolved metadata into a new [`Asset`]. Symbols carrying a
-    /// Yahoo exchange suffix (e.g. `"VWCE.DE"`) store the bare ticker
-    /// (`"VWCE"`) and preserve the full symbol in `yahoo_symbol`.
     pub fn into_asset(self) -> Asset {
         let symbol = self.symbol.trim().to_ascii_uppercase();
         let (ticker, yahoo_symbol) = match symbol.split_once('.') {
@@ -237,7 +217,6 @@ impl AssetMetadata {
             }
             _ => (Ticker::new(&symbol), None),
         };
-
         let asset = Asset::new(
             ticker,
             self.name,
@@ -252,7 +231,6 @@ impl AssetMetadata {
     }
 }
 
-/// Intraday quote and key market range metrics for an asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuoteSummary {
     pub symbol: String,
@@ -308,7 +286,6 @@ impl QuoteSummary {
     }
 }
 
-/// Key valuation and fundamental metrics for an asset (cached separately from spot quotes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetFundamentals {
     pub symbol: String,
@@ -380,7 +357,6 @@ impl AssetFundamentals {
     }
 }
 
-/// Single OHLCV bar for candlestick and line charts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candle {
     pub timestamp: i64,
@@ -395,7 +371,6 @@ pub struct Candle {
     pub volume: u64,
 }
 
-/// Supported chart timeframes for historical OHLCV queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChartRange {
@@ -441,7 +416,6 @@ impl ChartRange {
         }
     }
 
-    /// Maps a user-facing chart range to Yahoo Finance `(interval, range)`.
     pub fn yahoo_params(self) -> (&'static str, &'static str) {
         match self {
             Self::Day1 => ("5m", "1d"),
@@ -459,20 +433,20 @@ impl ChartRange {
     }
 }
 
-/// Async market data port. Takes `&Asset` directly so providers can use
-/// `asset.market_symbol()` without maintaining external ticker maps.
+async fn unavail<T>(msg: &'static str) -> Result<T, MarketDataError> {
+    Err(MarketDataError::ProviderUnavailable(msg.into()))
+}
+
 pub trait MarketDataProvider: Sync {
     fn price(
         &self,
         asset: &Asset,
     ) -> impl Future<Output = Result<MarketData, MarketDataError>> + Send;
-
     fn fx_rate(
         &self,
         from: Currency,
         to: Currency,
     ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send;
-
     fn quote_summary(
         &self,
         asset: &Asset,
@@ -486,153 +460,109 @@ pub trait MarketDataProvider: Sync {
             ))
         }
     }
-
     fn history(
         &self,
-        _asset: &Asset,
-        _range: ChartRange,
+        _: &Asset,
+        _: ChartRange,
     ) -> impl Future<Output = Result<Vec<Candle>, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "historical candles are not supported by this provider".into(),
-            ))
-        }
+        unavail("historical candles are not supported by this provider")
     }
-
     fn fundamentals(
         &self,
-        _asset: &Asset,
+        _: &Asset,
     ) -> impl Future<Output = Result<AssetFundamentals, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "asset fundamentals are not supported by this provider".into(),
-            ))
-        }
+        unavail("asset fundamentals are not supported by this provider")
     }
-
-    /// Fetches a spot FX rate by 3-letter ISO currency code (e.g. `"DKK"` -> `"USD"`),
-    /// enabling research valuation math to handle reporting currencies outside `Currency`.
     fn fx_rate_code(
         &self,
         from_code: &str,
         to_code: &str,
     ) -> impl Future<Output = Result<Decimal, MarketDataError>> + Send {
-        let from_norm = from_code.trim().to_ascii_uppercase();
-        let to_norm = to_code.trim().to_ascii_uppercase();
+        let (f, t) = (
+            from_code.trim().to_ascii_uppercase(),
+            to_code.trim().to_ascii_uppercase(),
+        );
         async move {
-            if from_norm.is_empty() || to_norm.is_empty() {
+            if f.is_empty() || t.is_empty() {
                 return Err(MarketDataError::FetchFailed {
-                    symbol: format!("{from_norm}{to_norm}=X"),
+                    symbol: format!("{f}{t}=X"),
                     reason: "currency code cannot be empty".into(),
                 });
             }
-            if from_norm == to_norm {
+            if f == t {
                 return Ok(Decimal::ONE);
             }
-            if let (Ok(fc), Ok(tc)) = (from_norm.parse::<Currency>(), to_norm.parse::<Currency>()) {
+            if let (Ok(fc), Ok(tc)) = (f.parse::<Currency>(), t.parse::<Currency>()) {
                 return self.fx_rate(fc, tc).await;
             }
             Err(MarketDataError::FetchFailed {
-                symbol: FxRates::yahoo_symbol_code(&from_norm, &to_norm),
+                symbol: FxRates::yahoo_symbol_code(&f, &t),
                 reason: "non-core FX code lookup is not supported by this provider".into(),
             })
         }
     }
-
     fn search(
         &self,
-        _query: &str,
+        _: &str,
     ) -> impl Future<Output = Result<Vec<SearchResult>, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "ticker search is not supported by this provider".into(),
-            ))
-        }
+        unavail("ticker search is not supported by this provider")
     }
-
     fn lookup_asset(
         &self,
-        _symbol: &str,
+        _: &str,
     ) -> impl Future<Output = Result<AssetMetadata, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "asset metadata lookup is not supported by this provider".into(),
-            ))
-        }
+        unavail("asset metadata lookup is not supported by this provider")
     }
-
     fn daily_closes(
         &self,
-        _asset: &Asset,
-        _start: NaiveDate,
-        _end: NaiveDate,
+        _: &Asset,
+        _: NaiveDate,
+        _: NaiveDate,
     ) -> impl Future<Output = Result<BTreeMap<NaiveDate, Decimal>, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "daily historical closes are not supported by this provider".into(),
-            ))
-        }
+        unavail("daily historical closes are not supported by this provider")
     }
-
     fn daily_fx_rates(
         &self,
-        _from: Currency,
-        _to: Currency,
-        _start: NaiveDate,
-        _end: NaiveDate,
+        _: Currency,
+        _: Currency,
+        _: NaiveDate,
+        _: NaiveDate,
     ) -> impl Future<Output = Result<BTreeMap<NaiveDate, Decimal>, MarketDataError>> + Send {
-        async {
-            Err(MarketDataError::ProviderUnavailable(
-                "daily historical FX rates are not supported by this provider".into(),
-            ))
-        }
+        unavail("daily historical FX rates are not supported by this provider")
     }
-
-    /// Fetches quotes for all given assets concurrently.
     fn prices(
         &self,
         assets: &[&Asset],
     ) -> impl Future<Output = Result<HashMap<AssetId, MarketData>, MarketDataError>> + Send {
         async move {
-            let futures = assets.iter().map(|asset| async move {
-                let data = self.price(asset).await?;
-                Ok::<_, MarketDataError>((asset.id(), data))
-            });
-            let pairs = try_join_all(futures).await?;
+            let pairs =
+                try_join_all(assets.iter().map(|a| async move {
+                    Ok::<_, MarketDataError>((a.id(), self.price(a).await?))
+                }))
+                .await?;
             Ok(pairs.into_iter().collect())
         }
     }
-
-    /// Fetches all unique non-identity FX pairs concurrently.
     fn fx_rates(
         &self,
         pairs: &[(Currency, Currency)],
     ) -> impl Future<Output = Result<FxRates, MarketDataError>> + Send {
         async move {
-            let unique: Vec<(Currency, Currency)> = pairs
-                .iter()
-                .copied()
-                .filter(|(from, to)| from != to)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-
-            let futures = unique.into_iter().map(|(from, to)| async move {
-                let rate = self.fx_rate(from, to).await?;
-                Ok::<_, MarketDataError>((from, to, rate))
-            });
-
-            let resolved = try_join_all(futures).await?;
+            let unique: HashSet<(Currency, Currency)> =
+                pairs.iter().copied().filter(|(f, t)| f != t).collect();
+            let resolved = try_join_all(unique.into_iter().map(|(f, t)| async move {
+                Ok::<_, MarketDataError>((f, t, self.fx_rate(f, t).await?))
+            }))
+            .await?;
             let mut table = FxRates::new();
-            for (from, to, rate) in resolved {
-                table.insert(from, to, rate);
+            for (f, t, r) in resolved {
+                table.insert(f, t, r);
             }
             Ok(table)
         }
     }
 }
 
-/// In-memory provider for offline tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockProvider {
     quotes: HashMap<AssetId, MarketData>,
@@ -652,100 +582,76 @@ impl MockProvider {
     pub fn new() -> Self {
         Self::default()
     }
-
-    pub fn with_price(mut self, asset_id: AssetId, price: Decimal) -> Self {
+    pub fn with_price(mut self, id: AssetId, price: Decimal) -> Self {
         self.quotes
-            .insert(asset_id, MarketData::new(asset_id, price, Utc::now()));
+            .insert(id, MarketData::new(id, price, Utc::now()));
         self
     }
-
-    pub fn with_market_data(mut self, data: MarketData) -> Self {
-        self.quotes.insert(data.asset_id, data);
+    pub fn with_market_data(mut self, d: MarketData) -> Self {
+        self.quotes.insert(d.asset_id, d);
         self
     }
-
-    pub fn with_quote_summary(mut self, asset_id: AssetId, summary: QuoteSummary) -> Self {
-        self.quotes.insert(
-            asset_id,
-            MarketData::new(asset_id, summary.price, summary.as_of),
-        );
-        self.summaries.insert(asset_id, summary);
+    pub fn with_quote_summary(mut self, id: AssetId, s: QuoteSummary) -> Self {
+        self.quotes
+            .insert(id, MarketData::new(id, s.price, s.as_of));
+        self.summaries.insert(id, s);
         self
     }
-
     pub fn with_quote_summary_for_symbol(
         mut self,
-        symbol: impl Into<String>,
-        summary: QuoteSummary,
+        sym: impl Into<String>,
+        s: QuoteSummary,
     ) -> Self {
         self.summaries_by_symbol
-            .insert(symbol.into().trim().to_ascii_uppercase(), summary);
+            .insert(sym.into().trim().to_ascii_uppercase(), s);
         self
     }
-
-    pub fn with_history(
-        mut self,
-        asset_id: AssetId,
-        range: ChartRange,
-        candles: Vec<Candle>,
-    ) -> Self {
-        self.histories.insert((asset_id, range), candles);
+    pub fn with_history(mut self, id: AssetId, r: ChartRange, c: Vec<Candle>) -> Self {
+        self.histories.insert((id, r), c);
         self
     }
-
-    pub fn with_fundamentals(mut self, asset_id: AssetId, fundamentals: AssetFundamentals) -> Self {
-        self.fundamentals.insert(asset_id, fundamentals);
+    pub fn with_fundamentals(mut self, id: AssetId, f: AssetFundamentals) -> Self {
+        self.fundamentals.insert(id, f);
         self
     }
-
     pub fn with_fundamentals_for_symbol(
         mut self,
-        symbol: impl Into<String>,
-        fundamentals: AssetFundamentals,
+        sym: impl Into<String>,
+        f: AssetFundamentals,
     ) -> Self {
         self.fundamentals_by_symbol
-            .insert(symbol.into().trim().to_ascii_uppercase(), fundamentals);
+            .insert(sym.into().trim().to_ascii_uppercase(), f);
         self
     }
-
-    pub fn with_fx_rate(mut self, from: Currency, to: Currency, rate: Decimal) -> Self {
-        self.fx.insert(from, to, rate);
+    pub fn with_fx_rate(mut self, from: Currency, to: Currency, r: Decimal) -> Self {
+        self.fx.insert(from, to, r);
         self
     }
-
-    pub fn with_fx_rate_code(mut self, from: &str, to: &str, rate: Decimal) -> Self {
-        self.fx.insert_code(from, to, rate);
+    pub fn with_fx_rate_code(mut self, from: &str, to: &str, r: Decimal) -> Self {
+        self.fx.insert_code(from, to, r);
         self
     }
-
-    pub fn with_search_results(mut self, results: Vec<SearchResult>) -> Self {
-        self.search_results = results;
+    pub fn with_search_results(mut self, r: Vec<SearchResult>) -> Self {
+        self.search_results = r;
         self
     }
-
-    pub fn with_metadata(mut self, meta: AssetMetadata) -> Self {
+    pub fn with_metadata(mut self, m: AssetMetadata) -> Self {
         self.metadata
-            .insert(meta.symbol.trim().to_ascii_uppercase(), meta);
+            .insert(m.symbol.trim().to_ascii_uppercase(), m);
         self
     }
-
-    pub fn with_daily_closes(
-        mut self,
-        asset_id: AssetId,
-        series: BTreeMap<NaiveDate, Decimal>,
-    ) -> Self {
-        self.daily_prices.insert(asset_id, series);
+    pub fn with_daily_closes(mut self, id: AssetId, s: BTreeMap<NaiveDate, Decimal>) -> Self {
+        self.daily_prices.insert(id, s);
         self
     }
-
     pub fn with_daily_fx(
         mut self,
         from: Currency,
         to: Currency,
-        series: BTreeMap<NaiveDate, Decimal>,
+        s: BTreeMap<NaiveDate, Decimal>,
     ) -> Self {
         if from != to {
-            self.daily_fx.insert((from, to), series);
+            self.daily_fx.insert((from, to), s);
         }
         self
     }
@@ -758,13 +664,11 @@ impl MarketDataProvider for MockProvider {
             .cloned()
             .ok_or(MarketDataError::NotFound(asset.id()))
     }
-
     async fn fx_rate(&self, from: Currency, to: Currency) -> Result<Decimal, MarketDataError> {
         self.fx
             .rate(from, to)
             .ok_or(MarketDataError::FxNotFound { from, to })
     }
-
     async fn fx_rate_code(&self, from: &str, to: &str) -> Result<Decimal, MarketDataError> {
         self.fx
             .rate_code(from, to)
@@ -773,18 +677,15 @@ impl MarketDataProvider for MockProvider {
                 reason: "FX rate not configured in MockProvider".into(),
             })
     }
-
     async fn quote_summary(&self, asset: &Asset) -> Result<QuoteSummary, MarketDataError> {
-        if let Some(summary) = self.summaries.get(&asset.id()) {
-            return Ok(summary.clone());
-        }
         let sym = asset.market_symbol().trim().to_ascii_uppercase();
-        if let Some(summary) = self
-            .summaries_by_symbol
-            .get(&sym)
+        if let Some(s) = self
+            .summaries
+            .get(&asset.id())
+            .or_else(|| self.summaries_by_symbol.get(&sym))
             .or_else(|| self.summaries_by_symbol.get(asset.ticker().as_str()))
         {
-            return Ok(summary.clone());
+            return Ok(s.clone());
         }
         let md = self.price(asset).await?;
         Ok(QuoteSummary::from_price(
@@ -793,7 +694,6 @@ impl MarketDataProvider for MockProvider {
             md.as_of,
         ))
     }
-
     async fn history(
         &self,
         asset: &Asset,
@@ -804,22 +704,15 @@ impl MarketDataProvider for MockProvider {
             .cloned()
             .ok_or(MarketDataError::NotFound(asset.id()))
     }
-
     async fn fundamentals(&self, asset: &Asset) -> Result<AssetFundamentals, MarketDataError> {
-        if let Some(fund) = self.fundamentals.get(&asset.id()) {
-            return Ok(fund.clone());
-        }
         let sym = asset.market_symbol().trim().to_ascii_uppercase();
-        if let Some(fund) = self
-            .fundamentals_by_symbol
-            .get(&sym)
+        self.fundamentals
+            .get(&asset.id())
+            .or_else(|| self.fundamentals_by_symbol.get(&sym))
             .or_else(|| self.fundamentals_by_symbol.get(asset.ticker().as_str()))
-        {
-            return Ok(fund.clone());
-        }
-        Err(MarketDataError::NotFound(asset.id()))
+            .cloned()
+            .ok_or(MarketDataError::NotFound(asset.id()))
     }
-
     async fn search(&self, query: &str) -> Result<Vec<SearchResult>, MarketDataError> {
         let q = query.trim().to_ascii_lowercase();
         Ok(self
@@ -832,7 +725,6 @@ impl MarketDataProvider for MockProvider {
             .cloned()
             .collect())
     }
-
     async fn lookup_asset(&self, symbol: &str) -> Result<AssetMetadata, MarketDataError> {
         let key = symbol.trim().to_ascii_uppercase();
         self.metadata
@@ -843,20 +735,18 @@ impl MarketDataProvider for MockProvider {
                 reason: "not configured in MockProvider".into(),
             })
     }
-
     async fn daily_closes(
         &self,
         asset: &Asset,
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<BTreeMap<NaiveDate, Decimal>, MarketDataError> {
-        let series = self
+        let s = self
             .daily_prices
             .get(&asset.id())
             .ok_or(MarketDataError::NotFound(asset.id()))?;
-        Ok(series.range(start..=end).map(|(&d, &p)| (d, p)).collect())
+        Ok(s.range(start..=end).map(|(&d, &p)| (d, p)).collect())
     }
-
     async fn daily_fx_rates(
         &self,
         from: Currency,
@@ -867,11 +757,11 @@ impl MarketDataProvider for MockProvider {
         if from == to {
             return Ok(BTreeMap::new());
         }
-        if let Some(series) = self.daily_fx.get(&(from, to)) {
-            return Ok(series.range(start..=end).map(|(&d, &r)| (d, r)).collect());
+        if let Some(s) = self.daily_fx.get(&(from, to)) {
+            return Ok(s.range(start..=end).map(|(&d, &r)| (d, r)).collect());
         }
-        if let Some(inverse) = self.daily_fx.get(&(to, from)) {
-            return Ok(inverse
+        if let Some(inv) = self.daily_fx.get(&(to, from)) {
+            return Ok(inv
                 .range(start..=end)
                 .filter(|(_, r)| **r > Decimal::ZERO)
                 .map(|(&d, &r)| (d, Decimal::ONE / r))
@@ -900,7 +790,6 @@ mod tests {
     #[test]
     fn fx_rates_handles_identity_direct_and_inverse_pairs() {
         let fx = FxRates::new().with_rate(Currency::Eur, Currency::Usd, dec!(1.25));
-
         assert_eq!(fx.rate(Currency::Usd, Currency::Usd), Some(Decimal::ONE));
         assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.25)));
         assert_eq!(fx.rate(Currency::Usd, Currency::Eur), Some(dec!(0.8)));
@@ -914,31 +803,22 @@ mod tests {
     #[tokio::test]
     async fn prices_and_fx_rates_fetch_batches_concurrently() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
         struct CountingProvider {
             inner: MockProvider,
             price_calls: AtomicUsize,
             fx_calls: AtomicUsize,
         }
-
         impl MarketDataProvider for CountingProvider {
-            async fn price(&self, asset: &Asset) -> Result<MarketData, MarketDataError> {
+            async fn price(&self, a: &Asset) -> Result<MarketData, MarketDataError> {
                 self.price_calls.fetch_add(1, Ordering::Relaxed);
-                self.inner.price(asset).await
+                self.inner.price(a).await
             }
-
-            async fn fx_rate(
-                &self,
-                from: Currency,
-                to: Currency,
-            ) -> Result<Decimal, MarketDataError> {
+            async fn fx_rate(&self, f: Currency, t: Currency) -> Result<Decimal, MarketDataError> {
                 self.fx_calls.fetch_add(1, Ordering::Relaxed);
-                self.inner.fx_rate(from, to).await
+                self.inner.fx_rate(f, t).await
             }
         }
-
-        let aapl = sample_asset("AAPL");
-        let msft = sample_asset("MSFT");
+        let (aapl, msft) = (sample_asset("AAPL"), sample_asset("MSFT"));
         let provider = CountingProvider {
             inner: MockProvider::new()
                 .with_price(aapl.id(), dec!(200))
@@ -947,13 +827,16 @@ mod tests {
             price_calls: AtomicUsize::new(0),
             fx_calls: AtomicUsize::new(0),
         };
-
         let quotes = provider.prices(&[&aapl, &msft]).await.unwrap();
-        assert_eq!(quotes.len(), 2);
-        assert_eq!(quotes[&aapl.id()].price, dec!(200));
-        assert_eq!(quotes[&msft.id()].price, dec!(400));
+        assert_eq!(
+            (
+                quotes.len(),
+                quotes[&aapl.id()].price,
+                quotes[&msft.id()].price
+            ),
+            (2, dec!(200), dec!(400))
+        );
         assert_eq!(provider.price_calls.load(Ordering::Relaxed), 2);
-
         let fx = provider
             .fx_rates(&[
                 (Currency::Usd, Currency::Usd),
@@ -963,11 +846,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fx.rate(Currency::Eur, Currency::Usd), Some(dec!(1.10)));
-        assert_eq!(
-            provider.fx_calls.load(Ordering::Relaxed),
-            1,
-            "identity (USD/USD) and duplicate (EUR/USD) pairs must not issue redundant fx_rate calls"
-        );
+        assert_eq!(provider.fx_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -980,10 +859,10 @@ mod tests {
             asset_type: AssetType::Etf,
         }
         .into_asset();
-        assert_eq!(eu.ticker().as_str(), "VWCE");
-        assert_eq!(eu.yahoo_symbol(), Some("VWCE.DE"));
-        assert_eq!(eu.market_symbol(), "VWCE.DE");
-
+        assert_eq!(
+            (eu.ticker().as_str(), eu.yahoo_symbol(), eu.market_symbol()),
+            ("VWCE", Some("VWCE.DE"), "VWCE.DE")
+        );
         let us = AssetMetadata {
             symbol: "AAPL".into(),
             name: "Apple Inc.".into(),
@@ -992,27 +871,27 @@ mod tests {
             asset_type: AssetType::Stock,
         }
         .into_asset();
-        assert_eq!(us.ticker().as_str(), "AAPL");
-        assert_eq!(us.yahoo_symbol(), None);
-        assert_eq!(us.market_symbol(), "AAPL");
+        assert_eq!(
+            (us.ticker().as_str(), us.yahoo_symbol(), us.market_symbol()),
+            ("AAPL", None, "AAPL")
+        );
     }
 
     #[test]
     fn historical_fx_rates_forward_fills_inverts_and_falls_back_to_earliest() {
-        let d1 = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
-        let d2 = NaiveDate::from_ymd_opt(2025, 1, 8).unwrap();
-        let weekend = NaiveDate::from_ymd_opt(2025, 1, 7).unwrap();
-        let before = NaiveDate::from_ymd_opt(2025, 1, 3).unwrap();
-
-        let series = BTreeMap::from([(d1, dec!(1.10)), (d2, dec!(1.25))]);
-        let fx = HistoricalFxRates::new().with_series(Currency::Eur, Currency::Usd, series);
-
+        let d = |m, day| NaiveDate::from_ymd_opt(2025, m, day).unwrap();
+        let (d1, d2, wk, before) = (d(1, 6), d(1, 8), d(1, 7), d(1, 3));
+        let fx = HistoricalFxRates::new().with_series(
+            Currency::Eur,
+            Currency::Usd,
+            BTreeMap::from([(d1, dec!(1.10)), (d2, dec!(1.25))]),
+        );
         assert_eq!(
             fx.rate_on_or_before(Currency::Usd, Currency::Usd, d1),
             Some(Decimal::ONE)
         );
         assert_eq!(
-            fx.rate_on_or_before(Currency::Eur, Currency::Usd, weekend),
+            fx.rate_on_or_before(Currency::Eur, Currency::Usd, wk),
             Some(dec!(1.10))
         );
         assert_eq!(

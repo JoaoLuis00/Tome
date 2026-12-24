@@ -15,7 +15,6 @@ use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReado
 // ── Therapeutic Area (Phase × TA Base Rates) ───────────────────────────────
 
 string_enum! {
-    /// Therapeutic area classification for historical phase-transition PoS base rates.
     pub enum TherapeuticArea {
         Oncology => ("oncology", "Oncology"),
         NeurologyCns => ("neurology_cns", "Neurology / CNS") | "neurology" | "cns",
@@ -34,7 +33,6 @@ string_enum! {
 // ── Statistical Readout Auditor ────────────────────────────────────────────
 
 string_enum! {
-    /// Provenance of a structured clinical trial readout.
     #[derive(Default)]
     pub enum ReadoutSource {
         CtgovResults => "ctgov_results" | "ctgov",
@@ -48,7 +46,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Statistical structure of the primary readout endpoint.
     #[derive(Default)]
     pub enum ReadoutEndpointType {
         Binary => "binary" | "proportion",
@@ -61,7 +58,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Statistical analysis population reported for the readout.
     #[derive(Default)]
     pub enum ReadoutAnalysisPopulation {
         Itt => "itt",
@@ -74,7 +70,6 @@ string_enum! {
     from_str: "unknown analysis population";
 }
 
-/// Per-arm numerical result within a `TrialReadout`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReadoutArmResult {
     pub arm_name: String,
@@ -110,7 +105,6 @@ pub struct ReadoutArmResult {
     pub baseline_female_pct: Option<Decimal>,
 }
 
-/// Persisted structured clinical trial readout (from CT.gov `resultsSection` or PR/poster).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialReadout {
     pub id: TrialReadoutId,
@@ -146,7 +140,6 @@ pub struct TrialReadout {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Raw CT.gov `resultsSection` readout extracted by `ClinicalTrialsProvider`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CtGovResultReadout {
     pub title: String,
@@ -198,7 +191,6 @@ pub struct StatisticalPowerEstimate {
     pub note: String,
 }
 
-/// Pure engine audit of a `TrialReadout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadoutAuditReport {
     #[serde(with = "rust_decimal::serde::str")]
@@ -213,7 +205,6 @@ pub struct ReadoutAuditReport {
     pub flags: Vec<ReadoutAuditFlag>,
 }
 
-/// Dossier-friendly pairing of a readout, its trial NCT ID, and its audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DossierReadoutSummary {
     pub nct_id: String,
@@ -224,8 +215,6 @@ pub struct DossierReadoutSummary {
 
 // ── 5-Pillar Animal-to-Human Translational Fidelity Matrix ─────────────────
 
-/// Persisted 5-pillar translational fidelity rubric for a `DrugProgram`.
-/// Each pillar score is 0..=5 (None = not yet assessed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationalAssessment {
     pub program_id: DrugProgramId,
@@ -264,7 +253,6 @@ pub struct TranslationalPillarDetail {
     pub notes: String,
 }
 
-/// Pure engine summary of the 5-pillar Translational Fidelity Matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationalScoreSummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -284,7 +272,6 @@ pub struct DossierTranslationalSummary {
 
 // ── openFDA Class Safety & Approved SoC Labels ─────────────────────────────
 
-/// Lightweight search hit from `api.fda.gov/drug/label.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenFdaSearchHit {
     pub set_id: String,
@@ -310,7 +297,6 @@ pub struct OpenFdaSearchHit {
     pub effective_time: Option<String>,
 }
 
-/// Pinned FDA label linked to a `DrugProgram` (class safety comparator or approved SoC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FdaDrugLabel {
     pub id: FdaLabelId,
@@ -346,7 +332,6 @@ pub struct FdaDrugLabel {
 
 // ── Evidence-Anchored PoS Calibration ──────────────────────────────────────
 
-/// Single scientific evidence adjustment step contributing to calibrated PoS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PosAdjustment {
     pub source: String,
@@ -356,7 +341,6 @@ pub struct PosAdjustment {
     pub rationale: String,
 }
 
-/// Pure engine PoS calibration combining historical Phase × TA base rate with 7A/7B/7C evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PosCalibration {
     pub therapeutic_area: TherapeuticArea,
@@ -378,7 +362,6 @@ pub struct PosCalibration {
 // ── Phase 9A: Multi-Endpoint & Adversarial Statistical Forensics ───────────
 
 string_enum! {
-    /// Hierarchical role of a clinical endpoint within a trial's statistical analysis plan.
     #[derive(Default)]
     pub enum EndpointHierarchy {
         #[default]
@@ -391,7 +374,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Statistical data type of an individual `ReadoutEndpoint`.
     #[derive(Default)]
     pub enum EndpointType {
         #[default]
@@ -406,8 +388,6 @@ fn default_true() -> bool {
     true
 }
 
-/// 1-to-N endpoint record belonging to a `TrialReadout` (primary, co-primary,
-/// key secondary, or biomarker subgroup) for adversarial statistical forensics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadoutEndpoint {
     #[serde(default = "Uuid::now_v7")]
@@ -421,8 +401,6 @@ pub struct ReadoutEndpoint {
     pub endpoint_type: EndpointType,
     #[serde(default)]
     pub subgroup_label: Option<String>,
-    /// True when more events in the drug arm is favorable (e.g., ORR, CR);
-    /// false when fewer events is favorable (e.g., relapse, progression, death).
     #[serde(default = "default_true")]
     pub higher_is_better: bool,
     #[serde(default)]
@@ -445,13 +423,10 @@ pub struct ReadoutEndpoint {
     pub ci_high: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub p_value: Option<Decimal>,
-    /// Observed continuous treatment effect (e.g., mean difference or standardized effect).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub effect_size: Option<Decimal>,
-    /// Standard error of `effect_size` for continuous endpoints (if available).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub standard_error: Option<Decimal>,
-    /// Two-sided significance threshold for this readout (defaults to 0.05 if None).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub alpha_threshold: Option<Decimal>,
     #[serde(default)]
@@ -492,7 +467,6 @@ impl Default for ReadoutEndpoint {
     }
 }
 
-/// Exact Fisher's exact test Fragility Index (FI) and Fragility Quotient (FQ) for binary endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FragilityResult {
     pub fragility_index: u32,
@@ -503,14 +477,11 @@ pub struct FragilityResult {
     #[serde(with = "rust_decimal::serde::str")]
     pub perturbed_p_value: Decimal,
     pub total_n: i64,
-    /// True when `fragility_index <= 3` or `exceeds_censored_flag` is true.
     pub unstable_signal: bool,
-    /// True when drug-arm censored/lost-to-follow-up count exceeds `fragility_index`.
     pub exceeds_censored_flag: bool,
     pub note: String,
 }
 
-/// Single excess-censoring imputation scenario (e.g., 20%, 40%, 60%, 80% of excess drug-arm censoring).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CensoringScenario {
     #[serde(with = "rust_decimal::serde::str")]
@@ -523,8 +494,6 @@ pub struct CensoringScenario {
     pub significance_broken: bool,
 }
 
-/// Single cell in the 2D Informative-Censoring Tipping-Point Matrix
-/// (drug-arm censored progression assumption % × control-arm censored progression assumption %).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CensoringTippingPointCell {
     #[serde(with = "rust_decimal::serde::str")]
@@ -540,26 +509,19 @@ pub struct CensoringTippingPointCell {
     pub significance_broken: bool,
 }
 
-/// 2D Informative-Censoring Tipping-Point Matrix across differential dropout assumptions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CensoringTippingPoint {
     pub drug_censored: i64,
     pub ctrl_censored: i64,
-    /// Signed differential dropout: `drug_censored - ctrl_censored`.
     pub differential_censored: i64,
-    /// 4 canonical excess-censoring stress points (20%, 40%, 60%, 80% of positive differential censoring).
     pub excess_scenarios: Vec<CensoringScenario>,
-    /// Full 2D sensitivity grid (drug 20%/40%/60%/80% × ctrl 0%/20%/40%/60%).
     pub grid: Vec<CensoringTippingPointCell>,
-    /// True if any of the 20%/40%/60%/80% excess-censoring scenarios breaks significance.
     pub tipping_point_reached: bool,
-    /// Lowest excess-censoring % (among 20/40/60/80) that breaks significance, if any.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub min_breaking_excess_pct: Option<Decimal>,
     pub note: String,
 }
 
-/// Empirical Bayesian Phase 2→3 Winner's Curse shrinkage and true Phase 3 power / sample size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WinnersCurseShrinkage {
     pub effect_metric: String,
@@ -574,14 +536,12 @@ pub struct WinnersCurseShrinkage {
     pub true_required_phase3_n_80: i64,
     pub true_required_phase3_n_90: i64,
     pub planned_phase3_n: Option<i64>,
-    /// Implied Phase 3 power (in `[0, 1]`) at `planned_phase3_n` using `debiased_effect_size`.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub implied_phase3_power: Option<Decimal>,
     pub underpowered_phase3_flag: bool,
     pub note: String,
 }
 
-/// Complete adversarial statistical forensics report for a single `ReadoutEndpoint`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatForensicsReport {
     pub endpoint_id: Uuid,

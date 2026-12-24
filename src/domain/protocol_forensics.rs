@@ -10,7 +10,6 @@ use crate::domain::research::EndpointHardness;
 use crate::ids::{ClinicalTrialId, ProtocolComparisonId};
 
 string_enum! {
-    /// Shared 3-level risk tier used across protocol cross-exam and safety forensics.
     #[derive(PartialOrd, Ord)]
     pub enum RiskTier {
         Low => "low",
@@ -20,7 +19,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Severity tag for individual protocol predicate diffs and forensics flags.
     #[derive(PartialOrd, Ord)]
     pub enum ForensicsSeverity {
         Info => "info",
@@ -29,7 +27,6 @@ string_enum! {
     }
 }
 
-/// Deterministic structured fingerprint parsed from a [`crate::domain::research::ClinicalTrial`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolFingerprint {
     pub trial_id: ClinicalTrialId,
@@ -70,7 +67,6 @@ pub struct ProtocolFingerprint {
     pub has_dmc: Option<bool>,
 }
 
-/// Single row in the side-by-side protocol predicate redline table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolPredicateDiff {
     pub dimension: String,
@@ -81,7 +77,6 @@ pub struct ProtocolPredicateDiff {
 }
 
 string_enum! {
-    /// Structured translation-risk drift flag produced by `cross_examine_protocols`.
     pub enum ProtocolDriftFlagKind {
         EligibilityBroadening => "eligibility_broadening",
         EligibilityNarrowing => "eligibility_narrowing",
@@ -103,7 +98,6 @@ pub struct ProtocolDriftFlag {
     pub detail: String,
 }
 
-/// Complete Phase-to-Phase or peer protocol cross-examination result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolCrossExamResult {
     #[serde(default)]
@@ -123,7 +117,6 @@ pub struct ProtocolCrossExamResult {
     pub created_at: DateTime<Utc>,
 }
 
-/// Compact trial candidate descriptor for the cross-exam comparison picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolCrossExamCandidate {
     pub id: ClinicalTrialId,
@@ -134,7 +127,6 @@ pub struct ProtocolCrossExamCandidate {
     pub enrollment: Option<i64>,
 }
 
-/// Response envelope for `GET /api/trials/{id}/cross-exams`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialCrossExamsResponse {
     pub comparisons: Vec<ProtocolCrossExamResult>,

@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AssetId, CatalystId, PortfolioId};
 
-/// Aggregated NAV exposure along a single biological or modality dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoaExposureBucket {
     pub key: String,
@@ -24,7 +23,6 @@ pub struct MoaExposureBucket {
     pub tickers: Vec<String>,
 }
 
-/// Upcoming direct or indirect (unheld rival sharing a held target) catalyst event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalystWindowEvent {
     pub catalyst_id: CatalystId,
@@ -41,7 +39,6 @@ pub struct CatalystWindowEvent {
     pub nav_at_risk_pct: Decimal,
 }
 
-/// Portfolio NAV exposed to catalysts within a single rolling horizon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalystWindowSummary {
     pub horizon_days: i64,
@@ -53,7 +50,6 @@ pub struct CatalystWindowSummary {
     pub events: Vec<CatalystWindowEvent>,
 }
 
-/// 30 / 90 / 180-day direct and indirect catalyst exposure breakdown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalystExposureWindows {
     pub days_30: CatalystWindowSummary,
@@ -61,9 +57,6 @@ pub struct CatalystExposureWindows {
     pub days_180: CatalystWindowSummary,
 }
 
-/// Deterministic structural biological overlap between two held biotech assets.
-/// Opposite `TargetActionType` pairs (e.g., Agonist vs Antagonist) yield `0.00` overlap
-/// and set `opposite_action_neutralized = true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiologicalOverlapPair {
     pub asset_a_id: AssetId,
@@ -80,7 +73,6 @@ pub struct BiologicalOverlapPair {
     pub opposite_action_neutralized: bool,
 }
 
-/// Full portfolio MoA concentration, effective independent bets, and overlap report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortfolioMoaExposure {
     pub portfolio_id: PortfolioId,
@@ -106,7 +98,6 @@ pub struct PortfolioMoaExposure {
     pub overlap_pairs: Vec<BiologicalOverlapPair>,
 }
 
-/// Deterministic biological shock scenario selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BiologicalShockKind {
@@ -145,7 +136,6 @@ pub struct BiologicalShockResult {
     pub affected_holdings: Vec<ShockAffectedHolding>,
 }
 
-/// Pre-trade biological overlap guardrail result returned for `TradeModal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradeMoaOverlapCheck {
     pub asset_id: AssetId,

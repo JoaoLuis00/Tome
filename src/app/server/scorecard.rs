@@ -1,5 +1,3 @@
-//! 7-Rule Biotech Investment Scorecard REST handlers & cached builder.
-
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -25,12 +23,9 @@ use super::catalyst_sizing::build_asset_catalyst_risk;
 use super::causal_synthesis::build_offline_program_conviction_tree;
 use super::funds::load_latest_fund_quarters;
 use super::pipeline::load_cached_usd_fx_rates;
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, ensure_asset, opt_trimmed, require_asset};
 
-pub(super) fn routes<P>() -> Router<AppState<P>>
-where
-    P: MarketDataProvider + Send + Sync + 'static,
-{
+pub(super) fn routes<P: MarketDataProvider + Send + Sync + 'static>() -> Router<AppState<P>> {
     Router::new()
         .route("/api/assets/{id}/scorecard", get(get_asset_scorecard::<P>))
         .route(
@@ -61,8 +56,6 @@ pub(super) struct UpsertScorecardOverrideRequest {
     competing_p23_trial_count: Option<u32>,
 }
 
-/// Pure SQLite-cached builder shared by `GET /api/assets/{id}/scorecard` and CLI
-/// `tome research scorecard <SYM>`.
 pub(crate) fn build_asset_scorecard(
     store: &Store,
     asset_id: AssetId,
@@ -72,8 +65,6 @@ pub(crate) fn build_asset_scorecard(
     build_asset_scorecard_with_ipo(store, asset_id, today, live_landscape_p23, None)
 }
 
-/// Variant of `build_asset_scorecard` that reuses a pre-loaded `IpoContext` to avoid
-/// repeated bulk SQLite queries inside multi-asset callers (e.g. Discovery Radar).
 pub(crate) fn build_asset_scorecard_with_ipo(
     store: &Store,
     asset_id: AssetId,
@@ -81,10 +72,7 @@ pub(crate) fn build_asset_scorecard_with_ipo(
     live_landscape_p23: Option<usize>,
     shared_ipo_ctx: Option<&super::ipo::IpoContext>,
 ) -> Result<InvestmentScorecard, ApiError> {
-    let asset = store
-        .get_asset(asset_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
-
+    let asset = require_asset(store, asset_id)?;
     let quote = store.get_cached_quote(asset.market_symbol())?;
     let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
     let financials = store.get_biotech_financials(asset_id)?;
@@ -123,45 +111,38 @@ pub(crate) fn build_asset_scorecard_with_ipo(
                 .filter(|p| p.stage != ProgramStage::Discontinued)
                 .max_by_key(|p| p.stage.rank())
         });
+    let lead_conviction =
+        lead_prog.and_then(|lp| build_offline_program_conviction_tree(store, lp.id).ok());
 
-    let lead_conviction = if let Some(lp) = lead_prog {
-        build_offline_program_conviction_tree(store, lp.id).ok()
-    } else {
-        None
-    };
-
-    let (_funds, latest_quarters) = load_latest_fund_quarters(store)?;
-    let fund_ownership = if latest_quarters.is_empty() {
-        None
-    } else {
-        let refs: Vec<FundLatestQuarter<'_>> = latest_quarters
+    let (_, latest_quarters) = load_latest_fund_quarters(store)?;
+    let fund_ownership = (!latest_quarters.is_empty()).then(|| {
+        let refs: Vec<_> = latest_quarters
             .iter()
-            .map(|item| FundLatestQuarter {
-                fund: &item.fund,
-                summary: &item.summary,
+            .map(|i| FundLatestQuarter {
+                fund: &i.fund,
+                summary: &i.summary,
             })
             .collect();
-        let shares_out = financials.as_ref().and_then(|f| f.shares_outstanding);
-        Some(compute_ticker_fund_ownership(
+        compute_ticker_fund_ownership(
             asset.id(),
             asset.ticker().as_str(),
-            shares_out,
+            financials.as_ref().and_then(|f| f.shares_outstanding),
             &refs,
-        ))
-    };
+        )
+    });
 
     let fx = load_cached_usd_fx_rates(store)?;
     let reported_mcap = fundamentals
         .as_ref()
         .and_then(|f| f.market_cap)
         .map(Decimal::from);
-    let (effective_mcap, _) = resolve_pro_forma_market_cap(
+    let (eff_mcap, _) = resolve_pro_forma_market_cap(
         reported_mcap,
         quote.as_ref().map(|q| q.price),
         runway.as_ref(),
     );
     let enterprise_value_usd = compute_enterprise_value_usd(
-        effective_mcap,
+        eff_mcap,
         asset.currency(),
         runway.as_ref().and_then(|r| r.total_cash),
         runway.as_ref().and_then(|r| r.total_debt),
@@ -176,8 +157,7 @@ pub(crate) fn build_asset_scorecard_with_ipo(
     let up_down_skew = cat_risk
         .catalyst_payoffs
         .iter()
-        .filter_map(|p| p.up_down_skew)
-        .next();
+        .find_map(|p| p.up_down_skew);
     let mut financing_flags = Vec::new();
     for p in &cat_risk.catalyst_payoffs {
         for flag in &p.financing_flags {
@@ -188,12 +168,12 @@ pub(crate) fn build_asset_scorecard_with_ipo(
     }
 
     let overrides = store.list_scorecard_overrides(asset_id)?;
-    let owned_ipo_ctx;
+    let owned_ipo;
     let ipo_ctx = match shared_ipo_ctx {
         Some(ctx) => ctx,
         None => {
-            owned_ipo_ctx = super::ipo::IpoContext::load(store)?;
-            &owned_ipo_ctx
+            owned_ipo = super::ipo::IpoContext::load(store)?;
+            &owned_ipo
         }
     };
     let ipo_status = ipo_ctx.resolve_for_asset(
@@ -237,21 +217,18 @@ async fn get_asset_scorecard<P: MarketDataProvider>(
     Query(query): Query<ScorecardQuery>,
 ) -> Result<Json<InvestmentScorecard>, ApiError> {
     let today = Utc::now().date_naive();
-    let mut live_count: Option<usize> = None;
+    let mut live_count = None;
 
     if query.sync_landscape {
-        let (query_opt, own_ncts) = {
-            let store = state.lock_store()?;
-            if store.get_asset(asset_id)?.is_none() {
-                return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-            }
+        let (query_opt, own_ncts) = state.with_store(|store| {
+            ensure_asset(store, asset_id)?;
             let programs = store.list_drug_programs(asset_id)?;
-            let own_ncts: HashSet<String> = store
+            let own_ncts: HashSet<_> = store
                 .list_clinical_trials(asset_id)?
                 .into_iter()
                 .map(|t| t.nct_id.to_ascii_uppercase())
                 .collect();
-            let lead_prog = programs
+            let lead = programs
                 .iter()
                 .filter(|p| p.stage != ProgramStage::Discontinued && p.is_lead)
                 .max_by_key(|p| p.stage.rank())
@@ -261,40 +238,39 @@ async fn get_asset_scorecard<P: MarketDataProvider>(
                         .filter(|p| p.stage != ProgramStage::Discontinued)
                         .max_by_key(|p| p.stage.rank())
                 });
-            let q = if let Some(lp) = lead_prog {
-                let symbols: Vec<String> = store
-                    .list_targets_for_program(lp.id)?
-                    .into_iter()
-                    .map(|b| b.hgnc_symbol)
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                let cond = lp.indication.trim().to_string();
-                let terms = if !symbols.is_empty() {
-                    symbols.join(" OR ")
-                } else {
-                    lp.mechanism_of_action.trim().to_string()
-                };
-                if cond.is_empty() && terms.is_empty() {
-                    None
-                } else {
-                    Some(LandscapeQuery {
+            let q = match lead {
+                Some(lp) => {
+                    let syms: Vec<_> = store
+                        .list_targets_for_program(lp.id)?
+                        .into_iter()
+                        .filter_map(|b| opt_trimmed(Some(&b.hgnc_symbol)))
+                        .collect();
+                    let cond = lp.indication.trim().to_string();
+                    let terms = if !syms.is_empty() {
+                        syms.join(" OR ")
+                    } else {
+                        lp.mechanism_of_action.trim().to_string()
+                    };
+                    (!cond.is_empty() || !terms.is_empty()).then(|| LandscapeQuery {
                         condition: cond,
                         terms,
-                        statuses: vec![
-                            "RECRUITING".into(),
-                            "ACTIVE_NOT_RECRUITING".into(),
-                            "NOT_YET_RECRUITING".into(),
-                            "ENROLLING_BY_INVITATION".into(),
-                        ],
-                        phases: vec!["PHASE2".into(), "PHASE3".into()],
+                        statuses: [
+                            "RECRUITING",
+                            "ACTIVE_NOT_RECRUITING",
+                            "NOT_YET_RECRUITING",
+                            "ENROLLING_BY_INVITATION",
+                        ]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                        phases: ["PHASE2", "PHASE3"].into_iter().map(String::from).collect(),
                         limit: 50,
                     })
                 }
-            } else {
-                None
+                None => None,
             };
-            (q, own_ncts)
-        };
+            Ok((q, own_ncts))
+        })?;
 
         if let Some(lq) = query_opt
             && let Ok(hits) = state.research.clinical_trials.search_landscape(&lq).await
@@ -304,32 +280,33 @@ async fn get_asset_scorecard<P: MarketDataProvider>(
                 .filter(|h| !own_ncts.contains(&h.nct_id.to_ascii_uppercase()))
                 .count();
             live_count = Some(count);
-
-            let store = state.lock_store()?;
-            let existing = store
-                .list_scorecard_overrides(asset_id)?
-                .remove(&ScorecardRuleKey::Rule6MinimalCompetition);
-            let updated = ScorecardRuleOverride {
-                asset_id,
-                rule_key: ScorecardRuleKey::Rule6MinimalCompetition,
-                status_override: existing.as_ref().and_then(|e| e.status_override),
-                rationale: existing
-                    .as_ref()
-                    .map(|e| e.rationale.clone())
-                    .unwrap_or_default(),
-                named_competitors: existing.as_ref().and_then(|e| e.named_competitors.clone()),
-                cross_moa_note: existing.as_ref().and_then(|e| e.cross_moa_note.clone()),
-                acquirer_fit_note: existing.as_ref().and_then(|e| e.acquirer_fit_note.clone()),
-                competing_p23_trial_count: u32::try_from(count).ok(),
-                updated_at: Utc::now(),
-            };
-            store.upsert_scorecard_override(&updated)?;
+            state.with_store(|store| {
+                let existing = store
+                    .list_scorecard_overrides(asset_id)?
+                    .remove(&ScorecardRuleKey::Rule6MinimalCompetition);
+                store.upsert_scorecard_override(&ScorecardRuleOverride {
+                    asset_id,
+                    rule_key: ScorecardRuleKey::Rule6MinimalCompetition,
+                    status_override: existing.as_ref().and_then(|e| e.status_override),
+                    rationale: existing
+                        .as_ref()
+                        .map(|e| e.rationale.clone())
+                        .unwrap_or_default(),
+                    named_competitors: existing.as_ref().and_then(|e| e.named_competitors.clone()),
+                    cross_moa_note: existing.as_ref().and_then(|e| e.cross_moa_note.clone()),
+                    acquirer_fit_note: existing.as_ref().and_then(|e| e.acquirer_fit_note.clone()),
+                    competing_p23_trial_count: u32::try_from(count).ok(),
+                    updated_at: Utc::now(),
+                })?;
+                Ok(())
+            })?;
         }
     }
 
     let store = state.lock_store()?;
-    let sc = build_asset_scorecard(&store, asset_id, today, live_count)?;
-    Ok(Json(sc))
+    Ok(Json(build_asset_scorecard(
+        &store, asset_id, today, live_count,
+    )?))
 }
 
 async fn put_scorecard_override<P: MarketDataProvider>(
@@ -338,41 +315,33 @@ async fn put_scorecard_override<P: MarketDataProvider>(
     Json(req): Json<UpsertScorecardOverrideRequest>,
 ) -> Result<Json<InvestmentScorecard>, ApiError> {
     let rule_key = ScorecardRuleKey::from_str(&rule_key_raw).map_err(ApiError::BadRequest)?;
-    let status_override = req
-        .status_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(RuleStatus::from_str)
+    let status_override = opt_trimmed(req.status_override.as_deref())
+        .map(|s| RuleStatus::from_str(&s))
         .transpose()
         .map_err(ApiError::BadRequest)?;
 
-    let clean_opt = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-
+    ensure_asset(&store, asset_id)?;
     let existing = store.list_scorecard_overrides(asset_id)?.remove(&rule_key);
-
-    let ov = ScorecardRuleOverride {
+    store.upsert_scorecard_override(&ScorecardRuleOverride {
         asset_id,
         rule_key,
         status_override,
         rationale: req.rationale.trim().to_string(),
-        named_competitors: clean_opt(req.named_competitors),
-        cross_moa_note: clean_opt(req.cross_moa_note),
-        acquirer_fit_note: clean_opt(req.acquirer_fit_note),
+        named_competitors: opt_trimmed(req.named_competitors.as_deref()),
+        cross_moa_note: opt_trimmed(req.cross_moa_note.as_deref()),
+        acquirer_fit_note: opt_trimmed(req.acquirer_fit_note.as_deref()),
         competing_p23_trial_count: req
             .competing_p23_trial_count
             .or_else(|| existing.and_then(|e| e.competing_p23_trial_count)),
         updated_at: Utc::now(),
-    };
-    store.upsert_scorecard_override(&ov)?;
-
-    let sc = build_asset_scorecard(&store, asset_id, Utc::now().date_naive(), None)?;
-    Ok(Json(sc))
+    })?;
+    Ok(Json(build_asset_scorecard(
+        &store,
+        asset_id,
+        Utc::now().date_naive(),
+        None,
+    )?))
 }
 
 async fn delete_scorecard_override<P: MarketDataProvider>(
@@ -381,15 +350,12 @@ async fn delete_scorecard_override<P: MarketDataProvider>(
 ) -> Result<Json<InvestmentScorecard>, ApiError> {
     let rule_key = ScorecardRuleKey::from_str(&rule_key_raw).map_err(ApiError::BadRequest)?;
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-
+    ensure_asset(&store, asset_id)?;
     if rule_key == ScorecardRuleKey::Rule6MinimalCompetition
         && let Some(existing) = store.list_scorecard_overrides(asset_id)?.remove(&rule_key)
         && let Some(cached_count) = existing.competing_p23_trial_count
     {
-        let cleared = ScorecardRuleOverride {
+        store.upsert_scorecard_override(&ScorecardRuleOverride {
             asset_id,
             rule_key,
             status_override: None,
@@ -399,12 +365,14 @@ async fn delete_scorecard_override<P: MarketDataProvider>(
             acquirer_fit_note: None,
             competing_p23_trial_count: Some(cached_count),
             updated_at: Utc::now(),
-        };
-        store.upsert_scorecard_override(&cleared)?;
+        })?;
     } else {
         store.delete_scorecard_override(asset_id, rule_key)?;
     }
-
-    let sc = build_asset_scorecard(&store, asset_id, Utc::now().date_naive(), None)?;
-    Ok(Json(sc))
+    Ok(Json(build_asset_scorecard(
+        &store,
+        asset_id,
+        Utc::now().date_naive(),
+        None,
+    )?))
 }

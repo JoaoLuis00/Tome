@@ -9,12 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId, LiteraturePaperId};
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
-/// Normalize and validate an HGNC gene symbol (trimmed, uppercase, 1..=32
-/// ASCII alphanumeric / hyphen / underscore chars).
 pub fn normalize_hgnc_symbol(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_uppercase();
     if trimmed.is_empty() {
@@ -34,20 +30,14 @@ pub fn normalize_hgnc_symbol(raw: &str) -> Result<String, String> {
     Ok(trimmed)
 }
 
-/// Normalize an optional Ensembl gene ID (e.g. `ENSG00000133703`).
 pub fn normalize_ensembl_id(raw: Option<&str>) -> Option<String> {
     raw.map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
 }
 
-// ---------------------------------------------------------------------------
 // Target Action Type & BiologicalTarget
-// ---------------------------------------------------------------------------
 
 string_enum! {
-    /// Pharmacological mechanism by which a [`crate::domain::research::DrugProgram`]
-    /// engages a [`BiologicalTarget`]. Lives on the many-to-many join so bispecifics,
-    /// ADCs, and agonist-vs-antagonist rivalries on the same target are cleanly modeled.
     #[derive(Default)]
     pub enum TargetActionType {
         #[default]
@@ -66,9 +56,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Human genetic directionality verification for a [`BiologicalTarget`].
-    /// Prevents investing behind a high-GWAS target whose causal direction is
-    /// unverified or misaligned with inhibition/activation.
     #[derive(Default)]
     pub enum GeneticDirectionality {
         GainOfFunctionInhibit => ("gain_of_function_inhibit", "GoF (Inhibit)") | "gof_inhibit" | "gof",
@@ -87,7 +74,6 @@ impl GeneticDirectionality {
     }
 }
 
-/// Persisted biological target (gene/protein) shared across tracked drug programs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BiologicalTarget {
     pub id: BiologicalTargetId,
@@ -113,8 +99,6 @@ pub struct BiologicalTarget {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Many-to-many join linking a `DrugProgram` to a `BiologicalTarget` with its
-/// pharmacological `action_type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramTargetLink {
     pub program_id: DrugProgramId,
@@ -125,7 +109,6 @@ pub struct ProgramTargetLink {
     pub created_at: DateTime<Utc>,
 }
 
-/// Compact joined badge describing a target linked to a program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramTargetBadge {
     pub target_id: BiologicalTargetId,
@@ -142,11 +125,8 @@ pub struct ProgramTargetBadge {
     pub notes: String,
 }
 
-// ---------------------------------------------------------------------------
 // Open Targets GraphQL Profile DTOs
-// ---------------------------------------------------------------------------
 
-/// Live search hit from Open Targets (`search(entityNames: ["target"])`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTargetsSearchHit {
     pub ensembl_id: String,
@@ -156,7 +136,6 @@ pub struct OpenTargetsSearchHit {
     pub description: Option<String>,
 }
 
-/// Pathway reference from Open Targets (`target.pathways`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetPathwayRef {
     pub pathway_id: String,
@@ -165,7 +144,6 @@ pub struct TargetPathwayRef {
     pub top_level_term: Option<String>,
 }
 
-/// Target–disease association with evidence datatype scores (0.0000 – 1.0000).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetDiseaseAssociation {
     pub disease_id: String,
@@ -186,16 +164,13 @@ pub struct TargetDiseaseAssociation {
     pub affected_pathway: Option<Decimal>,
 }
 
-/// Druggability / tractability assessment bucket from Open Targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetTractabilityBucket {
-    /// Open Targets modality code (`SM`, `AB`, `PR`, `OC`).
     pub modality: String,
     pub label: String,
     pub value: bool,
 }
 
-/// Baseline RNA / protein tissue expression record from Open Targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetBaselineExpression {
     #[serde(default)]
@@ -212,7 +187,6 @@ pub struct TargetBaselineExpression {
     pub specificity_score: Option<Decimal>,
 }
 
-/// Direction & dosing of a target safety liability effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSafetyEffect {
     #[serde(default)]
@@ -221,7 +195,6 @@ pub struct TargetSafetyEffect {
     pub dosing: Option<String>,
 }
 
-/// Target safety liability from Open Targets (`target.safetyLiabilities`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSafetyLiability {
     pub event: String,
@@ -239,8 +212,6 @@ pub struct TargetSafetyLiability {
     pub tissues: Vec<String>,
 }
 
-/// gnomAD loss-of-function genetic constraint metrics (`target.geneticConstraint`).
-/// Informational haploinsufficiency context — never a blunt penalty.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TargetGeneticConstraint {
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -251,8 +222,6 @@ pub struct TargetGeneticConstraint {
     pub oe_lof: Option<Decimal>,
 }
 
-/// Cancer cell-line dependency summary from DepMap (`target.depMapEssentiality`).
-/// Strictly gated to `TherapeuticArea::Oncology` when scoring target biology.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DepMapLineageDependency {
     pub lineage: String,
@@ -264,7 +233,6 @@ pub struct DepMapLineageDependency {
     pub total_cell_lines: Option<u32>,
 }
 
-/// Protein-protein / pathway interaction edge from Open Targets (`target.interactions`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TargetInteractionEdge {
     pub target_b_ensembl_id: String,
@@ -277,7 +245,6 @@ pub struct TargetInteractionEdge {
     pub interaction_type: Option<String>,
 }
 
-/// Clinical-stage known drug reference from Open Targets (`target.knownDrugs`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TargetKnownDrugRef {
     pub drug_id: String,
@@ -294,7 +261,6 @@ pub struct TargetKnownDrugRef {
     pub mechanism_of_action: Option<String>,
 }
 
-/// Structured Open Targets Platform profile cached on a [`BiologicalTarget`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetBiologyProfile {
     pub ensembl_id: String,
@@ -329,9 +295,7 @@ pub struct TargetBiologyProfile {
     pub fetched_at: DateTime<Utc>,
 }
 
-// ---------------------------------------------------------------------------
 // Engine Summaries for Target Biology
-// ---------------------------------------------------------------------------
 
 string_enum! {
     pub enum GeneticValidationTier {
@@ -353,7 +317,6 @@ pub struct ModalityTractabilitySummary {
     pub is_tractable: bool,
 }
 
-/// Pure engine summary derived from a [`TargetBiologyProfile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetBiologySummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -371,7 +334,6 @@ pub struct TargetBiologySummary {
     pub flags: Vec<String>,
 }
 
-/// Compact target biology summary embedded in [`crate::domain::alerts::AssetDossier`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DossierTargetSummary {
     pub target_id: BiologicalTargetId,
@@ -389,9 +351,7 @@ pub struct DossierTargetSummary {
     pub biology_summary: Option<TargetBiologySummary>,
 }
 
-// ---------------------------------------------------------------------------
 // Literature (Europe PMC) & Preclinical Rigor Checklist
-// ---------------------------------------------------------------------------
 
 string_enum! {
     #[derive(Default)]
@@ -416,7 +376,6 @@ impl PublicationSource {
     }
 }
 
-/// Optional 7-item preclinical rigor checklist attached to a [`LiteraturePaper`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PreclinicalRigorChecklist {
     #[serde(default)]
@@ -470,7 +429,6 @@ impl fmt::Display for PreclinicalRigorGrade {
     }
 }
 
-/// Pure engine score computed from a [`PreclinicalRigorChecklist`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreclinicalRigorSummary {
     #[serde(with = "rust_decimal::serde::str")]
@@ -483,7 +441,6 @@ pub struct PreclinicalRigorSummary {
     pub red_flags: Vec<String>,
 }
 
-/// Live search hit from Europe PMC REST API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiteratureSearchHit {
     pub external_key: String,
@@ -515,8 +472,6 @@ pub struct LiteratureSearchHit {
     pub url: Option<String>,
 }
 
-/// Persisted PubMed / PMC / bioRxiv / medRxiv literature paper linked to a drug,
-/// target, asset, or clinical trial NCT ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiteraturePaper {
     pub id: LiteraturePaperId,
@@ -564,8 +519,6 @@ pub struct LiteraturePaper {
 }
 
 impl LiteraturePaper {
-    /// Returns `true` if either the explicit `is_preprint` flag is set or the
-    /// paper's [`PublicationSource`] is a preprint server (`bioRxiv`, `medRxiv`, `Preprint`).
     #[must_use]
     pub fn effective_is_preprint(&self) -> bool {
         self.is_preprint || self.source.is_preprint()

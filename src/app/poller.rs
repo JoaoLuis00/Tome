@@ -38,7 +38,7 @@ use crate::domain::asset::Asset;
 use crate::domain::catalyst_rubric::DossierRubricSummary;
 use crate::domain::clinical_evidence::{DossierReadoutSummary, DossierTranslationalSummary};
 use crate::domain::funds::{Fund13fFiling, TrackedFund};
-use crate::domain::research::{PROVIDER_SEC_CIK, RunwaySummary};
+use crate::domain::research::{ClinicalTrial, PROVIDER_SEC_CIK, RunwaySummary};
 use crate::domain::target_biology::DossierTargetSummary;
 use crate::engine::alerts::{
     AlertEvalConfig, ClassReadThroughPeer, DigestAssetInput, build_weekly_digest,
@@ -104,158 +104,135 @@ pub struct ResolvedAlertSettings {
 
 impl ResolvedAlertSettings {
     pub fn from_db(db: &HashMap<String, String>) -> Self {
-        let poller_raw = resolve_str(
-            db,
-            KEY_POLLER_ENABLED,
-            ENV_POLLER_ENABLED,
-            DEFAULT_POLLER_ENABLED,
-        );
-        let poller_enabled = matches!(
-            poller_raw.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        );
-        let intraday_interval_minutes = resolve_str(
-            db,
-            KEY_INTRADAY_INTERVAL_MINUTES,
-            ENV_INTRADAY_INTERVAL_MINUTES,
-            DEFAULT_INTRADAY_INTERVAL_MINUTES,
-        )
-        .parse::<u64>()
-        .unwrap_or(20)
-        .clamp(5, 1440);
-        let trials_interval_hours = resolve_str(
-            db,
-            KEY_TRIALS_INTERVAL_HOURS,
-            ENV_TRIALS_INTERVAL_HOURS,
-            DEFAULT_TRIALS_INTERVAL_HOURS,
-        )
-        .parse::<u64>()
-        .unwrap_or(12)
-        .clamp(1, 168);
-        let sec_auto_raw = resolve_str(
-            db,
-            KEY_SEC_AUTO_SYNC_ENABLED,
-            ENV_SEC_AUTO_SYNC_ENABLED,
-            DEFAULT_SEC_AUTO_SYNC_ENABLED,
-        );
-        let sec_auto_sync_enabled = matches!(
-            sec_auto_raw.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        );
-        let sec_held_interval_hours = resolve_str(
-            db,
-            KEY_SEC_HELD_INTERVAL_HOURS,
-            ENV_SEC_HELD_INTERVAL_HOURS,
-            DEFAULT_SEC_HELD_INTERVAL_HOURS,
-        )
-        .parse::<u64>()
-        .unwrap_or(3)
-        .clamp(1, 24);
-        let sec_watch_interval_hours = resolve_str(
-            db,
-            KEY_SEC_WATCH_INTERVAL_HOURS,
-            ENV_SEC_WATCH_INTERVAL_HOURS,
-            DEFAULT_SEC_WATCH_INTERVAL_HOURS,
-        )
-        .parse::<u64>()
-        .unwrap_or(24)
-        .clamp(4, 168);
-        let funds_auto_raw = resolve_str(
-            db,
-            KEY_FUNDS_AUTO_SYNC_ENABLED,
-            ENV_FUNDS_AUTO_SYNC_ENABLED,
-            DEFAULT_FUNDS_AUTO_SYNC_ENABLED,
-        );
-        let funds_auto_sync_enabled = matches!(
-            funds_auto_raw.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        );
-        let weekly_digest_day = resolve_str(
-            db,
-            KEY_WEEKLY_DIGEST_DAY,
-            ENV_WEEKLY_DIGEST_DAY,
-            DEFAULT_WEEKLY_DIGEST_DAY,
-        );
-        let weekly_digest_time = resolve_str(
-            db,
-            KEY_WEEKLY_DIGEST_TIME,
-            ENV_WEEKLY_DIGEST_TIME,
-            DEFAULT_WEEKLY_DIGEST_TIME,
-        );
-        let weekly_digest_timezone = resolve_str(
-            db,
-            KEY_WEEKLY_DIGEST_TIMEZONE,
-            ENV_WEEKLY_DIGEST_TIMEZONE,
-            DEFAULT_WEEKLY_DIGEST_TIMEZONE,
-        );
-        let weekly_digest_horizon_days = resolve_str(
-            db,
-            KEY_WEEKLY_DIGEST_HORIZON_DAYS,
-            ENV_WEEKLY_DIGEST_HORIZON_DAYS,
-            DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS,
-        )
-        .parse::<i64>()
-        .unwrap_or(7)
-        .clamp(1, 90);
-        let last_weekly_digest_iso_week = db
-            .get(KEY_LAST_WEEKLY_DIGEST_ISO_WEEK)
-            .cloned()
-            .filter(|s| !s.trim().is_empty());
-        let catalyst_lead_days = parse_lead_days(&resolve_str(
-            db,
-            KEY_CATALYST_LEAD_DAYS,
-            ENV_CATALYST_LEAD_DAYS,
-            DEFAULT_CATALYST_LEAD_DAYS,
-        ));
-        let runway_warning_months = Decimal::from_str(&resolve_str(
-            db,
-            KEY_RUNWAY_WARNING_MONTHS,
-            ENV_RUNWAY_WARNING_MONTHS,
-            DEFAULT_RUNWAY_WARNING_MONTHS,
-        ))
-        .unwrap_or(dec!(12))
-        .max(Decimal::ZERO);
-        let price_spike_held_pct = Decimal::from_str(&resolve_str(
-            db,
-            KEY_PRICE_SPIKE_HELD_PCT,
-            ENV_PRICE_SPIKE_HELD_PCT,
-            DEFAULT_PRICE_SPIKE_HELD_PCT,
-        ))
-        .unwrap_or(dec!(10))
-        .max(Decimal::ZERO);
-        let price_spike_watch_pct = Decimal::from_str(&resolve_str(
-            db,
-            KEY_PRICE_SPIKE_WATCH_PCT,
-            ENV_PRICE_SPIKE_WATCH_PCT,
-            DEFAULT_PRICE_SPIKE_WATCH_PCT,
-        ))
-        .unwrap_or(dec!(15))
-        .max(Decimal::ZERO);
-        let pr_keywords = parse_pr_keywords(&resolve_str(
-            db,
-            KEY_PR_KEYWORDS,
-            ENV_PR_KEYWORDS,
-            DEFAULT_PR_KEYWORDS,
-        ));
-
+        let flag = |k, e, d| {
+            matches!(
+                resolve_str(db, k, e, d)
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        };
+        let u64_clamped = |k, e, d, fb, lo: u64, hi: u64| {
+            resolve_str(db, k, e, d)
+                .parse::<u64>()
+                .unwrap_or(fb)
+                .clamp(lo, hi)
+        };
+        let dec_min0 = |k, e, d, fb| {
+            Decimal::from_str(&resolve_str(db, k, e, d))
+                .unwrap_or(fb)
+                .max(Decimal::ZERO)
+        };
         Self {
-            poller_enabled,
-            intraday_interval_minutes,
-            trials_interval_hours,
-            sec_auto_sync_enabled,
-            sec_held_interval_hours,
-            sec_watch_interval_hours,
-            funds_auto_sync_enabled,
-            weekly_digest_day,
-            weekly_digest_time,
-            weekly_digest_timezone,
-            weekly_digest_horizon_days,
-            last_weekly_digest_iso_week,
-            catalyst_lead_days,
-            runway_warning_months,
-            price_spike_held_pct,
-            price_spike_watch_pct,
-            pr_keywords,
+            poller_enabled: flag(
+                KEY_POLLER_ENABLED,
+                ENV_POLLER_ENABLED,
+                DEFAULT_POLLER_ENABLED,
+            ),
+            intraday_interval_minutes: u64_clamped(
+                KEY_INTRADAY_INTERVAL_MINUTES,
+                ENV_INTRADAY_INTERVAL_MINUTES,
+                DEFAULT_INTRADAY_INTERVAL_MINUTES,
+                20,
+                5,
+                1440,
+            ),
+            trials_interval_hours: u64_clamped(
+                KEY_TRIALS_INTERVAL_HOURS,
+                ENV_TRIALS_INTERVAL_HOURS,
+                DEFAULT_TRIALS_INTERVAL_HOURS,
+                12,
+                1,
+                168,
+            ),
+            sec_auto_sync_enabled: flag(
+                KEY_SEC_AUTO_SYNC_ENABLED,
+                ENV_SEC_AUTO_SYNC_ENABLED,
+                DEFAULT_SEC_AUTO_SYNC_ENABLED,
+            ),
+            sec_held_interval_hours: u64_clamped(
+                KEY_SEC_HELD_INTERVAL_HOURS,
+                ENV_SEC_HELD_INTERVAL_HOURS,
+                DEFAULT_SEC_HELD_INTERVAL_HOURS,
+                3,
+                1,
+                24,
+            ),
+            sec_watch_interval_hours: u64_clamped(
+                KEY_SEC_WATCH_INTERVAL_HOURS,
+                ENV_SEC_WATCH_INTERVAL_HOURS,
+                DEFAULT_SEC_WATCH_INTERVAL_HOURS,
+                24,
+                4,
+                168,
+            ),
+            funds_auto_sync_enabled: flag(
+                KEY_FUNDS_AUTO_SYNC_ENABLED,
+                ENV_FUNDS_AUTO_SYNC_ENABLED,
+                DEFAULT_FUNDS_AUTO_SYNC_ENABLED,
+            ),
+            weekly_digest_day: resolve_str(
+                db,
+                KEY_WEEKLY_DIGEST_DAY,
+                ENV_WEEKLY_DIGEST_DAY,
+                DEFAULT_WEEKLY_DIGEST_DAY,
+            ),
+            weekly_digest_time: resolve_str(
+                db,
+                KEY_WEEKLY_DIGEST_TIME,
+                ENV_WEEKLY_DIGEST_TIME,
+                DEFAULT_WEEKLY_DIGEST_TIME,
+            ),
+            weekly_digest_timezone: resolve_str(
+                db,
+                KEY_WEEKLY_DIGEST_TIMEZONE,
+                ENV_WEEKLY_DIGEST_TIMEZONE,
+                DEFAULT_WEEKLY_DIGEST_TIMEZONE,
+            ),
+            weekly_digest_horizon_days: resolve_str(
+                db,
+                KEY_WEEKLY_DIGEST_HORIZON_DAYS,
+                ENV_WEEKLY_DIGEST_HORIZON_DAYS,
+                DEFAULT_WEEKLY_DIGEST_HORIZON_DAYS,
+            )
+            .parse::<i64>()
+            .unwrap_or(7)
+            .clamp(1, 90),
+            last_weekly_digest_iso_week: db
+                .get(KEY_LAST_WEEKLY_DIGEST_ISO_WEEK)
+                .cloned()
+                .filter(|s| !s.trim().is_empty()),
+            catalyst_lead_days: parse_lead_days(&resolve_str(
+                db,
+                KEY_CATALYST_LEAD_DAYS,
+                ENV_CATALYST_LEAD_DAYS,
+                DEFAULT_CATALYST_LEAD_DAYS,
+            )),
+            runway_warning_months: dec_min0(
+                KEY_RUNWAY_WARNING_MONTHS,
+                ENV_RUNWAY_WARNING_MONTHS,
+                DEFAULT_RUNWAY_WARNING_MONTHS,
+                dec!(12),
+            ),
+            price_spike_held_pct: dec_min0(
+                KEY_PRICE_SPIKE_HELD_PCT,
+                ENV_PRICE_SPIKE_HELD_PCT,
+                DEFAULT_PRICE_SPIKE_HELD_PCT,
+                dec!(10),
+            ),
+            price_spike_watch_pct: dec_min0(
+                KEY_PRICE_SPIKE_WATCH_PCT,
+                ENV_PRICE_SPIKE_WATCH_PCT,
+                DEFAULT_PRICE_SPIKE_WATCH_PCT,
+                dec!(15),
+            ),
+            pr_keywords: parse_pr_keywords(&resolve_str(
+                db,
+                KEY_PR_KEYWORDS,
+                ENV_PR_KEYWORDS,
+                DEFAULT_PR_KEYWORDS,
+            )),
         }
     }
 
@@ -390,12 +367,7 @@ pub async fn sync_asset_press_releases(
         };
 
         let channels = if notify && !new_alerts.is_empty() {
-            guard
-                .list_notification_channels()
-                .map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?
-                .into_iter()
-                .filter(|c| c.enabled)
-                .collect()
+            enabled_channels(&guard).map_err(|e| PressReleaseSyncError::Storage(e.to_string()))?
         } else {
             Vec::new()
         };
@@ -631,6 +603,42 @@ pub async fn run_alert_check<P: MarketDataProvider>(
     })
 }
 
+fn enabled_channels(
+    guard: &Store,
+) -> Result<Vec<crate::domain::alerts::NotificationChannel>, StorageError> {
+    Ok(guard
+        .list_notification_channels()?
+        .into_iter()
+        .filter(|c| c.enabled)
+        .collect())
+}
+
+fn record_channel_result(
+    store: &Mutex<Store>,
+    channel: &crate::domain::alerts::NotificationChannel,
+    res: &Result<(), String>,
+    ok_count: &mut usize,
+    errors: &mut Vec<String>,
+) -> bool {
+    let ok = match res {
+        Ok(()) => {
+            *ok_count += 1;
+            true
+        }
+        Err(e) => {
+            errors.push(format!("{}: {e}", channel.name));
+            false
+        }
+    };
+    if let Ok(guard) = store.lock() {
+        let _ = match res {
+            Ok(()) => guard.record_channel_delivery(channel.id, Some(Utc::now()), None),
+            Err(e) => guard.record_channel_delivery(channel.id, None, Some(e)),
+        };
+    }
+    ok
+}
+
 pub(crate) async fn dispatch_instant_alerts(
     store: &Mutex<Store>,
     notifier: &Notifier,
@@ -641,28 +649,14 @@ pub(crate) async fn dispatch_instant_alerts(
     let mut push_errors = Vec::new();
     let mut notified_ids = Vec::new();
 
-    for alert in alerts {
-        if alert.delivery_mode != AlertDeliveryMode::InstantPush {
-            continue;
-        }
+    for alert in alerts
+        .iter()
+        .filter(|a| a.delivery_mode == AlertDeliveryMode::InstantPush)
+    {
         let mut any_ok = false;
         for ch in enabled_channels {
-            match notifier.send_alert(ch, alert).await {
-                Ok(()) => {
-                    any_ok = true;
-                    pushed_count += 1;
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.record_channel_delivery(ch.id, Some(Utc::now()), None);
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("{}: {e}", ch.name);
-                    push_errors.push(msg.clone());
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.record_channel_delivery(ch.id, None, Some(&e));
-                    }
-                }
-            }
+            let res = notifier.send_alert(ch, alert).await;
+            any_ok |= record_channel_result(store, ch, &res, &mut pushed_count, &mut push_errors);
         }
         if any_ok {
             notified_ids.push(alert.id);
@@ -765,12 +759,7 @@ pub async fn run_weekly_digest(
         );
 
         let channels = if notify {
-            guard
-                .list_notification_channels()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|c| c.enabled)
-                .collect()
+            enabled_channels(&guard).map_err(|e| e.to_string())?
         } else {
             Vec::new()
         };
@@ -784,20 +773,8 @@ pub async fn run_weekly_digest(
 
     if notify {
         for ch in &enabled_channels {
-            match notifier.send_digest(ch, &digest).await {
-                Ok(()) => {
-                    dispatched_channels += 1;
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.record_channel_delivery(ch.id, Some(Utc::now()), None);
-                    }
-                }
-                Err(e) => {
-                    push_errors.push(format!("{}: {e}", ch.name));
-                    if let Ok(guard) = store.lock() {
-                        let _ = guard.record_channel_delivery(ch.id, None, Some(&e));
-                    }
-                }
-            }
+            let res = notifier.send_digest(ch, &digest).await;
+            record_channel_result(store, ch, &res, &mut dispatched_channels, &mut push_errors);
         }
 
         let included_ids = digest.included_alert_ids();
@@ -1629,12 +1606,7 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
                 guard
                     .insert_alerts_deduped(&persisted_candidates)
                     .unwrap_or_default(),
-                guard
-                    .list_notification_channels()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| c.enabled)
-                    .collect::<Vec<_>>(),
+                enabled_channels(&guard).unwrap_or_default(),
             )
         };
 
@@ -1652,9 +1624,9 @@ async fn run_background_trials_sync<P: MarketDataProvider>(state: &AppState<P>) 
 
 fn append_operational_convergence_alerts(
     guard: &Store,
-    asset: &crate::domain::asset::Asset,
+    asset: &Asset,
     scope: AlertScope,
-    trials: &[crate::domain::research::ClinicalTrial],
+    trials: &[ClinicalTrial],
     policies: &HashMap<crate::domain::alerts::AlertKind, crate::domain::alerts::AlertPolicy>,
     now: DateTime<Utc>,
     out: &mut Vec<NewResearchAlert>,
@@ -1705,14 +1677,10 @@ async fn insert_and_dispatch_candidates<P: MarketDataProvider>(
         let Ok(guard) = state.store_arc().lock() else {
             return;
         };
-        let inserted = guard.insert_alerts_deduped(candidates).unwrap_or_default();
-        let channels: Vec<_> = guard
-            .list_notification_channels()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| c.enabled)
-            .collect();
-        (inserted, channels)
+        (
+            guard.insert_alerts_deduped(candidates).unwrap_or_default(),
+            enabled_channels(&guard).unwrap_or_default(),
+        )
     };
     if !new_alerts.is_empty() && !channels.is_empty() {
         let _ =
@@ -1866,8 +1834,7 @@ mod tests {
     use crate::domain::transaction::{Transaction, TransactionType};
     use crate::market_data::{MockProvider, QuoteSummary};
 
-    #[tokio::test]
-    async fn weekly_digest_does_not_drain_alerts_when_no_enabled_channels() {
+    fn seed_held_vktx() -> (Store, Asset) {
         let store = Store::open_in_memory().unwrap();
         let portfolio = store.get_or_create_default_portfolio().unwrap();
         let asset = Asset::new(
@@ -1887,8 +1854,12 @@ mod tests {
         )
         .unwrap();
         store.upsert_transaction(&buy).unwrap();
+        (store, asset)
+    }
 
-        let now = Utc::now();
+    #[tokio::test]
+    async fn weekly_digest_does_not_drain_alerts_when_no_enabled_channels() {
+        let (store, asset) = seed_held_vktx();
         let inserted = store
             .insert_alerts_deduped(&[NewResearchAlert {
                 asset_id: Some(asset.id()),
@@ -1901,25 +1872,23 @@ mod tests {
                 body: "Body".into(),
                 dedupe_key: "test:pending-digest:1".into(),
                 link_target: None,
-                triggered_at: now,
+                triggered_at: Utc::now(),
             }])
             .unwrap();
         assert_eq!(inserted.len(), 1);
 
         let store_mutex = std::sync::Mutex::new(store);
-        let notifier = Notifier::new();
-        let report = run_weekly_digest(&store_mutex, &notifier, Some(7), true, None)
+        let report = run_weekly_digest(&store_mutex, &Notifier::new(), Some(7), true, None)
             .await
             .expect("digest succeeds with 0 channels");
         assert_eq!(report.dispatched_channels, 0);
-
-        let still_pending = store_mutex
-            .lock()
-            .unwrap()
-            .list_pending_digest_alerts()
-            .unwrap();
         assert_eq!(
-            still_pending.len(),
+            store_mutex
+                .lock()
+                .unwrap()
+                .list_pending_digest_alerts()
+                .unwrap()
+                .len(),
             1,
             "pending digest alerts must not be marked notified when 0 channels delivered"
         );
@@ -1927,63 +1896,36 @@ mod tests {
 
     #[tokio::test]
     async fn alert_check_skips_cached_baseline_prs_and_stale_quotes() {
-        let store = Store::open_in_memory().unwrap();
-        let portfolio = store.get_or_create_default_portfolio().unwrap();
-        let asset = Asset::new(
-            Ticker::new("VKTX"),
-            "Viking Therapeutics",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        store.upsert_asset(&asset).unwrap();
-        let buy = Transaction::new(
-            portfolio.id(),
-            asset.id(),
-            Utc::now().date_naive(),
-            TransactionType::buy(dec!(10), dec!(40)).unwrap(),
-            None,
-        )
-        .unwrap();
-        store.upsert_transaction(&buy).unwrap();
-
+        let (store, asset) = seed_held_vktx();
         let now = Utc::now();
-        // Save a baseline material PR (first sync)
-        let pr = PressRelease {
-            asset_id: asset.id(),
-            guid: "baseline-pr-1".into(),
-            source: "GlobeNewswire".into(),
-            title: "FDA Approves Phase 3 Protocol".into(),
-            url: Some("https://example.com/pr".into()),
-            published_at: now - Duration::hours(2),
-            is_material_pr: true,
-            fetched_at: now,
-        };
-        let (was_first, _) = store.save_press_releases(asset.id(), &[pr]).unwrap();
+        let (was_first, _) = store
+            .save_press_releases(
+                asset.id(),
+                &[PressRelease {
+                    asset_id: asset.id(),
+                    guid: "baseline-pr-1".into(),
+                    source: "GlobeNewswire".into(),
+                    title: "FDA Approves Phase 3 Protocol".into(),
+                    url: Some("https://example.com/pr".into()),
+                    published_at: now - Duration::hours(2),
+                    is_material_pr: true,
+                    fetched_at: now,
+                }],
+            )
+            .unwrap();
         assert!(was_first);
 
-        // Cache a stale Friday quote (> 24h old) with a huge price move
-        let stale_quote = QuoteSummary {
-            symbol: asset.market_symbol().to_string(),
-            price: dec!(55),
-            previous_close: Some(dec!(40)),
-            day_change: Some(dec!(15)),
-            day_change_pct: Some(dec!(37.5)),
-            day_high: None,
-            day_low: None,
-            volume: None,
-            fifty_two_week_high: None,
-            fifty_two_week_low: None,
-            first_trade_date: None,
-            as_of: now - Duration::hours(36),
-        };
+        let mut stale_quote =
+            QuoteSummary::from_price(asset.market_symbol(), dec!(55), now - Duration::hours(36));
+        stale_quote.previous_close = Some(dec!(40));
+        stale_quote.day_change = Some(dec!(15));
+        stale_quote.day_change_pct = Some(dec!(37.5));
         store
             .upsert_cached_quote(asset.market_symbol(), &stale_quote)
             .unwrap();
 
         let state = AppState::new(store, MockProvider::new(), Duration::minutes(15))
             .with_research_services(ResearchServices::default());
-
         let report = run_alert_check(&state, false, false).await.unwrap();
         assert_eq!(
             report.new_alerts, 0,
@@ -2005,25 +1947,19 @@ mod tests {
 
         let store = Store::open_in_memory().unwrap();
         let now = Utc::now();
-
-        let my_asset = Asset::new(
-            Ticker::new("MYCO"),
-            "My Biotech",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        let rival_asset = Asset::new(
-            Ticker::new("RIVL"),
-            "Unscoped Rival",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        store.upsert_asset(&my_asset).unwrap();
-        store.upsert_asset(&rival_asset).unwrap();
-
-        // Watchlist MYCO only; leave RIVL completely unscoped
+        let stock = |t: &str, name: &str| {
+            let a = Asset::new(
+                Ticker::new(t),
+                name,
+                "NASDAQ",
+                Currency::Usd,
+                AssetType::Stock,
+            );
+            store.upsert_asset(&a).unwrap();
+            a
+        };
+        let (my_asset, rival_asset) =
+            (stock("MYCO", "My Biotech"), stock("RIVL", "Unscoped Rival"));
         let wl = store.create_watchlist("Biotech").unwrap();
         store.add_watchlist_member(wl.id, my_asset.id()).unwrap();
 
@@ -2044,91 +1980,71 @@ mod tests {
         };
         store.create_biological_target(&target).unwrap();
 
-        let my_prog = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: my_asset.id(),
-            name: "MYCO-101".into(),
-            modality: DrugModality::SmallMolecule,
-            mechanism_of_action: "KRAS inhibitor".into(),
-            indication: "NSCLC".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
-            peak_sales_usd: None,
-            probability_of_success: None,
-            ownership_pct: None,
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        let rival_prog = DrugProgram {
-            id: DrugProgramId::new(),
-            asset_id: rival_asset.id(),
-            name: "RIVL-99".into(),
-            modality: DrugModality::SmallMolecule,
-            mechanism_of_action: "KRAS inhibitor".into(),
-            indication: "NSCLC".into(),
-            therapeutic_area: None,
-            stage: ProgramStage::Phase2,
-            is_lead: true,
-            partner_name: None,
-            peak_sales_usd: None,
-            probability_of_success: None,
-            ownership_pct: None,
-            peak_sales_multiple: None,
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            position: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        store.create_drug_program(&my_prog).unwrap();
-        store.create_drug_program(&rival_prog).unwrap();
-
-        for pid in [my_prog.id, rival_prog.id] {
+        let make_prog = |aid, name: &str| {
+            let p = DrugProgram {
+                id: DrugProgramId::new(),
+                asset_id: aid,
+                name: name.into(),
+                modality: DrugModality::SmallMolecule,
+                mechanism_of_action: "KRAS inhibitor".into(),
+                indication: "NSCLC".into(),
+                therapeutic_area: None,
+                stage: ProgramStage::Phase2,
+                is_lead: true,
+                partner_name: None,
+                peak_sales_usd: None,
+                probability_of_success: None,
+                ownership_pct: None,
+                peak_sales_multiple: None,
+                source: "manual".into(),
+                external_id: None,
+                notes: String::new(),
+                position: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            store.create_drug_program(&p).unwrap();
             store
                 .upsert_program_target_link(&ProgramTargetLink {
-                    program_id: pid,
+                    program_id: p.id,
                     target_id: target.id,
                     action_type: TargetActionType::Inhibitor,
                     notes: String::new(),
                     created_at: now,
                 })
                 .unwrap();
-        }
-
-        let rival_trial = ClinicalTrial {
-            id: ClinicalTrialId::new(),
-            asset_id: rival_asset.id(),
-            program_id: Some(rival_prog.id),
-            nct_id: "NCT07770001".into(),
-            brief_title: "RIVL Phase 2 KRAS".into(),
-            phase: "PHASE2".into(),
-            overall_status: "RECRUITING".into(),
-            enrollment: Some(120),
-            conditions: vec!["NSCLC".into()],
-            interventions: vec!["RIVL-99".into()],
-            primary_completion_date: None,
-            primary_completion_precision: None,
-            completion_date: None,
-            prev_status: None,
-            prev_primary_completion_date: None,
-            last_synced_at: None,
-            source: "clinicaltrials_gov".into(),
-            external_id: Some("NCT07770001".into()),
-            protocol: None,
-            endpoint_hardness_override: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            p
         };
-        store.create_clinical_trial(&rival_trial).unwrap();
+        let _my_prog = make_prog(my_asset.id(), "MYCO-101");
+        let rival_prog = make_prog(rival_asset.id(), "RIVL-99");
+
+        store
+            .create_clinical_trial(&ClinicalTrial {
+                id: ClinicalTrialId::new(),
+                asset_id: rival_asset.id(),
+                program_id: Some(rival_prog.id),
+                nct_id: "NCT07770001".into(),
+                brief_title: "RIVL Phase 2 KRAS".into(),
+                phase: "PHASE2".into(),
+                overall_status: "RECRUITING".into(),
+                enrollment: Some(120),
+                conditions: vec!["NSCLC".into()],
+                interventions: vec!["RIVL-99".into()],
+                primary_completion_date: None,
+                primary_completion_precision: None,
+                completion_date: None,
+                prev_status: None,
+                prev_primary_completion_date: None,
+                last_synced_at: None,
+                source: "clinicaltrials_gov".into(),
+                external_id: Some("NCT07770001".into()),
+                protocol: None,
+                endpoint_hardness_override: None,
+                notes: String::new(),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
 
         let mock_research = Arc::new(MockResearchProvider::new().with_trial(
             ClinicalTrialSearchHit {
@@ -2155,13 +2071,14 @@ mod tests {
 
         let state = AppState::new(store, MockProvider::new(), Duration::minutes(15))
             .with_research_services(research);
-
         run_background_trials_sync(&state).await;
 
-        let alerts = {
-            let guard = state.store_arc().lock().unwrap();
-            guard.list_research_alerts(&AlertFilter::default()).unwrap()
-        };
+        let alerts = state
+            .store_arc()
+            .lock()
+            .unwrap()
+            .list_research_alerts(&AlertFilter::default())
+            .unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, AlertKind::ClassReadThrough);
         assert_eq!(alerts[0].asset_id, Some(my_asset.id()));

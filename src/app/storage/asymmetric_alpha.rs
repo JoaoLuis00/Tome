@@ -1,20 +1,13 @@
-//! Phase 9C SQLite persistence (v20):
-//! - `program_silent_conviction`: Silent Conviction Engine inputs per program
-//! - `company_captable_forensics`: Apex Specialist Cap-Table Forensics inputs per ticker
-//! - `shockwave_event_scans`: Saved Catalyst Readout Shockwave event scans
-//! - `program_shelf_provenance`: Big Pharma Shelf-Arbitrage provenance inputs per program
-
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::captable_forensics::CapTableForensicsInput;
 use crate::domain::shockwave_arbitrage::{ShelfProvenanceInput, ShockwaveEventInput};
 use crate::domain::silent_conviction::SilentConvictionInput;
 
-use super::{StorageError, Store, from_json, parse_dt, to_json};
+use super::{StorageError, Store, col_dt, col_json, to_json};
 
-/// Persisted silent conviction signal bundle for a program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredSilentConviction {
     pub program_id: String,
@@ -22,7 +15,6 @@ pub struct StoredSilentConviction {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Persisted cap-table forensics input bundle keyed by normalized ticker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCapTableForensics {
     pub ticker: String,
@@ -30,7 +22,6 @@ pub struct StoredCapTableForensics {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Persisted catalyst readout shockwave event scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredShockwaveScan {
     pub id: String,
@@ -39,7 +30,6 @@ pub struct StoredShockwaveScan {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Persisted Big Pharma shelf-arbitrage provenance input for a program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredShelfProvenance {
     pub program_id: String,
@@ -52,10 +42,6 @@ fn normalize_ticker(ticker: &str) -> String {
 }
 
 impl Store {
-    // -----------------------------------------------------------------------
-    // 1. Program Silent Conviction
-    // -----------------------------------------------------------------------
-
     pub fn upsert_program_silent_conviction(
         &self,
         program_id: &str,
@@ -70,7 +56,7 @@ impl Store {
             input,
         )?;
         Ok(StoredSilentConviction {
-            program_id: program_id.to_string(),
+            program_id: program_id.into(),
             input: input.clone(),
             updated_at,
         })
@@ -89,7 +75,7 @@ impl Store {
                 "updated_at",
             )?
             .map(|(input, updated_at)| StoredSilentConviction {
-                program_id: program_id.to_string(),
+                program_id: program_id.into(),
                 input,
                 updated_at,
             }))
@@ -99,26 +85,22 @@ impl Store {
         self.delete_by_key("program_silent_conviction", "program_id", program_id)
     }
 
-    // -----------------------------------------------------------------------
-    // 2. Company Cap-Table Forensics
-    // -----------------------------------------------------------------------
-
     pub fn upsert_company_captable_forensics(
         &self,
         ticker: &str,
         input: &CapTableForensicsInput,
     ) -> Result<StoredCapTableForensics, StorageError> {
-        let norm_ticker = normalize_ticker(ticker);
+        let t = normalize_ticker(ticker);
         let updated_at = self.upsert_json_doc(
             "company_captable_forensics",
             "ticker",
-            &norm_ticker,
+            &t,
             "input_json",
             "updated_at",
             input,
         )?;
         Ok(StoredCapTableForensics {
-            ticker: norm_ticker,
+            ticker: t,
             input: input.clone(),
             updated_at,
         })
@@ -128,17 +110,17 @@ impl Store {
         &self,
         ticker: &str,
     ) -> Result<Option<StoredCapTableForensics>, StorageError> {
-        let norm_ticker = normalize_ticker(ticker);
+        let t = normalize_ticker(ticker);
         Ok(self
             .get_json_doc(
                 "company_captable_forensics",
                 "ticker",
-                &norm_ticker,
+                &t,
                 "input_json",
                 "updated_at",
             )?
             .map(|(input, updated_at)| StoredCapTableForensics {
-                ticker: norm_ticker,
+                ticker: t,
                 input,
                 updated_at,
             }))
@@ -152,10 +134,6 @@ impl Store {
         )
     }
 
-    // -----------------------------------------------------------------------
-    // 3. Shockwave Event Scans
-    // -----------------------------------------------------------------------
-
     pub fn upsert_shockwave_event_scan(
         &self,
         id: &str,
@@ -163,21 +141,14 @@ impl Store {
         input: &ShockwaveEventInput,
     ) -> Result<StoredShockwaveScan, StorageError> {
         let now = Utc::now();
-        let input_json = to_json(input)?;
-
         self.conn.execute(
-            "INSERT INTO shockwave_event_scans (id, label, input_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                label = excluded.label,
-                input_json = excluded.input_json,
-                updated_at = excluded.updated_at",
-            params![id, label, input_json, now.to_rfc3339()],
+            "INSERT INTO shockwave_event_scans (id, label, input_json, updated_at) VALUES (?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET label = excluded.label, input_json = excluded.input_json, updated_at = excluded.updated_at",
+            params![id, label, to_json(input)?, now.to_rfc3339()],
         )?;
-
         Ok(StoredShockwaveScan {
-            id: id.to_string(),
-            label: label.to_string(),
+            id: id.into(),
+            label: label.into(),
             input: input.clone(),
             updated_at: now,
         })
@@ -187,70 +158,31 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Option<StoredShockwaveScan>, StorageError> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, label, input_json, updated_at
-                 FROM shockwave_event_scans
-                 WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-
-        let Some((scan_id, label, input_json, updated_str)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(StoredShockwaveScan {
-            id: scan_id,
-            label,
-            input: from_json(&input_json)?,
-            updated_at: parse_dt(&updated_str)?,
-        }))
+        self.query_opt(
+            "SELECT id, label, input_json, updated_at FROM shockwave_event_scans WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(StoredShockwaveScan {
+                    id: r.get(0)?,
+                    label: r.get(1)?,
+                    input: col_json(r, 2)?,
+                    updated_at: col_dt(r, 3)?,
+                })
+            },
+        )
     }
 
     pub fn list_shockwave_event_scans(&self) -> Result<Vec<StoredShockwaveScan>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, label, input_json, updated_at
-             FROM shockwave_event_scans
-             ORDER BY updated_at DESC, id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, label, input_json, updated_str) = row?;
-            out.push(StoredShockwaveScan {
-                id,
-                label,
-                input: from_json(&input_json)?,
-                updated_at: parse_dt(&updated_str)?,
-            });
-        }
-        Ok(out)
+        self.query_all(
+            "SELECT id, label, input_json, updated_at FROM shockwave_event_scans ORDER BY updated_at DESC, id ASC",
+            [],
+            |r| Ok(StoredShockwaveScan { id: r.get(0)?, label: r.get(1)?, input: col_json(r, 2)?, updated_at: col_dt(r, 3)? }),
+        )
     }
 
     pub fn delete_shockwave_event_scan(&self, id: &str) -> Result<bool, StorageError> {
         self.delete_by_key("shockwave_event_scans", "id", id)
     }
-
-    // -----------------------------------------------------------------------
-    // 4. Program Shelf Provenance
-    // -----------------------------------------------------------------------
 
     pub fn upsert_program_shelf_provenance(
         &self,
@@ -266,7 +198,7 @@ impl Store {
             input,
         )?;
         Ok(StoredShelfProvenance {
-            program_id: program_id.to_string(),
+            program_id: program_id.into(),
             input: input.clone(),
             updated_at,
         })
@@ -285,7 +217,7 @@ impl Store {
                 "updated_at",
             )?
             .map(|(input, updated_at)| StoredShelfProvenance {
-                program_id: program_id.to_string(),
+                program_id: program_id.into(),
                 input,
                 updated_at,
             }))
@@ -298,9 +230,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
-    use rust_decimal::dec;
-
+    use super::*;
     use crate::domain::captable_forensics::CapTableForensicsInput;
     use crate::domain::research::{DrugModality, ProgramStage};
     use crate::domain::shockwave_arbitrage::{
@@ -308,8 +238,8 @@ mod tests {
         ShockwavePeerInput, TargetPathwayOverlap,
     };
     use crate::domain::silent_conviction::SilentConvictionInput;
-
-    use super::*;
+    use chrono::NaiveDate;
+    use rust_decimal::dec;
 
     #[test]
     fn asymmetric_alpha_migration_v20_and_crud_roundtrip() {
@@ -323,10 +253,9 @@ mod tests {
             "expected schema version >= 20, got {version}"
         );
 
-        // 1. program_silent_conviction
         let pid = "prog-9c-1";
         assert!(store.get_program_silent_conviction(pid).unwrap().is_none());
-        let sc_input = SilentConvictionInput {
+        let sc = SilentConvictionInput {
             program_name: "ALPH-101".into(),
             sponsor_name: "Alpha Bio".into(),
             as_of_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
@@ -337,24 +266,22 @@ mod tests {
             job_postings: vec![],
             patents: vec![],
         };
-        store
-            .upsert_program_silent_conviction(pid, &sc_input)
-            .unwrap();
-        let loaded_sc = store.get_program_silent_conviction(pid).unwrap().unwrap();
-        assert_eq!(loaded_sc.program_id, pid);
-        assert_eq!(loaded_sc.input, sc_input);
-        assert!(store.delete_program_silent_conviction(pid).unwrap());
-        assert!(!store.delete_program_silent_conviction(pid).unwrap());
+        store.upsert_program_silent_conviction(pid, &sc).unwrap();
+        let l_sc = store.get_program_silent_conviction(pid).unwrap().unwrap();
+        assert_eq!((l_sc.program_id.as_str(), &l_sc.input), (pid, &sc));
+        assert!(
+            store.delete_program_silent_conviction(pid).unwrap()
+                && !store.delete_program_silent_conviction(pid).unwrap()
+        );
         assert!(store.get_program_silent_conviction(pid).unwrap().is_none());
 
-        // 2. company_captable_forensics (normalizes ticker to uppercase)
         assert!(
             store
                 .get_company_captable_forensics("bioc")
                 .unwrap()
                 .is_none()
         );
-        let cap_input = CapTableForensicsInput {
+        let cap = CapTableForensicsInput {
             ticker: "BIOC".into(),
             basic_shares_outstanding: dec!(50_000_000),
             holdings: vec![],
@@ -363,25 +290,23 @@ mod tests {
             cic_8k_events: vec![],
         };
         store
-            .upsert_company_captable_forensics(" bioc ", &cap_input)
+            .upsert_company_captable_forensics(" bioc ", &cap)
             .unwrap();
-        let loaded_cap = store
+        let l_cap = store
             .get_company_captable_forensics("BIOC")
             .unwrap()
             .unwrap();
-        assert_eq!(loaded_cap.ticker, "BIOC");
-        assert_eq!(loaded_cap.input, cap_input);
-        assert!(store.delete_company_captable_forensics("bioc").unwrap());
+        assert_eq!((l_cap.ticker.as_str(), &l_cap.input), ("BIOC", &cap));
         assert!(
-            store
-                .get_company_captable_forensics("BIOC")
-                .unwrap()
-                .is_none()
+            store.delete_company_captable_forensics("bioc").unwrap()
+                && store
+                    .get_company_captable_forensics("BIOC")
+                    .unwrap()
+                    .is_none()
         );
 
-        // 3. shockwave_event_scans
         assert!(store.list_shockwave_event_scans().unwrap().is_empty());
-        let sw_input = ShockwaveEventInput {
+        let sw = ShockwaveEventInput {
             event_ticker: "FAIL".into(),
             event_program: "FAIL-1".into(),
             target: "TYK2".into(),
@@ -408,23 +333,28 @@ mod tests {
             }],
         };
         store
-            .upsert_shockwave_event_scan("scan-1", "TYK2 Safety Shockwave", &sw_input)
+            .upsert_shockwave_event_scan("scan-1", "TYK2 Safety Shockwave", &sw)
             .unwrap();
         store
-            .upsert_shockwave_event_scan("scan-2", "TYK2 Update", &sw_input)
+            .upsert_shockwave_event_scan("scan-2", "TYK2 Update", &sw)
             .unwrap();
-        let fetched = store.get_shockwave_event_scan("scan-1").unwrap().unwrap();
-        assert_eq!(fetched.label, "TYK2 Safety Shockwave");
-        assert_eq!(fetched.input, sw_input);
-        let listed = store.list_shockwave_event_scans().unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(store.delete_shockwave_event_scan("scan-1").unwrap());
-        assert!(!store.delete_shockwave_event_scan("scan-1").unwrap());
+        let f_sw = store.get_shockwave_event_scan("scan-1").unwrap().unwrap();
+        assert_eq!(
+            (
+                f_sw.label.as_str(),
+                &f_sw.input,
+                store.list_shockwave_event_scans().unwrap().len()
+            ),
+            ("TYK2 Safety Shockwave", &sw, 2)
+        );
+        assert!(
+            store.delete_shockwave_event_scan("scan-1").unwrap()
+                && !store.delete_shockwave_event_scan("scan-1").unwrap()
+        );
         assert_eq!(store.list_shockwave_event_scans().unwrap().len(), 1);
 
-        // 4. program_shelf_provenance
         assert!(store.get_program_shelf_provenance(pid).unwrap().is_none());
-        let shelf_input = ShelfProvenanceInput {
+        let shelf = ShelfProvenanceInput {
             current_ticker: "NEWT".into(),
             current_sponsor: "NewCo Bio".into(),
             program_name: "NEWT-400".into(),
@@ -438,13 +368,12 @@ mod tests {
             is_focused_biotech_acquirer: true,
             upfront_deal_value_usd_m: Some(dec!(25)),
         };
-        store
-            .upsert_program_shelf_provenance(pid, &shelf_input)
-            .unwrap();
-        let loaded_shelf = store.get_program_shelf_provenance(pid).unwrap().unwrap();
-        assert_eq!(loaded_shelf.program_id, pid);
-        assert_eq!(loaded_shelf.input, shelf_input);
-        assert!(store.delete_program_shelf_provenance(pid).unwrap());
-        assert!(store.get_program_shelf_provenance(pid).unwrap().is_none());
+        store.upsert_program_shelf_provenance(pid, &shelf).unwrap();
+        let l_sh = store.get_program_shelf_provenance(pid).unwrap().unwrap();
+        assert_eq!((l_sh.program_id.as_str(), &l_sh.input), (pid, &shelf));
+        assert!(
+            store.delete_program_shelf_provenance(pid).unwrap()
+                && store.get_program_shelf_provenance(pid).unwrap().is_none()
+        );
     }
 }

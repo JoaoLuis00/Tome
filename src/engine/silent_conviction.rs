@@ -1,439 +1,278 @@
-//! Phase 9C Feature #8 deterministic engine: Silent Conviction & Buildout Engine.
-//!
-//! Pure, stateless, deterministic Rust — zero I/O, zero LLM, `Decimal` math only.
-//! Evaluates five non-public-guidance / operational-buildout pillars:
-//! 1. Mid-Trial OLE / EAP Spawn Detector
-//! 2. Pull-In + Upsize Divergence
-//! 3. Academic IIT & Tier-1 Center Velocity
-//! 4. Pre-Readout Commercial / CMC Hiring Buildout
-//! 5. Late-Stage Polymorph / Formulation Patent Signal
+use std::collections::{BTreeMap, BTreeSet};
 
-use std::collections::BTreeMap;
-
-use chrono::NaiveDate;
-use rust_decimal::Decimal;
-use rust_decimal::dec;
+use chrono::{Datelike, NaiveDate};
+use rust_decimal::{Decimal, dec};
 
 use crate::domain::silent_conviction::{
-    AcademicVelocityAssessment, AcademicWorkRecord, ConvictionSignalCard, ConvictionTier,
-    DivergenceClassification, ExtensionProgramKind, HiringBuildoutAssessment, JobFunctionCategory,
-    JobPostingRecord, OleEapAssessment, OleEapSpawnEvent, PatentFilingRecord,
-    PatentLockInAssessment, PatentSignalKind, PullInUpsizeAssessment, SignalCategory,
-    SignalDirection, SignalProvenance, SilentConvictionInput, SilentConvictionReport,
-    Tier1CenterHit, TrialDivergenceFinding, TrialRegistryRecord, TrialTrajectoryDelta,
+    ConvictionTier as CT, DivergenceClassification as DC, ExtensionProgramKind as EP,
+    JobFunctionCategory as JF, PatentSignalKind as PK, SignalCategory as SC, SignalDirection as SD,
+    *,
 };
+use crate::engine::math::{clamp_score, has_pipe, pick, within_days};
 
-// Pillar weights (sum = 1.00)
-const WEIGHT_OLE_EAP: Decimal = dec!(0.25);
-const WEIGHT_DIVERGENCE: Decimal = dec!(0.25);
-const WEIGHT_HIRING: Decimal = dec!(0.20);
-const WEIGHT_ACADEMIC: Decimal = dec!(0.15);
-const WEIGHT_PATENT: Decimal = dec!(0.15);
+const NEUTRAL: Decimal = dec!(50);
 
-const NEUTRAL_SCORE: Decimal = dec!(50);
-
-/// Curated Tier-1 academic medical / oncology / translational research centers.
-/// `(pattern_lowercase, canonical_display_name)`
-const TIER1_CENTERS: &[(&str, &str)] = &[
-    ("md anderson", "MD Anderson Cancer Center"),
-    ("m.d. anderson", "MD Anderson Cancer Center"),
-    ("memorial sloan kettering", "Memorial Sloan Kettering"),
-    ("sloan-kettering", "Memorial Sloan Kettering"),
-    ("mskcc", "Memorial Sloan Kettering"),
-    ("dana-farber", "Dana-Farber Cancer Institute"),
-    ("dana farber", "Dana-Farber Cancer Institute"),
-    ("mayo clinic", "Mayo Clinic"),
-    ("stanford", "Stanford University"),
-    ("johns hopkins", "Johns Hopkins"),
-    ("sidney kimmel", "Johns Hopkins"),
-    ("ucsf", "UCSF"),
-    ("university of california, san francisco", "UCSF"),
-    ("university of california san francisco", "UCSF"),
-    ("massachusetts general", "Massachusetts General Hospital"),
-    ("mass general", "Massachusetts General Hospital"),
-    ("harvard medical", "Harvard Medical School"),
-    ("brigham and women", "Brigham and Women's Hospital"),
-    ("fred hutch", "Fred Hutchinson Cancer Center"),
-    ("university of pennsylvania", "University of Pennsylvania"),
-    ("penn medicine", "University of Pennsylvania"),
-    ("abramson cancer", "University of Pennsylvania"),
-    ("university of chicago", "University of Chicago"),
-    ("columbia university", "Columbia University"),
-    ("weill cornell", "Weill Cornell Medicine"),
-    ("cleveland clinic", "Cleveland Clinic"),
-    ("city of hope", "City of Hope"),
-    ("gustave roussy", "Gustave Roussy"),
-    ("royal marsden", "The Royal Marsden"),
-    ("broad institute", "Broad Institute"),
-    ("national cancer institute", "NIH / NCI"),
-    ("national institutes of health", "NIH / NCI"),
+const CENTERS: &[(&str, &str)] = &[
+    ("MD Anderson Cancer Center", "md anderson|m.d. anderson"),
+    (
+        "Memorial Sloan Kettering",
+        "memorial sloan kettering|sloan-kettering|mskcc",
+    ),
+    ("Dana-Farber Cancer Institute", "dana-farber|dana farber"),
+    ("Mayo Clinic", "mayo clinic"),
+    ("Stanford University", "stanford"),
+    ("Johns Hopkins", "johns hopkins|sidney kimmel"),
+    (
+        "UCSF",
+        "ucsf|university of california, san francisco|university of california san francisco",
+    ),
+    (
+        "Massachusetts General Hospital",
+        "massachusetts general|mass general",
+    ),
+    ("Harvard Medical School", "harvard medical"),
+    ("Brigham and Women's Hospital", "brigham and women"),
+    ("Fred Hutchinson Cancer Center", "fred hutch"),
+    (
+        "University of Pennsylvania",
+        "university of pennsylvania|penn medicine|abramson cancer",
+    ),
+    ("University of Chicago", "university of chicago"),
+    ("Columbia University", "columbia university"),
+    ("Weill Cornell Medicine", "weill cornell"),
+    ("Cleveland Clinic", "cleveland clinic"),
+    ("City of Hope", "city of hope"),
+    ("Gustave Roussy", "gustave roussy"),
+    ("The Royal Marsden", "royal marsden"),
+    ("Broad Institute", "broad institute"),
+    (
+        "NIH / NCI",
+        "national cancer institute|national institutes of health",
+    ),
 ];
 
-use crate::engine::math::clamp_score;
-
-fn direction_from_sub_score(sub_score: Decimal) -> SignalDirection {
-    if sub_score >= dec!(60) {
-        SignalDirection::Bullish
-    } else if sub_score <= dec!(40) {
-        SignalDirection::Bearish
-    } else {
-        SignalDirection::Neutral
-    }
-}
-
-fn tier_from_score(score: Decimal) -> ConvictionTier {
-    if score >= dec!(75) {
-        ConvictionTier::BreakoutBuildout
-    } else if score >= dec!(58) {
-        ConvictionTier::QuietAccumulation
-    } else if score >= dec!(38) {
-        ConvictionTier::Neutral
-    } else {
-        ConvictionTier::RetrenchmentWarning
-    }
-}
-
-/// Match an institution string to a canonical Tier-1 academic medical center.
 #[must_use]
-pub fn match_tier1_center(institution: &str) -> Option<&'static str> {
-    let lower = institution.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
+pub fn match_tier1_center(inst: &str) -> Option<&'static str> {
+    let lo = inst.trim().to_ascii_lowercase();
+    (!lo.is_empty())
+        .then(|| {
+            CENTERS
+                .iter()
+                .find(|(_, ps)| has_pipe(&lo, ps))
+                .map(|(c, _)| *c)
+        })
+        .flatten()
+}
+
+fn j_lo(a: &str, b: Option<&str>) -> String {
+    let al = a.trim().to_ascii_lowercase();
+    match b.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => {
+            let el = e.to_ascii_lowercase();
+            format!("{al} {el}")
+        }
+        None => al,
     }
-    TIER1_CENTERS
+}
+
+#[must_use]
+pub fn classify_job_function(title: &str, dept: Option<&str>) -> JF {
+    let c = j_lo(title, dept);
+    if c == "msl" {
+        return JF::RegulatoryMedicalAffairs;
+    }
+    const RULES: &[(&str, JF)] = &[
+        (
+            "commercial|launch|market access|pricing|reimbursement|payer|sales|territory manager|account executive|account director|brand director|brand manager|product marketing|commercial operations|patient services|hub services|field reimbursement|trade and distribution|managed markets|national account",
+            JF::CommercialLaunch,
+        ),
+        (
+            "cmc|chemistry, manufacturing|chemistry manufacturing|manufacturing|process development|process chemistry|analytical development|drug product|drug substance|formulation|supply chain|technical operations|tech ops|gmp|cgmp|quality assurance|quality control|qa/qc|fill finish|fill-finish|bioprocess|scale-up|cdmo|validation engineer",
+            JF::CmcManufacturing,
+        ),
+        (
+            "medical science liaison| msl|msl |msl,|msl-|medical affairs|regulatory affairs|regulatory strategy|regulatory operations|pharmacovigilance|drug safety|medical director|heor|health economics|medical information|nda|bla |submission lead",
+            JF::RegulatoryMedicalAffairs,
+        ),
+        (
+            "scientist|research|discovery|biology|pharmacology|toxicology|translational|bioinformatics|computational|medicinal chemistry|preclinical|clinical trial|clinical operations|clinical development|biostatistic|immunology|oncology|assay",
+            JF::ResearchDevelopment,
+        ),
+    ];
+    RULES
         .iter()
-        .find(|(pat, _)| lower.contains(pat))
-        .map(|(_, canonical)| *canonical)
-}
-
-/// Deterministically classify a biotech job requisition into a functional bucket.
-fn join_lower(primary: &str, extra: Option<&str>) -> String {
-    match extra {
-        Some(e) if !e.trim().is_empty() => {
-            format!(
-                "{} {}",
-                primary.trim().to_ascii_lowercase(),
-                e.trim().to_ascii_lowercase()
-            )
-        }
-        _ => primary.trim().to_ascii_lowercase(),
-    }
+        .find(|&&(k, _)| has_pipe(&c, k))
+        .map_or(JF::GeneralAdmin, |x| x.1)
 }
 
 #[must_use]
-pub fn classify_job_function(title: &str, department: Option<&str>) -> JobFunctionCategory {
-    let combined = join_lower(title, department);
-    if combined == "msl" {
-        return JobFunctionCategory::RegulatoryMedicalAffairs;
-    }
-    #[rustfmt::skip]
-    const RULES: &[(&[&str], JobFunctionCategory)] = &[
+pub fn classify_patent_signal(title: &str, abs_txt: Option<&str>) -> PK {
+    let c = j_lo(title, abs_txt);
+    const RULES: &[(&str, PK)] = &[
         (
-            &[
-                "commercial", "launch", "market access", "pricing", "reimbursement", "payer",
-                "sales", "territory manager", "account executive", "account director",
-                "brand director", "brand manager", "product marketing", "commercial operations",
-                "patient services", "hub services", "field reimbursement", "trade and distribution",
-                "managed markets", "national account",
-            ],
-            JobFunctionCategory::CommercialLaunch,
+            "polymorph|crystalline form|crystal form|solid form|solid state form|solid-state form|x-ray powder diffraction|xrpd|hydrate form|anhydrous form|amorphous dispersion|amorphous solid",
+            PK::PolymorphCrystalline,
         ),
         (
-            &[
-                "cmc", "chemistry, manufacturing", "chemistry manufacturing", "manufacturing",
-                "process development", "process chemistry", "analytical development",
-                "drug product", "drug substance", "formulation", "supply chain",
-                "technical operations", "tech ops", "gmp", "cgmp", "quality assurance",
-                "quality control", "qa/qc", "fill finish", "fill-finish", "bioprocess", "scale-up",
-                "cdmo", "validation engineer",
-            ],
-            JobFunctionCategory::CmcManufacturing,
+            "co-crystal|cocrystal|pharmaceutically acceptable salt|mesylate salt|tosylate salt|maleate salt|fumarate salt|succinate salt|besylate salt|tartrate salt|hydrochloride salt|salts thereof|salt forms",
+            PK::SaltCocrystal,
         ),
         (
-            &[
-                "medical science liaison", " msl", "msl ", "msl,", "msl-", "medical affairs",
-                "regulatory affairs", "regulatory strategy", "regulatory operations",
-                "pharmacovigilance", "drug safety", "medical director", "heor", "health economics",
-                "medical information", "nda", "bla ", "submission lead",
-            ],
-            JobFunctionCategory::RegulatoryMedicalAffairs,
+            "pharmaceutical formulation|pharmaceutical composition|dosage form|dosing regimen|oral formulation|tablet formulation|capsule formulation|lyophilized formulation|subcutaneous formulation|liquid formulation|extended-release|extended release|sustained release|controlled release|autoinjector|pre-filled syringe|drug delivery device",
+            PK::FormulationDosing,
         ),
         (
-            &[
-                "scientist", "research", "discovery", "biology", "pharmacology", "toxicology",
-                "translational", "bioinformatics", "computational", "medicinal chemistry",
-                "preclinical", "clinical trial", "clinical operations", "clinical development",
-                "biostatistic", "immunology", "oncology", "assay",
-            ],
-            JobFunctionCategory::ResearchDevelopment,
+            "process for preparing|process for the preparation|method of manufacturing|synthetic process|large-scale synthesis|purification process|intermediates for|scalable synthesis",
+            PK::ProcessChemistryCmc,
+        ),
+        (
+            "compounds|inhibitors of|agonists of|antagonists of|antibodies binding|monoclonal antibody|conjugates|methods of treating",
+            PK::CompositionOfMatter,
         ),
     ];
-    for &(keywords, cat) in RULES {
-        if crate::engine::math::has_any(&combined, keywords) {
-            return cat;
-        }
-    }
-    JobFunctionCategory::GeneralAdmin
+    RULES
+        .iter()
+        .find(|&&(k, _)| has_pipe(&c, k))
+        .map_or(PK::Other, |x| x.1)
 }
 
-/// Deterministically classify a patent filing/grant for late-stage CMC lock-in signals.
-#[must_use]
-pub fn classify_patent_signal(title: &str, abstract_text: Option<&str>) -> PatentSignalKind {
-    let combined = join_lower(title, abstract_text);
-    #[rustfmt::skip]
-    const RULES: &[(&[&str], PatentSignalKind)] = &[
-        (
-            &[
-                "polymorph", "crystalline form", "crystal form", "solid form", "solid state form",
-                "solid-state form", "x-ray powder diffraction", "xrpd", "hydrate form",
-                "anhydrous form", "amorphous dispersion", "amorphous solid",
-            ],
-            PatentSignalKind::PolymorphCrystalline,
-        ),
-        (
-            &[
-                "co-crystal", "cocrystal", "pharmaceutically acceptable salt", "mesylate salt",
-                "tosylate salt", "maleate salt", "fumarate salt", "succinate salt", "besylate salt",
-                "tartrate salt", "hydrochloride salt", "salts thereof", "salt forms",
-            ],
-            PatentSignalKind::SaltCocrystal,
-        ),
-        (
-            &[
-                "pharmaceutical formulation", "pharmaceutical composition", "dosage form",
-                "dosing regimen", "oral formulation", "tablet formulation", "capsule formulation",
-                "lyophilized formulation", "subcutaneous formulation", "liquid formulation",
-                "extended-release", "extended release", "sustained release", "controlled release",
-                "autoinjector", "pre-filled syringe", "drug delivery device",
-            ],
-            PatentSignalKind::FormulationDosing,
-        ),
-        (
-            &[
-                "process for preparing", "process for the preparation", "method of manufacturing",
-                "synthetic process", "large-scale synthesis", "purification process",
-                "intermediates for", "scalable synthesis",
-            ],
-            PatentSignalKind::ProcessChemistryCmc,
-        ),
-        (
-            &[
-                "compounds", "inhibitors of", "agonists of", "antagonists of",
-                "antibodies binding", "monoclonal antibody", "conjugates", "methods of treating",
-            ],
-            PatentSignalKind::CompositionOfMatter,
-        ),
-    ];
-    for &(keywords, kind) in RULES {
-        if crate::engine::math::has_any(&combined, keywords) {
-            return kind;
-        }
+fn ext_kind(tr: &TrialRegistryRecord) -> Option<EP> {
+    let (tl, st) = (
+        tr.title.to_ascii_lowercase(),
+        tr.study_type.as_deref().unwrap_or("").to_ascii_lowercase(),
+    );
+    if has_pipe(&st, "expanded_access|expanded access")
+        || has_pipe(
+            &tl,
+            "expanded access|compassionate use|early access program|managed access|(eap)| eap ",
+        )
+    {
+        Some(EP::ExpandedAccessProgram)
+    } else if has_pipe(
+        &tl,
+        "open-label extension|open label extension|long-term extension|long term extension|extension study|(ole)| ole ",
+    ) || tl.ends_with(" ole")
+    {
+        Some(EP::OpenLabelExtension)
+    } else if has_pipe(
+        &tl,
+        "rollover|roll-over|long-term follow-up|long term follow-up",
+    ) {
+        Some(EP::RolloverStudy)
+    } else {
+        None
     }
-    PatentSignalKind::Other
 }
 
-// ---------------------------------------------------------------------------
-// Pillar 1: Mid-Trial OLE / EAP Spawn Detector
-// ---------------------------------------------------------------------------
-
-fn detect_extension_kind(trial: &TrialRegistryRecord) -> Option<ExtensionProgramKind> {
-    let title = trial.title.to_ascii_lowercase();
-    let study_type = trial
-        .study_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if study_type.contains("expanded_access")
-        || study_type.contains("expanded access")
-        || title.contains("expanded access")
-        || title.contains("compassionate use")
-        || title.contains("early access program")
-        || title.contains("managed access")
-        || title.contains("(eap)")
-        || title.contains(" eap ")
-    {
-        return Some(ExtensionProgramKind::ExpandedAccessProgram);
-    }
-
-    if title.contains("open-label extension")
-        || title.contains("open label extension")
-        || title.contains("long-term extension")
-        || title.contains("long term extension")
-        || title.contains("extension study")
-        || title.contains("(ole)")
-        || title.contains(" ole ")
-        || title.ends_with(" ole")
-    {
-        return Some(ExtensionProgramKind::OpenLabelExtension);
-    }
-
-    if title.contains("rollover")
-        || title.contains("roll-over")
-        || title.contains("long-term follow-up")
-        || title.contains("long term follow-up")
-    {
-        return Some(ExtensionProgramKind::RolloverStudy);
-    }
-
-    None
-}
-
-fn is_inactive_or_cancelled_status(status: Option<&str>) -> bool {
-    let s = status.unwrap_or("").trim().to_ascii_uppercase();
+fn inactive_st(s: Option<&str>) -> bool {
     matches!(
-        s.as_str(),
+        s.unwrap_or("").trim().to_ascii_uppercase().as_str(),
         "TERMINATED" | "WITHDRAWN" | "SUSPENDED" | "NO_LONGER_AVAILABLE"
     )
 }
 
-/// Pillar 1: Detect mid-trial Open-Label Extension (OLE), Expanded Access Program
-/// (EAP), or rollover studies spawned prior to parent pivotal readout.
 #[must_use]
 pub fn evaluate_ole_eap_spawns(
     trials: &[TrialRegistryRecord],
-    pivotal_readout_date: Option<NaiveDate>,
+    piv_d: Option<NaiveDate>,
 ) -> OleEapAssessment {
-    // Index non-extension trials by NCT ID for explicit parent lookup
-    let by_nct: BTreeMap<String, &TrialRegistryRecord> = trials
+    let by_nct: BTreeMap<_, _> = trials
         .iter()
         .map(|t| (t.nct_id.trim().to_ascii_uppercase(), t))
         .collect();
-
-    // Fallback parent readout date: explicit pivotal_readout_date, else latest
-    // non-extension trial primary completion date.
-    let fallback_parent: Option<(Option<String>, NaiveDate)> =
-        pivotal_readout_date.map(|d| (None, d)).or_else(|| {
-            trials
-                .iter()
-                .filter(|t| detect_extension_kind(t).is_none())
-                .filter_map(|t| {
-                    t.primary_completion_date
-                        .map(|d| (Some(t.nct_id.clone()), d))
-                })
-                .max_by_key(|(_, d)| *d)
-        });
-
-    let mut events = Vec::new();
-    let mut pre_readout_count: u32 = 0;
-    let mut eap_pre_readout = false;
-    let mut max_lead_days: i64 = 0;
-
-    for trial in trials {
-        if is_inactive_or_cancelled_status(trial.status.as_deref()) {
-            continue;
-        }
-        let Some(kind) = detect_extension_kind(trial) else {
-            continue;
-        };
-
-        let spawn_date = trial.first_posted_date.or(trial.start_date);
-        let (parent_nct_id, parent_pcd) = if let Some(parent_id) = &trial.linked_parent_nct_id {
-            let norm = parent_id.trim().to_ascii_uppercase();
-            let pcd = by_nct
-                .get(&norm)
-                .and_then(|p| p.primary_completion_date)
-                .or(pivotal_readout_date);
-            (Some(norm), pcd)
-        } else if let Some((ref fallback_id, d)) = fallback_parent {
-            (fallback_id.clone(), Some(d))
+    let fb = piv_d.map(|d| (None, d)).or_else(|| {
+        trials
+            .iter()
+            .filter(|t| ext_kind(t).is_none())
+            .filter_map(|t| {
+                t.primary_completion_date
+                    .map(|d| (Some(t.nct_id.clone()), d))
+            })
+            .max_by_key(|(_, d)| *d)
+    });
+    let (mut evs, mut pre, mut eap_pre, mut ml) = (Vec::new(), 0u32, false, 0i64);
+    for t in trials.iter().filter(|t| !inactive_st(t.status.as_deref())) {
+        let Some(kind) = ext_kind(t) else { continue };
+        let sd = t.first_posted_date.or(t.start_date);
+        let (pnct, ppcd) = if let Some(pid) = &t.linked_parent_nct_id {
+            let n = pid.trim().to_ascii_uppercase();
+            (
+                Some(n.clone()),
+                by_nct
+                    .get(&n)
+                    .and_then(|p| p.primary_completion_date)
+                    .or(piv_d),
+            )
+        } else if let Some((ref fid, d)) = fb {
+            (fid.clone(), Some(d))
         } else {
             (None, None)
         };
-
-        let days_before_readout = match (spawn_date, parent_pcd) {
-            (Some(sd), Some(pcd)) => Some((pcd - sd).num_days()),
-            _ => None,
-        };
-
-        let is_pre_readout = days_before_readout.is_some_and(|days| days > 0);
-        if is_pre_readout {
-            pre_readout_count += 1;
-            if kind == ExtensionProgramKind::ExpandedAccessProgram {
-                eap_pre_readout = true;
-            }
-            if let Some(days) = days_before_readout {
-                max_lead_days = max_lead_days.max(days);
-            }
+        let dbr = sd.zip(ppcd).map(|(s, p)| (p - s).num_days());
+        if let Some(d) = dbr.filter(|&d| d > 0) {
+            pre += 1;
+            eap_pre |= kind == EP::ExpandedAccessProgram;
+            ml = ml.max(d);
         }
-
-        let rationale = match days_before_readout {
-            Some(days) if days > 0 => format!(
-                "{} ({}) spawned {} days before primary readout — signals internal confidence in ongoing efficacy/tolerability.",
-                kind.label(),
-                trial.nct_id,
-                days
+        let (kl, nid) = (kind.label(), &t.nct_id);
+        let rat = match dbr {
+            Some(d) if d > 0 => format!(
+                "{kl} ({nid}) spawned {d} days before primary readout — signals internal confidence in ongoing efficacy/tolerability."
             ),
-            Some(days) => format!(
-                "{} ({}) posted {} days after primary completion date (post-readout extension).",
-                kind.label(),
-                trial.nct_id,
-                days.abs()
-            ),
+            Some(d) => {
+                let da = d.abs();
+                format!(
+                    "{kl} ({nid}) posted {da} days after primary completion date (post-readout extension)."
+                )
+            }
             None => format!(
-                "{} ({}) detected without complete spawn/readout dates for lead-time verification.",
-                kind.label(),
-                trial.nct_id
+                "{kl} ({nid}) detected without complete spawn/readout dates for lead-time verification."
             ),
         };
-
-        events.push(OleEapSpawnEvent {
-            nct_id: trial.nct_id.clone(),
+        evs.push(OleEapSpawnEvent {
+            nct_id: nid.clone(),
             kind,
-            parent_nct_id,
-            spawn_date,
-            parent_primary_completion_date: parent_pcd,
-            days_before_readout,
-            rationale,
+            parent_nct_id: pnct,
+            spawn_date: sd,
+            parent_primary_completion_date: ppcd,
+            days_before_readout: dbr,
+            rationale: rat,
         });
     }
-
-    let total_extension_count = events.len() as u32;
-    let sub_score = if pre_readout_count >= 2 {
-        let mut s = dec!(92);
-        if eap_pre_readout {
-            s += dec!(4);
-        }
-        if max_lead_days >= 90 {
-            s += dec!(4);
-        }
-        clamp_score(s)
-    } else if pre_readout_count == 1 {
-        let mut s = dec!(80);
-        if eap_pre_readout {
-            s += dec!(6);
-        }
-        if max_lead_days >= 60 {
-            s += dec!(4);
-        }
-        clamp_score(s)
-    } else if total_extension_count > 0 {
-        let extra = Decimal::from((total_extension_count - 1).min(2)) * dec!(4);
-        clamp_score(dec!(62) + extra)
+    let tot = evs.len() as u32;
+    let sub = if pre >= 2 {
+        clamp_score(
+            dec!(92)
+                + pick(eap_pre, dec!(4), Decimal::ZERO)
+                + pick(ml >= 90, dec!(4), Decimal::ZERO),
+        )
+    } else if pre == 1 {
+        clamp_score(
+            dec!(80)
+                + pick(eap_pre, dec!(6), Decimal::ZERO)
+                + pick(ml >= 60, dec!(4), Decimal::ZERO),
+        )
+    } else if tot > 0 {
+        clamp_score(dec!(62) + Decimal::from((tot - 1).min(2)) * dec!(4))
     } else {
-        NEUTRAL_SCORE
+        NEUTRAL
     };
-
     OleEapAssessment {
-        spawn_detected: total_extension_count > 0,
-        pre_readout_spawn_count: pre_readout_count,
-        total_extension_count,
-        events,
-        sub_score,
+        spawn_detected: tot > 0,
+        pre_readout_spawn_count: pre,
+        total_extension_count: tot,
+        events: evs,
+        sub_score: sub,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pillar 2: Pull-In + Upsize Divergence
-// ---------------------------------------------------------------------------
-
-fn phase_rank(phase: Option<&str>) -> Option<u8> {
-    let p = phase?.trim().to_ascii_uppercase().replace([' ', '-'], "");
-    if p.contains("PHASE3") && p.contains("PHASE2") || p.contains("2/3") {
+fn p_rank(ph: Option<&str>) -> Option<u8> {
+    let p = ph?.trim().to_ascii_uppercase().replace([' ', '-'], "");
+    if (p.contains("PHASE3") && p.contains("PHASE2")) || p.contains("2/3") {
         Some(4)
     } else if p.contains("PHASE3") || p == "3" || p == "III" {
         Some(5)
-    } else if p.contains("PHASE2") && p.contains("PHASE1") || p.contains("1/2") {
+    } else if (p.contains("PHASE2") && p.contains("PHASE1")) || p.contains("1/2") {
         Some(2)
     } else if p.contains("PHASE2") || p == "2" || p == "II" {
         Some(3)
@@ -444,381 +283,261 @@ fn phase_rank(phase: Option<&str>) -> Option<u8> {
     }
 }
 
-/// Pillar 2: Detect simultaneous primary completion date pull-in + enrollment
-/// upsize (or Phase 2 -> 2/3 expansion) vs. bearish push-out + downsize.
 #[must_use]
 pub fn evaluate_pull_in_upsize(deltas: &[TrialTrajectoryDelta]) -> PullInUpsizeAssessment {
     if deltas.is_empty() {
         return PullInUpsizeAssessment {
-            overall_classification: DivergenceClassification::Neutral,
+            overall_classification: DC::Neutral,
             bullish_divergences: 0,
             bearish_divergences: 0,
             findings: Vec::new(),
-            sub_score: NEUTRAL_SCORE,
+            sub_score: NEUTRAL,
         };
     }
-
-    let mut findings = Vec::with_capacity(deltas.len());
-    let mut score_sum = Decimal::ZERO;
-    let mut bullish_divergences: u32 = 0;
-    let mut bearish_divergences: u32 = 0;
-    let mut has_bullish_pull_in_upsize = false;
-    let mut has_bullish_phase_expansion = false;
-    let mut has_bearish_push_out_downsize = false;
-    let mut has_bullish_single = false;
-    let mut has_bearish_single = false;
-    let mut has_mixed = false;
-
-    for delta in deltas {
-        let date_shift_days = match (
-            delta.previous_primary_completion,
-            delta.current_primary_completion,
-        ) {
-            (Some(prev), Some(curr)) => Some((curr - prev).num_days()),
-            _ => None,
-        };
-
-        let (enrollment_delta, enrollment_delta_pct) =
-            match (delta.previous_enrollment, delta.current_enrollment) {
-                (Some(prev), Some(curr)) if prev > 0 => {
-                    let diff = i64::from(curr) - i64::from(prev);
-                    let pct = (Decimal::from(diff) * dec!(100) / Decimal::from(prev)).round_dp(2);
-                    (Some(diff), Some(pct))
-                }
-                (Some(prev), Some(curr)) => (Some(i64::from(curr) - i64::from(prev)), None),
-                _ => (None, None),
-            };
-
-        let phase_expanded = match (
-            phase_rank(delta.previous_phase.as_deref()),
-            phase_rank(delta.current_phase.as_deref()),
-        ) {
-            (Some(prev), Some(curr)) => curr > prev,
-            _ => false,
-        };
-
-        let pulled_in = date_shift_days.is_some_and(|d| d <= -30);
-        let pushed_out = date_shift_days.is_some_and(|d| d >= 45);
-        let upsized = enrollment_delta_pct.is_some_and(|p| p >= dec!(10))
-            || enrollment_delta.is_some_and(|d| d >= 20);
-        let downsized = enrollment_delta_pct.is_some_and(|p| p <= dec!(-10))
-            || enrollment_delta.is_some_and(|d| d <= -20);
-
-        let (classification, finding_score, rationale) = if pulled_in && (upsized || phase_expanded)
-        {
-            bullish_divergences += 1;
-            has_bullish_pull_in_upsize = true;
-            let mut s = dec!(92);
-            if date_shift_days.is_some_and(|d| d <= -90)
-                && enrollment_delta_pct.is_some_and(|p| p >= dec!(20))
-            {
-                s += dec!(6);
+    let (mut finds, mut sum, mut bn, mut rn) =
+        (Vec::with_capacity(deltas.len()), Decimal::ZERO, 0u32, 0u32);
+    let (mut bpu, mut bpd, mut bpe, mut bs, mut brs, mut mix) =
+        (false, false, false, false, false, false);
+    for d in deltas {
+        let sh = d
+            .previous_primary_completion
+            .zip(d.current_primary_completion)
+            .map(|(p, c)| (c - p).num_days());
+        let (ed, edp) = match (d.previous_enrollment, d.current_enrollment) {
+            (Some(p), Some(c)) if p > 0 => {
+                let df = i64::from(c) - i64::from(p);
+                (
+                    Some(df),
+                    Some((Decimal::from(df) * dec!(100) / Decimal::from(p)).round_dp(2)),
+                )
             }
+            (Some(p), Some(c)) => (Some(i64::from(c) - i64::from(p)), None),
+            _ => (None, None),
+        };
+        let pe = p_rank(d.previous_phase.as_deref())
+            .zip(p_rank(d.current_phase.as_deref()))
+            .is_some_and(|(p, c)| c > p);
+        let (pi, po) = (sh.is_some_and(|x| x <= -30), sh.is_some_and(|x| x >= 45));
+        let (up, dn) = (
+            edp.is_some_and(|p| p >= dec!(10)) || ed.is_some_and(|x| x >= 20),
+            edp.is_some_and(|p| p <= dec!(-10)) || ed.is_some_and(|x| x <= -20),
+        );
+        let nid = &d.nct_id;
+        let (cls, sc, rat) = if pi && (up || pe) {
+            (bn, bpu) = (bn + 1, true);
+            let bon = pick(
+                sh.is_some_and(|x| x <= -90) && edp.is_some_and(|p| p >= dec!(20)),
+                dec!(6),
+                Decimal::ZERO,
+            );
+            let sa = sh.unwrap_or(0).abs();
             (
-                DivergenceClassification::BullishPullInUpsize,
-                clamp_score(s),
+                DC::BullishPullInUpsize,
+                clamp_score(dec!(92) + bon),
                 format!(
-                    "{} pulled primary completion in by {} days while expanding enrollment/scope — strong operational acceleration.",
-                    delta.nct_id,
-                    date_shift_days.unwrap_or(0).abs()
+                    "{nid} pulled primary completion in by {sa} days while expanding enrollment/scope — strong operational acceleration."
                 ),
             )
-        } else if pushed_out && downsized {
-            bearish_divergences += 1;
-            has_bearish_push_out_downsize = true;
-            let mut s = dec!(14);
-            if date_shift_days.is_some_and(|d| d >= 120)
-                && enrollment_delta_pct.is_some_and(|p| p <= dec!(-20))
-            {
-                s -= dec!(6);
-            }
+        } else if po && dn {
+            (rn, bpd) = (rn + 1, true);
+            let pen = pick(
+                sh.is_some_and(|x| x >= 120) && edp.is_some_and(|p| p <= dec!(-20)),
+                dec!(6),
+                Decimal::ZERO,
+            );
+            let sv = sh.unwrap_or(0);
             (
-                DivergenceClassification::BearishPushOutDownsize,
-                clamp_score(s),
+                DC::BearishPushOutDownsize,
+                clamp_score(dec!(14) - pen),
                 format!(
-                    "{} pushed primary completion out by {} days while cutting enrollment — retrenchment / enrollment-difficulty warning.",
-                    delta.nct_id,
-                    date_shift_days.unwrap_or(0)
+                    "{nid} pushed primary completion out by {sv} days while cutting enrollment — retrenchment / enrollment-difficulty warning."
                 ),
             )
-        } else if phase_expanded && !pushed_out && !downsized {
-            bullish_divergences += 1;
-            has_bullish_phase_expansion = true;
+        } else if pe && !po && !dn {
+            (bn, bpe) = (bn + 1, true);
+            let (pp, cp) = (
+                d.previous_phase.as_deref().unwrap_or("prior"),
+                d.current_phase.as_deref().unwrap_or("current"),
+            );
             (
-                DivergenceClassification::BullishPhaseExpansion,
+                DC::BullishPhaseExpansion,
                 dec!(84),
-                format!(
-                    "{} expanded trial phase ({} -> {}) without timeline slippage.",
-                    delta.nct_id,
-                    delta.previous_phase.as_deref().unwrap_or("prior"),
-                    delta.current_phase.as_deref().unwrap_or("current")
-                ),
+                format!("{nid} expanded trial phase ({pp} -> {cp}) without timeline slippage."),
             )
-        } else if (pulled_in && downsized)
-            || (pushed_out && upsized)
-            || (phase_expanded && (pushed_out || downsized))
-        {
-            has_mixed = true;
+        } else if (pi && dn) || (po && up) || (pe && (po || dn)) {
+            mix = true;
             (
-                DivergenceClassification::MixedSignal,
+                DC::MixedSignal,
                 dec!(48),
                 format!(
-                    "{} shows mixed trajectory adjustments (timeline vs. enrollment/phase moving in opposite directions).",
-                    delta.nct_id
+                    "{nid} shows mixed trajectory adjustments (timeline vs. enrollment/phase moving in opposite directions)."
                 ),
             )
-        } else if pulled_in || upsized {
-            bullish_divergences += 1;
-            has_bullish_single = true;
+        } else if pi || up {
+            (bn, bs) = (bn + 1, true);
+            let w = pick(pi, "timeline pull-in", "enrollment upsize");
             (
-                DivergenceClassification::BullishSingleSignal,
+                DC::BullishSingleSignal,
                 dec!(68),
-                format!(
-                    "{} shows a single bullish operational adjustment ({}).",
-                    delta.nct_id,
-                    if pulled_in {
-                        "timeline pull-in"
-                    } else {
-                        "enrollment upsize"
-                    }
-                ),
+                format!("{nid} shows a single bullish operational adjustment ({w})."),
             )
-        } else if pushed_out || downsized {
-            bearish_divergences += 1;
-            has_bearish_single = true;
+        } else if po || dn {
+            (rn, brs) = (rn + 1, true);
+            let w = pick(po, "timeline push-out", "enrollment downsize");
             (
-                DivergenceClassification::BearishSingleSignal,
+                DC::BearishSingleSignal,
                 dec!(32),
-                format!(
-                    "{} shows a single bearish operational adjustment ({}).",
-                    delta.nct_id,
-                    if pushed_out {
-                        "timeline push-out"
-                    } else {
-                        "enrollment downsize"
-                    }
-                ),
+                format!("{nid} shows a single bearish operational adjustment ({w})."),
             )
         } else {
             (
-                DivergenceClassification::Neutral,
-                NEUTRAL_SCORE,
-                format!(
-                    "{} has no material primary completion or enrollment divergence.",
-                    delta.nct_id
-                ),
+                DC::Neutral,
+                NEUTRAL,
+                format!("{nid} has no material primary completion or enrollment divergence."),
             )
         };
-
-        score_sum += finding_score;
-        findings.push(TrialDivergenceFinding {
-            nct_id: delta.nct_id.clone(),
-            date_shift_days,
-            enrollment_delta,
-            enrollment_delta_pct,
-            phase_expanded,
-            classification,
-            rationale,
+        sum += sc;
+        finds.push(TrialDivergenceFinding {
+            nct_id: nid.clone(),
+            date_shift_days: sh,
+            enrollment_delta: ed,
+            enrollment_delta_pct: edp,
+            phase_expanded: pe,
+            classification: cls,
+            rationale: rat,
         });
     }
-
-    let sub_score = clamp_score(score_sum / Decimal::from(findings.len() as u64));
-
-    let overall_classification = match (
-        has_bullish_pull_in_upsize,
-        has_bearish_push_out_downsize,
-        has_bullish_phase_expansion,
-        has_bullish_single,
-        has_bearish_single,
-        has_mixed,
-    ) {
-        (true, true, _, _, _, _) => DivergenceClassification::MixedSignal,
-        (true, false, _, _, _, _) => DivergenceClassification::BullishPullInUpsize,
-        (false, true, _, _, _, _) => DivergenceClassification::BearishPushOutDownsize,
-        (false, false, true, _, false, _) => DivergenceClassification::BullishPhaseExpansion,
-        (false, false, true, _, true, _) => DivergenceClassification::MixedSignal,
-        (false, false, false, true, true, _) => DivergenceClassification::MixedSignal,
-        (false, false, false, true, false, _) => DivergenceClassification::BullishSingleSignal,
-        (false, false, false, false, true, _) => DivergenceClassification::BearishSingleSignal,
-        (false, false, false, false, false, true) => DivergenceClassification::MixedSignal,
-        (false, false, false, false, false, false) => DivergenceClassification::Neutral,
+    let overall = match (bpu, bpd, bpe, bs, brs, mix) {
+        (true, true, _, _, _, _)
+        | (false, false, true, _, true, _)
+        | (false, false, false, true, true, _)
+        | (false, false, false, false, false, true) => DC::MixedSignal,
+        (true, false, _, _, _, _) => DC::BullishPullInUpsize,
+        (false, true, _, _, _, _) => DC::BearishPushOutDownsize,
+        (false, false, true, _, false, _) => DC::BullishPhaseExpansion,
+        (false, false, false, true, false, _) => DC::BullishSingleSignal,
+        (false, false, false, false, true, _) => DC::BearishSingleSignal,
+        _ => DC::Neutral,
     };
-
     PullInUpsizeAssessment {
-        overall_classification,
-        bullish_divergences,
-        bearish_divergences,
-        findings,
-        sub_score,
+        overall_classification: overall,
+        bullish_divergences: bn,
+        bearish_divergences: rn,
+        sub_score: clamp_score(sum / Decimal::from(finds.len() as u64)),
+        findings: finds,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pillar 3: Academic IIT & Tier-1 Center Velocity
-// ---------------------------------------------------------------------------
-
-fn is_academic_sponsor(trial: &TrialRegistryRecord, primary_sponsor: &str) -> bool {
-    if trial.is_investigator_initiated {
-        return true;
-    }
-    let trial_sponsor = trial.sponsor.trim().to_ascii_lowercase();
-    let main_sponsor = primary_sponsor.trim().to_ascii_lowercase();
-    if trial_sponsor.is_empty() || (!main_sponsor.is_empty() && trial_sponsor == main_sponsor) {
-        return false;
-    }
-    match_tier1_center(&trial.sponsor).is_some()
-        || trial_sponsor.contains("university")
-        || trial_sponsor.contains("hospital")
-        || trial_sponsor.contains("cancer center")
-        || trial_sponsor.contains("medical center")
-        || trial_sponsor.contains("institute")
-}
-
-/// Pillar 3: Score independent investigator-initiated trials (IITs), Tier-1
-/// center clustering, and 12-month academic publication velocity.
 #[must_use]
 pub fn evaluate_academic_velocity(
     trials: &[TrialRegistryRecord],
     works: &[AcademicWorkRecord],
-    sponsor_name: &str,
-    as_of_date: NaiveDate,
+    sponsor: &str,
+    as_of: NaiveDate,
 ) -> AcademicVelocityAssessment {
-    let mut center_map: BTreeMap<&'static str, (u32, u32)> = BTreeMap::new();
-    let mut iit_trial_count: u32 = 0;
-
-    for trial in trials {
-        if is_inactive_or_cancelled_status(trial.status.as_deref()) {
+    let (mut cmap, mut iit, ms) = (
+        BTreeMap::<&'static str, (u32, u32)>::new(),
+        0u32,
+        sponsor.trim().to_ascii_lowercase(),
+    );
+    for t in trials.iter().filter(|t| !inactive_st(t.status.as_deref())) {
+        let ts = t.sponsor.trim().to_ascii_lowercase();
+        let acad = t.is_investigator_initiated
+            || (!ts.is_empty()
+                && (ms.is_empty() || ts != ms)
+                && (match_tier1_center(&t.sponsor).is_some()
+                    || has_pipe(
+                        &ts,
+                        "university|hospital|cancer center|medical center|institute",
+                    )));
+        if !acad {
             continue;
         }
-        let is_iit = is_academic_sponsor(trial, sponsor_name);
-        if is_iit {
-            iit_trial_count += 1;
-            let mut matched_in_trial = std::collections::BTreeSet::new();
-            if let Some(center) = match_tier1_center(&trial.sponsor) {
-                matched_in_trial.insert(center);
-            }
-            for inst in &trial.lead_institutions {
-                if let Some(center) = match_tier1_center(inst) {
-                    matched_in_trial.insert(center);
-                }
-            }
-            for center in matched_in_trial {
-                center_map.entry(center).or_insert((0, 0)).0 += 1;
-            }
+        iit += 1;
+        for c in std::iter::once(t.sponsor.as_str())
+            .chain(t.lead_institutions.iter().map(String::as_str))
+            .filter_map(match_tier1_center)
+            .collect::<BTreeSet<_>>()
+        {
+            cmap.entry(c).or_insert((0, 0)).0 += 1;
         }
     }
-
-    let mut recent_works_12m: u32 = 0;
-    let mut prior_works_12m: u32 = 0;
-    let current_year = as_of_date
-        .format("%Y")
-        .to_string()
-        .parse::<i32>()
-        .unwrap_or(2026);
-
-    for work in works {
-        let is_recent = work
+    let (mut rw, mut pw, cy) = (0u32, 0u32, as_of.year());
+    for w in works {
+        if w.publication_date
+            .map_or(w.publication_year == Some(cy), |d| {
+                within_days(as_of, d, 0, 365)
+            })
+        {
+            rw += 1;
+        } else if w
             .publication_date
-            .map_or(work.publication_year == Some(current_year), |d| {
-                crate::engine::math::within_days(as_of_date, d, 0, 365)
-            });
-        let is_prior = work
-            .publication_date
-            .map_or(work.publication_year == Some(current_year - 1), |d| {
-                crate::engine::math::within_days(as_of_date, d, 366, 730)
-            });
-
-        if is_recent {
-            recent_works_12m += 1;
-        } else if is_prior {
-            prior_works_12m += 1;
+            .map_or(w.publication_year == Some(cy - 1), |d| {
+                within_days(as_of, d, 366, 730)
+            })
+        {
+            pw += 1;
         }
-
-        let mut matched_in_work = std::collections::BTreeSet::new();
-        for inst in &work.institutions {
-            if let Some(center) = match_tier1_center(inst) {
-                matched_in_work.insert(center);
-            }
-        }
-        for center in matched_in_work {
-            center_map.entry(center).or_insert((0, 0)).1 += 1;
+        for c in w
+            .institutions
+            .iter()
+            .filter_map(|i| match_tier1_center(i))
+            .collect::<BTreeSet<_>>()
+        {
+            cmap.entry(c).or_insert((0, 0)).1 += 1;
         }
     }
-
-    let velocity_ratio = if prior_works_12m > 0 {
-        Some((Decimal::from(recent_works_12m) / Decimal::from(prior_works_12m)).round_dp(2))
-    } else {
-        None
-    };
-
-    let mut tier1_hits: Vec<Tier1CenterHit> = center_map
+    let vr = (pw > 0).then(|| (Decimal::from(rw) / Decimal::from(pw)).round_dp(2));
+    let mut hits: Vec<_> = cmap
         .into_iter()
-        .map(|(canonical, (iit_count, work_count))| Tier1CenterHit {
-            canonical_center: canonical.to_string(),
-            iit_trial_count: iit_count,
-            academic_work_count: work_count,
+        .map(|(c, (i, w))| Tier1CenterHit {
+            canonical_center: c.into(),
+            iit_trial_count: i,
+            academic_work_count: w,
         })
         .collect();
-    tier1_hits.sort_by(|a, b| {
+    hits.sort_by(|a, b| {
         (b.iit_trial_count + b.academic_work_count)
             .cmp(&(a.iit_trial_count + a.academic_work_count))
             .then_with(|| a.canonical_center.cmp(&b.canonical_center))
     });
-
-    let distinct_tier1_centers = tier1_hits.len() as u32;
-
-    let sub_score = if iit_trial_count == 0 && works.is_empty() {
-        NEUTRAL_SCORE
+    let dc = hits.len() as u32;
+    let sub = if iit == 0 && works.is_empty() {
+        NEUTRAL
     } else {
-        let mut s = NEUTRAL_SCORE;
-        s += Decimal::from(iit_trial_count.min(3)) * dec!(8);
-        s += Decimal::from(distinct_tier1_centers.min(4)) * dec!(5);
-
-        if let Some(ratio) = velocity_ratio {
-            if ratio >= dec!(2) && recent_works_12m >= 2 {
-                s += dec!(12);
-            } else if ratio >= dec!(1.25) {
-                s += dec!(6);
-            } else if ratio <= dec!(0.5) && prior_works_12m >= 3 {
-                s -= dec!(10);
-            }
-        } else if recent_works_12m >= 2 {
-            s += dec!(8);
-        } else if recent_works_12m == 1 {
-            s += dec!(3);
-        }
-
-        clamp_score(s)
+        let b = match vr {
+            Some(r) if r >= dec!(2) && rw >= 2 => dec!(12),
+            Some(r) if r >= dec!(1.25) => dec!(6),
+            Some(r) if r <= dec!(0.5) && pw >= 3 => dec!(-10),
+            None if rw >= 2 => dec!(8),
+            None if rw == 1 => dec!(3),
+            _ => Decimal::ZERO,
+        };
+        clamp_score(
+            NEUTRAL + Decimal::from(iit.min(3)) * dec!(8) + Decimal::from(dc.min(4)) * dec!(5) + b,
+        )
     };
-
     AcademicVelocityAssessment {
-        iit_trial_count,
-        recent_works_12m,
-        prior_works_12m,
-        velocity_ratio,
-        distinct_tier1_centers,
-        tier1_hits,
-        sub_score,
+        iit_trial_count: iit,
+        recent_works_12m: rw,
+        prior_works_12m: pw,
+        velocity_ratio: vr,
+        distinct_tier1_centers: dc,
+        tier1_hits: hits,
+        sub_score: sub,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pillar 4: Pre-Readout Commercial / CMC Hiring Buildout
-// ---------------------------------------------------------------------------
-
-/// Pillar 4: Compute commercial/launch/MSL/market-access/CMC job share and
-/// hiring velocity ahead of pivotal readout.
 #[must_use]
 pub fn evaluate_hiring_buildout(
-    postings: &[JobPostingRecord],
-    as_of_date: NaiveDate,
-    pivotal_readout_date: Option<NaiveDate>,
+    posts: &[JobPostingRecord],
+    as_of: NaiveDate,
+    piv_d: Option<NaiveDate>,
 ) -> HiringBuildoutAssessment {
-    let days_to_pivotal_readout = pivotal_readout_date.map(|d| (d - as_of_date).num_days());
-    let is_pre_readout_window = days_to_pivotal_readout.is_some_and(|d| (1..=365).contains(&d));
-
-    let total_open_roles = postings.len() as u32;
-    if total_open_roles == 0 {
+    let dt = piv_d.map(|d| (d - as_of).num_days());
+    let pre_w = dt.is_some_and(|d| (1..=365).contains(&d));
+    let tot = posts.len() as u32;
+    if tot == 0 {
         return HiringBuildoutAssessment {
             total_open_roles: 0,
             commercial_launch_roles: 0,
@@ -827,109 +546,79 @@ pub fn evaluate_hiring_buildout(
             rd_roles: 0,
             commercial_cmc_share_pct: Decimal::ZERO,
             recent_90d_commercial_cmc_roles: 0,
-            days_to_pivotal_readout,
-            is_pre_readout_window,
-            sub_score: NEUTRAL_SCORE,
+            days_to_pivotal_readout: dt,
+            is_pre_readout_window: pre_w,
+            sub_score: NEUTRAL,
         };
     }
-
-    let mut commercial_launch_roles: u32 = 0;
-    let mut cmc_manufacturing_roles: u32 = 0;
-    let mut regulatory_med_affairs_roles: u32 = 0;
-    let mut rd_roles: u32 = 0;
-    let mut recent_90d_commercial_cmc_roles: u32 = 0;
-
-    for job in postings {
-        let is_launch_readiness = match job.category {
-            JobFunctionCategory::CommercialLaunch => {
-                commercial_launch_roles += 1;
+    let (mut cm, mut mc, mut rg, mut rd, mut r90) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for j in posts {
+        let launch = match j.category {
+            JF::CommercialLaunch => {
+                cm += 1;
                 true
             }
-            JobFunctionCategory::CmcManufacturing => {
-                cmc_manufacturing_roles += 1;
+            JF::CmcManufacturing => {
+                mc += 1;
                 true
             }
-            JobFunctionCategory::RegulatoryMedicalAffairs => {
-                regulatory_med_affairs_roles += 1;
+            JF::RegulatoryMedicalAffairs => {
+                rg += 1;
                 true
             }
-            JobFunctionCategory::ResearchDevelopment => {
-                rd_roles += 1;
+            JF::ResearchDevelopment => {
+                rd += 1;
                 false
             }
-            JobFunctionCategory::GeneralAdmin => false,
+            JF::GeneralAdmin => false,
         };
-
-        if is_launch_readiness
-            && let Some(posted) = job.posted_date
-            && crate::engine::math::within_days(as_of_date, posted, 0, 90)
-        {
-            recent_90d_commercial_cmc_roles += 1;
+        if launch && j.posted_date.is_some_and(|p| within_days(as_of, p, 0, 90)) {
+            r90 += 1;
         }
     }
-
-    let launch_readiness_roles =
-        commercial_launch_roles + cmc_manufacturing_roles + regulatory_med_affairs_roles;
-    let commercial_cmc_share_pct = (Decimal::from(launch_readiness_roles) * dec!(100)
-        / Decimal::from(total_open_roles))
-    .round_dp(2);
-
-    let mut s = NEUTRAL_SCORE;
-    if commercial_cmc_share_pct >= dec!(50) {
-        s += dec!(22);
-    } else if commercial_cmc_share_pct >= dec!(35) {
-        s += dec!(15);
-    } else if commercial_cmc_share_pct >= dec!(20) {
-        s += dec!(8);
-    } else if commercial_cmc_share_pct < dec!(10) && total_open_roles >= 5 && is_pre_readout_window
-    {
-        s -= dec!(12);
-    }
-
-    // Dual commercial + CMC hiring synergy
-    if commercial_launch_roles >= 2 && cmc_manufacturing_roles >= 1 {
+    let sh = (Decimal::from(cm + mc + rg) * dec!(100) / Decimal::from(tot)).round_dp(2);
+    let mut s = NEUTRAL
+        + if sh >= dec!(50) {
+            dec!(22)
+        } else if sh >= dec!(35) {
+            dec!(15)
+        } else if sh >= dec!(20) {
+            dec!(8)
+        } else {
+            pick(sh < dec!(10) && tot >= 5 && pre_w, dec!(-12), Decimal::ZERO)
+        };
+    if cm >= 2 && mc >= 1 {
         s += dec!(10);
     }
-
-    // Recent 90-day velocity
-    if recent_90d_commercial_cmc_roles >= 5 {
-        s += dec!(10);
-    } else if recent_90d_commercial_cmc_roles >= 2 {
-        s += dec!(5);
-    }
-
-    // Pre-readout timing amplification
-    if is_pre_readout_window && commercial_cmc_share_pct >= dec!(25) {
+    s += if r90 >= 5 {
+        dec!(10)
+    } else {
+        pick(r90 >= 2, dec!(5), Decimal::ZERO)
+    };
+    if pre_w && sh >= dec!(25) {
         s += dec!(8);
     }
-
     HiringBuildoutAssessment {
-        total_open_roles,
-        commercial_launch_roles,
-        cmc_manufacturing_roles,
-        regulatory_med_affairs_roles,
-        rd_roles,
-        commercial_cmc_share_pct,
-        recent_90d_commercial_cmc_roles,
-        days_to_pivotal_readout,
-        is_pre_readout_window,
+        total_open_roles: tot,
+        commercial_launch_roles: cm,
+        cmc_manufacturing_roles: mc,
+        regulatory_med_affairs_roles: rg,
+        rd_roles: rd,
+        commercial_cmc_share_pct: sh,
+        recent_90d_commercial_cmc_roles: r90,
+        days_to_pivotal_readout: dt,
+        is_pre_readout_window: pre_w,
         sub_score: clamp_score(s),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pillar 5: Late-Stage Polymorph / Formulation Patent Signal
-// ---------------------------------------------------------------------------
-
-/// Pillar 5: Score crystalline/polymorph/formulation/dosing/salt patent filings
-/// that signal internal late-stage CMC lock-in.
 #[must_use]
 pub fn evaluate_patent_lockin(
-    patents: &[PatentFilingRecord],
-    as_of_date: NaiveDate,
+    pats: &[PatentFilingRecord],
+    as_of: NaiveDate,
 ) -> PatentLockInAssessment {
-    let total_patents_reviewed = patents.len() as u32;
-    if total_patents_reviewed == 0 {
+    let tot = pats.len() as u32;
+    if tot == 0 {
         return PatentLockInAssessment {
             total_patents_reviewed: 0,
             polymorph_crystalline_count: 0,
@@ -937,359 +626,333 @@ pub fn evaluate_patent_lockin(
             salt_cocrystal_count: 0,
             process_cmc_count: 0,
             recent_24m_cmc_lockin_count: 0,
-            sub_score: NEUTRAL_SCORE,
+            sub_score: NEUTRAL,
         };
     }
-
-    let mut polymorph_crystalline_count: u32 = 0;
-    let mut formulation_dosing_count: u32 = 0;
-    let mut salt_cocrystal_count: u32 = 0;
-    let mut process_cmc_count: u32 = 0;
-    let mut recent_24m_cmc_lockin_count: u32 = 0;
-
-    for patent in patents {
-        match patent.kind {
-            PatentSignalKind::PolymorphCrystalline => polymorph_crystalline_count += 1,
-            PatentSignalKind::FormulationDosing => formulation_dosing_count += 1,
-            PatentSignalKind::SaltCocrystal => salt_cocrystal_count += 1,
-            PatentSignalKind::ProcessChemistryCmc => process_cmc_count += 1,
-            PatentSignalKind::CompositionOfMatter | PatentSignalKind::Other => {}
+    let (mut py, mut fm, mut sl, mut pc, mut r24) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for p in pats {
+        match p.kind {
+            PK::PolymorphCrystalline => py += 1,
+            PK::FormulationDosing => fm += 1,
+            PK::SaltCocrystal => sl += 1,
+            PK::ProcessChemistryCmc => pc += 1,
+            _ => {}
         }
-
-        if patent.kind.is_late_stage_cmc_lockin()
-            && let Some(date) = patent.filing_date.or(patent.grant_date)
-            && crate::engine::math::within_days(as_of_date, date, 0, 730)
+        if p.kind.is_late_stage_cmc_lockin()
+            && p.filing_date
+                .or(p.grant_date)
+                .is_some_and(|d| within_days(as_of, d, 0, 730))
         {
-            recent_24m_cmc_lockin_count += 1;
+            r24 += 1;
         }
     }
-
-    let mut s = NEUTRAL_SCORE;
-    if polymorph_crystalline_count > 0 {
-        s += dec!(14) + Decimal::from((polymorph_crystalline_count - 1).min(2)) * dec!(6);
+    let mut s = NEUTRAL + Decimal::from(sl.min(2)) * dec!(8) + Decimal::from(pc.min(2)) * dec!(6);
+    if py > 0 {
+        s += dec!(14) + Decimal::from((py - 1).min(2)) * dec!(6);
     }
-    if salt_cocrystal_count > 0 {
-        s += Decimal::from(salt_cocrystal_count.min(2)) * dec!(8);
+    if fm > 0 {
+        s += dec!(8) + Decimal::from((fm - 1).min(2)) * dec!(4);
     }
-    if formulation_dosing_count > 0 {
-        s += dec!(8) + Decimal::from((formulation_dosing_count - 1).min(2)) * dec!(4);
-    }
-    if process_cmc_count > 0 {
-        s += Decimal::from(process_cmc_count.min(2)) * dec!(6);
-    }
-    if recent_24m_cmc_lockin_count >= 2 {
-        s += dec!(10);
-    } else if recent_24m_cmc_lockin_count == 1 {
-        s += dec!(6);
-    }
-
+    s += if r24 >= 2 {
+        dec!(10)
+    } else {
+        pick(r24 == 1, dec!(6), Decimal::ZERO)
+    };
     PatentLockInAssessment {
-        total_patents_reviewed,
-        polymorph_crystalline_count,
-        formulation_dosing_count,
-        salt_cocrystal_count,
-        process_cmc_count,
-        recent_24m_cmc_lockin_count,
+        total_patents_reviewed: tot,
+        polymorph_crystalline_count: py,
+        formulation_dosing_count: fm,
+        salt_cocrystal_count: sl,
+        process_cmc_count: pc,
+        recent_24m_cmc_lockin_count: r24,
         sub_score: clamp_score(s),
     }
 }
 
-// ---------------------------------------------------------------------------
-// Composite Synthesis
-// ---------------------------------------------------------------------------
-
-/// Evaluate all five silent conviction & buildout pillars and synthesize a
-/// composite `0..=100` `Decimal` score, [`ConvictionTier`], and provenance-backed
-/// signal cards.
 #[must_use]
-pub fn evaluate_silent_conviction(input: &SilentConvictionInput) -> SilentConvictionReport {
-    let ole_eap = evaluate_ole_eap_spawns(&input.trials, input.pivotal_readout_date);
-    let divergence = evaluate_pull_in_upsize(&input.trial_deltas);
-    let academic = evaluate_academic_velocity(
-        &input.trials,
-        &input.academic_works,
-        &input.sponsor_name,
-        input.as_of_date,
+pub fn evaluate_silent_conviction(inp: &SilentConvictionInput) -> SilentConvictionReport {
+    let (ole, div) = (
+        evaluate_ole_eap_spawns(&inp.trials, inp.pivotal_readout_date),
+        evaluate_pull_in_upsize(&inp.trial_deltas),
     );
-    let hiring = evaluate_hiring_buildout(
-        &input.job_postings,
-        input.as_of_date,
-        input.pivotal_readout_date,
+    let acad = evaluate_academic_velocity(
+        &inp.trials,
+        &inp.academic_works,
+        &inp.sponsor_name,
+        inp.as_of_date,
     );
-    let patent = evaluate_patent_lockin(&input.patents, input.as_of_date);
-
-    // Weighted composite score
-    let mut composite = ole_eap.sub_score * WEIGHT_OLE_EAP
-        + divergence.sub_score * WEIGHT_DIVERGENCE
-        + hiring.sub_score * WEIGHT_HIRING
-        + academic.sub_score * WEIGHT_ACADEMIC
-        + patent.sub_score * WEIGHT_PATENT;
-
-    let sub_scores = [
-        ole_eap.sub_score,
-        divergence.sub_score,
-        hiring.sub_score,
-        academic.sub_score,
-        patent.sub_score,
+    let (hire, pat) = (
+        evaluate_hiring_buildout(&inp.job_postings, inp.as_of_date, inp.pivotal_readout_date),
+        evaluate_patent_lockin(&inp.patents, inp.as_of_date),
+    );
+    let (w1, w2, w3, w4, w5) = (dec!(0.25), dec!(0.25), dec!(0.20), dec!(0.15), dec!(0.15));
+    let mut comp = ole.sub_score * w1
+        + div.sub_score * w2
+        + hire.sub_score * w3
+        + acad.sub_score * w4
+        + pat.sub_score * w5;
+    let subs = [
+        ole.sub_score,
+        div.sub_score,
+        hire.sub_score,
+        acad.sub_score,
+        pat.sub_score,
     ];
-    let strong_bullish_pillars = sub_scores.iter().filter(|&&s| s >= dec!(70)).count();
-    let bearish_pillars = sub_scores.iter().filter(|&&s| s < dec!(40)).count();
-
-    // Multi-pillar convergence bonus when independent buildout signals align
-    if strong_bullish_pillars >= 4 && bearish_pillars == 0 {
-        composite += dec!(8);
-    } else if strong_bullish_pillars >= 3 && bearish_pillars == 0 {
-        composite += dec!(5);
-    }
-
-    // Hard retrenchment penalty when push-out + downsize occurs with no OLE/EAP offset
-    if divergence.overall_classification == DivergenceClassification::BearishPushOutDownsize
-        && ole_eap.pre_readout_spawn_count == 0
-    {
-        composite -= dec!(8);
-    }
-
-    let conviction_score = clamp_score(composite);
-    let tier = tier_from_score(conviction_score);
-
-    // Build structured signal cards with provenance
-    let build_card =
-        |category,
-         title: String,
-         summary: String,
-         sub_score: Decimal,
-         weight: Decimal,
-         evidence_count: u32,
-         provenance: Vec<SignalProvenance>| ConvictionSignalCard {
-            category,
-            direction: direction_from_sub_score(sub_score),
-            title,
-            summary,
-            sub_score,
-            weight,
-            score_delta: ((sub_score - NEUTRAL_SCORE) * weight).round_dp(2),
-            evidence_count,
-            provenance,
-        };
-    let ctgov_prov = |nct_id: &str, observed_date, detail: &str| SignalProvenance {
-        source: "clinicaltrials.gov".to_string(),
-        reference_id: Some(nct_id.to_string()),
-        url: Some(format!("https://clinicaltrials.gov/study/{nct_id}")),
-        observed_date,
-        detail: detail.to_string(),
-    };
-
-    let ole_card = build_card(
-        SignalCategory::OleEapSpawn,
-        if ole_eap.pre_readout_spawn_count > 0 {
-            format!("{} pre-readout OLE/EAP spawn(s) detected", ole_eap.pre_readout_spawn_count)
-        } else if ole_eap.total_extension_count > 0 {
-            format!("{} extension study record(s) (post-readout or undated)", ole_eap.total_extension_count)
-        } else {
-            "No OLE or EAP spawn detected".to_string()
-        },
-        ole_eap.events.first().map(|e| e.rationale.clone()).unwrap_or_else(|| {
-            "No active open-label extension or expanded access program found in registry inputs.".to_string()
-        }),
-        ole_eap.sub_score,
-        WEIGHT_OLE_EAP,
-        ole_eap.total_extension_count,
-        ole_eap.events.iter().take(5).map(|ev| ctgov_prov(&ev.nct_id, ev.spawn_date, &ev.rationale)).collect(),
+    let (sb, bp) = (
+        subs.iter().filter(|&&s| s >= dec!(70)).count(),
+        subs.iter().filter(|&&s| s < dec!(40)).count(),
     );
-    let divergence_card = build_card(
-        SignalCategory::PullInUpsizeDivergence,
-        divergence.overall_classification.label().to_string(),
-        divergence
-            .findings
-            .first()
-            .map(|f| f.rationale.clone())
-            .unwrap_or_else(|| {
-                "No trial amendment deltas provided for timeline/enrollment divergence analysis."
-                    .to_string()
-            }),
-        divergence.sub_score,
-        WEIGHT_DIVERGENCE,
-        divergence.findings.len() as u32,
-        divergence
-            .findings
-            .iter()
-            .take(5)
-            .map(|f| {
-                let date = input
-                    .trial_deltas
+    if bp == 0 && sb >= 3 {
+        comp += pick(sb >= 4, dec!(8), dec!(5));
+    }
+    if div.overall_classification == DC::BearishPushOutDownsize && ole.pre_readout_spawn_count == 0
+    {
+        comp -= dec!(8);
+    }
+
+    let cs = clamp_score(comp);
+    let tier = if cs >= dec!(75) {
+        CT::BreakoutBuildout
+    } else if cs >= dec!(58) {
+        CT::QuietAccumulation
+    } else {
+        pick(cs >= dec!(38), CT::Neutral, CT::RetrenchmentWarning)
+    };
+    let card = |cat,
+                ti: String,
+                su: String,
+                sb: Decimal,
+                wt: Decimal,
+                ev: u32,
+                pr: Vec<SignalProvenance>| ConvictionSignalCard {
+        category: cat,
+        direction: if sb >= dec!(60) {
+            SD::Bullish
+        } else {
+            pick(sb <= dec!(40), SD::Bearish, SD::Neutral)
+        },
+        title: ti,
+        summary: su,
+        sub_score: sb,
+        weight: wt,
+        score_delta: ((sb - NEUTRAL) * wt).round_dp(2),
+        evidence_count: ev,
+        provenance: pr,
+    };
+    let ct = |n: &str, d, det: &str| SignalProvenance {
+        source: "clinicaltrials.gov".into(),
+        reference_id: Some(n.into()),
+        url: Some(format!("https://clinicaltrials.gov/study/{n}")),
+        observed_date: d,
+        detail: det.into(),
+    };
+    let lt = pat.polymorph_crystalline_count
+        + pat.formulation_dosing_count
+        + pat.salt_cocrystal_count
+        + pat.process_cmc_count;
+    let (pre, ext_c) = (ole.pre_readout_spawn_count, ole.total_extension_count);
+    let t1 = if pre > 0 {
+        format!("{pre} pre-readout OLE/EAP spawn(s) detected")
+    } else if ext_c > 0 {
+        format!("{ext_c} extension study record(s) (post-readout or undated)")
+    } else {
+        "No OLE or EAP spawn detected".into()
+    };
+    let s1 = ole.events.first().map_or_else(
+        || {
+            "No active open-label extension or expanded access program found in registry inputs."
+                .into()
+        },
+        |e| e.rationale.clone(),
+    );
+    let p1: Vec<_> = ole
+        .events
+        .iter()
+        .take(5)
+        .map(|e| ct(&e.nct_id, e.spawn_date, &e.rationale))
+        .collect();
+
+    let s2 = div.findings.first().map_or_else(
+        || "No trial amendment deltas provided for timeline/enrollment divergence analysis.".into(),
+        |f| f.rationale.clone(),
+    );
+    let p2: Vec<_> = div
+        .findings
+        .iter()
+        .take(5)
+        .map(|f| {
+            ct(
+                &f.nct_id,
+                inp.trial_deltas
                     .iter()
                     .find(|d| d.nct_id == f.nct_id)
-                    .and_then(|d| d.amended_date);
-                ctgov_prov(&f.nct_id, date, &f.rationale)
-            })
-            .collect(),
-    );
-    let academic_card = build_card(
-        SignalCategory::AcademicIitVelocity,
-        if academic.distinct_tier1_centers > 0 || academic.iit_trial_count > 0 {
-            format!(
-                "{} IIT(s) & {} Tier-1 center(s) active",
-                academic.iit_trial_count, academic.distinct_tier1_centers
+                    .and_then(|d| d.amended_date),
+                &f.rationale,
             )
-        } else {
-            "Baseline academic & IIT activity".to_string()
-        },
-        format!(
-            "{} investigator-initiated trial(s), {} Tier-1 center(s), {} works in last 12m (vs {} prior 12m).",
-            academic.iit_trial_count,
-            academic.distinct_tier1_centers,
-            academic.recent_works_12m,
-            academic.prior_works_12m
-        ),
-        academic.sub_score,
-        WEIGHT_ACADEMIC,
-        academic.iit_trial_count + academic.recent_works_12m,
-        input
-            .academic_works
-            .iter()
-            .take(5)
-            .map(|w| SignalProvenance {
-                source: "openalex".to_string(),
-                reference_id: Some(w.work_id.clone()),
-                url: w.source_url.clone(),
-                observed_date: w.publication_date,
-                detail: w.title.clone(),
-            })
-            .collect(),
-    );
-    let hiring_card = build_card(
-        SignalCategory::CommercialCmcHiring,
-        if hiring.total_open_roles > 0 {
-            format!(
-                "{}% launch/CMC hiring share ({} open roles)",
-                hiring.commercial_cmc_share_pct, hiring.total_open_roles
-            )
-        } else {
-            "No ATS job board postings supplied".to_string()
-        },
-        format!(
-            "{} commercial/launch, {} CMC/manufacturing, {} regulatory/medical affairs out of {} total roles ({} posted in last 90d).",
-            hiring.commercial_launch_roles,
-            hiring.cmc_manufacturing_roles,
-            hiring.regulatory_med_affairs_roles,
-            hiring.total_open_roles,
-            hiring.recent_90d_commercial_cmc_roles
-        ),
-        hiring.sub_score,
-        WEIGHT_HIRING,
-        hiring.commercial_launch_roles
-            + hiring.cmc_manufacturing_roles
-            + hiring.regulatory_med_affairs_roles,
-        input
-            .job_postings
-            .iter()
-            .filter(|j| {
-                matches!(
-                    j.category,
-                    JobFunctionCategory::CommercialLaunch
-                        | JobFunctionCategory::CmcManufacturing
-                        | JobFunctionCategory::RegulatoryMedicalAffairs
-                )
-            })
-            .take(5)
-            .map(|j| SignalProvenance {
-                source: j.ats.as_str().to_string(),
-                reference_id: Some(j.external_id.clone()),
-                url: j.url.clone(),
-                observed_date: j.posted_date,
-                detail: format!("{} [{}]", j.title, j.category.as_str()),
-            })
-            .collect(),
-    );
-    let lockin_total = patent.polymorph_crystalline_count
-        + patent.formulation_dosing_count
-        + patent.salt_cocrystal_count
-        + patent.process_cmc_count;
-    let patent_card = build_card(
-        SignalCategory::PolymorphFormulationPatent,
-        if lockin_total > 0 {
-            format!("{lockin_total} late-stage CMC/polymorph patent signal(s)")
-        } else {
-            "No polymorph or formulation lock-in patents detected".to_string()
-        },
-        format!(
-            "{} polymorph/crystalline, {} formulation/dosing, {} salt/cocrystal, {} process CMC patents ({} in last 24m).",
-            patent.polymorph_crystalline_count,
-            patent.formulation_dosing_count,
-            patent.salt_cocrystal_count,
-            patent.process_cmc_count,
-            patent.recent_24m_cmc_lockin_count
-        ),
-        patent.sub_score,
-        WEIGHT_PATENT,
-        lockin_total,
-        input
-            .patents
-            .iter()
-            .filter(|p| p.kind.is_late_stage_cmc_lockin())
-            .take(5)
-            .map(|p| SignalProvenance {
-                source: "uspto_patentsview".to_string(),
-                reference_id: Some(p.patent_number.clone()),
-                url: p.url.clone(),
-                observed_date: p.filing_date.or(p.grant_date),
-                detail: format!("{} [{}]", p.title, p.kind.as_str()),
-            })
-            .collect(),
-    );
+        })
+        .collect();
 
-    let signal_cards = vec![
-        ole_card,
-        divergence_card,
-        academic_card,
-        hiring_card,
-        patent_card,
+    let (itc, t1c, rw, pw) = (
+        acad.iit_trial_count,
+        acad.distinct_tier1_centers,
+        acad.recent_works_12m,
+        acad.prior_works_12m,
+    );
+    let t3 = pick(
+        t1c > 0 || itc > 0,
+        format!("{itc} IIT(s) & {t1c} Tier-1 center(s) active"),
+        "Baseline academic & IIT activity".into(),
+    );
+    let s3 = format!(
+        "{itc} investigator-initiated trial(s), {t1c} Tier-1 center(s), {rw} works in last 12m (vs {pw} prior 12m)."
+    );
+    let p3: Vec<_> = inp
+        .academic_works
+        .iter()
+        .take(5)
+        .map(|w| SignalProvenance {
+            source: "openalex".into(),
+            reference_id: Some(w.work_id.clone()),
+            url: w.source_url.clone(),
+            observed_date: w.publication_date,
+            detail: w.title.clone(),
+        })
+        .collect();
+
+    let (hcm, hmc, hrg, htot, hr90, hsh) = (
+        hire.commercial_launch_roles,
+        hire.cmc_manufacturing_roles,
+        hire.regulatory_med_affairs_roles,
+        hire.total_open_roles,
+        hire.recent_90d_commercial_cmc_roles,
+        hire.commercial_cmc_share_pct,
+    );
+    let t4 = pick(
+        htot > 0,
+        format!("{hsh}% launch/CMC hiring share ({htot} open roles)"),
+        "No ATS job board postings supplied".into(),
+    );
+    let s4 = format!(
+        "{hcm} commercial/launch, {hmc} CMC/manufacturing, {hrg} regulatory/medical affairs out of {htot} total roles ({hr90} posted in last 90d)."
+    );
+    let p4: Vec<_> = inp
+        .job_postings
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.category,
+                JF::CommercialLaunch | JF::CmcManufacturing | JF::RegulatoryMedicalAffairs
+            )
+        })
+        .take(5)
+        .map(|j| SignalProvenance {
+            source: j.ats.as_str().into(),
+            reference_id: Some(j.external_id.clone()),
+            url: j.url.clone(),
+            observed_date: j.posted_date,
+            detail: format!("{} [{}]", j.title, j.category.as_str()),
+        })
+        .collect();
+
+    let (ppy, pfm, psl, ppc, pr24) = (
+        pat.polymorph_crystalline_count,
+        pat.formulation_dosing_count,
+        pat.salt_cocrystal_count,
+        pat.process_cmc_count,
+        pat.recent_24m_cmc_lockin_count,
+    );
+    let t5 = pick(
+        lt > 0,
+        format!("{lt} late-stage CMC/polymorph patent signal(s)"),
+        "No polymorph or formulation lock-in patents detected".into(),
+    );
+    let s5 = format!(
+        "{ppy} polymorph/crystalline, {pfm} formulation/dosing, {psl} salt/cocrystal, {ppc} process CMC patents ({pr24} in last 24m)."
+    );
+    let p5: Vec<_> = inp
+        .patents
+        .iter()
+        .filter(|p| p.kind.is_late_stage_cmc_lockin())
+        .take(5)
+        .map(|p| SignalProvenance {
+            source: "uspto_patentsview".into(),
+            reference_id: Some(p.patent_number.clone()),
+            url: p.url.clone(),
+            observed_date: p.filing_date.or(p.grant_date),
+            detail: format!("{} [{}]", p.title, p.kind.as_str()),
+        })
+        .collect();
+
+    let cards = vec![
+        card(SC::OleEapSpawn, t1, s1, ole.sub_score, w1, ext_c, p1),
+        card(
+            SC::PullInUpsizeDivergence,
+            div.overall_classification.label().into(),
+            s2,
+            div.sub_score,
+            w2,
+            div.findings.len() as u32,
+            p2,
+        ),
+        card(
+            SC::AcademicIitVelocity,
+            t3,
+            s3,
+            acad.sub_score,
+            w4,
+            itc + rw,
+            p3,
+        ),
+        card(
+            SC::CommercialCmcHiring,
+            t4,
+            s4,
+            hire.sub_score,
+            w3,
+            hcm + hmc + hrg,
+            p4,
+        ),
+        card(
+            SC::PolymorphFormulationPatent,
+            t5,
+            s5,
+            pat.sub_score,
+            w5,
+            lt,
+            p5,
+        ),
     ];
-
-    let bullish_signal_count = signal_cards
-        .iter()
-        .filter(|c| c.direction == SignalDirection::Bullish)
-        .count() as u32;
-    let bearish_signal_count = signal_cards
-        .iter()
-        .filter(|c| c.direction == SignalDirection::Bearish)
-        .count() as u32;
-
-    let summary = format!(
-        "{} ({}) scored {}/100 ({}) with {} bullish and {} bearish silent conviction pillar(s).",
-        input.program_name,
-        input.sponsor_name,
-        conviction_score,
-        tier.label(),
-        bullish_signal_count,
-        bearish_signal_count
+    let (bc, brc) = (
+        cards.iter().filter(|c| c.direction == SD::Bullish).count() as u32,
+        cards.iter().filter(|c| c.direction == SD::Bearish).count() as u32,
     );
-
+    let (pnm, snm, tlb) = (&inp.program_name, &inp.sponsor_name, tier.label());
     SilentConvictionReport {
-        program_name: input.program_name.clone(),
-        sponsor_name: input.sponsor_name.clone(),
-        as_of_date: input.as_of_date,
-        conviction_score,
+        program_name: pnm.clone(),
+        sponsor_name: snm.clone(),
+        as_of_date: inp.as_of_date,
+        conviction_score: cs,
         tier,
-        bullish_signal_count,
-        bearish_signal_count,
-        ole_eap_detection: ole_eap,
-        divergence_assessment: divergence,
-        academic_velocity: academic,
-        hiring_buildout: hiring,
-        patent_lockin: patent,
-        signal_cards,
-        summary,
+        bullish_signal_count: bc,
+        bearish_signal_count: brc,
+        ole_eap_detection: ole,
+        divergence_assessment: div,
+        academic_velocity: acad,
+        hiring_buildout: hire,
+        patent_lockin: pat,
+        signal_cards: cards,
+        summary: format!(
+            "{pnm} ({snm}) scored {cs}/100 ({tlb}) with {bc} bullish and {brc} bearish silent conviction pillar(s)."
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::silent_conviction::AtsProvider;
     use crate::engine::test_fixtures::ymd as d;
 
-    fn base_input() -> SilentConvictionInput {
+    fn bi() -> SilentConvictionInput {
         SilentConvictionInput {
             program_name: "XYZ-101".into(),
             sponsor_name: "Apex Bio".into(),
@@ -1302,138 +965,161 @@ mod tests {
             patents: Vec::new(),
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn tr(
         nct: &str,
-        title: &str,
-        sponsor: &str,
-        phase: Option<&str>,
-        status: &str,
-        study_type: &str,
-        start: NaiveDate,
+        tl: &str,
+        sp: &str,
+        ph: Option<&str>,
+        st: &str,
+        stp: &str,
+        sd: NaiveDate,
         pcd: Option<NaiveDate>,
-        enrollment: Option<u32>,
-        is_iit: bool,
-        parent: Option<&str>,
+        enr: Option<u32>,
+        iit: bool,
+        par: Option<&str>,
     ) -> TrialRegistryRecord {
         TrialRegistryRecord {
             nct_id: nct.into(),
-            title: title.into(),
-            sponsor: sponsor.into(),
-            phase: phase.map(Into::into),
-            status: Some(status.into()),
-            study_type: Some(study_type.into()),
-            start_date: Some(start),
-            first_posted_date: Some(start),
+            title: tl.into(),
+            sponsor: sp.into(),
+            phase: ph.map(Into::into),
+            status: Some(st.into()),
+            study_type: Some(stp.into()),
+            start_date: Some(sd),
+            first_posted_date: Some(sd),
             primary_completion_date: pcd,
-            enrollment,
-            is_investigator_initiated: is_iit,
+            enrollment: enr,
+            is_investigator_initiated: iit,
             lead_institutions: Vec::new(),
-            linked_parent_nct_id: parent.map(Into::into),
+            linked_parent_nct_id: par.map(Into::into),
         }
     }
-
-    fn delta(
+    fn dl(
         nct: &str,
-        prev_phase: &str,
-        curr_phase: &str,
-        prev_pcd: NaiveDate,
-        curr_pcd: NaiveDate,
-        prev_n: u32,
-        curr_n: u32,
+        pp: &str,
+        cp: &str,
+        ppd: NaiveDate,
+        cpd: NaiveDate,
+        pn: u32,
+        cn: u32,
     ) -> TrialTrajectoryDelta {
         TrialTrajectoryDelta {
             nct_id: nct.into(),
             title: "Pivotal XYZ-101".into(),
-            previous_phase: Some(prev_phase.into()),
-            current_phase: Some(curr_phase.into()),
-            previous_primary_completion: Some(prev_pcd),
-            current_primary_completion: Some(curr_pcd),
-            previous_enrollment: Some(prev_n),
-            current_enrollment: Some(curr_n),
+            previous_phase: Some(pp.into()),
+            current_phase: Some(cp.into()),
+            previous_primary_completion: Some(ppd),
+            current_primary_completion: Some(cpd),
+            previous_enrollment: Some(pn),
+            current_enrollment: Some(cn),
             amended_date: Some(d(2026, 5, 1)),
         }
     }
-
-    fn work(id: &str, title: &str, date: NaiveDate, year: i32, inst: &str) -> AcademicWorkRecord {
+    fn wk(id: &str, tl: &str, dt: NaiveDate, yr: i32, inst: &str) -> AcademicWorkRecord {
         AcademicWorkRecord {
             work_id: id.into(),
-            title: title.into(),
-            publication_date: Some(date),
-            publication_year: Some(year),
+            title: tl.into(),
+            publication_date: Some(dt),
+            publication_year: Some(yr),
             cited_by_count: 10,
             institutions: vec![inst.into()],
             source_url: None,
             is_clinical_or_translational: true,
         }
     }
-
-    fn job(
-        id: &str,
-        title: &str,
-        dept: &str,
-        posted: NaiveDate,
-        category: JobFunctionCategory,
-    ) -> JobPostingRecord {
+    fn jb(id: &str, tl: &str, dp: &str, dt: NaiveDate, cat: JF) -> JobPostingRecord {
         JobPostingRecord {
             external_id: id.into(),
-            title: title.into(),
-            department: Some(dept.into()),
+            title: tl.into(),
+            department: Some(dp.into()),
             location: None,
-            posted_date: Some(posted),
+            posted_date: Some(dt),
             url: None,
             ats: AtsProvider::Greenhouse,
-            category,
+            category: cat,
         }
     }
-
-    fn patent(
-        num: &str,
-        title: &str,
-        filed: NaiveDate,
-        kind: PatentSignalKind,
-    ) -> PatentFilingRecord {
+    fn pt(num: &str, tl: &str, fl: NaiveDate, k: PK) -> PatentFilingRecord {
         PatentFilingRecord {
             patent_number: num.into(),
-            title: title.into(),
+            title: tl.into(),
             abstract_text: None,
             assignee: Some("Apex Bio".into()),
-            filing_date: Some(filed),
+            filing_date: Some(fl),
             grant_date: None,
-            kind,
+            kind: k,
             url: None,
         }
     }
 
     #[test]
     fn empty_input_returns_neutral_baseline_50() {
-        let report = evaluate_silent_conviction(&base_input());
-        assert_eq!(report.conviction_score, dec!(50.00));
-        assert_eq!(report.tier, ConvictionTier::Neutral);
-        assert_eq!(report.bullish_signal_count, 0);
-        assert_eq!(report.bearish_signal_count, 0);
-        assert_eq!(report.signal_cards.len(), 5);
+        let r = evaluate_silent_conviction(&bi());
+        assert!(
+            r.conviction_score == dec!(50.00)
+                && r.tier == CT::Neutral
+                && r.bullish_signal_count == 0
+                && r.bearish_signal_count == 0
+                && r.signal_cards.len() == 5
+        );
     }
 
     #[test]
     fn mid_trial_ole_and_eap_spawn_before_readout_scores_high() {
-        #[rustfmt::skip]
         let trials = vec![
-            tr("NCT05000001", "Phase 3 Pivotal Study of XYZ-101", "Apex Bio", Some("PHASE3"), "ACTIVE_NOT_RECRUITING", "INTERVENTIONAL", d(2024, 1, 10), Some(d(2026, 12, 15)), Some(320), false, None),
-            tr("NCT06000002", "Open-Label Extension Study of XYZ-101", "Apex Bio", Some("PHASE3"), "RECRUITING", "INTERVENTIONAL", d(2026, 3, 1), Some(d(2028, 12, 1)), Some(250), false, Some("NCT05000001")),
-            tr("NCT06000003", "Expanded Access Program for XYZ-101", "Apex Bio", None, "AVAILABLE", "EXPANDED_ACCESS", d(2026, 4, 1), None, None, false, Some("NCT05000001")),
+            tr(
+                "NCT05000001",
+                "Phase 3 Pivotal Study of XYZ-101",
+                "Apex Bio",
+                Some("PHASE3"),
+                "ACTIVE_NOT_RECRUITING",
+                "INTERVENTIONAL",
+                d(2024, 1, 10),
+                Some(d(2026, 12, 15)),
+                Some(320),
+                false,
+                None,
+            ),
+            tr(
+                "NCT06000002",
+                "Open-Label Extension Study of XYZ-101",
+                "Apex Bio",
+                Some("PHASE3"),
+                "RECRUITING",
+                "INTERVENTIONAL",
+                d(2026, 3, 1),
+                Some(d(2028, 12, 1)),
+                Some(250),
+                false,
+                Some("NCT05000001"),
+            ),
+            tr(
+                "NCT06000003",
+                "Expanded Access Program for XYZ-101",
+                "Apex Bio",
+                None,
+                "AVAILABLE",
+                "EXPANDED_ACCESS",
+                d(2026, 4, 1),
+                None,
+                None,
+                false,
+                Some("NCT05000001"),
+            ),
         ];
-        let assessment = evaluate_ole_eap_spawns(&trials, Some(d(2026, 12, 15)));
-        assert!(assessment.spawn_detected);
-        assert_eq!(assessment.pre_readout_spawn_count, 2);
-        assert_eq!(assessment.sub_score, dec!(100.00));
-        assert!(assessment.events[0].days_before_readout.unwrap() > 200);
+        let a = evaluate_ole_eap_spawns(&trials, Some(d(2026, 12, 15)));
+        assert!(
+            a.spawn_detected
+                && a.events[0].days_before_readout.unwrap() > 200
+                && a.pre_readout_spawn_count == 2
+                && a.sub_score == dec!(100.00)
+        );
     }
 
     #[test]
     fn pull_in_upsize_vs_push_out_downsize_divergence() {
-        let bullish = evaluate_pull_in_upsize(&[delta(
+        let bull = evaluate_pull_in_upsize(&[dl(
             "NCT05000001",
             "PHASE2",
             "PHASE2/PHASE3",
@@ -1442,15 +1128,13 @@ mod tests {
             120,
             180,
         )]);
-        assert_eq!(
-            bullish.overall_classification,
-            DivergenceClassification::BullishPullInUpsize
+        assert!(
+            bull.overall_classification == DC::BullishPullInUpsize
+                && bull.findings[0].phase_expanded
+                && bull.findings[0].enrollment_delta_pct == Some(dec!(50.00))
+                && bull.sub_score >= dec!(92)
         );
-        assert!(bullish.sub_score >= dec!(92));
-        assert!(bullish.findings[0].phase_expanded);
-        assert_eq!(bullish.findings[0].enrollment_delta_pct, Some(dec!(50.00)));
-
-        let bearish = evaluate_pull_in_upsize(&[delta(
+        let bear = evaluate_pull_in_upsize(&[dl(
             "NCT05000099",
             "PHASE3",
             "PHASE3",
@@ -1459,117 +1143,179 @@ mod tests {
             200,
             120,
         )]);
-        assert_eq!(
-            bearish.overall_classification,
-            DivergenceClassification::BearishPushOutDownsize
+        assert!(
+            bear.overall_classification == DC::BearishPushOutDownsize && bear.sub_score <= dec!(14)
         );
-        assert!(bearish.sub_score <= dec!(14));
     }
 
     #[test]
     fn academic_iit_and_tier1_center_velocity_scoring() {
-        #[rustfmt::skip]
         let trials = vec![TrialRegistryRecord {
             lead_institutions: vec!["Memorial Sloan Kettering Cancer Center".into()],
-            ..tr("NCT07000010", "Investigator Study of XYZ-101 in Refractory AML", "M.D. Anderson Cancer Center", Some("PHASE2"), "RECRUITING", "INTERVENTIONAL", d(2025, 11, 1), Some(d(2027, 6, 1)), Some(45), true, None)
+            ..tr(
+                "NCT07000010",
+                "Investigator Study of XYZ-101 in Refractory AML",
+                "M.D. Anderson Cancer Center",
+                Some("PHASE2"),
+                "RECRUITING",
+                "INTERVENTIONAL",
+                d(2025, 11, 1),
+                Some(d(2027, 6, 1)),
+                Some(45),
+                true,
+                None,
+            )
         }];
-        #[rustfmt::skip]
         let works = vec![
-            work("W1", "Translational Biomarkers of XYZ-101", d(2026, 4, 10), 2026, "Dana-Farber Cancer Institute"),
-            work("W2", "Phase 1b Correlates of XYZ-101", d(2026, 2, 1), 2026, "Mayo Clinic"),
-            work("W0", "Preclinical Mechanism of XYZ-101", d(2025, 1, 15), 2025, "Stanford University"),
+            wk(
+                "W1",
+                "Translational Biomarkers of XYZ-101",
+                d(2026, 4, 10),
+                2026,
+                "Dana-Farber Cancer Institute",
+            ),
+            wk(
+                "W2",
+                "Phase 1b Correlates of XYZ-101",
+                d(2026, 2, 1),
+                2026,
+                "Mayo Clinic",
+            ),
+            wk(
+                "W0",
+                "Preclinical Mechanism of XYZ-101",
+                d(2025, 1, 15),
+                2025,
+                "Stanford University",
+            ),
         ];
-        let vel = evaluate_academic_velocity(&trials, &works, "Apex Bio", d(2026, 6, 1));
-        assert_eq!(vel.iit_trial_count, 1);
-        assert_eq!(vel.recent_works_12m, 2);
-        assert_eq!(vel.prior_works_12m, 1);
-        assert_eq!(vel.velocity_ratio, Some(dec!(2.00)));
-        assert_eq!(vel.distinct_tier1_centers, 5);
-        assert!(vel.sub_score >= dec!(85));
+        let v = evaluate_academic_velocity(&trials, &works, "Apex Bio", d(2026, 6, 1));
+        assert!(
+            v.iit_trial_count == 1
+                && v.recent_works_12m == 2
+                && v.prior_works_12m == 1
+                && v.velocity_ratio == Some(dec!(2.00))
+                && v.distinct_tier1_centers == 5
+                && v.sub_score >= dec!(85)
+        );
     }
 
     #[test]
     fn commercial_cmc_hiring_buildout_and_classifiers() {
-        assert_eq!(
-            classify_job_function("VP, Market Access & Pricing", Some("Commercial")),
-            JobFunctionCategory::CommercialLaunch
-        );
-        assert_eq!(
-            classify_job_function("Director, Drug Product CMC", Some("Technical Operations")),
-            JobFunctionCategory::CmcManufacturing
-        );
-        assert_eq!(
-            classify_job_function("Senior Medical Science Liaison - Oncology", None),
-            JobFunctionCategory::RegulatoryMedicalAffairs
-        );
-        assert_eq!(
-            classify_job_function("Principal Scientist, Immunology", Some("Discovery")),
-            JobFunctionCategory::ResearchDevelopment
-        );
-
-        #[rustfmt::skip]
-        let postings = vec![
-            job("1", "VP, Commercial Launch Strategy", "Commercial", d(2026, 5, 10), JobFunctionCategory::CommercialLaunch),
-            job("2", "Director, Market Access & Payer Strategy", "Commercial", d(2026, 5, 12), JobFunctionCategory::CommercialLaunch),
-            job("3", "Senior Manager, GMP Manufacturing & CMC", "Tech Ops", d(2026, 5, 15), JobFunctionCategory::CmcManufacturing),
-            job("4", "Medical Science Liaison", "Medical Affairs", d(2026, 5, 18), JobFunctionCategory::RegulatoryMedicalAffairs),
-            job("5", "Research Scientist", "R&D", d(2026, 5, 1), JobFunctionCategory::ResearchDevelopment),
+        for (t, dp, exp) in [
+            (
+                "VP, Market Access & Pricing",
+                Some("Commercial"),
+                JF::CommercialLaunch,
+            ),
+            (
+                "Director, Drug Product CMC",
+                Some("Technical Operations"),
+                JF::CmcManufacturing,
+            ),
+            (
+                "Senior Medical Science Liaison - Oncology",
+                None,
+                JF::RegulatoryMedicalAffairs,
+            ),
+            (
+                "Principal Scientist, Immunology",
+                Some("Discovery"),
+                JF::ResearchDevelopment,
+            ),
+        ] {
+            assert_eq!(classify_job_function(t, dp), exp);
+        }
+        let posts = vec![
+            jb(
+                "1",
+                "VP, Commercial Launch Strategy",
+                "Commercial",
+                d(2026, 5, 10),
+                JF::CommercialLaunch,
+            ),
+            jb(
+                "2",
+                "Director, Market Access & Payer Strategy",
+                "Commercial",
+                d(2026, 5, 12),
+                JF::CommercialLaunch,
+            ),
+            jb(
+                "3",
+                "Senior Manager, GMP Manufacturing & CMC",
+                "Tech Ops",
+                d(2026, 5, 15),
+                JF::CmcManufacturing,
+            ),
+            jb(
+                "4",
+                "Medical Science Liaison",
+                "Medical Affairs",
+                d(2026, 5, 18),
+                JF::RegulatoryMedicalAffairs,
+            ),
+            jb(
+                "5",
+                "Research Scientist",
+                "R&D",
+                d(2026, 5, 1),
+                JF::ResearchDevelopment,
+            ),
         ];
-        let assessment = evaluate_hiring_buildout(&postings, d(2026, 6, 1), Some(d(2026, 12, 15)));
-        assert_eq!(assessment.commercial_cmc_share_pct, dec!(80.00));
-        assert!(assessment.is_pre_readout_window);
-        assert_eq!(assessment.recent_90d_commercial_cmc_roles, 4);
-        assert!(assessment.sub_score >= dec!(90));
+        let a = evaluate_hiring_buildout(&posts, d(2026, 6, 1), Some(d(2026, 12, 15)));
+        assert!(
+            a.commercial_cmc_share_pct == dec!(80.00)
+                && a.is_pre_readout_window
+                && a.recent_90d_commercial_cmc_roles == 4
+                && a.sub_score >= dec!(90)
+        );
     }
 
     #[test]
     fn patent_lockin_classifier_and_scoring() {
+        let cp = |t| classify_patent_signal(t, None);
         assert_eq!(
-            classify_patent_signal(
-                "Crystalline Form A of XYZ-101 and XRPD Characterization",
-                None
-            ),
-            PatentSignalKind::PolymorphCrystalline
+            cp("Crystalline Form A of XYZ-101 and XRPD Characterization"),
+            PK::PolymorphCrystalline
         );
         assert_eq!(
-            classify_patent_signal(
-                "Oral Tablet Formulation and Dosing Regimen of XYZ-101",
-                None
-            ),
-            PatentSignalKind::FormulationDosing
+            cp("Oral Tablet Formulation and Dosing Regimen of XYZ-101"),
+            PK::FormulationDosing
         );
         assert_eq!(
-            classify_patent_signal("Mesylate Salt and Co-Crystal of XYZ-101", None),
-            PatentSignalKind::SaltCocrystal
+            cp("Mesylate Salt and Co-Crystal of XYZ-101"),
+            PK::SaltCocrystal
         );
-
-        let patents = vec![
+        let pats = vec![
             PatentFilingRecord {
                 grant_date: Some(d(2026, 3, 1)),
-                ..patent(
+                ..pt(
                     "US12000111B2",
                     "Crystalline Form A of XYZ-101",
                     d(2025, 8, 10),
-                    PatentSignalKind::PolymorphCrystalline,
+                    PK::PolymorphCrystalline,
                 )
             },
-            patent(
+            pt(
                 "US12000222B2",
                 "Extended-Release Oral Tablet Formulation of XYZ-101",
                 d(2025, 11, 20),
-                PatentSignalKind::FormulationDosing,
+                PK::FormulationDosing,
             ),
         ];
-        let assessment = evaluate_patent_lockin(&patents, d(2026, 6, 1));
-        assert_eq!(assessment.polymorph_crystalline_count, 1);
-        assert_eq!(assessment.formulation_dosing_count, 1);
-        assert_eq!(assessment.recent_24m_cmc_lockin_count, 2);
-        assert_eq!(assessment.sub_score, dec!(82.00));
+        let a = evaluate_patent_lockin(&pats, d(2026, 6, 1));
+        assert!(
+            a.polymorph_crystalline_count == 1
+                && a.formulation_dosing_count == 1
+                && a.recent_24m_cmc_lockin_count == 2
+                && a.sub_score == dec!(82.00)
+        );
     }
 
     #[test]
     fn composite_breakout_buildout_vs_retrenchment_warning() {
-        let mut bull = base_input();
+        let mut bull = bi();
         bull.trials.push(tr(
             "NCT06000002",
             "Open-Label Extension Study of XYZ-101",
@@ -1583,7 +1329,7 @@ mod tests {
             false,
             None,
         ));
-        bull.trial_deltas.push(delta(
+        bull.trial_deltas.push(dl(
             "NCT05000001",
             "PHASE2",
             "PHASE2/PHASE3",
@@ -1592,27 +1338,44 @@ mod tests {
             150,
             220,
         ));
-        #[rustfmt::skip]
-        let bull_jobs = vec![
-            job("j1", "VP Commercial", "Commercial", d(2026, 5, 1), JobFunctionCategory::CommercialLaunch),
-            job("j2", "Market Access Director", "Commercial", d(2026, 5, 5), JobFunctionCategory::CommercialLaunch),
-            job("j3", "Director CMC Manufacturing", "CMC", d(2026, 5, 10), JobFunctionCategory::CmcManufacturing),
+        bull.job_postings = vec![
+            jb(
+                "j1",
+                "VP Commercial",
+                "Commercial",
+                d(2026, 5, 1),
+                JF::CommercialLaunch,
+            ),
+            jb(
+                "j2",
+                "Market Access Director",
+                "Commercial",
+                d(2026, 5, 5),
+                JF::CommercialLaunch,
+            ),
+            jb(
+                "j3",
+                "Director CMC Manufacturing",
+                "CMC",
+                d(2026, 5, 10),
+                JF::CmcManufacturing,
+            ),
         ];
-        bull.job_postings = bull_jobs;
-        bull.patents.push(patent(
+        bull.patents.push(pt(
             "US12123456B2",
             "Crystalline Polymorph Form I of XYZ-101",
             d(2025, 10, 1),
-            PatentSignalKind::PolymorphCrystalline,
+            PK::PolymorphCrystalline,
         ));
+        let br = evaluate_silent_conviction(&bull);
+        assert!(
+            br.tier == CT::BreakoutBuildout
+                && br.conviction_score >= dec!(80)
+                && br.bullish_signal_count >= 4
+        );
 
-        let bull_report = evaluate_silent_conviction(&bull);
-        assert_eq!(bull_report.tier, ConvictionTier::BreakoutBuildout);
-        assert!(bull_report.conviction_score >= dec!(80));
-        assert!(bull_report.bullish_signal_count >= 4);
-
-        let mut bear = base_input();
-        bear.trial_deltas.push(delta(
+        let mut bear = bi();
+        bear.trial_deltas.push(dl(
             "NCT05000099",
             "PHASE3",
             "PHASE3",
@@ -1621,32 +1384,34 @@ mod tests {
             250,
             150,
         ));
-        let bear_report = evaluate_silent_conviction(&bear);
-        assert_eq!(bear_report.tier, ConvictionTier::RetrenchmentWarning);
-        assert!(bear_report.conviction_score < dec!(38));
-        assert_eq!(bear_report.bearish_signal_count, 1);
+        let b_rep = evaluate_silent_conviction(&bear);
+        assert!(
+            b_rep.tier == CT::RetrenchmentWarning
+                && b_rep.bearish_signal_count == 1
+                && b_rep.conviction_score < dec!(38)
+        );
     }
 
     #[test]
     fn terminated_ole_is_ignored_and_mixed_divergence_is_classified() {
-        let terminated_ole = vec![tr(
-            "NCT06999999",
-            "Open-Label Extension Study of XYZ-101",
-            "Apex Bio",
-            Some("PHASE3"),
-            "TERMINATED",
-            "INTERVENTIONAL",
-            d(2026, 1, 1),
-            Some(d(2028, 1, 1)),
-            Some(100),
-            false,
-            None,
-        )];
-        let ole = evaluate_ole_eap_spawns(&terminated_ole, Some(d(2026, 12, 15)));
-        assert!(!ole.spawn_detected);
-        assert_eq!(ole.sub_score, dec!(50));
-
-        let mixed = evaluate_pull_in_upsize(&[delta(
+        let ole = evaluate_ole_eap_spawns(
+            &[tr(
+                "NCT06999999",
+                "Open-Label Extension Study of XYZ-101",
+                "Apex Bio",
+                Some("PHASE3"),
+                "TERMINATED",
+                "INTERVENTIONAL",
+                d(2026, 1, 1),
+                Some(d(2028, 1, 1)),
+                Some(100),
+                false,
+                None,
+            )],
+            Some(d(2026, 12, 15)),
+        );
+        assert!(!ole.spawn_detected && ole.sub_score == dec!(50));
+        let mixed = evaluate_pull_in_upsize(&[dl(
             "NCT05000055",
             "PHASE3",
             "PHASE3",
@@ -1655,10 +1420,6 @@ mod tests {
             100,
             160,
         )]);
-        assert_eq!(
-            mixed.overall_classification,
-            DivergenceClassification::MixedSignal
-        );
-        assert_eq!(mixed.sub_score, dec!(48.00));
+        assert!(mixed.overall_classification == DC::MixedSignal && mixed.sub_score == dec!(48.00));
     }
 }
