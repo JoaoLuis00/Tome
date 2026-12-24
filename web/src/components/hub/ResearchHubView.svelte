@@ -37,6 +37,7 @@
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
     onOpenAssetById?: (assetId: string, target?: TickerNavTarget) => void;
     onOpenFund?: (fundId: string) => void;
+    onFundDeleted?: (fundId: string) => void;
     onUnreadChange?: (count: number) => void;
     onToast?: (msg: string) => void;
   }
@@ -60,6 +61,7 @@
     onOpenAsset,
     onOpenAssetById,
     onOpenFund,
+    onFundDeleted,
     onUnreadChange,
     onToast,
   }: Props = $props();
@@ -348,6 +350,8 @@
       {initialFundId}
       {navTick}
       {onOpenAsset}
+      onOpenFund={(fundId) => onOpenFund?.(fundId)}
+      {onFundDeleted}
       {onOpenSettings}
       {onFundNavConsumed}
       {onToast}

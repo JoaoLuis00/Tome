@@ -317,6 +317,21 @@ async fn hedge_funds_13f_sync_diff_consensus_ownership_and_matrix() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resync["filings_synced"], 0);
 
+    // 10b. Multi-quarter activity endpoint returns ordered quarters, top-10 concentration, and QoQ diffs.
+    let (status, activity) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/funds/{}/activity?quarters=4", baker.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(activity["available_periods"].as_array().unwrap().len(), 2);
+    assert_eq!(activity["quarters"].as_array().unwrap().len(), 2);
+    assert_eq!(activity["quarters"][0]["period_of_report"], "2025-12-31");
+    assert_eq!(activity["quarters"][1]["period_of_report"], "2025-09-30");
+    assert!(activity["top10_weight_pct"].is_string());
+
     // 11. PATCH enabled=false excludes RA Capital from consensus & ownership.
     let (status, patched) = send_json(
         &app,

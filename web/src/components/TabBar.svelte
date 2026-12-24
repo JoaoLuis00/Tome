@@ -1,26 +1,31 @@
 <script lang="ts">
   import { assetSymbol, fmtPct, signClass } from '../lib/format';
+  import type { TrackedFundSummary } from '../lib/researchTypes';
   import type { Asset, QuoteSummary } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
     openAssets: Asset[];
+    openFunds?: TrackedFundSummary[];
     activeTab: string;
     quotesByAssetId: Record<string, QuoteSummary>;
     unreadAlerts?: number;
     asOfLabel?: string | null;
     onSelectTab: (tabId: string) => void;
     onCloseTab: (assetId: string) => void;
+    onCloseFundTab?: (fundId: string) => void;
   }
 
   let {
     openAssets,
+    openFunds = [],
     activeTab,
     quotesByAssetId,
     unreadAlerts = 0,
     asOfLabel = null,
     onSelectTab,
     onCloseTab,
+    onCloseFundTab,
   }: Props = $props();
 </script>
 
@@ -42,7 +47,7 @@
       </button>
     {/each}
 
-    {#if openAssets.length > 0}
+    {#if openAssets.length > 0 || openFunds.length > 0}
       <span class="tab-divider" aria-hidden="true"></span>
     {/if}
 
@@ -83,6 +88,45 @@
           title="Close {assetSymbol(asset)} tab (middle-click)"
           aria-label="Close {assetSymbol(asset)} tab"
           onclick={() => onCloseTab(asset.id)}
+        >
+          <Icon name="close" size={11} />
+        </button>
+      </div>
+    {/each}
+
+    {#each openFunds as fund (fund.id)}
+      {@const tabKey = `FUND:${fund.id}`}
+      <div
+        class="tab-wrap"
+        class:active={activeTab === tabKey}
+        role="presentation"
+        onmousedown={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
+        onauxclick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            onCloseFundTab?.(fund.id);
+          }
+        }}
+      >
+        <button
+          type="button"
+          class="tab tab-fund"
+          class:active={activeTab === tabKey}
+          role="tab"
+          aria-selected={activeTab === tabKey}
+          onclick={() => onSelectTab(tabKey)}
+        >
+          <Icon name="bank" size={12} />
+          <span class="tab-fund-name">{fund.short_name}</span>
+        </button>
+        <button
+          type="button"
+          class="tab-close"
+          title="Close {fund.short_name} tab (middle-click)"
+          aria-label="Close {fund.short_name} tab"
+          onclick={() => onCloseFundTab?.(fund.id)}
         >
           <Icon name="close" size={11} />
         </button>

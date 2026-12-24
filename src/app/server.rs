@@ -795,6 +795,10 @@ where
             get(funds::get_fund_holdings::<P>),
         )
         .route(
+            "/api/funds/{id}/activity",
+            get(funds::get_fund_activity::<P>),
+        )
+        .route(
             "/api/assets/{id}/fund-ownership",
             get(funds::get_asset_fund_ownership::<P>),
         )
