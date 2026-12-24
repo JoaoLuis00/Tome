@@ -1,100 +1,82 @@
-//! Pure, zero-I/O `Decimal` calculations for SEC Form 13F-HR specialist hedge fund
-//! tracking: amendment resolution, quarter-over-quarter position diffs, per-ticker
-//! tracked fund ownership, and cross-fund smart money consensus.
+//! Pure SEC Form 13F-HR specialist hedge fund amendment resolution, QoQ diffs, ownership, and consensus.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::domain::funds::{
-    AmendmentType, ConsensusFundBrief, CusipTickerMapping, Fund13fFiling, Fund13fHolding,
-    FundHoldingDiff, FundPositionAction, FundQuarterSummary, PutCall, SmartMoneyConsensusRow,
-    TickerFundOwnershipRow, TickerFundOwnershipSummary, TrackedFund,
+    AmendmentType::*,
+    ConsensusFundBrief, CusipTickerMapping, Fund13fFiling, Fund13fHolding, FundHoldingDiff,
+    FundPositionAction::{self, *},
+    FundQuarterSummary,
+    PutCall::{self, *},
+    SmartMoneyConsensusRow, TickerFundOwnershipRow, TickerFundOwnershipSummary, TrackedFund,
 };
+use crate::engine::math::{checked_pct_dp, pick};
 use crate::ids::{AssetId, TrackedFundId};
 
-const HUNDRED: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
+const Z: Decimal = Decimal::ZERO;
 
-/// Resolve a fund's effective holdings for a single `period_of_report` by replaying
-/// the base `13F-HR` and any `13F-HR/A` amendments chronologically:
-/// - `Restatement` replaces the entire quarter's holdings.
-/// - `NewHoldings` merges additional rows on top of existing holdings (summing duplicate `(cusip, put_call)`).
-///
-/// Returns `(latest_filing_date, effective_holdings)`.
 pub fn resolve_effective_quarter_holdings(
     filings: &[(&Fund13fFiling, &[Fund13fHolding])],
 ) -> Option<(NaiveDate, Vec<Fund13fHolding>)> {
     if filings.is_empty() {
         return None;
     }
-
-    let mut ordered: Vec<(&Fund13fFiling, &[Fund13fHolding])> = filings.to_vec();
-    ordered.sort_by(|(a, _), (b, _)| {
+    let mut ord = filings.to_vec();
+    ord.sort_by(|(a, _), (b, _)| {
         a.filing_date
             .cmp(&b.filing_date)
             .then_with(|| a.is_amendment.cmp(&b.is_amendment))
             .then_with(|| a.accession_number.cmp(&b.accession_number))
     });
-
-    let mut latest_filing_date = ordered[0].0.filing_date;
-    let mut map: BTreeMap<(String, PutCall), Fund13fHolding> = BTreeMap::new();
-
-    for (filing, holdings) in ordered {
-        if filing.filing_date > latest_filing_date {
-            latest_filing_date = filing.filing_date;
-        }
-
-        // Skip empty amendments (e.g. cover-page-only amendments) so they never wipe base holdings.
-        if filing.is_amendment && holdings.is_empty() && !map.is_empty() {
+    let (mut latest, mut map): (_, BTreeMap<(String, PutCall), Fund13fHolding>) =
+        (ord[0].0.filing_date, BTreeMap::new());
+    for (f, hs) in ord {
+        latest = latest.max(f.filing_date);
+        if f.is_amendment && hs.is_empty() && !map.is_empty() {
             continue;
         }
-
-        let is_merge =
-            filing.is_amendment && filing.amendment_type == Some(AmendmentType::NewHoldings);
-        if !is_merge {
+        let merge = f.is_amendment && f.amendment_type == Some(NewHoldings);
+        if !merge {
             map.clear();
         }
-
-        for h in holdings {
-            let key = (h.cusip.clone(), h.put_call);
-            if is_merge {
-                map.entry(key)
-                    .and_modify(|existing| {
-                        existing.shares += h.shares;
-                        existing.value_usd += h.value_usd;
-                        if existing.asset_id.is_none() {
-                            existing.asset_id = h.asset_id;
+        for h in hs {
+            let k = (h.cusip.clone(), h.put_call);
+            if merge {
+                map.entry(k)
+                    .and_modify(|e| {
+                        e.shares += h.shares;
+                        e.value_usd += h.value_usd;
+                        if e.asset_id.is_none() {
+                            e.asset_id = h.asset_id;
                         }
                     })
                     .or_insert_with(|| h.clone());
             } else {
-                map.insert(key, h.clone());
+                map.insert(k, h.clone());
             }
         }
     }
-
-    Some((latest_filing_date, map.into_values().collect()))
+    Some((latest, map.into_values().collect()))
 }
 
-fn aggregate_holdings_by_key(
-    holdings: &[Fund13fHolding],
-) -> BTreeMap<(String, PutCall), Fund13fHolding> {
+fn agg_holdings(hs: &[Fund13fHolding]) -> BTreeMap<(String, PutCall), Fund13fHolding> {
     let mut map: BTreeMap<(String, PutCall), Fund13fHolding> = BTreeMap::new();
-    for h in holdings {
-        let key = (h.cusip.clone(), h.put_call);
-        map.entry(key)
-            .and_modify(|existing| {
-                existing.shares += h.shares;
-                existing.value_usd += h.value_usd;
-                if existing.issuer_name.is_empty() && !h.issuer_name.is_empty() {
-                    existing.issuer_name = h.issuer_name.clone();
+    for h in hs {
+        map.entry((h.cusip.clone(), h.put_call))
+            .and_modify(|e| {
+                e.shares += h.shares;
+                e.value_usd += h.value_usd;
+                if e.issuer_name.is_empty() && !h.issuer_name.is_empty() {
+                    e.issuer_name = h.issuer_name.clone();
                 }
-                if existing.title_of_class.is_empty() && !h.title_of_class.is_empty() {
-                    existing.title_of_class = h.title_of_class.clone();
+                if e.title_of_class.is_empty() && !h.title_of_class.is_empty() {
+                    e.title_of_class = h.title_of_class.clone();
                 }
-                if existing.asset_id.is_none() {
-                    existing.asset_id = h.asset_id;
+                if e.asset_id.is_none() {
+                    e.asset_id = h.asset_id;
                 }
             })
             .or_insert_with(|| h.clone());
@@ -102,52 +84,38 @@ fn aggregate_holdings_by_key(
     map
 }
 
-fn checked_pct(numerator: Decimal, denominator: Decimal, dp: u32) -> Option<Decimal> {
-    if denominator <= Decimal::ZERO {
-        return None;
-    }
-    numerator
-        .checked_div(denominator)
-        .and_then(|r| r.checked_mul(HUNDRED))
-        .map(|p| p.round_dp(dp))
-}
-
-fn classify_position_action(
-    has_prior: bool,
-    cur_active: bool,
-    prev_active: bool,
-    shares: Decimal,
-    prior_shares: Decimal,
-    value_usd: Decimal,
-    prior_value_usd: Decimal,
+fn act_kind(
+    has_p: bool,
+    c_act: bool,
+    p_act: bool,
+    sh: Decimal,
+    psh: Decimal,
+    val: Decimal,
+    pval: Decimal,
 ) -> FundPositionAction {
-    if !has_prior {
-        // Without a prior quarter to compare against, treat active rows as Unchanged
-        // rather than falsely marking every single holding as a brand-new buy.
-        FundPositionAction::Unchanged
-    } else if !prev_active && cur_active {
-        FundPositionAction::New
-    } else if prev_active && !cur_active {
-        FundPositionAction::Exited
-    } else if shares > prior_shares {
-        FundPositionAction::Added
-    } else if shares < prior_shares {
-        FundPositionAction::Trimmed
-    } else if shares.is_zero() && cur_active && prev_active {
-        if value_usd > prior_value_usd {
-            FundPositionAction::Added
-        } else if value_usd < prior_value_usd {
-            FundPositionAction::Trimmed
+    if !has_p {
+        Unchanged
+    } else if !p_act && c_act {
+        New
+    } else if p_act && !c_act {
+        Exited
+    } else if sh > psh {
+        Added
+    } else if sh < psh {
+        Trimmed
+    } else if sh.is_zero() && c_act && p_act {
+        if val > pval {
+            Added
+        } else if val < pval {
+            Trimmed
         } else {
-            FundPositionAction::Unchanged
+            Unchanged
         }
     } else {
-        FundPositionAction::Unchanged
+        Unchanged
     }
 }
 
-/// Compute a fund's quarterly holdings & QoQ variance comparing `current` against
-/// optional `prior` holdings, resolving tickers/assets via `cusip_map` and `ticker_to_asset`.
 pub fn compute_fund_quarter_diff(
     period_of_report: NaiveDate,
     filing_date: NaiveDate,
@@ -157,219 +125,156 @@ pub fn compute_fund_quarter_diff(
     cusip_map: &HashMap<String, CusipTickerMapping>,
     ticker_to_asset: &HashMap<String, AssetId>,
 ) -> FundQuarterSummary {
-    let current_map = aggregate_holdings_by_key(current_holdings);
-    let prior_map = prior_holdings
-        .map(aggregate_holdings_by_key)
-        .unwrap_or_default();
+    let (cm, pm) = (
+        agg_holdings(current_holdings),
+        prior_holdings.map(agg_holdings).unwrap_or_default(),
+    );
+    let (tv, ptv, has_p): (Decimal, _, _) = (
+        cm.values().map(|h| h.value_usd).sum(),
+        prior_holdings.map(|_| pm.values().map(|h| h.value_usd).sum()),
+        prior_holdings.is_some(),
+    );
+    let keys: Vec<_> = cm
+        .keys()
+        .chain(pm.keys().filter(|k| !cm.contains_key(*k)))
+        .cloned()
+        .collect();
+    let (mut diffs, mut cnt) = (Vec::with_capacity(keys.len()), [0usize; 5]);
 
-    let total_value_usd: Decimal = current_map.values().map(|h| h.value_usd).sum();
-    let prior_total_value_usd =
-        prior_holdings.map(|_| prior_map.values().map(|h| h.value_usd).sum::<Decimal>());
-
-    let mut all_keys: Vec<(String, PutCall)> = current_map.keys().cloned().collect();
-    for k in prior_map.keys() {
-        if !current_map.contains_key(k) {
-            all_keys.push(k.clone());
-        }
-    }
-
-    let has_prior = prior_holdings.is_some();
-    let mut diffs = Vec::with_capacity(all_keys.len());
-    let mut new_count = 0_usize;
-    let mut added_count = 0_usize;
-    let mut unchanged_count = 0_usize;
-    let mut trimmed_count = 0_usize;
-    let mut exited_count = 0_usize;
-
-    for key in all_keys {
-        let cur = current_map.get(&key);
-        let prev = prior_map.get(&key);
-
-        let (cusip, put_call) = key;
-        let issuer_name = cur
-            .map(|h| h.issuer_name.clone())
-            .or_else(|| prev.map(|h| h.issuer_name.clone()))
-            .unwrap_or_default();
-        let title_of_class = cur
+    for key in keys {
+        let (c, p, (cu, pc)) = (cm.get(&key), pm.get(&key), key);
+        let issuer_name = c.or(p).map(|h| h.issuer_name.clone()).unwrap_or_default();
+        let title_of_class = c
+            .or(p)
             .map(|h| h.title_of_class.clone())
-            .or_else(|| prev.map(|h| h.title_of_class.clone()))
             .unwrap_or_default();
-
-        let mapping = cusip_map.get(&cusip);
-        let ticker = mapping.and_then(|m| m.ticker.clone());
-        let exchange = mapping.and_then(|m| m.exchange.clone());
-        // Prefer live CUSIP mapping resolution when an entry exists (so cleared/edited
-        // overrides immediately reflect without waiting on stale stored `asset_id`s).
-        let asset_id = match mapping {
-            Some(_) => ticker
-                .as_ref()
-                .and_then(|t| ticker_to_asset.get(&t.trim().to_ascii_uppercase()).copied()),
-            None => cur
-                .and_then(|h| h.asset_id)
-                .or_else(|| prev.and_then(|h| h.asset_id)),
-        };
-
-        let shares = cur.map(|h| h.shares).unwrap_or(Decimal::ZERO);
-        let prior_shares = prev.map(|h| h.shares).unwrap_or(Decimal::ZERO);
-        let share_delta = shares - prior_shares;
-
-        let value_usd = cur.map(|h| h.value_usd).unwrap_or(Decimal::ZERO);
-        let prior_value_usd = prev.map(|h| h.value_usd).unwrap_or(Decimal::ZERO);
-        let value_delta_usd = value_usd - prior_value_usd;
-
-        let portfolio_weight_pct = if total_value_usd > Decimal::ZERO && value_usd > Decimal::ZERO {
-            checked_pct(value_usd, total_value_usd, 4).unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-
-        let cur_active = cur.is_some() && (shares > Decimal::ZERO || value_usd > Decimal::ZERO);
-        let prev_active =
-            prev.is_some() && (prior_shares > Decimal::ZERO || prior_value_usd > Decimal::ZERO);
-
-        let action = classify_position_action(
-            has_prior,
-            cur_active,
-            prev_active,
-            shares,
-            prior_shares,
-            value_usd,
-            prior_value_usd,
+        let mp = cusip_map.get(&cu);
+        let (ticker, exchange) = (
+            mp.and_then(|m| m.ticker.clone()),
+            mp.and_then(|m| m.exchange.clone()),
         );
-
-        let share_delta_pct = if has_prior && prior_shares > Decimal::ZERO {
-            checked_pct(share_delta, prior_shares, 2)
+        let asset_id = if mp.is_some() {
+            ticker
+                .as_ref()
+                .and_then(|t| ticker_to_asset.get(&t.trim().to_ascii_uppercase()).copied())
         } else {
-            None
+            c.and_then(|h| h.asset_id)
+                .or_else(|| p.and_then(|h| h.asset_id))
         };
-
-        match action {
-            FundPositionAction::New => new_count += 1,
-            FundPositionAction::Added => added_count += 1,
-            FundPositionAction::Unchanged => unchanged_count += 1,
-            FundPositionAction::Trimmed => trimmed_count += 1,
-            FundPositionAction::Exited => exited_count += 1,
-        }
-
+        let (sh, psh, val, pval) = (
+            c.map_or(Z, |h| h.shares),
+            p.map_or(Z, |h| h.shares),
+            c.map_or(Z, |h| h.value_usd),
+            p.map_or(Z, |h| h.value_usd),
+        );
+        let action = act_kind(
+            has_p,
+            c.is_some() && (sh > Z || val > Z),
+            p.is_some() && (psh > Z || pval > Z),
+            sh,
+            psh,
+            val,
+            pval,
+        );
+        cnt[match action {
+            New => 0,
+            Added => 1,
+            Unchanged => 2,
+            Trimmed => 3,
+            Exited => 4,
+        }] += 1;
+        let sd_pct = (has_p && psh > Z)
+            .then(|| checked_pct_dp(sh - psh, psh, 2))
+            .flatten();
+        let pw = pick(val > Z, checked_pct_dp(val, tv, 4).unwrap_or(Z), Z);
         diffs.push(FundHoldingDiff {
-            cusip,
-            put_call,
+            cusip: cu,
+            put_call: pc,
             issuer_name,
             title_of_class,
             ticker,
             exchange,
             asset_id,
-            shares,
-            prior_shares,
-            share_delta,
-            share_delta_pct,
-            value_usd,
-            prior_value_usd,
-            value_delta_usd,
-            portfolio_weight_pct,
+            shares: sh,
+            prior_shares: psh,
+            share_delta: sh - psh,
+            share_delta_pct: sd_pct,
+            value_usd: val,
+            prior_value_usd: pval,
+            value_delta_usd: val - pval,
+            portfolio_weight_pct: pw,
             action,
         });
     }
-
-    // Sort active positions by value descending, with exited positions ordered by prior value descending.
     diffs.sort_by(|a, b| {
-        let a_exited = a.action == FundPositionAction::Exited;
-        let b_exited = b.action == FundPositionAction::Exited;
-        a_exited
-            .cmp(&b_exited)
+        (a.action == Exited)
+            .cmp(&(b.action == Exited))
             .then_with(|| b.value_usd.cmp(&a.value_usd))
             .then_with(|| b.prior_value_usd.cmp(&a.prior_value_usd))
             .then_with(|| a.cusip.cmp(&b.cusip))
     });
-
     FundQuarterSummary {
         period_of_report,
         filing_date,
         prior_period_of_report,
-        total_value_usd,
-        prior_total_value_usd,
-        total_positions: new_count + added_count + unchanged_count + trimmed_count,
-        new_count,
-        added_count,
-        unchanged_count,
-        trimmed_count,
-        exited_count,
+        total_value_usd: tv,
+        prior_total_value_usd: ptv,
+        total_positions: cnt[..4].iter().sum(),
+        new_count: cnt[0],
+        added_count: cnt[1],
+        unchanged_count: cnt[2],
+        trimmed_count: cnt[3],
+        exited_count: cnt[4],
         holdings: diffs,
     }
 }
 
-/// Per-fund latest quarter summary used as input to cross-fund rollups.
 pub struct FundLatestQuarter<'a> {
     pub fund: &'a TrackedFund,
     pub summary: &'a FundQuarterSummary,
 }
 
-/// Compute tracked hedge fund ownership for a single Tome asset (matched by `asset_id`
-/// or case-insensitive `ticker`), including `% of shares outstanding` when known.
 pub fn compute_ticker_fund_ownership(
     asset_id: AssetId,
     ticker: &str,
     shares_outstanding: Option<Decimal>,
     fund_quarters: &[FundLatestQuarter<'_>],
 ) -> TickerFundOwnershipSummary {
-    let ticker_upper = ticker.trim().to_ascii_uppercase();
-    let valid_shares_out = shares_outstanding.filter(|s| *s > Decimal::ZERO);
+    let (tu, vso) = (
+        ticker.trim().to_ascii_uppercase(),
+        shares_outstanding.filter(|&s| s > Z),
+    );
+    let (mut rows, mut hl, mut an, mut te, mut tsh, mut tv) =
+        (Vec::new(), 0usize, 0usize, 0usize, Z, Z);
 
-    let mut rows = Vec::new();
-    let mut holders_count = 0_usize;
-    let mut added_or_new_count = 0_usize;
-    let mut trimmed_or_exited_count = 0_usize;
-    let mut total_tracked_shares = Decimal::ZERO;
-    let mut total_tracked_value_usd = Decimal::ZERO;
-
-    for fq in fund_quarters {
-        if !fq.fund.enabled {
-            continue;
-        }
-        let mut fund_has_active_equity = false;
-        let mut fund_added_equity = false;
-        let mut fund_trimmed_equity = false;
-
+    for fq in fund_quarters.iter().filter(|fq| fq.fund.enabled) {
+        let (mut heq, mut aeq, mut teq) = (false, false, false);
         for h in &fq.summary.holdings {
-            let matches_asset = match h.asset_id {
-                Some(aid) => aid == asset_id,
-                None => {
-                    !ticker_upper.is_empty()
+            let ok = h.asset_id.map_or_else(
+                || {
+                    !tu.is_empty()
                         && h.ticker
                             .as_deref()
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case(&ticker_upper))
-                }
-            };
-            if !matches_asset {
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case(&tu))
+                },
+                |aid| aid == asset_id,
+            );
+            if !ok {
                 continue;
             }
-
-            let pct_of_shares_outstanding = if h.put_call == PutCall::Equity
-                && h.shares > Decimal::ZERO
-                && let Some(so) = valid_shares_out
-            {
-                checked_pct(h.shares, so, 2)
-            } else {
-                None
-            };
-
-            if h.put_call == PutCall::Equity {
-                if h.action != FundPositionAction::Exited && h.shares > Decimal::ZERO {
-                    fund_has_active_equity = true;
-                    total_tracked_shares += h.shares;
-                    total_tracked_value_usd += h.value_usd;
+            if h.put_call == Equity {
+                if h.action != Exited && h.shares > Z {
+                    (heq, tsh, tv) = (true, tsh + h.shares, tv + h.value_usd);
                 }
                 match h.action {
-                    FundPositionAction::New | FundPositionAction::Added => {
-                        fund_added_equity = true;
-                    }
-                    FundPositionAction::Trimmed | FundPositionAction::Exited => {
-                        fund_trimmed_equity = true;
-                    }
-                    FundPositionAction::Unchanged => {}
+                    New | Added => aeq = true,
+                    Trimmed | Exited => teq = true,
+                    Unchanged => {}
                 }
             }
-
+            let pso = (h.put_call == Equity && h.shares > Z)
+                .then(|| vso.and_then(|so| checked_pct_dp(h.shares, so, 2)))
+                .flatten();
             rows.push(TickerFundOwnershipRow {
                 fund_id: fq.fund.id,
                 fund_name: fq.fund.name.clone(),
@@ -382,223 +287,182 @@ pub fn compute_ticker_fund_ownership(
                 shares: h.shares,
                 value_usd: h.value_usd,
                 portfolio_weight_pct: h.portfolio_weight_pct,
-                pct_of_shares_outstanding,
+                pct_of_shares_outstanding: pso,
                 share_delta: h.share_delta,
                 share_delta_pct: h.share_delta_pct,
                 action: h.action,
             });
         }
-
-        if fund_has_active_equity {
-            holders_count += 1;
-        }
-        if fund_added_equity {
-            added_or_new_count += 1;
-        }
-        if fund_trimmed_equity {
-            trimmed_or_exited_count += 1;
-        }
+        (hl, an, te) = (
+            hl + usize::from(heq),
+            an + usize::from(aeq),
+            te + usize::from(teq),
+        );
     }
-
     rows.sort_by(|a, b| {
-        let a_exited = a.action == FundPositionAction::Exited;
-        let b_exited = b.action == FundPositionAction::Exited;
-        a_exited
-            .cmp(&b_exited)
+        (a.action == Exited)
+            .cmp(&(b.action == Exited))
             .then_with(|| a.put_call.cmp(&b.put_call))
             .then_with(|| b.value_usd.cmp(&a.value_usd))
             .then_with(|| a.fund_short_name.cmp(&b.fund_short_name))
     });
-
-    let total_pct_of_shares_outstanding = if total_tracked_shares > Decimal::ZERO
-        && let Some(so) = valid_shares_out
-    {
-        checked_pct(total_tracked_shares, so, 2)
-    } else {
-        None
-    };
-
+    let tot_pso = (tsh > Z)
+        .then(|| vso.and_then(|so| checked_pct_dp(tsh, so, 2)))
+        .flatten();
     TickerFundOwnershipSummary {
-        holders_count,
-        added_or_new_count,
-        trimmed_or_exited_count,
-        total_tracked_shares,
-        total_tracked_value_usd,
-        total_pct_of_shares_outstanding,
+        holders_count: hl,
+        added_or_new_count: an,
+        trimmed_or_exited_count: te,
+        total_tracked_shares: tsh,
+        total_tracked_value_usd: tv,
+        total_pct_of_shares_outstanding: tot_pso,
         ipo_status: None,
         rows,
     }
 }
 
-/// Cross-fund Smart Money Consensus rollup across all enabled tracked funds' latest quarters.
-/// Groups securities by uppercase ticker when mapped, or by CUSIP when unmapped.
-/// Bearish `Put` option legs are excluded from bullish long consensus totals.
 pub fn compute_smart_money_consensus(
     fund_quarters: &[FundLatestQuarter<'_>],
     equity_only: bool,
 ) -> Vec<SmartMoneyConsensusRow> {
-    struct FundAcc {
-        fund_id: TrackedFundId,
-        short_name: String,
-        has_prior: bool,
-        shares: Decimal,
-        prior_shares: Decimal,
-        value_usd: Decimal,
-        prior_value_usd: Decimal,
-        portfolio_weight_pct: Decimal,
+    struct FA {
+        fid: TrackedFundId,
+        sn: String,
+        hp: bool,
+        sh: Decimal,
+        psh: Decimal,
+        val: Decimal,
+        pval: Decimal,
+        pw: Decimal,
     }
-
     struct Acc {
-        cusip: String,
-        ticker: Option<String>,
-        issuer_name: String,
-        asset_id: Option<AssetId>,
-        total_shares: Decimal,
-        total_value_usd: Decimal,
-        net_value_delta_usd: Decimal,
-        funds: HashMap<TrackedFundId, FundAcc>,
+        cu: String,
+        tk: Option<String>,
+        iss: String,
+        aid: Option<AssetId>,
+        tsh: Decimal,
+        tv: Decimal,
+        ndv: Decimal,
+        fs: HashMap<TrackedFundId, FA>,
     }
 
     let mut groups: HashMap<String, Acc> = HashMap::new();
-
-    for fq in fund_quarters {
-        if !fq.fund.enabled {
-            continue;
-        }
-        let has_prior = fq.summary.prior_period_of_report.is_some();
-        for h in &fq.summary.holdings {
-            if h.put_call == PutCall::Put {
-                // Bearish Put options must not inflate bullish long ownership totals.
-                continue;
-            }
-            if equity_only && h.put_call != PutCall::Equity {
-                continue;
-            }
-            let group_key = match &h.ticker {
-                Some(t) if !t.trim().is_empty() => format!("T:{}", t.trim().to_ascii_uppercase()),
-                _ => format!("C:{}", h.cusip),
-            };
-
-            let acc = groups.entry(group_key).or_insert_with(|| Acc {
-                cusip: h.cusip.clone(),
-                ticker: h.ticker.clone(),
-                issuer_name: h.issuer_name.clone(),
-                asset_id: h.asset_id,
-                total_shares: Decimal::ZERO,
-                total_value_usd: Decimal::ZERO,
-                net_value_delta_usd: Decimal::ZERO,
-                funds: HashMap::new(),
+    for fq in fund_quarters.iter().filter(|fq| fq.fund.enabled) {
+        let hp = fq.summary.prior_period_of_report.is_some();
+        for h in fq
+            .summary
+            .holdings
+            .iter()
+            .filter(|h| h.put_call != Put && (!equity_only || h.put_call == Equity))
+        {
+            let key = h
+                .ticker
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(
+                    || format!("C:{}", h.cusip),
+                    |t| format!("T:{}", t.to_ascii_uppercase()),
+                );
+            let acc = groups.entry(key).or_insert_with(|| Acc {
+                cu: h.cusip.clone(),
+                tk: h.ticker.clone(),
+                iss: h.issuer_name.clone(),
+                aid: h.asset_id,
+                tsh: Z,
+                tv: Z,
+                ndv: Z,
+                fs: HashMap::new(),
             });
-
-            if acc.asset_id.is_none() {
-                acc.asset_id = h.asset_id;
+            acc.aid = acc.aid.or(h.asset_id);
+            if acc.tk.is_none() {
+                acc.tk = h.ticker.clone();
             }
-            if acc.ticker.is_none() && h.ticker.is_some() {
-                acc.ticker = h.ticker.clone();
-            }
-
-            acc.total_shares += h.shares;
-            acc.total_value_usd += h.value_usd;
-            acc.net_value_delta_usd += h.value_delta_usd;
-
-            acc.funds
+            (acc.tsh, acc.tv, acc.ndv) = (
+                acc.tsh + h.shares,
+                acc.tv + h.value_usd,
+                acc.ndv + h.value_delta_usd,
+            );
+            acc.fs
                 .entry(fq.fund.id)
                 .and_modify(|fa| {
-                    fa.shares += h.shares;
-                    fa.prior_shares += h.prior_shares;
-                    fa.value_usd += h.value_usd;
-                    fa.prior_value_usd += h.prior_value_usd;
-                    fa.portfolio_weight_pct += h.portfolio_weight_pct;
+                    (fa.sh, fa.psh, fa.val, fa.pval, fa.pw) = (
+                        fa.sh + h.shares,
+                        fa.psh + h.prior_shares,
+                        fa.val + h.value_usd,
+                        fa.pval + h.prior_value_usd,
+                        fa.pw + h.portfolio_weight_pct,
+                    );
                 })
-                .or_insert_with(|| FundAcc {
-                    fund_id: fq.fund.id,
-                    short_name: fq.fund.short_name.clone(),
-                    has_prior,
-                    shares: h.shares,
-                    prior_shares: h.prior_shares,
-                    value_usd: h.value_usd,
-                    prior_value_usd: h.prior_value_usd,
-                    portfolio_weight_pct: h.portfolio_weight_pct,
+                .or_insert_with(|| FA {
+                    fid: fq.fund.id,
+                    sn: fq.fund.short_name.clone(),
+                    hp,
+                    sh: h.shares,
+                    psh: h.prior_shares,
+                    val: h.value_usd,
+                    pval: h.prior_value_usd,
+                    pw: h.portfolio_weight_pct,
                 });
         }
     }
 
-    let mut rows: Vec<SmartMoneyConsensusRow> = groups
+    let mut rows: Vec<_> = groups
         .into_values()
         .map(|acc| {
-            let mut holders_count = 0_usize;
-            let mut new_count = 0_usize;
-            let mut added_count = 0_usize;
-            let mut trimmed_count = 0_usize;
-            let mut exited_count = 0_usize;
-
-            let mut funds: Vec<ConsensusFundBrief> = acc
-                .funds
+            let (mut hl, mut cnt) = (0usize, [0usize; 4]);
+            let mut funds: Vec<_> = acc
+                .fs
                 .into_values()
                 .map(|fa| {
-                    let cur_active = fa.shares > Decimal::ZERO || fa.value_usd > Decimal::ZERO;
-                    let prev_active =
-                        fa.prior_shares > Decimal::ZERO || fa.prior_value_usd > Decimal::ZERO;
-                    let action = classify_position_action(
-                        fa.has_prior,
-                        cur_active,
-                        prev_active,
-                        fa.shares,
-                        fa.prior_shares,
-                        fa.value_usd,
-                        fa.prior_value_usd,
-                    );
-                    let share_delta_pct = if fa.has_prior && fa.prior_shares > Decimal::ZERO {
-                        checked_pct(fa.shares - fa.prior_shares, fa.prior_shares, 2)
-                    } else {
-                        None
-                    };
-                    if cur_active && action != FundPositionAction::Exited {
-                        holders_count += 1;
+                    let (ca, pa) = (fa.sh > Z || fa.val > Z, fa.psh > Z || fa.pval > Z);
+                    let act = act_kind(fa.hp, ca, pa, fa.sh, fa.psh, fa.val, fa.pval);
+                    if ca && act != Exited {
+                        hl += 1;
                     }
-                    match action {
-                        FundPositionAction::New => new_count += 1,
-                        FundPositionAction::Added => added_count += 1,
-                        FundPositionAction::Trimmed => trimmed_count += 1,
-                        FundPositionAction::Exited => exited_count += 1,
-                        FundPositionAction::Unchanged => {}
+                    match act {
+                        New => cnt[0] += 1,
+                        Added => cnt[1] += 1,
+                        Trimmed => cnt[2] += 1,
+                        Exited => cnt[3] += 1,
+                        Unchanged => {}
                     }
+                    let sdp = (fa.hp && fa.psh > Z)
+                        .then(|| checked_pct_dp(fa.sh - fa.psh, fa.psh, 2))
+                        .flatten();
                     ConsensusFundBrief {
-                        fund_id: fa.fund_id,
-                        short_name: fa.short_name,
-                        action,
-                        value_usd: fa.value_usd,
-                        portfolio_weight_pct: fa.portfolio_weight_pct,
-                        share_delta_pct,
+                        fund_id: fa.fid,
+                        short_name: fa.sn,
+                        action: act,
+                        value_usd: fa.val,
+                        portfolio_weight_pct: fa.pw,
+                        share_delta_pct: sdp,
                     }
                 })
                 .collect();
-
             funds.sort_by(|a, b| {
                 b.value_usd
                     .cmp(&a.value_usd)
                     .then_with(|| a.short_name.cmp(&b.short_name))
             });
-
             SmartMoneyConsensusRow {
-                cusip: acc.cusip,
-                ticker: acc.ticker,
-                issuer_name: acc.issuer_name,
-                asset_id: acc.asset_id,
-                holders_count,
-                new_count,
-                added_count,
-                trimmed_count,
-                exited_count,
-                total_shares: acc.total_shares,
-                total_value_usd: acc.total_value_usd,
-                net_value_delta_usd: acc.net_value_delta_usd,
+                cusip: acc.cu,
+                ticker: acc.tk,
+                issuer_name: acc.iss,
+                asset_id: acc.aid,
+                holders_count: hl,
+                new_count: cnt[0],
+                added_count: cnt[1],
+                trimmed_count: cnt[2],
+                exited_count: cnt[3],
+                total_shares: acc.tsh,
+                total_value_usd: acc.tv,
+                net_value_delta_usd: acc.ndv,
                 ipo_status: None,
                 funds,
             }
         })
         .collect();
-
     rows.sort_by(|a, b| {
         b.holders_count
             .cmp(&a.holders_count)
@@ -609,67 +473,46 @@ pub fn compute_smart_money_consensus(
     rows
 }
 
-/// Bulk map `AssetId -> (active_equity_holders_count, added_or_new_count)` for the Biotech Matrix.
 pub fn compute_asset_fund_counts(
     assets: &[(AssetId, String)],
     fund_quarters: &[FundLatestQuarter<'_>],
 ) -> HashMap<AssetId, (usize, usize)> {
-    let mut by_asset_id: HashMap<AssetId, Vec<AssetId>> = HashMap::new();
-    let mut by_ticker: HashMap<String, Vec<AssetId>> = HashMap::new();
-    for (id, ticker) in assets {
-        by_asset_id.entry(*id).or_default().push(*id);
-        by_ticker
-            .entry(ticker.trim().to_ascii_uppercase())
+    let (mut by_id, mut by_tk): (HashMap<_, Vec<_>>, HashMap<_, Vec<_>>) =
+        (HashMap::new(), HashMap::new());
+    for (id, t) in assets {
+        by_id.entry(*id).or_default().push(*id);
+        by_tk
+            .entry(t.trim().to_ascii_uppercase())
             .or_default()
             .push(*id);
     }
-
-    let mut counts: HashMap<AssetId, (usize, usize)> = HashMap::new();
-    for fq in fund_quarters {
-        if !fq.fund.enabled {
-            continue;
-        }
-        let mut fund_held: std::collections::HashSet<AssetId> = std::collections::HashSet::new();
-        let mut fund_added: std::collections::HashSet<AssetId> = std::collections::HashSet::new();
-
-        for h in &fq.summary.holdings {
-            if h.put_call != PutCall::Equity {
-                continue;
-            }
-            let mut matched_ids: Vec<AssetId> = Vec::new();
-            match h.asset_id {
-                Some(aid) => {
-                    if by_asset_id.contains_key(&aid) {
-                        matched_ids.push(aid);
-                    }
+    let (mut counts, empty): (HashMap<AssetId, (usize, usize)>, _) = (HashMap::new(), Vec::new());
+    for fq in fund_quarters.iter().filter(|fq| fq.fund.enabled) {
+        let (mut held, mut add) = (HashSet::new(), HashSet::new());
+        for h in fq.summary.holdings.iter().filter(|h| h.put_call == Equity) {
+            let ids = match h.asset_id {
+                Some(aid) => by_id.get(&aid).unwrap_or(&empty),
+                None => h
+                    .ticker
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .and_then(|t| by_tk.get(&t.to_ascii_uppercase()))
+                    .unwrap_or(&empty),
+            };
+            for &aid in ids {
+                if h.action != Exited && h.shares > Z {
+                    held.insert(aid);
                 }
-                None => {
-                    if let Some(t) = &h.ticker
-                        && !t.trim().is_empty()
-                        && let Some(ids) = by_ticker.get(&t.trim().to_ascii_uppercase())
-                    {
-                        matched_ids.extend(ids.iter().copied());
-                    }
-                }
-            }
-
-            for aid in matched_ids {
-                if h.action != FundPositionAction::Exited && h.shares > Decimal::ZERO {
-                    fund_held.insert(aid);
-                }
-                if matches!(
-                    h.action,
-                    FundPositionAction::New | FundPositionAction::Added
-                ) {
-                    fund_added.insert(aid);
+                if matches!(h.action, New | Added) {
+                    add.insert(aid);
                 }
             }
         }
-
-        for aid in fund_held {
+        for aid in held {
             counts.entry(aid).or_insert((0, 0)).0 += 1;
         }
-        for aid in fund_added {
+        for aid in add {
             counts.entry(aid).or_insert((0, 0)).1 += 1;
         }
     }
@@ -686,501 +529,378 @@ mod tests {
     use crate::engine::test_fixtures::{tracked_fund, ymd};
     use crate::ids::FundFilingId;
 
-    fn sample_fund(short: &str, cik: &str) -> TrackedFund {
+    fn sf(sh: &str, cik: &str) -> TrackedFund {
         TrackedFund {
             cik: cik.into(),
-            name: format!("{short} Advisors LP"),
-            short_name: short.into(),
-            ..tracked_fund(short, FundCategory::BiotechSpecialist)
+            name: format!("{sh} Advisors LP"),
+            short_name: sh.into(),
+            ..tracked_fund(sh, FundCategory::BiotechSpecialist)
         }
     }
 
-    fn filing(
-        fund_id: TrackedFundId,
+    fn fl(
+        fid: TrackedFundId,
         acc: &str,
-        period: NaiveDate,
-        fd: NaiveDate,
-        amendment_type: Option<AmendmentType>,
-        total_value_usd: Decimal,
+        pr_fd: (NaiveDate, NaiveDate),
+        at: Option<crate::domain::funds::AmendmentType>,
+        v: i64,
     ) -> Fund13fFiling {
         Fund13fFiling {
             id: FundFilingId::new(),
-            fund_id,
+            fund_id: fid,
             accession_number: acc.into(),
-            period_of_report: period,
-            filing_date: fd,
-            is_amendment: amendment_type.is_some(),
-            amendment_type,
-            total_value_usd,
+            period_of_report: pr_fd.0,
+            filing_date: pr_fd.1,
+            is_amendment: at.is_some(),
+            amendment_type: at,
+            total_value_usd: Decimal::from(v),
             synced_at: Utc::now(),
         }
     }
 
-    fn cusip_row(
-        cusip: &str,
-        ticker: Option<&str>,
-        name: Option<&str>,
-        source: &str,
-    ) -> CusipTickerMapping {
+    fn cr(c: &str, t: Option<&str>, nm: Option<&str>, src: &str) -> CusipTickerMapping {
         CusipTickerMapping {
-            cusip: cusip.into(),
-            ticker: ticker.map(Into::into),
-            exchange: ticker.map(|_| "US".into()),
+            cusip: c.into(),
+            ticker: t.map(Into::into),
+            exchange: t.map(|_| "US".into()),
             figi: None,
-            name: name.map(Into::into),
-            source: source.into(),
+            name: nm.map(Into::into),
+            source: src.into(),
             updated_at: Utc::now(),
         }
     }
 
-    fn holding(
-        filing_id: FundFilingId,
-        cusip: &str,
-        put_call: PutCall,
-        issuer: &str,
-        shares: Decimal,
-        value_usd: Decimal,
-        asset_id: Option<AssetId>,
+    fn hd(
+        fid: FundFilingId,
+        c_pc: (&str, PutCall),
+        iss: &str,
+        sv: (i64, i64),
+        aid: Option<AssetId>,
     ) -> Fund13fHolding {
         Fund13fHolding {
-            filing_id,
-            cusip: cusip.into(),
-            put_call,
-            issuer_name: issuer.into(),
+            filing_id: fid,
+            cusip: c_pc.0.into(),
+            put_call: c_pc.1,
+            issuer_name: iss.into(),
             title_of_class: "COM".into(),
-            shares,
-            value_usd,
-            asset_id,
+            shares: Decimal::from(sv.0),
+            value_usd: Decimal::from(sv.1),
+            asset_id: aid,
         }
     }
 
     #[test]
     fn resolves_restatement_and_new_holdings_amendments() {
-        let fund_id = TrackedFundId::new();
-        let period = ymd(2025, 12, 31);
-        let base = filing(
-            fund_id,
-            "0001-26-000001",
-            period,
-            ymd(2026, 2, 14),
-            None,
-            dec!(100),
-        );
-        let add_amend = filing(
-            fund_id,
+        let (fid, p) = (TrackedFundId::new(), ymd(2025, 12, 31));
+        let base = fl(fid, "0001-26-000001", (p, ymd(2026, 2, 14)), None, 100);
+        let add = fl(
+            fid,
             "0001-26-000002",
-            period,
-            ymd(2026, 2, 20),
-            Some(AmendmentType::NewHoldings),
-            dec!(50),
+            (p, ymd(2026, 2, 20)),
+            Some(NewHoldings),
+            50,
         );
-        let restate_amend = filing(
-            fund_id,
+        let rst = fl(
+            fid,
             "0001-26-000003",
-            period,
-            ymd(2026, 3, 1),
-            Some(AmendmentType::Restatement),
-            dec!(200),
+            (p, ymd(2026, 3, 1)),
+            Some(Restatement),
+            200,
         );
-
-        let h_base = vec![holding(
+        let hb = vec![hd(
             base.id,
-            "92686J106",
-            PutCall::Equity,
+            ("92686J106", Equity),
             "VIKING",
-            dec!(1000),
-            dec!(100),
+            (1000, 100),
             None,
         )];
-        let h_add = vec![holding(
-            add_amend.id,
-            "60770K107",
-            PutCall::Equity,
+        let ha = vec![hd(
+            add.id,
+            ("60770K107", Equity),
             "MODERNA",
-            dec!(500),
-            dec!(50),
+            (500, 50),
             None,
         )];
-        let h_restate = vec![holding(
-            restate_amend.id,
-            "92686J106",
-            PutCall::Equity,
+        let hr = vec![hd(
+            rst.id,
+            ("92686J106", Equity),
             "VIKING",
-            dec!(2000),
-            dec!(200),
+            (2000, 200),
             None,
         )];
-
-        let (date1, merged) =
-            resolve_effective_quarter_holdings(&[(&add_amend, &h_add), (&base, &h_base)]).unwrap();
-        assert_eq!(date1, add_amend.filing_date);
-        assert_eq!(merged.len(), 2);
-
-        let (date2, restated) = resolve_effective_quarter_holdings(&[
-            (&restate_amend, &h_restate),
-            (&add_amend, &h_add),
-            (&base, &h_base),
-        ])
-        .unwrap();
-        assert_eq!(date2, restate_amend.filing_date);
-        assert_eq!(restated.len(), 1);
-        assert_eq!(restated[0].shares, dec!(2000));
+        let (d1, m) = resolve_effective_quarter_holdings(&[(&add, &ha), (&base, &hb)]).unwrap();
+        let (d2, r) =
+            resolve_effective_quarter_holdings(&[(&rst, &hr), (&add, &ha), (&base, &hb)]).unwrap();
+        assert!(
+            d1 == add.filing_date
+                && m.len() == 2
+                && d2 == rst.filing_date
+                && r.len() == 1
+                && r[0].shares == dec!(2000)
+        );
     }
 
     #[test]
     fn computes_qoq_diff_ownership_and_consensus() {
-        let vktx_id = AssetId::new();
-        let (f_q3, f_q4, f2_q4) = (
+        let (vid, fq3, fq4, f2q4) = (
+            AssetId::new(),
             FundFilingId::new(),
             FundFilingId::new(),
             FundFilingId::new(),
         );
-        let cusip_map = HashMap::from([(
+        let cmap = HashMap::from([(
             "92686J106".into(),
-            cusip_row(
+            cr(
                 "92686J106",
                 Some("VKTX"),
                 Some("VIKING THERAPEUTICS"),
                 "openfigi",
             ),
         )]);
-        let ticker_to_asset = HashMap::from([("VKTX".into(), vktx_id)]);
-
+        let t2a = HashMap::from([("VKTX".into(), vid)]);
         let q3 = vec![
-            holding(
-                f_q3,
-                "92686J106",
-                PutCall::Equity,
-                "VIKING",
-                dec!(1000),
-                dec!(50000),
-                None,
-            ),
-            holding(
-                f_q3,
-                "111111111",
-                PutCall::Equity,
-                "TRIMMED CO",
-                dec!(500),
-                dec!(25000),
-                None,
-            ),
-            holding(
-                f_q3,
-                "222222222",
-                PutCall::Equity,
-                "EXITED CO",
-                dec!(300),
-                dec!(15000),
-                None,
-            ),
-            holding(
-                f_q3,
-                "333333333",
-                PutCall::Equity,
-                "FLAT CO",
-                dec!(100),
-                dec!(10000),
-                None,
-            ),
+            hd(fq3, ("92686J106", Equity), "VIKING", (1000, 50000), None),
+            hd(fq3, ("111111111", Equity), "TRIMMED CO", (500, 25000), None),
+            hd(fq3, ("222222222", Equity), "EXITED CO", (300, 15000), None),
+            hd(fq3, ("333333333", Equity), "FLAT CO", (100, 10000), None),
         ];
         let q4 = vec![
-            holding(
-                f_q4,
-                "92686J106",
-                PutCall::Equity,
-                "VIKING",
-                dec!(1500),
-                dec!(90000),
-                None,
-            ),
-            holding(
-                f_q4,
-                "111111111",
-                PutCall::Equity,
-                "TRIMMED CO",
-                dec!(250),
-                dec!(10000),
-                None,
-            ),
-            holding(
-                f_q4,
-                "333333333",
-                PutCall::Equity,
-                "FLAT CO",
-                dec!(100),
-                dec!(10000),
-                None,
-            ),
-            holding(
-                f_q4,
-                "444444444",
-                PutCall::Equity,
-                "NEW CO",
-                dec!(800),
-                dec!(40000),
-                None,
-            ),
-            holding(
-                f_q4,
-                "92686J106",
-                PutCall::Call,
-                "VIKING",
-                dec!(200),
-                dec!(5000),
-                None,
-            ),
+            hd(fq4, ("92686J106", Equity), "VIKING", (1500, 90000), None),
+            hd(fq4, ("111111111", Equity), "TRIMMED CO", (250, 10000), None),
+            hd(fq4, ("333333333", Equity), "FLAT CO", (100, 10000), None),
+            hd(fq4, ("444444444", Equity), "NEW CO", (800, 40000), None),
+            hd(fq4, ("92686J106", Call), "VIKING", (200, 5000), None),
         ];
-        let diff1 = compute_fund_quarter_diff(
-            ymd(2025, 12, 31),
-            ymd(2026, 2, 14),
-            &q4,
-            Some(ymd(2025, 9, 30)),
-            Some(&q3),
-            &cusip_map,
-            &ticker_to_asset,
+        let (q4d, fd, q3d) = (ymd(2025, 12, 31), ymd(2026, 2, 14), ymd(2025, 9, 30));
+        let d1 = compute_fund_quarter_diff(q4d, fd, &q4, Some(q3d), Some(&q3), &cmap, &t2a);
+        assert!(
+            (
+                d1.new_count,
+                d1.added_count,
+                d1.trimmed_count,
+                d1.unchanged_count,
+                d1.exited_count
+            ) == (2, 1, 1, 1, 1)
         );
-        assert_eq!(diff1.new_count, 2);
-        assert_eq!(diff1.added_count, 1);
-        assert_eq!(diff1.trimmed_count, 1);
-        assert_eq!(diff1.unchanged_count, 1);
-        assert_eq!(diff1.exited_count, 1);
-
-        let vktx_eq = diff1
+        let v = d1
             .holdings
             .iter()
-            .find(|h| h.cusip == "92686J106" && h.put_call == PutCall::Equity)
+            .find(|h| h.cusip == "92686J106" && h.put_call == Equity)
             .unwrap();
-        assert_eq!(vktx_eq.action, FundPositionAction::Added);
-        assert_eq!(vktx_eq.share_delta, dec!(500));
-        assert_eq!(vktx_eq.share_delta_pct, Some(dec!(50.00)));
-        assert_eq!(vktx_eq.asset_id, Some(vktx_id));
-
-        let fund1 = sample_fund("Baker Bros", "0001263508");
-        let fund2 = sample_fund("RA Capital", "0001346824");
-        let diff2 = compute_fund_quarter_diff(
-            ymd(2025, 12, 31),
-            ymd(2026, 2, 14),
-            &[holding(
-                f2_q4,
-                "92686J106",
-                PutCall::Equity,
-                "VIKING",
-                dec!(500),
-                dec!(30000),
-                Some(vktx_id),
-            )],
-            Some(ymd(2025, 9, 30)),
-            Some(&[]),
-            &cusip_map,
-            &ticker_to_asset,
+        assert!(
+            v.action == Added
+                && v.share_delta == dec!(500)
+                && v.share_delta_pct == Some(dec!(50.00))
+                && v.asset_id == Some(vid)
         );
-        let quarters = vec![
+
+        let (f1, f2) = (
+            sf("Baker Bros", "0001263508"),
+            sf("RA Capital", "0001346824"),
+        );
+        let d2 = compute_fund_quarter_diff(
+            q4d,
+            fd,
+            &[hd(
+                f2q4,
+                ("92686J106", Equity),
+                "VIKING",
+                (500, 30000),
+                Some(vid),
+            )],
+            Some(q3d),
+            Some(&[]),
+            &cmap,
+            &t2a,
+        );
+        let qs = vec![
             FundLatestQuarter {
-                fund: &fund1,
-                summary: &diff1,
+                fund: &f1,
+                summary: &d1,
             },
             FundLatestQuarter {
-                fund: &fund2,
-                summary: &diff2,
+                fund: &f2,
+                summary: &d2,
             },
         ];
-        let ownership =
-            compute_ticker_fund_ownership(vktx_id, "VKTX", Some(dec!(10000)), &quarters);
-        assert_eq!(ownership.holders_count, 2);
-        assert_eq!(ownership.added_or_new_count, 2);
-        assert_eq!(ownership.total_tracked_shares, dec!(2000));
-        assert_eq!(ownership.total_pct_of_shares_outstanding, Some(dec!(20.00)));
-        assert_eq!(ownership.rows.len(), 3);
-
-        let consensus = compute_smart_money_consensus(&quarters, true);
-        assert_eq!(consensus[0].ticker.as_deref(), Some("VKTX"));
-        assert_eq!(consensus[0].holders_count, 2);
-        assert_eq!(consensus[0].new_count, 1);
-        assert_eq!(consensus[0].added_count, 1);
-
-        let counts = compute_asset_fund_counts(&[(vktx_id, "VKTX".into())], &quarters);
-        assert_eq!(counts.get(&vktx_id), Some(&(2, 2)));
+        let own = compute_ticker_fund_ownership(vid, "VKTX", Some(dec!(10000)), &qs);
+        assert!(
+            (
+                own.holders_count,
+                own.added_or_new_count,
+                own.total_tracked_shares,
+                own.total_pct_of_shares_outstanding,
+                own.rows.len()
+            ) == (2, 2, dec!(2000), Some(dec!(20.00)), 3)
+        );
+        let cons = compute_smart_money_consensus(&qs, true);
+        assert!(
+            (
+                cons[0].ticker.as_deref(),
+                cons[0].holders_count,
+                cons[0].new_count,
+                cons[0].added_count
+            ) == (Some("VKTX"), 2, 1, 1)
+        );
+        assert_eq!(
+            compute_asset_fund_counts(&[(vid, "VKTX".into())], &qs).get(&vid),
+            Some(&(2, 2))
+        );
     }
 
     #[test]
     fn empty_amendment_does_not_wipe_base_and_consensus_handles_cusip_change_and_puts() {
-        let fund = sample_fund("Baker Bros", "0001263508");
-        let period = ymd(2025, 12, 31);
-        let base = filing(
-            fund.id,
+        let (fnd, p) = (sf("Baker Bros", "0001263508"), ymd(2025, 12, 31));
+        let base = fl(
+            fnd.id,
             "0001-26-000001",
-            period,
-            ymd(2026, 2, 14),
+            (p, ymd(2026, 2, 14)),
             None,
-            dec!(100_000),
+            100_000,
         );
-        let empty_amend = filing(
-            fund.id,
+        let empty = fl(
+            fnd.id,
             "0001-26-000002",
-            period,
-            ymd(2026, 2, 20),
-            Some(AmendmentType::Restatement),
-            Decimal::ZERO,
+            (p, ymd(2026, 2, 20)),
+            Some(Restatement),
+            0,
         );
-        let base_rows = vec![holding(
+        let br = vec![hd(
             base.id,
-            "92686J106",
-            PutCall::Equity,
+            ("92686J106", Equity),
             "VIKING",
-            dec!(1000),
-            dec!(100_000),
+            (1000, 100_000),
             None,
         )];
-        let (_dt, effective) =
-            resolve_effective_quarter_holdings(&[(&base, &base_rows), (&empty_amend, &[])])
-                .unwrap();
-        assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].shares, dec!(1000));
+        let (_, eff) = resolve_effective_quarter_holdings(&[(&base, &br), (&empty, &[])]).unwrap();
+        assert!(eff.len() == 1 && eff[0].shares == dec!(1000));
 
-        let stale_asset_id = AssetId::new();
-        let cusip_map = HashMap::from([
+        let cmap = HashMap::from([
             (
                 "111111111".into(),
-                cusip_row("111111111", Some("VKTX"), Some("VIKING"), "manual"),
+                cr("111111111", Some("VKTX"), Some("VIKING"), "manual"),
             ),
             (
                 "222222222".into(),
-                cusip_row("222222222", Some("VKTX"), Some("VIKING"), "manual"),
+                cr("222222222", Some("VKTX"), Some("VIKING"), "manual"),
             ),
             (
                 "333333333".into(),
-                cusip_row("333333333", Some("PUTONLY"), Some("PUT ONLY CO"), "manual"),
+                cr("333333333", Some("PUTONLY"), Some("PUT ONLY CO"), "manual"),
             ),
-            (
-                "444444444".into(),
-                cusip_row("444444444", None, None, "manual"),
-            ),
+            ("444444444".into(), cr("444444444", None, None, "manual")),
         ]);
-        let q3 = vec![holding(
+        let q3 = vec![hd(
             base.id,
-            "111111111",
-            PutCall::Equity,
+            ("111111111", Equity),
             "VIKING OLD",
-            dec!(1000),
-            dec!(50_000),
+            (1000, 50_000),
             None,
         )];
         let q4 = vec![
-            holding(
+            hd(
                 base.id,
-                "222222222",
-                PutCall::Equity,
+                ("222222222", Equity),
                 "VIKING NEW",
-                dec!(1500),
-                dec!(90_000),
+                (1500, 90_000),
                 None,
             ),
-            holding(
+            hd(
                 base.id,
-                "333333333",
-                PutCall::Put,
+                ("333333333", Put),
                 "PUT ONLY CO",
-                dec!(500),
-                dec!(20_000),
+                (500, 20_000),
                 None,
             ),
-            holding(
+            hd(
                 base.id,
-                "444444444",
-                PutCall::Equity,
+                ("444444444", Equity),
                 "CLEARED CO",
-                dec!(100),
-                dec!(5_000),
-                Some(stale_asset_id),
+                (100, 5_000),
+                Some(AssetId::new()),
             ),
         ];
-        let summary = compute_fund_quarter_diff(
-            period,
+        let sum = compute_fund_quarter_diff(
+            p,
             base.filing_date,
             &q4,
             Some(ymd(2025, 9, 30)),
             Some(&q3),
-            &cusip_map,
+            &cmap,
             &HashMap::new(),
         );
-        assert_eq!(
-            summary
-                .holdings
+        assert!(
+            sum.holdings
                 .iter()
                 .find(|h| h.cusip == "444444444")
                 .unwrap()
-                .asset_id,
-            None
+                .asset_id
+                .is_none()
         );
-
-        let consensus = compute_smart_money_consensus(
+        let cons = compute_smart_money_consensus(
             &[FundLatestQuarter {
-                fund: &fund,
-                summary: &summary,
+                fund: &fnd,
+                summary: &sum,
             }],
             false,
         );
-        assert!(
-            consensus
-                .iter()
-                .all(|r| r.ticker.as_deref() != Some("PUTONLY"))
-        );
-        let vktx = consensus
+        assert!(cons.iter().all(|r| r.ticker.as_deref() != Some("PUTONLY")));
+        let v = cons
             .iter()
             .find(|r| r.ticker.as_deref() == Some("VKTX"))
             .unwrap();
-        assert_eq!(vktx.holders_count, 1);
-        assert_eq!(vktx.added_count, 1);
-        assert_eq!(vktx.exited_count, 0);
-        assert_eq!(vktx.funds[0].action, FundPositionAction::Added);
-        assert_eq!(vktx.funds[0].share_delta_pct, Some(dec!(50.00)));
+        assert!(
+            (
+                v.holders_count,
+                v.added_count,
+                v.exited_count,
+                v.funds[0].action,
+                v.funds[0].share_delta_pct
+            ) == (1, 1, 0, Added, Some(dec!(50.00)))
+        );
     }
 
     #[test]
     fn multi_exchange_asset_matching_is_consistent_across_ownership_and_matrix() {
-        let (us_id, eu_id) = (AssetId::new(), AssetId::new());
-        let fund = sample_fund("Baker Bros", "0001263508");
-        let cusip_map = HashMap::from([(
+        let (uid, eid, fnd) = (
+            AssetId::new(),
+            AssetId::new(),
+            sf("Baker Bros", "0001263508"),
+        );
+        let cmap = HashMap::from([(
             "92686J106".into(),
             CusipTickerMapping {
                 exchange: Some("NASDAQ".into()),
-                ..cusip_row("92686J106", Some("VKTX"), None, "manual")
+                ..cr("92686J106", Some("VKTX"), None, "manual")
             },
         )]);
-        let t2a = HashMap::from([("VKTX".into(), us_id)]);
-        let summary = compute_fund_quarter_diff(
+        let sum = compute_fund_quarter_diff(
             ymd(2025, 12, 31),
             ymd(2026, 2, 14),
-            &[holding(
+            &[hd(
                 FundFilingId::new(),
-                "92686J106",
-                PutCall::Equity,
+                ("92686J106", Equity),
                 "VIKING",
-                dec!(1000),
-                dec!(50_000),
-                Some(us_id),
+                (1000, 50_000),
+                Some(uid),
             )],
             None,
             None,
-            &cusip_map,
-            &t2a,
+            &cmap,
+            &HashMap::from([("VKTX".into(), uid)]),
         );
         let fq = [FundLatestQuarter {
-            fund: &fund,
-            summary: &summary,
+            fund: &fnd,
+            summary: &sum,
         }];
         assert_eq!(
-            compute_ticker_fund_ownership(us_id, "VKTX", None, &fq).holders_count,
-            1
+            (
+                compute_ticker_fund_ownership(uid, "VKTX", None, &fq).holders_count,
+                compute_ticker_fund_ownership(eid, "VKTX", None, &fq).holders_count
+            ),
+            (1, 0)
         );
-        assert_eq!(
-            compute_ticker_fund_ownership(eu_id, "VKTX", None, &fq).holders_count,
-            0
-        );
-        let counts =
-            compute_asset_fund_counts(&[(us_id, "VKTX".into()), (eu_id, "VKTX".into())], &fq);
-        assert_eq!(counts.get(&us_id), Some(&(1, 0)));
-        assert_eq!(counts.get(&eu_id), None);
+        let cnts = compute_asset_fund_counts(&[(uid, "VKTX".into()), (eid, "VKTX".into())], &fq);
+        assert_eq!((cnts.get(&uid), cnts.get(&eid)), (Some(&(1, 0)), None));
     }
 }

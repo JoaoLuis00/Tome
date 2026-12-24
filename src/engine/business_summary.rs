@@ -1,38 +1,16 @@
-//! Pure, deterministic 10-K / 20-F / S-1 / F-1 Item 1 Business, Collaboration &
-//! License Deal Economics, Prior Clinical Milestones, and Share Structure excerpt
-//! extractor (zero I/O, zero external regex crates).
-
 use std::collections::HashSet;
 
-use crate::engine::math::clip_chars;
+use crate::engine::math::{clip_chars, has_pipe, pick, starts_pipe};
 
-/// Default maximum stored character length for a compact 10-K / S-1 / 20-F summary.
 pub const MAX_BUSINESS_EXCERPT_CHARS: usize = 24_000;
 
-const OVERVIEW_BUDGET_CHARS: usize = 9_000;
-const DEALS_BUDGET_CHARS: usize = 8_000;
-const CLINICAL_BUDGET_CHARS: usize = 4_000;
-const SHARE_BUDGET_CHARS: usize = 3_000;
-
-/// Extracts a compact, high-signal structured excerpt from the stripped plain text
-/// of an annual report (`10-K`, `20-F`) or registration statement (`S-1`, `F-1`).
-///
-/// Captures four sections bounded by `max_chars`:
-/// 1. Item 1 Business / Prospectus Summary & Pipeline Overview (skipping TOC entries)
-/// 2. Collaboration, License & Deal Economics (upfronts, milestones, royalties, opt-ins)
-/// 3. Prior Clinical Milestones & Historical Readouts
-/// 4. Share Structure, Pre-Funded Warrants & Debt Facilities
+/// Extracts a compact, high-signal structured excerpt from stripped annual/registration text.
 pub fn extract_business_and_deals_excerpt(
     plain_text: &str,
     form_type: &str,
     max_chars: usize,
 ) -> String {
-    let budget = if max_chars == 0 {
-        MAX_BUSINESS_EXCERPT_CHARS
-    } else {
-        max_chars
-    };
-
+    let budget = pick(max_chars == 0, MAX_BUSINESS_EXCERPT_CHARS, max_chars);
     let lines: Vec<&str> = plain_text
         .lines()
         .map(str::trim)
@@ -41,224 +19,223 @@ pub fn extract_business_and_deals_excerpt(
     if lines.is_empty() {
         return String::new();
     }
+    let form_u = form_type.trim().to_ascii_uppercase();
+    let overview = item1_overview(&lines, &form_u, 9_000);
+    let deals = extract_deals(&lines, 8_000);
+    let clinical = collect_lines(&lines, 4_000, 35, |lo| {
+        has_pipe(
+            lo,
+            "phase 1|phase 2|phase 3|phase 1/2|phase 2/3|pivotal trial|registrational trial|nct0",
+        ) && has_pipe(
+            lo,
+            "primary endpoint|statistically significant|p <|p =|p=|hazard ratio|overall response rate|objective response rate|orr|progression-free survival|overall survival|complete response|clinical remission|breakthrough therapy|fast track|orphan drug|rmat|accelerated approval|topline|top-line|interim analysis|demonstrated|achieved",
+        )
+    });
+    let shares = collect_lines(&lines, 3_000, 20, |lo| {
+        has_pipe(
+            lo,
+            "pre-funded warrant|prefunded warrant|reverse merger|shares of common stock outstanding|loan and security agreement|hercules|oxford finance|pharmakon|k2 healthventures|term loan facility",
+        )
+    });
+    let secs: Vec<String> = [
+        (
+            format!("=== ITEM 1: BUSINESS & PIPELINE OVERVIEW ({form_u}) ==="),
+            overview,
+        ),
+        (
+            "=== COLLABORATION, LICENSE & DEAL ECONOMICS ===".into(),
+            deals,
+        ),
+        (
+            "=== PRIOR CLINICAL MILESTONES & READOUTS ===".into(),
+            clinical,
+        ),
+        (
+            "=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===".into(),
+            shares,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, v)| !v.is_empty())
+    .map(|(h, v)| format!("{h}\n{}", v.join("\n")))
+    .collect();
 
-    let form_upper = form_type.trim().to_ascii_uppercase();
-    let overview_lines = extract_item1_overview_lines(&lines, &form_upper, OVERVIEW_BUDGET_CHARS);
-    let deal_lines = extract_deal_economics_lines(&lines, DEALS_BUDGET_CHARS);
-    let clinical_lines = extract_prior_clinical_lines(&lines, CLINICAL_BUDGET_CHARS);
-    let share_lines = extract_share_structure_lines(&lines, SHARE_BUDGET_CHARS);
-
-    let mut sections: Vec<String> = Vec::new();
-    if !overview_lines.is_empty() {
-        sections.push(format!(
-            "=== ITEM 1: BUSINESS & PIPELINE OVERVIEW ({form_upper}) ===\n{}",
-            overview_lines.join("\n")
-        ));
-    }
-    if !deal_lines.is_empty() {
-        sections.push(format!(
-            "=== COLLABORATION, LICENSE & DEAL ECONOMICS ===\n{}",
-            deal_lines.join("\n")
-        ));
-    }
-    if !clinical_lines.is_empty() {
-        sections.push(format!(
-            "=== PRIOR CLINICAL MILESTONES & READOUTS ===\n{}",
-            clinical_lines.join("\n")
-        ));
-    }
-    if !share_lines.is_empty() {
-        sections.push(format!(
-            "=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===\n{}",
-            share_lines.join("\n")
-        ));
-    }
-
-    if sections.is_empty() {
-        // Fallback: take substantive lead text after skipping cover/TOC lines.
-        let mut fallback = String::new();
-        for &line in lines
-            .iter()
-            .filter(|l| l.len() >= 30 && !is_toc_like_line(l))
-        {
-            if fallback.len() + line.len() + 1 > budget {
+    if secs.is_empty() {
+        let mut fb = String::new();
+        for &l in lines.iter().filter(|l| l.len() >= 30 && !is_toc(l)) {
+            if fb.len() + l.len() + 1 > budget {
                 break;
             }
-            if !fallback.is_empty() {
-                fallback.push('\n');
+            if !fb.is_empty() {
+                fb.push('\n');
             }
-            fallback.push_str(line);
+            fb.push_str(l);
         }
-        return fallback;
+        return fb;
     }
-
-    let joined = sections.join("\n\n");
-    if joined.chars().count() <= budget {
-        joined
-    } else {
-        let mut out = clip_chars(&joined, budget.saturating_sub(24));
-        out.push_str("\n[... truncated]");
-        out
-    }
+    let joined = secs.join("\n\n");
+    pick(
+        joined.chars().count() <= budget,
+        joined.clone(),
+        format!(
+            "{}\n[... truncated]",
+            clip_chars(&joined, budget.saturating_sub(24))
+        ),
+    )
 }
 
-/// Extracts concise deal-economics / collaboration / royalty / milestone mention
-/// lines from any cached SEC filing plain text (10-K, S-1, 8-K, Ex-99.1).
+/// Extracts concise deal-economics / collaboration / royalty mention lines from cached SEC text.
 pub fn extract_deal_economics_mentions(plain_text: &str) -> Vec<String> {
-    let mut mentions = Vec::new();
-    let mut seen = HashSet::new();
-
-    for raw_line in plain_text.lines() {
-        let line = raw_line.trim();
-        if line.len() < 24 || is_toc_like_line(line) {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if is_deal_economics_line(&lower) {
-            let clipped = clip_chars(line, 260);
-            let key = clipped.to_ascii_lowercase();
-            if seen.insert(key) {
-                mentions.push(clipped);
-                if mentions.len() >= 6 {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for l in plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 24 && !is_toc(l))
+    {
+        if is_deal_line(&l.to_ascii_lowercase()) {
+            let c = clip_chars(l, 260);
+            if seen.insert(c.to_ascii_lowercase()) {
+                out.push(c);
+                if out.len() >= 6 {
                     break;
                 }
             }
         }
     }
-
-    mentions
+    out
 }
 
-fn extract_item1_overview_lines<'a>(
+fn collect_lines<'a>(
     lines: &[&'a str],
-    form_upper: &str,
-    max_chars: usize,
+    max_c: usize,
+    min_l: usize,
+    pred: impl Fn(&str) -> bool,
 ) -> Vec<&'a str> {
-    let start_idx = find_business_section_start(lines, form_upper);
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    let mut seen = HashSet::new();
-
-    for (offset, &line) in lines[start_idx..].iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-
-        // Stop once we cross out of Item 1 / Business into Item 1A Risk Factors or
-        // lengthy regulatory/manufacturing/employee boilerplate (after capturing lead context).
-        if offset > 8 && is_item1_end_heading(&lower) {
+    let (mut out, mut used, mut seen) = (Vec::new(), 0usize, HashSet::new());
+    for &l in lines {
+        if l.len() < min_l || is_toc(l) || !pred(&l.to_ascii_lowercase()) || !seen.insert(l) {
+            continue;
+        }
+        if used + l.len() + 1 > max_c {
             break;
         }
-        if is_toc_like_line(line) || is_cover_noise_line(&lower) {
-            continue;
-        }
-        if line.len() < 20 && !is_pipeline_subheading(&lower) {
-            continue;
-        }
+        out.push(l);
+        used += l.len() + 1;
+    }
+    out
+}
 
-        // Skip dense boilerplate subsections inside Item 1 (Government Regulation,
-        // Environmental, Human Capital) when we already have lead overview text.
+fn item1_overview<'a>(lines: &[&'a str], form_u: &str, max_c: usize) -> Vec<&'a str> {
+    let (is_20f, is_reg) = (
+        form_u.starts_with("20-F"),
+        form_u.starts_with("S-1") || form_u.starts_with("F-1"),
+    );
+    let start = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, &l)| {
+            if is_toc(l) {
+                return None;
+            }
+            let t_s = l.to_ascii_lowercase();
+            let t = t_s.trim();
+            let m = if is_20f {
+                (t.starts_with("item 4.") || t.starts_with("item 4 "))
+                    && t.contains("information on the company")
+                    && t.len() <= 100
+            } else if is_reg {
+                t.len() <= 60
+                    && matches!(
+                        t,
+                        "prospectus summary" | "summary" | "business" | "our business" | "overview"
+                    )
+            } else {
+                (t.starts_with("item 1.") || t.starts_with("item 1 "))
+                    && !starts_pipe(t, "item 1a|item 1b|item 1c")
+                    && (t.contains("business") || t.len() <= 20)
+                    && t.len() <= 90
+            };
+            (m && lines
+                .iter()
+                .skip(i + 1)
+                .take(12)
+                .any(|x| x.len() >= 80 && !is_toc(x)))
+            .then_some(i)
+        })
+        .unwrap_or(0);
+
+    let (mut picked, mut used, mut seen) = (Vec::new(), 0usize, HashSet::new());
+    for (off, &l) in lines[start..].iter().enumerate() {
+        let lo = l.to_ascii_lowercase();
+        if off > 8 && is_item1_end(&lo) {
+            break;
+        }
+        if is_toc(l)
+            || starts_pipe(
+                &lo,
+                "table of contents|united states securities and exchange commission|indicate by check mark|check the appropriate box|commission file number|exact name of registrant|large accelerated filer|emerging growth company",
+            )
+        {
+            continue;
+        }
+        if l.len() < 20
+            && !has_pipe(
+                &lo,
+                "overview|our pipeline|product candidates|clinical programs|our strategy|lead candidate",
+            )
+        {
+            continue;
+        }
         if used > 1_200
-            && (lower == "government regulation"
-                || lower == "fda approval process"
-                || lower == "human capital"
-                || lower == "human capital resources"
-                || lower == "employees"
-                || lower == "facilities"
-                || lower == "corporate information")
+            && matches!(
+                lo.as_str(),
+                "government regulation"
+                    | "fda approval process"
+                    | "human capital"
+                    | "human capital resources"
+                    | "employees"
+                    | "facilities"
+                    | "corporate information"
+            )
         {
             break;
         }
-
-        if seen.insert(line) {
-            let add_len = line.len() + 1;
-            if used + add_len > max_chars {
+        if seen.insert(l) {
+            if used + l.len() + 1 > max_c {
                 break;
             }
-            picked.push(line);
-            used += add_len;
+            picked.push(l);
+            used += l.len() + 1;
         }
     }
-
     picked
 }
 
-fn find_business_section_start(lines: &[&str], form_upper: &str) -> usize {
-    let is_20f = form_upper.starts_with("20-F");
-    let is_reg = form_upper.starts_with("S-1") || form_upper.starts_with("F-1");
-
-    let mut candidates: Vec<usize> = Vec::new();
-    for (idx, &line) in lines.iter().enumerate() {
-        if is_toc_like_line(line) {
+fn extract_deals<'a>(lines: &[&'a str], max_c: usize) -> Vec<&'a str> {
+    let (mut picked, mut used, mut seen, mut left) = (Vec::new(), 0usize, HashSet::new(), 0usize);
+    for &l in lines {
+        if is_toc(l) {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        let trimmed = lower.trim();
-
-        let matched = if is_20f {
-            (trimmed.starts_with("item 4.") || trimmed.starts_with("item 4 "))
-                && trimmed.contains("information on the company")
-                && trimmed.len() <= 100
-        } else if is_reg {
-            (trimmed == "prospectus summary"
-                || trimmed == "summary"
-                || trimmed == "business"
-                || trimmed == "our business"
-                || trimmed == "overview")
-                && trimmed.len() <= 60
-        } else {
-            ((trimmed.starts_with("item 1.") || trimmed.starts_with("item 1 "))
-                && !trimmed.starts_with("item 1a")
-                && !trimmed.starts_with("item 1b")
-                && !trimmed.starts_with("item 1c")
-                && (trimmed.contains("business") || trimmed.len() <= 20))
-                && trimmed.len() <= 90
-        };
-
-        if matched {
-            // Confirm this occurrence is followed by real narrative paragraphs (not a TOC list).
-            let narrative_lines_ahead = lines
-                .iter()
-                .skip(idx + 1)
-                .take(12)
-                .filter(|l| l.len() >= 80 && !is_toc_like_line(l))
-                .count();
-            if narrative_lines_ahead >= 1 {
-                candidates.push(idx);
-            }
-        }
-    }
-
-    // Prefer the first candidate after the opening cover/TOC block (or index 0 if none found).
-    candidates.into_iter().next().unwrap_or(0)
-}
-
-fn extract_deal_economics_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<&'a str> {
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    let mut seen = HashSet::new();
-    let mut in_deal_subsection = false;
-    let mut subsection_lines_left = 0usize;
-
-    for &line in lines {
-        if is_toc_like_line(line) {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-
-        if is_deal_section_heading(&lower, line.len()) {
-            in_deal_subsection = true;
-            subsection_lines_left = 18;
-            if seen.insert(line) && used + line.len() < max_chars {
-                picked.push(line);
-                used += line.len() + 1;
+        let lo = l.to_ascii_lowercase();
+        if l.len() <= 110
+            && has_pipe(
+                &lo,
+                "collaboration and license|license and collaboration|strategic collaborations|license agreements|licensing agreements|collaboration agreements|material agreements|strategic partnerships|option and license agreement",
+            )
+        {
+            left = 18;
+            if seen.insert(l) && used + l.len() < max_c {
+                picked.push(l);
+                used += l.len() + 1;
             }
             continue;
         }
-
-        if in_deal_subsection {
-            if is_item1_end_heading(&lower)
-                || (line.len() <= 60
+        if left > 0 {
+            if is_item1_end(&lo)
+                || (l.len() <= 60
                     && matches!(
-                        lower.as_str(),
+                        lo.as_str(),
                         "manufacturing"
                             | "competition"
                             | "intellectual property"
@@ -267,270 +244,70 @@ fn extract_deal_economics_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<
                             | "employees"
                     ))
             {
-                in_deal_subsection = false;
-                subsection_lines_left = 0;
-            } else if subsection_lines_left > 0 && line.len() >= 25 {
-                subsection_lines_left -= 1;
-                if seen.insert(line) {
-                    if used + line.len() + 1 > max_chars {
+                left = 0;
+            } else if l.len() >= 25 {
+                left -= 1;
+                if seen.insert(l) {
+                    if used + l.len() + 1 > max_c {
                         break;
                     }
-                    picked.push(line);
-                    used += line.len() + 1;
+                    picked.push(l);
+                    used += l.len() + 1;
                     continue;
                 }
             }
         }
-
-        if line.len() >= 30 && is_deal_economics_line(&lower) && seen.insert(line) {
-            if used + line.len() + 1 > max_chars {
+        if l.len() >= 30 && is_deal_line(&lo) && seen.insert(l) {
+            if used + l.len() + 1 > max_c {
                 break;
             }
-            picked.push(line);
-            used += line.len() + 1;
+            picked.push(l);
+            used += l.len() + 1;
         }
     }
-
     picked
 }
 
-fn extract_prior_clinical_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<&'a str> {
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    let mut seen = HashSet::new();
-
-    for &line in lines {
-        if line.len() < 35 || is_toc_like_line(line) {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        let has_trial_cue = contains_any(
-            &lower,
-            &[
-                "phase 1",
-                "phase 2",
-                "phase 3",
-                "phase 1/2",
-                "phase 2/3",
-                "pivotal trial",
-                "registrational trial",
-                "nct0",
-            ],
-        );
-        let has_result_or_reg_cue = contains_any(
-            &lower,
-            &[
-                "primary endpoint",
-                "statistically significant",
-                "p <",
-                "p =",
-                "p=",
-                "hazard ratio",
-                "overall response rate",
-                "objective response rate",
-                "orr",
-                "progression-free survival",
-                "overall survival",
-                "complete response",
-                "clinical remission",
-                "breakthrough therapy",
-                "fast track",
-                "orphan drug",
-                "rmat",
-                "accelerated approval",
-                "topline",
-                "top-line",
-                "interim analysis",
-                "demonstrated",
-                "achieved",
-            ],
-        );
-
-        if has_trial_cue && has_result_or_reg_cue && seen.insert(line) {
-            if used + line.len() + 1 > max_chars {
-                break;
-            }
-            picked.push(line);
-            used += line.len() + 1;
-        }
-    }
-
-    picked
-}
-
-fn extract_share_structure_lines<'a>(lines: &[&'a str], max_chars: usize) -> Vec<&'a str> {
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    let mut seen = HashSet::new();
-
-    for &line in lines {
-        if line.len() < 20 || is_toc_like_line(line) {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        let relevant = contains_any(
-            &lower,
-            &[
-                "pre-funded warrant",
-                "prefunded warrant",
-                "reverse merger",
-                "shares of common stock outstanding",
-                "loan and security agreement",
-                "hercules",
-                "oxford finance",
-                "pharmakon",
-                "k2 healthventures",
-                "term loan facility",
-            ],
-        );
-        if relevant && seen.insert(line) {
-            if used + line.len() + 1 > max_chars {
-                break;
-            }
-            picked.push(line);
-            used += line.len() + 1;
-        }
-    }
-
-    picked
-}
-
-fn is_deal_section_heading(lower: &str, len: usize) -> bool {
-    if len > 110 {
-        return false;
-    }
-    contains_any(
-        lower,
-        &[
-            "collaboration and license",
-            "license and collaboration",
-            "strategic collaborations",
-            "license agreements",
-            "licensing agreements",
-            "collaboration agreements",
-            "material agreements",
-            "strategic partnerships",
-            "option and license agreement",
-        ],
+fn is_deal_line(lo: &str) -> bool {
+    has_pipe(
+        lo,
+        "license agreement|collaboration agreement|option agreement|co-development|co-commercialization|sublicens|licensed from|licensed to|strategic collaboration|in-license|out-license|royalty|royalties",
+    ) && has_pipe(
+        lo,
+        "upfront|milestone|royalty|royalties|tiered|single-digit|double-digit|profit share|profit-sharing|opt-in|option exercise fee|net sales|$",
     )
 }
 
-fn is_deal_economics_line(lower: &str) -> bool {
-    let has_agreement_cue = contains_any(
-        lower,
-        &[
-            "license agreement",
-            "collaboration agreement",
-            "option agreement",
-            "co-development",
-            "co-commercialization",
-            "sublicens",
-            "licensed from",
-            "licensed to",
-            "strategic collaboration",
-            "in-license",
-            "out-license",
-            "royalty",
-            "royalties",
-        ],
-    );
-    let has_economic_cue = contains_any(
-        lower,
-        &[
-            "upfront",
-            "milestone",
-            "royalty",
-            "royalties",
-            "tiered",
-            "single-digit",
-            "double-digit",
-            "profit share",
-            "profit-sharing",
-            "opt-in",
-            "option exercise fee",
-            "net sales",
-            "$",
-        ],
-    );
-    has_agreement_cue && has_economic_cue
+fn is_item1_end(lo: &str) -> bool {
+    let t = lo.trim();
+    t.len() <= 90
+        && (starts_pipe(t, "item 1a.|item 1a |item 2.|item 5.|summary risk factors")
+            || t == "item 1a"
+            || t == "risk factors")
 }
 
-fn is_item1_end_heading(lower: &str) -> bool {
-    let trimmed = lower.trim();
-    if trimmed.len() > 90 {
-        return false;
-    }
-    trimmed.starts_with("item 1a.")
-        || trimmed.starts_with("item 1a ")
-        || trimmed == "item 1a"
-        || trimmed.starts_with("item 2.")
-        || trimmed.starts_with("item 5.")
-        || trimmed == "risk factors"
-        || trimmed.starts_with("summary risk factors")
-}
-
-fn is_pipeline_subheading(lower: &str) -> bool {
-    contains_any(
-        lower,
-        &[
-            "overview",
-            "our pipeline",
-            "product candidates",
-            "clinical programs",
-            "our strategy",
-            "lead candidate",
-        ],
-    )
-}
-
-fn is_toc_like_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.contains(".....") || trimmed.contains("…") {
+fn is_toc(line: &str) -> bool {
+    let t = line.trim();
+    if t.contains(".....") || t.contains('…') {
         return true;
     }
-    // Typical TOC table row: `Item 1. | Business | 4` or `Item 1. | Business | 4 |`
-    if trimmed.contains('|') {
-        let no_trailing_pipe = trimmed.trim_end_matches('|').trim();
-        let parts: Vec<&str> = no_trailing_pipe.split('|').map(str::trim).collect();
-        if parts.len() >= 2
-            && parts
-                .last()
-                .is_some_and(|last| !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
-            && trimmed.len() <= 100
-        {
-            return true;
-        }
+    if t.contains('|')
+        && t.len() <= 100
+        && t.trim_end_matches('|')
+            .trim()
+            .split('|')
+            .next_back()
+            .map(str::trim)
+            .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
     }
-    // Short line ending in a standalone page number after spaces: `Item 1A. Risk Factors   42`
-    if trimmed.len() <= 90 {
-        let lower = trimmed.to_ascii_lowercase();
-        if (lower.starts_with("item ") || lower.starts_with("part "))
-            && trimmed.split_whitespace().last().is_some_and(|w| {
-                !w.is_empty() && w.len() <= 4 && w.bytes().all(|b| b.is_ascii_digit())
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_cover_noise_line(lower: &str) -> bool {
-    const NOISE: &[&str] = &[
-        "table of contents",
-        "united states securities and exchange commission",
-        "indicate by check mark",
-        "check the appropriate box",
-        "commission file number",
-        "exact name of registrant",
-        "large accelerated filer",
-        "emerging growth company",
-    ];
-    NOISE.iter().any(|p| lower.starts_with(p))
-}
-
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
+    let lo = t.to_ascii_lowercase();
+    t.len() <= 90
+        && starts_pipe(&lo, "item |part ")
+        && t.split_whitespace()
+            .last()
+            .is_some_and(|w| !w.is_empty() && w.len() <= 4 && w.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -539,68 +316,39 @@ mod tests {
 
     #[test]
     fn extracts_item1_business_deals_clinical_and_pfw_skipping_toc() {
-        let sample_10k = r#"
-UNITED STATES SECURITIES AND EXCHANGE COMMISSION
-FORM 10-K
-TABLE OF CONTENTS
-Item 1. | Business | 4 |
-Item 1A. | Risk Factors | 52 |
-Item 7. | Management's Discussion | 90 |
-
-Item 1. Business
-Overview
-Acme Therapeutics is a clinical-stage biopharmaceutical company developing precision small-molecule inhibitors for rare neuromuscular diseases.
-Our lead candidate, ACM-101, targets exon 51 skipping in Duchenne muscular dystrophy (DMD).
-In our Phase 1/2 trial (NCT05123456), ACM-101 demonstrated statistically significant dystrophin restoration (p < 0.001) and was granted Fast Track and Orphan Drug designations by the FDA.
-
-Collaboration and License Agreements
-BioPartner License Agreement
-In March 2024, we entered into a collaboration and license agreement with BioPartner AG for ex-U.S. rights to ACM-101. We received a $45.0 million upfront payment and are eligible to receive up to $320.0 million in development and commercial milestone payments plus tiered double-digit royalties on net sales.
-
-Human Capital
-We employ 85 full-time employees as of December 31, 2025.
-
-Item 1A. Risk Factors
-Investing in our common stock involves a high degree of risk.
-
-Note 8. Stockholders' Equity
-As of December 31, 2025, there were 11,500,000 shares of common stock outstanding and pre-funded warrants to purchase up to 23,700,000 shares of common stock at an exercise price of $0.0001 per share.
-"#;
-
-        let excerpt = extract_business_and_deals_excerpt(sample_10k, "10-K", 24_000);
-        assert!(excerpt.contains("=== ITEM 1: BUSINESS & PIPELINE OVERVIEW (10-K) ==="));
+        let sample = "UNITED STATES SECURITIES AND EXCHANGE COMMISSION\nFORM 10-K\nTABLE OF CONTENTS\nItem 1. | Business | 4 |\nItem 1A. | Risk Factors | 52 |\nItem 7. | Management's Discussion | 90 |\n\nItem 1. Business\nOverview\nAcme Therapeutics is a clinical-stage biopharmaceutical company developing precision small-molecule inhibitors for rare neuromuscular diseases.\nOur lead candidate, ACM-101, targets exon 51 skipping in Duchenne muscular dystrophy (DMD).\nIn our Phase 1/2 trial (NCT05123456), ACM-101 demonstrated statistically significant dystrophin restoration (p < 0.001) and was granted Fast Track and Orphan Drug designations by the FDA.\n\nCollaboration and License Agreements\nBioPartner License Agreement\nIn March 2024, we entered into a collaboration and license agreement with BioPartner AG for ex-U.S. rights to ACM-101. We received a $45.0 million upfront payment and are eligible to receive up to $320.0 million in development and commercial milestone payments plus tiered double-digit royalties on net sales.\n\nHuman Capital\nWe employ 85 full-time employees as of December 31, 2025.\n\nItem 1A. Risk Factors\nInvesting in our common stock involves a high degree of risk.\n\nNote 8. Stockholders' Equity\nAs of December 31, 2025, there were 11,500,000 shares of common stock outstanding and pre-funded warrants to purchase up to 23,700,000 shares of common stock at an exercise price of $0.0001 per share.\n";
+        let ex = extract_business_and_deals_excerpt(sample, "10-K", 24_000);
+        for s in [
+            "=== ITEM 1: BUSINESS & PIPELINE OVERVIEW (10-K) ===",
+            "Acme Therapeutics is a clinical-stage biopharmaceutical company",
+            "=== COLLABORATION, LICENSE & DEAL ECONOMICS ===",
+            "$45.0 million upfront payment",
+            "tiered double-digit royalties",
+            "=== PRIOR CLINICAL MILESTONES & READOUTS ===",
+            "NCT05123456",
+            "=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===",
+            "23,700,000 shares of common stock",
+        ] {
+            assert!(ex.contains(s));
+        }
         assert!(
-            excerpt.contains("Acme Therapeutics is a clinical-stage biopharmaceutical company")
+            !ex.contains("Investing in our common stock involves a high degree of risk")
+                && !ex.contains("Item 1A. | Risk Factors | 52")
         );
-        assert!(!excerpt.contains("Investing in our common stock involves a high degree of risk"));
-        assert!(!excerpt.contains("Item 1A. | Risk Factors | 52"));
-
-        assert!(excerpt.contains("=== COLLABORATION, LICENSE & DEAL ECONOMICS ==="));
-        assert!(excerpt.contains("$45.0 million upfront payment"));
-        assert!(excerpt.contains("tiered double-digit royalties"));
-
-        assert!(excerpt.contains("=== PRIOR CLINICAL MILESTONES & READOUTS ==="));
-        assert!(excerpt.contains("NCT05123456"));
-
-        assert!(excerpt.contains("=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ==="));
-        assert!(excerpt.contains("23,700,000 shares of common stock"));
     }
 
     #[test]
     fn extracts_s1_prospectus_summary_and_deal_mentions() {
-        let sample_s1 = r#"
-PROSPECTUS SUMMARY
-We are a clinical-stage immunology biotech advancing oral TYK2 inhibitors.
-In Phase 2 testing, our lead product candidate achieved clinical remission with p = 0.004 vs placebo.
-
-License Agreement with UniTech
-Under our exclusive in-license agreement with UniTech, we pay mid-single-digit royalties on net sales and up to $40 million in regulatory milestones.
-"#;
-        let excerpt = extract_business_and_deals_excerpt(sample_s1, "S-1", 12_000);
-        assert!(excerpt.contains("oral TYK2 inhibitors"));
-        assert!(excerpt.contains("mid-single-digit royalties"));
-        let mentions = extract_deal_economics_mentions(sample_s1);
-        assert_eq!(mentions.len(), 1);
-        assert!(mentions[0].contains("mid-single-digit royalties"));
+        let s1 = "PROSPECTUS SUMMARY\nWe are a clinical-stage immunology biotech advancing oral TYK2 inhibitors.\nIn Phase 2 testing, our lead product candidate achieved clinical remission with p = 0.004 vs placebo.\n\nLicense Agreement with UniTech\nUnder our exclusive in-license agreement with UniTech, we pay mid-single-digit royalties on net sales and up to $40 million in regulatory milestones.\n";
+        let (ex, m) = (
+            extract_business_and_deals_excerpt(s1, "S-1", 12_000),
+            extract_deal_economics_mentions(s1),
+        );
+        assert!(
+            ex.contains("oral TYK2 inhibitors")
+                && ex.contains("mid-single-digit royalties")
+                && m.len() == 1
+                && m[0].contains("mid-single-digit royalties")
+        );
     }
 }

@@ -24,7 +24,6 @@ string_enum! {
     no_display;
 }
 
-/// Pre-catalyst Target Product Profile (TPP) & Kill-Switch rubric locked before readout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalystKillSwitchRubric {
     pub id: CatalystRubricId,
@@ -58,7 +57,6 @@ pub struct CatalystKillSwitchRubric {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Append-only audit revision recorded whenever a locked rubric is mutated.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RubricRevision {
     pub id: RubricRevisionId,
@@ -82,7 +80,6 @@ pub struct RubricBreach {
     pub severity: String,
 }
 
-/// Deterministic evaluation of a locked rubric against its linked trial readout + revision log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RubricEvaluation {
     pub verdict: RubricVerdict,
@@ -95,7 +92,6 @@ pub struct RubricEvaluation {
     pub drift_reasons: Vec<String>,
 }
 
-/// Dossier-friendly summary of a catalyst kill-switch rubric and its evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DossierRubricSummary {
     pub catalyst_title: String,

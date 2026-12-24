@@ -14,7 +14,6 @@ use crate::domain::research::IpoStatus;
 use crate::ids::{AssetId, FundFilingId, TrackedFundId};
 
 string_enum! {
-    /// Investment style category for a tracked institutional manager.
     #[derive(Default)]
     pub enum FundCategory {
         #[default]
@@ -28,7 +27,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Security leg type inside a 13F information table row.
     #[derive(PartialOrd, Ord, Default)]
     pub enum PutCall {
         #[default]
@@ -46,11 +44,8 @@ impl PutCall {
 }
 
 string_enum! {
-    /// Amendment type parsed from SEC Form 13F-HR/A `primary_doc.xml`.
     pub enum AmendmentType {
-        /// Replaces the entire prior filing for the same period of report.
         Restatement => "restatement",
-        /// Adds new/previously omitted holdings on top of the base filing.
         NewHoldings => "new_holdings",
     }
 }
@@ -74,7 +69,6 @@ impl FromStr for AmendmentType {
 }
 
 string_enum! {
-    /// Quarter-over-quarter classification of a fund position.
     pub enum FundPositionAction {
         New => "new",
         Added => "added",
@@ -84,11 +78,9 @@ string_enum! {
     }
 }
 
-/// Persisted specialist hedge fund / institutional manager tracked for 13F-HR filings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedFund {
     pub id: TrackedFundId,
-    /// 10-digit zero-padded SEC CIK.
     pub cik: String,
     pub name: String,
     pub short_name: String,
@@ -97,7 +89,6 @@ pub struct TrackedFund {
     pub created_at: DateTime<Utc>,
 }
 
-/// Cached quarterly SEC Form 13F-HR (or 13F-HR/A) filing metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fund13fFiling {
     pub id: FundFilingId,
@@ -112,7 +103,6 @@ pub struct Fund13fFiling {
     pub synced_at: DateTime<Utc>,
 }
 
-/// Aggregated holding row inside a single 13F filing keyed by `(filing_id, cusip, put_call)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fund13fHolding {
     pub filing_id: FundFilingId,
@@ -127,7 +117,6 @@ pub struct Fund13fHolding {
     pub asset_id: Option<AssetId>,
 }
 
-/// Cached CUSIP-to-ticker mapping (from OpenFIGI or manual override).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CusipTickerMapping {
     pub cusip: String,
@@ -139,14 +128,12 @@ pub struct CusipTickerMapping {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Search hit returned when looking up 13F institutional managers by name or CIK.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundSearchHit {
     pub cik: String,
     pub name: String,
 }
 
-/// Quarter-over-quarter position diff for a single `(cusip, put_call)` in a fund's 13F.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundHoldingDiff {
     pub cusip: String,
@@ -175,7 +162,6 @@ pub struct FundHoldingDiff {
     pub action: FundPositionAction,
 }
 
-/// Computed quarterly holdings & QoQ variance summary for a single tracked fund.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FundQuarterSummary {
     pub period_of_report: NaiveDate,
@@ -194,7 +180,6 @@ pub struct FundQuarterSummary {
     pub holdings: Vec<FundHoldingDiff>,
 }
 
-/// Single tracked fund's position in a specific asset (for `TickerView`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickerFundOwnershipRow {
     pub fund_id: TrackedFundId,
@@ -220,7 +205,6 @@ pub struct TickerFundOwnershipRow {
     pub action: FundPositionAction,
 }
 
-/// Asset-level ownership rollup across all enabled tracked funds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickerFundOwnershipSummary {
     pub holders_count: usize,
@@ -237,7 +221,6 @@ pub struct TickerFundOwnershipSummary {
     pub rows: Vec<TickerFundOwnershipRow>,
 }
 
-/// Compact per-fund attribution pill inside a Smart Money Consensus row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsensusFundBrief {
     pub fund_id: TrackedFundId,
@@ -251,7 +234,6 @@ pub struct ConsensusFundBrief {
     pub share_delta_pct: Option<Decimal>,
 }
 
-/// Cross-fund Smart Money Consensus rollup for one security across tracked funds' latest quarters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartMoneyConsensusRow {
     pub cusip: String,
@@ -274,7 +256,6 @@ pub struct SmartMoneyConsensusRow {
     pub funds: Vec<ConsensusFundBrief>,
 }
 
-/// Normalize a 9-character CUSIP (strips whitespace/dashes, uppercases, validates alphanumeric length).
 pub fn normalize_cusip(raw: &str) -> Result<String, String> {
     let cleaned: String = raw
         .trim()
@@ -290,7 +271,6 @@ pub fn normalize_cusip(raw: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
-/// Validate and normalize a manual ticker override (uppercase ASCII, max 20 chars, no whitespace).
 pub fn normalize_ticker_override(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 20 {
@@ -309,7 +289,6 @@ pub fn normalize_ticker_override(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_ascii_uppercase())
 }
 
-/// Validate and normalize an optional exchange override (uppercase ASCII, max 24 chars).
 pub fn normalize_exchange_override(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 24 {

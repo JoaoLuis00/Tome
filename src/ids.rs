@@ -4,96 +4,6 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AssetId(Uuid);
-
-impl AssetId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for AssetId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for AssetId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for AssetId {
-    type Err = uuid::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self(Uuid::from_str(value)?))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct PortfolioId(Uuid);
-
-impl PortfolioId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for PortfolioId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for PortfolioId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for PortfolioId {
-    type Err = uuid::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self(Uuid::from_str(value)?))
-    }
-}
-
-/// Time-ordered UUIDv7 so sorting transactions by `(date, id)` deterministically
-/// orders same-day entries by creation time. Must use `Uuid::now_v7()` (shared
-/// monotonic counter) rather than `NoContext`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TransactionId(Uuid);
-
-impl TransactionId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for TransactionId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for TransactionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for TransactionId {
-    type Err = uuid::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self(Uuid::from_str(value)?))
-    }
-}
-
 macro_rules! define_uuid_id {
     ($name:ident) => {
         #[derive(
@@ -129,6 +39,9 @@ macro_rules! define_uuid_id {
     };
 }
 
+define_uuid_id!(AssetId);
+define_uuid_id!(PortfolioId);
+define_uuid_id!(TransactionId);
 define_uuid_id!(WatchlistId);
 define_uuid_id!(ResearchNoteId);
 define_uuid_id!(AnalystRatingId);
@@ -158,11 +71,10 @@ mod tests {
     #[test]
     fn transaction_ids_are_time_ordered() {
         let ids: Vec<TransactionId> = (0..1_000).map(|_| TransactionId::new()).collect();
-
         for pair in ids.windows(2) {
             assert!(
                 pair[0] < pair[1],
-                "ids must be strictly increasing in creation order, got {} then {}",
+                "ids must increase: {} vs {}",
                 pair[0],
                 pair[1]
             );

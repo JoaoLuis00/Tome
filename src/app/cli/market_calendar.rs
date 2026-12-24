@@ -15,6 +15,7 @@ use crate::engine::discovery::trial_hit_to_inflection;
 use crate::engine::market_calendar::{MarketCalendarFilter, MarketCalendarScopeFilter};
 
 use super::CliError;
+use super::format::{format_countdown, truncate_ellipsis};
 use super::output::{OutputOptions, render_tsv};
 
 pub(super) struct MarketCatalystsCliOptions {
@@ -60,7 +61,7 @@ pub(super) async fn handle_market_catalysts<W: Write>(
     let today = Utc::now().date_naive();
 
     if opts.sync {
-        if let Ok(user_agent) = super::research::resolve_sec_user_agent_cli(store) {
+        if let Ok(user_agent) = super::resolve_sec_user_agent_cli(store) {
             let dir_updated_at = store.sec_company_directory_updated_at()?;
             if let Ok(Some(rows)) = ensure_sec_company_directory_fresh(
                 research.filings.as_ref(),
@@ -132,18 +133,8 @@ pub(super) async fn handle_market_catalysts<W: Write>(
     }
 
     let (from_date, to_date) = match (opts.days, opts.include_all) {
-        (Some(d), _) => {
-            let end = Duration::try_days(d)
-                .and_then(|delta| today.checked_add_signed(delta))
-                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
-            (None, Some(end))
-        }
-        (None, false) => {
-            let end = Duration::try_days(180)
-                .and_then(|delta| today.checked_add_signed(delta))
-                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
-            (None, Some(end))
-        }
+        (Some(d), _) => (None, Some(add_days_checked(today, d)?)),
+        (None, false) => (None, Some(add_days_checked(today, 180)?)),
         (None, true) => (None, None),
     };
 
@@ -292,30 +283,19 @@ pub(super) async fn handle_market_catalysts<W: Write>(
             countdown,
             ticker,
             e.scope.as_str().to_ascii_uppercase(),
-            truncate_cell(stage_tag, 11),
-            truncate_cell(&funds, 20),
+            truncate_ellipsis(stage_tag, 11),
+            truncate_ellipsis(&funds, 20),
             e.title,
         )?;
     }
     Ok(())
 }
 
-fn format_countdown(days: i64) -> String {
-    if days == 0 {
-        "today".to_string()
-    } else if days > 0 {
-        format!("+{days}d")
-    } else {
-        format!("{days}d")
-    }
-}
-
-fn truncate_cell(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+pub(super) fn add_days_checked(
+    base: chrono::NaiveDate,
+    days: i64,
+) -> Result<chrono::NaiveDate, CliError> {
+    Duration::try_days(days)
+        .and_then(|delta| base.checked_add_signed(delta))
+        .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))
 }

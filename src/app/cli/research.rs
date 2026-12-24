@@ -5,7 +5,6 @@ use std::io::Write;
 
 use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
-use rust_decimal::dec;
 use serde::Serialize;
 use serde_json::json;
 
@@ -43,21 +42,18 @@ use crate::engine::filing_extract::{
 };
 use crate::engine::protocol_forensics::cross_examine_protocols;
 use crate::engine::research::{FilingTextContext, compute_runway};
-use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
-use crate::research_data::ResearchDataError;
 
 use super::brief::handle_research_brief;
-use super::format::format_money;
+use super::format::{format_compact, format_countdown, format_money, opt_or};
+use super::market_calendar::add_days_checked;
 use super::output::{OutputOptions, render_tsv};
-use super::quick_screen::{
-    discover_active_trials_for_asset, handle_quick_screen, sync_market_data_for_asset,
+use super::quick_screen::{handle_quick_screen, sync_asset_trials, sync_market_data_for_asset};
+use super::{
+    CliError, ResearchCommand, require_existing_asset, resolve_openfigi_key_cli, resolve_portfolio,
+    resolve_sec_user_agent_cli, truncate_opt,
 };
-use super::{CliError, ResearchCommand, require_existing_asset, resolve_portfolio};
-
-const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
-const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
 
 #[derive(Serialize)]
 struct SyncJsonOutput {
@@ -382,57 +378,17 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
 
             let mut trial_errors = Vec::new();
             if sync_trials {
-                let existing = store.list_clinical_trials(asset.id())?;
-                if existing.is_empty() {
-                    let disc = discover_active_trials_for_asset(
-                        store,
-                        &asset,
-                        entity_name.as_deref(),
-                        services,
-                        now,
-                    )
-                    .await?;
-                    if let Some(err) = disc.error {
-                        trial_errors.push(err);
-                    }
-                    if disc.discovered > 0 || trials_only {
-                        trials_discovered = Some(disc.discovered);
+                let res =
+                    sync_asset_trials(store, &asset, entity_name.as_deref(), services, now).await?;
+                trial_errors = res.errors;
+                if let Some(disc) = res.discovered {
+                    if disc > 0 || trials_only {
+                        trials_discovered = Some(disc);
                         trials_synced = Some(0);
                         trials_changed = Some(0);
                     }
                 } else {
-                    let mut updated = Vec::with_capacity(existing.len());
-                    let mut revisions = Vec::new();
-                    for trial in existing {
-                        match services.clinical_trials.fetch_study(&trial.nct_id).await {
-                            Ok(hit) => {
-                                let (next, diff, rev) = apply_trial_hit(&trial, &hit, now);
-                                if diff.has_changes() {
-                                    trial_diffs.push(diff);
-                                }
-                                if let Some(r) = rev {
-                                    revisions.push(r);
-                                }
-                                updated.push(next);
-                            }
-                            Err(e) => {
-                                trial_errors.push(format!("{}: {e}", trial.nct_id));
-                            }
-                        }
-                    }
-                    let updated_ids = if !updated.is_empty() {
-                        store.update_clinical_trials_batch(&updated)?
-                    } else {
-                        std::collections::HashSet::new()
-                    };
-                    let persisted_revs: Vec<_> = revisions
-                        .into_iter()
-                        .filter(|r| updated_ids.contains(&r.trial_id))
-                        .collect();
-                    if !persisted_revs.is_empty() {
-                        store.insert_trial_revisions(&persisted_revs)?;
-                    }
-                    trial_diffs.retain(|d| updated_ids.contains(&d.trial_id));
+                    trial_diffs = res.diffs;
                     if !trial_diffs.is_empty()
                         && let Some(scope) = asset_scope
                     {
@@ -455,7 +411,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                             .collect();
                         alerts_created += store.insert_alerts_deduped(&cands)?.len();
                     }
-                    trials_synced = Some(updated_ids.len());
+                    trials_synced = Some(res.synced);
                     trials_changed = Some(trial_diffs.len());
                 }
             }
@@ -653,25 +609,20 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             }
 
             if output.compact || summary_mode {
-                let cash = summary
-                    .as_ref()
-                    .and_then(|s| s.total_cash)
-                    .map(format_compact)
-                    .unwrap_or_else(|| "—".into());
-                let burn = summary
-                    .as_ref()
-                    .and_then(|s| s.effective_quarterly_burn)
-                    .map(format_compact)
-                    .unwrap_or_else(|| "—".into());
-                let months = summary
-                    .as_ref()
-                    .and_then(|s| s.runway_months)
-                    .map(|m| format!("{m}m"))
-                    .unwrap_or_else(|| "—".into());
-                let tier = summary
-                    .as_ref()
-                    .map(|s| format!("{:?}", s.tier))
-                    .unwrap_or_else(|| "—".into());
+                let cash = opt_or(
+                    summary.as_ref().and_then(|s| s.total_cash),
+                    "—",
+                    format_compact,
+                );
+                let burn = opt_or(
+                    summary.as_ref().and_then(|s| s.effective_quarterly_burn),
+                    "—",
+                    format_compact,
+                );
+                let months = opt_or(summary.as_ref().and_then(|s| s.runway_months), "—", |m| {
+                    format!("{m}m")
+                });
+                let tier = opt_or(summary.as_ref(), "—", |s| format!("{:?}", s.tier));
                 writeln!(
                     out,
                     "{}\tcash={cash}\tqburn={burn}\trunway={months}\ttier={tier}",
@@ -778,25 +729,16 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     .iter()
                     .map(|s| s.as_str())
                     .collect();
+                let pct_dash = |v: Option<Decimal>| opt_or(v, "—", |x| format!("{x}%"));
                 writeln!(
                     out,
                     "{}\tpos_bear={}\tpos_base={}\tpos_bull={}\tevidence_pos={}\tpeak_sales={}\tsignals={}",
                     asset.ticker(),
-                    iv.bear_implied_pos_pct
-                        .map(|v| format!("{v}%"))
-                        .unwrap_or_else(|| "—".into()),
-                    iv.base_implied_pos_pct
-                        .map(|v| format!("{v}%"))
-                        .unwrap_or_else(|| "—".into()),
-                    iv.bull_implied_pos_pct
-                        .map(|v| format!("{v}%"))
-                        .unwrap_or_else(|| "—".into()),
-                    iv.evidence_pos_pct
-                        .map(|v| format!("{v}%"))
-                        .unwrap_or_else(|| "—".into()),
-                    iv.implied_peak_sales_usd
-                        .map(format_compact)
-                        .unwrap_or_else(|| "—".into()),
+                    pct_dash(iv.bear_implied_pos_pct),
+                    pct_dash(iv.base_implied_pos_pct),
+                    pct_dash(iv.bull_implied_pos_pct),
+                    pct_dash(iv.evidence_pos_pct),
+                    opt_or(iv.implied_peak_sales_usd, "—", format_compact),
                     if sigs.is_empty() {
                         "none".into()
                     } else {
@@ -805,6 +747,7 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 )?;
                 return Ok(());
             }
+            let pct_dash = |v: Option<Decimal>| opt_or(v, "—", |x| format!("{x}%"));
             writeln!(
                 out,
                 "Catalyst Risk & Reverse-Implied Valuation — {} ({})",
@@ -814,15 +757,9 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
             writeln!(
                 out,
                 "  Implied PoS (Bear / Base / Bull): {} / {} / {}",
-                iv.bear_implied_pos_pct
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into()),
-                iv.base_implied_pos_pct
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into()),
-                iv.bull_implied_pos_pct
-                    .map(|v| format!("{v}%"))
-                    .unwrap_or_else(|| "—".into()),
+                pct_dash(iv.bear_implied_pos_pct),
+                pct_dash(iv.base_implied_pos_pct),
+                pct_dash(iv.bull_implied_pos_pct),
             )?;
             if let Some(ev_pos) = iv.evidence_pos_pct {
                 let edge = iv
@@ -1122,26 +1059,18 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     "ARM", "N", "SAE%", "AE%", "LOE%", "EFF"
                 )?;
                 writeln!(out, "  {}", "-".repeat(66))?;
+                let dash_str = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+                let dash_pct = |v: Option<Decimal>| opt_or(v, "-", |x| format!("{x}%"));
                 for arm in &report.arms {
                     writeln!(
                         out,
                         "  {:<24} {:>5} {:>7} {:>7} {:>7} {:>8}",
                         arm.arm_name,
-                        arm.started_n
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                        arm.sae_rate_pct
-                            .map(|v| format!("{v}%"))
-                            .unwrap_or_else(|| "-".into()),
-                        arm.ae_dropout_pct
-                            .map(|v| format!("{v}%"))
-                            .unwrap_or_else(|| "-".into()),
-                        arm.loe_dropout_pct
-                            .map(|v| format!("{v}%"))
-                            .unwrap_or_else(|| "-".into()),
-                        arm.efficacy_value
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "-".into()),
+                        dash_str(arm.started_n.map(|n| n.to_string())),
+                        dash_pct(arm.sae_rate_pct),
+                        dash_pct(arm.ae_dropout_pct),
+                        dash_pct(arm.loe_dropout_pct),
+                        dash_str(arm.efficacy_value.map(|v| v.to_string())),
                     )?;
                 }
             }
@@ -1237,21 +1166,16 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 "BUCKET", "N", "MANUAL", "EVIDENCE", "SKILL"
             )?;
             writeln!(out, "  {}", "-".repeat(60))?;
+            let dash_dec = |v: Option<Decimal>| opt_or(v, "-", |x| x.to_string());
             for b in &scorecard.buckets {
                 writeln!(
                     out,
                     "  {:<26} {:>4} {:>8} {:>8} {:>8}",
                     b.label,
                     b.resolved_count,
-                    b.manual_brier
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    b.evidence_brier
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    b.skill_delta
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
+                    dash_dec(b.manual_brier),
+                    dash_dec(b.evidence_brier),
+                    dash_dec(b.skill_delta),
                 )?;
             }
             Ok(())
@@ -1288,23 +1212,16 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 "PROGRAM", "CMIN,U(nM)", "U/IC50", "U/IC90", "P/T", "TIER"
             )?;
             writeln!(out, "  {}", "-".repeat(78))?;
+            let dash_x = |v: Option<Decimal>| opt_or(v, "-", |x| format!("{x}x"));
             for (name, p) in &rows {
                 writeln!(
                     out,
                     "  {:<24} {:>10} {:>8} {:>8} {:>6} {:<16}",
                     name,
-                    p.cmin_unbound_nm
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    p.cmin_u_over_ic50
-                        .map(|v| format!("{v}x"))
-                        .unwrap_or_else(|| "-".into()),
-                    p.cmin_u_over_ic90
-                        .map(|v| format!("{v}x"))
-                        .unwrap_or_else(|| "-".into()),
-                    p.peak_trough_ratio
-                        .map(|v| format!("{v}x"))
-                        .unwrap_or_else(|| "-".into()),
+                    opt_or(p.cmin_unbound_nm, "-", |v| v.to_string()),
+                    dash_x(p.cmin_u_over_ic50),
+                    dash_x(p.cmin_u_over_ic90),
+                    dash_x(p.peak_trough_ratio),
                     p.coverage_tier.label(),
                 )?;
             }
@@ -1607,7 +1524,7 @@ async fn handle_research_discover<W: Write>(
             .collect();
 
         let now = Utc::now();
-        let ua_opt = resolve_cli_sec_user_agent(store);
+        let ua_opt = resolve_sec_user_agent_cli(store).ok();
         if let Some(ref ua) = ua_opt {
             let dir_updated = store.sec_company_directory_updated_at()?;
             match ensure_sec_company_directory_fresh(research.filings.as_ref(), dir_updated, ua)
@@ -1660,12 +1577,7 @@ async fn handle_research_discover<W: Write>(
                 set.into_iter().collect()
             };
             if !unmapped_cusips.is_empty() {
-                let openfigi_key = store
-                    .get_setting("openfigi_api_key")
-                    .ok()
-                    .flatten()
-                    .or_else(|| std::env::var("TOME_OPENFIGI_API_KEY").ok())
-                    .filter(|s| !s.trim().is_empty());
+                let openfigi_key = resolve_openfigi_key_cli(store).ok().flatten();
                 if let Ok(mappings) = research
                     .institutional_holdings
                     .resolve_cusips(&unmapped_cusips, openfigi_key.as_deref())
@@ -1910,21 +1822,6 @@ async fn handle_research_discover<W: Write>(
         )?;
     }
     Ok(())
-}
-
-fn resolve_cli_sec_user_agent(store: &Store) -> Option<String> {
-    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    store
-        .get_setting(KEY_SEC_USER_AGENT)
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 #[derive(Serialize)]
@@ -2552,38 +2449,6 @@ fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<
     Ok(())
 }
 
-pub(super) fn format_compact(v: Decimal) -> String {
-    let abs = v.abs();
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    if abs >= dec!(1_000_000_000) {
-        format!("{sign}{:.2}B", (abs / dec!(1_000_000_000)).round_dp(2))
-    } else if abs >= dec!(1_000_000) {
-        format!("{sign}{:.1}M", (abs / dec!(1_000_000)).round_dp(1))
-    } else if abs >= dec!(1_000) {
-        format!("{sign}{:.1}K", (abs / dec!(1_000)).round_dp(1))
-    } else {
-        format!("{v}")
-    }
-}
-
-pub(super) fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliError> {
-    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    if let Some(db_val) = store.get_setting(KEY_SEC_USER_AGENT)? {
-        let trimmed = db_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    Err(CliError::Research(ResearchDataError::NotConfigured(
-        "SEC User-Agent is not configured. Set TOME_SEC_USER_AGENT or configure it in the web UI Settings.".into(),
-    )))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_catalysts<W: Write>(
     store: &Store,
@@ -2614,18 +2479,8 @@ pub(super) fn handle_catalysts<W: Write>(
         .collect();
 
     let (from_date, to_date) = match (days, include_all) {
-        (Some(d), _) => {
-            let end = Duration::try_days(d)
-                .and_then(|delta| today.checked_add_signed(delta))
-                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
-            (Some(today), Some(end))
-        }
-        (None, false) => {
-            let end = Duration::try_days(90)
-                .and_then(|delta| today.checked_add_signed(delta))
-                .ok_or_else(|| CliError::InvalidInput("--days value is out of range".into()))?;
-            (None, Some(end))
-        }
+        (Some(d), _) => (Some(today), Some(add_days_checked(today, d)?)),
+        (None, false) => (None, Some(add_days_checked(today, 90)?)),
         (None, true) => (None, None),
     };
 
@@ -2668,12 +2523,7 @@ pub(super) fn handle_catalysts<W: Write>(
         });
     }
 
-    if let Some(lim) = limit
-        && lim > 0
-        && rows.len() > lim
-    {
-        rows.truncate(lim);
-    }
+    truncate_opt(&mut rows, limit);
 
     if as_json {
         if summary {
@@ -2709,16 +2559,9 @@ pub(super) fn handle_catalysts<W: Write>(
         let tsv_rows: Vec<Vec<String>> = rows
             .into_iter()
             .map(|r| {
-                let countdown = if r.days_until == 0 {
-                    "today".to_string()
-                } else if r.days_until > 0 {
-                    format!("+{}d", r.days_until)
-                } else {
-                    format!("{}d", r.days_until)
-                };
                 vec![
                     r.catalyst.date_label,
-                    countdown,
+                    format_countdown(r.days_until),
                     r.ticker,
                     r.scope.to_string(),
                     r.catalyst.catalyst_type.as_str().to_string(),
@@ -2748,18 +2591,11 @@ pub(super) fn handle_catalysts<W: Write>(
     )?;
     writeln!(out, "{}", "-".repeat(92))?;
     for r in rows {
-        let countdown = if r.days_until == 0 {
-            "today".to_string()
-        } else if r.days_until > 0 {
-            format!("+{}d", r.days_until)
-        } else {
-            format!("{}d", r.days_until)
-        };
         writeln!(
             out,
             "{:<12} {:>7} {:<8} {:<6} {:<15} {:<7} {:<10} {}",
             r.catalyst.date_label,
-            countdown,
+            format_countdown(r.days_until),
             r.ticker,
             r.scope,
             r.catalyst.catalyst_type.as_str(),

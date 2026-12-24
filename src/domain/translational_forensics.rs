@@ -12,7 +12,6 @@ use crate::domain::research::DrugModality;
 use crate::ids::{DrugProgramId, LiteraturePaperId};
 
 string_enum! {
-    /// Translational PK/PD target-coverage tier derived from unbound trough vs IC90/IC50.
     #[derive(Default)]
     pub enum PkPdCoverageTier {
         SubTherapeutic => ("sub_therapeutic", "Sub-Therapeutic"),
@@ -24,7 +23,6 @@ string_enum! {
     from_str: "unknown PK/PD coverage tier";
 }
 
-/// Persisted & computed unbound `Cmin,u / IC90` PK/PD profile for a `DrugProgram`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramPkPdProfile {
     pub program_id: DrugProgramId,
@@ -56,7 +54,6 @@ pub struct ProgramPkPdProfile {
 }
 
 string_enum! {
-    /// Readiness status of an individual pre-BLA CMC checklist item.
     #[derive(Default)]
     pub enum CmcItemStatus {
         Pass => "pass",
@@ -69,7 +66,6 @@ string_enum! {
     from_str: "unknown CMC item status";
 }
 
-/// Single weighted item in a program's modality-specific CMC readiness checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CmcChecklistItem {
     pub key: String,
@@ -81,7 +77,6 @@ pub struct CmcChecklistItem {
     pub notes: String,
 }
 
-/// Persisted & scored pre-BLA CMC readiness checklist for a `DrugProgram`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramCmcChecklist {
     pub program_id: DrugProgramId,
@@ -94,14 +89,12 @@ pub struct ProgramCmcChecklist {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Single methods excerpt extracted from an OA Europe PMC full-text XML or abstract fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MethodsHint {
     pub category: String,
     pub excerpt: String,
 }
 
-/// API response for `GET /api/literature/{id}/methods-hints`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiteratureMethodsHintsResponse {
     pub paper_id: LiteraturePaperId,
@@ -121,8 +114,6 @@ fn default_one() -> Decimal {
     Decimal::ONE
 }
 
-/// Modality-specific PK/PD specification for deterministic steady-state unbound
-/// exposure, receptor occupancy, and therapeutic-window simulation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "modality", rename_all = "snake_case")]
 pub enum ModalityPkPdSpec {
@@ -226,7 +217,6 @@ pub enum ModalityPkPdSpec {
     },
 }
 
-/// Single point on the deterministic 1-compartment steady-state PK/PD curve over tau.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkPdCurvePoint {
     pub step_index: u8,
@@ -244,7 +234,6 @@ pub struct PkPdCurvePoint {
     pub receptor_occupancy_pct: Decimal,
 }
 
-/// Severity level for deterministic PK/PD translational window alerts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PkPdAlertSeverity {
@@ -253,7 +242,6 @@ pub enum PkPdAlertSeverity {
     Critical,
 }
 
-/// Deterministic alert surfaced by the PK/PD modality window simulator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkPdWindowAlert {
     pub code: String,
@@ -262,7 +250,6 @@ pub struct PkPdWindowAlert {
     pub message: String,
 }
 
-/// Output of the deterministic 1-compartment steady-state PK/PD modality window simulator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PkPdSimulationResult {
     pub modality: String,
@@ -304,7 +291,6 @@ pub struct PkPdSimulationResult {
     pub curve: Vec<PkPdCurvePoint>,
 }
 
-/// ChEMBL biochemical (`B`/binding) vs. cellular (`F`/functional) potency split.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChEmblAssayPotencySplit {
     #[serde(default)]
@@ -323,7 +309,6 @@ pub struct ChEmblAssayPotencySplit {
     pub biochemical_to_cellular_shift: Option<Decimal>,
 }
 
-/// Qualitative BBB / CNS permeability tier derived from CNS MPO physicochemical descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CnsPermeabilityTier {
@@ -333,7 +318,6 @@ pub enum CnsPermeabilityTier {
     Low,
 }
 
-/// Physicochemical properties fetched from PubChem PUG-REST with CNS MPO & BBB heuristic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PubChemCompoundProperties {
     pub cid: u64,

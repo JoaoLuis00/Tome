@@ -9,13 +9,9 @@ use rust_decimal::dec;
 use serde::{Deserialize, Serialize};
 
 string_enum! {
-    /// Tier classification for curated biotech specialist funds.
     #[derive(PartialOrd, Ord)]
     pub enum ApexTier {
-        /// Premier Tier-1 biotech specialist funds known for deep scientific diligence
-        /// and cornerstone cap-table positions.
         Tier1Apex => ("tier1_apex", "Tier-1 Apex"),
-        /// Premier Tier-2 healthcare/biotech specialist funds.
         Tier2Specialist => ("tier2_specialist", "Tier-2 Specialist"),
     }
 }
@@ -29,10 +25,8 @@ impl ApexTier {
     }
 }
 
-/// Curated biotech specialist fund entry in the Apex registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApexSpecialistFund {
-    /// 10-digit zero-padded SEC CIK.
     pub cik: String,
     pub name: String,
     pub short_name: String,
@@ -42,8 +36,6 @@ pub struct ApexSpecialistFund {
     pub aliases: Vec<String>,
 }
 
-/// Beneficial ownership blocker cap commonly attached to pre-funded warrants
-/// and convertible preferred stock to stay below 13D/Section 16 thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockerCap {
@@ -73,35 +65,27 @@ impl BlockerCap {
     }
 }
 
-/// Input holding record for a single fund/holder on a biotech cap table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialistHoldingInput {
     pub fund_name: String,
     #[serde(default)]
     pub cik: Option<String>,
-    /// Filing form type (e.g. `"SC 13G"`, `"SC 13G/A"`, `"SC 13D"`, `"13F-HR"`).
     pub reported_form: String,
     #[serde(default)]
     pub filing_date: Option<NaiveDate>,
     pub common_shares: Decimal,
-    /// Pre-funded warrants (typically $0.001–$0.01 exercise price — economically equivalent to common).
     #[serde(default)]
     pub pre_funded_warrant_shares: Decimal,
-    /// Convertible preferred stock expressed as as-converted common share equivalents.
     #[serde(default)]
     pub convertible_preferred_shares: Decimal,
-    /// Standard exercise-price warrants (tracked separately from economic common equivalents).
     #[serde(default)]
     pub standard_warrant_shares: Decimal,
     #[serde(default)]
     pub blocker_cap: Option<BlockerCap>,
-    /// Beneficial ownership % explicitly reported on the 13G/13D cover page, if available.
     #[serde(default)]
     pub reported_beneficial_pct: Option<Decimal>,
 }
 
-/// Computed true economic ownership unpacking blocker caps on pre-funded warrants
-/// and convertible preferred shares.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrueEconomicOwnership {
     pub fund_name: String,
@@ -112,37 +96,24 @@ pub struct TrueEconomicOwnership {
     pub pre_funded_warrant_shares: Decimal,
     pub convertible_preferred_shares: Decimal,
     pub standard_warrant_shares: Decimal,
-    /// `common_shares + pre_funded_warrant_shares + convertible_preferred_shares`.
     pub total_economic_shares: Decimal,
-    /// `total_economic_shares + standard_warrant_shares`.
     pub fully_diluted_economic_shares: Decimal,
     pub blocker_cap_pct: Option<Decimal>,
-    /// Reported 13G/13D beneficial ownership percentage (capped by blocker).
     pub reported_beneficial_pct: Decimal,
-    /// True economic ownership percentage on a pro-forma as-exercised/as-converted basis.
     pub true_economic_ownership_pct: Decimal,
-    /// `max(0, true_economic_ownership_pct - reported_beneficial_pct)`.
     pub hidden_economic_overhang_pct: Decimal,
-    /// True when a blocker cap masks material hidden economic ownership.
     pub blocker_cap_detected: bool,
 }
 
 string_enum! {
-    /// Quality classification for an equity financing (PIPE, follow-on, ATM, etc.).
     pub enum FinancingQuality {
-        /// Zero kicker warrants, priced at-market or at a premium to prior close,
-        /// with at least one Apex specialist participating.
         ApexZeroWarrantPremiumPipe => ("apex_zero_warrant_premium_pipe", "Apex Zero-Warrant Premium PIPE"),
-        /// Zero kicker warrants and modest institutional discount (< 15%).
         CleanFollowOn => ("clean_follow_on", "Clean Follow-On"),
-        /// Standard or mixed offering without clear premium or toxic overhang.
         NeutralOffering => ("neutral_offering", "Neutral Offering"),
-        /// Heavy warrant coverage (>= 50%), steep discount (>= 25%), or discounted warrant overhang.
         ToxicWarrantOverhang => ("toxic_warrant_overhang", "Toxic Warrant Overhang"),
     }
 }
 
-/// Input describing an equity financing event (424B5, S-3, 8-K PIPE).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinancingEventInput {
     pub filing_date: NaiveDate,
@@ -151,27 +122,20 @@ pub struct FinancingEventInput {
     pub prior_close_price: Decimal,
     #[serde(default)]
     pub gross_proceeds_usd: Option<Decimal>,
-    /// Kicker warrant coverage percentage (e.g. `0` for zero-warrant, `50` for 0.5x, `100` for 1.0x).
-    /// Pre-funded warrants ($0.001 exercise) are economic common equivalents and should NOT be counted here.
     pub warrant_coverage_pct: Decimal,
-    /// True if pre-funded warrants were offered in lieu of common shares with zero kicker warrants.
     #[serde(default)]
     pub pre_funded_warrant_only: bool,
-    /// Participating fund names or SEC CIKs.
     #[serde(default)]
     pub participating_funds: Vec<String>,
     #[serde(default)]
     pub accession_number: Option<String>,
 }
 
-/// Deterministic quality assessment for a single financing event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinancingQualityAssessment {
     pub filing_date: NaiveDate,
     pub form_type: String,
     pub quality: FinancingQuality,
-    /// `(offering_price - prior_close_price) / prior_close_price * 100`.
-    /// Positive = premium, negative = discount.
     pub discount_or_premium_pct: Decimal,
     pub warrant_coverage_pct: Decimal,
     #[serde(default)]
@@ -182,7 +146,6 @@ pub struct FinancingQualityAssessment {
 }
 
 string_enum! {
-    /// Executive or insider role for Form 4 and 8-K Item 5.02 signal weighting.
     pub enum ExecutiveRole {
         Ceo => "ceo",
         Cmo => "cmo",
@@ -199,7 +162,6 @@ impl ExecutiveRole {
     }
 }
 
-/// Form 4 insider purchase record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsiderBuyInput {
     pub filing_date: NaiveDate,
@@ -207,18 +169,14 @@ pub struct InsiderBuyInput {
     pub role: ExecutiveRole,
     pub shares_purchased: Decimal,
     pub price_per_share: Decimal,
-    /// Total USD value of purchase; if zero, computed as `shares_purchased * price_per_share`.
     #[serde(default)]
     pub total_value_usd: Decimal,
-    /// True if executed under a pre-scheduled Rule 10b5-1 trading plan.
     pub is_10b5_1_plan: bool,
-    /// True if Form 4 transaction code is `"P"` (open-market or private purchase).
     pub is_open_market_purchase: bool,
     #[serde(default)]
     pub accession_number: Option<String>,
 }
 
-/// 8-K Item 5.02 Change-in-Control (CIC) or executive retention agreement signal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CicRetention8kInput {
     pub filing_date: NaiveDate,
@@ -233,7 +191,6 @@ pub struct CicRetention8kInput {
 }
 
 string_enum! {
-    /// Overall cap-table cornering tier derived from `cornering_score`.
     #[derive(PartialOrd, Ord)]
     pub enum CorneringTier {
         DilutiveOverhang => ("dilutive_overhang", "Dilutive Overhang"),
@@ -244,7 +201,6 @@ string_enum! {
     }
 }
 
-/// Alert severity for cap-table cornering findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorneringAlertSeverity {
@@ -253,7 +209,6 @@ pub enum CorneringAlertSeverity {
     High,
 }
 
-/// Structured alert kind emitted by the cap-table cornering engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorneringAlertKind {
@@ -265,7 +220,6 @@ pub enum CorneringAlertKind {
     CicRetention8kSignal,
 }
 
-/// Individual alert emitted in a `CapTableCorneringReport`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorneringAlert {
     pub kind: CorneringAlertKind,
@@ -274,7 +228,6 @@ pub struct CorneringAlert {
     pub detail: String,
 }
 
-/// Transparent breakdown of how `cornering_score` was constructed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CorneringScoreComponents {
     pub cluster_score: Decimal,
@@ -285,7 +238,6 @@ pub struct CorneringScoreComponents {
     pub cic_8k_bonus: Decimal,
 }
 
-/// Full input bundle for `evaluate_captable_cornering`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapTableForensicsInput {
     pub ticker: String,
@@ -300,11 +252,9 @@ pub struct CapTableForensicsInput {
     pub cic_8k_events: Vec<CicRetention8kInput>,
 }
 
-/// Output report from the Apex Specialist Cap-Table Cornering Engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapTableCorneringReport {
     pub ticker: String,
-    /// Composite score bounded to `[0, 100]`.
     pub cornering_score: Decimal,
     pub tier: CorneringTier,
     pub apex_fund_count: usize,

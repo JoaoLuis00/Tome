@@ -1,16 +1,14 @@
-//! Public zero-key openFDA Drugs@FDA / Orange Book / Orphan Designation provider
-//! (`https://api.fda.gov/drug/drugsfda.json`).
-//!
-//! Parses FDA NDA/BLA approval metadata, Orange Book therapeutic equivalence (`te_code`)
-//! signals, Orphan/Accelerated Approval flags, and baseline statutory exclusivity windows
-//! (NCE 5yr, Orphan 7yr, Biologic 12yr).
+//! Public zero-key openFDA Drugs@FDA / Orange Book / Orphan Designation provider.
 
 use std::collections::HashSet;
 
 use chrono::{Datelike, NaiveDate};
 use serde_json::Value;
 
-use super::http::{ThrottledClient, encode_openfda_phrase};
+use super::http::{
+    ThrottledClient, collect_unique_strings, encode_openfda_phrase, json_str, non_empty_str,
+    push_unique_ci,
+};
 use crate::domain::commercial_ip::{ExclusivityType, FdaApplicationRecord, IpExclusivityProfile};
 use crate::research_data::ResearchDataError;
 
@@ -41,7 +39,6 @@ impl OpenFdaRegulatoryProvider {
         "openfda_drugsfda"
     }
 
-    /// Searches openFDA Drugs@FDA by brand name, generic name, active ingredient, or NDA/BLA number.
     pub async fn search_applications(
         &self,
         query: &str,
@@ -50,180 +47,121 @@ impl OpenFdaRegulatoryProvider {
         let Some(expr) = build_drugsfda_search_expr(query) else {
             return Ok(Vec::new());
         };
-        let lim = limit.clamp(1, 25);
-        let url = format!("{}?search={}&limit={}", self.endpoint, expr, lim);
-        let Some(val) = self.http.get_json_allow_404(&url).await? else {
-            return Ok(Vec::new());
-        };
-        Ok(parse_drugsfda_json(&val))
+        let url = format!(
+            "{}?search={expr}&limit={}",
+            self.endpoint,
+            limit.clamp(1, 25)
+        );
+        Ok(self
+            .http
+            .get_json_allow_404(&url)
+            .await?
+            .map(|v| parse_drugsfda_json(&v))
+            .unwrap_or_default())
     }
 }
 
-/// Builds a quoted, URL-encoded openFDA Lucene search expression for `drug/drugsfda.json`.
 pub fn build_drugsfda_search_expr(query: &str) -> Option<String> {
-    let encoded_term = encode_openfda_phrase(query, 120)?;
+    let t = encode_openfda_phrase(query, 120)?;
     Some(format!(
-        "application_number:{encoded_term}+OR+openfda.brand_name:{encoded_term}+OR+openfda.generic_name:{encoded_term}+OR+products.brand_name:{encoded_term}+OR+products.active_ingredients.name:{encoded_term}"
+        "application_number:{t}+OR+openfda.brand_name:{t}+OR+openfda.generic_name:{t}+OR+products.brand_name:{t}+OR+products.active_ingredients.name:{t}"
     ))
 }
 
-/// Parses an openFDA `drug/drugsfda.json` response payload into normalized [`FdaApplicationRecord`]s.
 pub fn parse_drugsfda_json(root: &Value) -> Vec<FdaApplicationRecord> {
     let Some(results) = root.get("results").and_then(Value::as_array) else {
         return Vec::new();
     };
-
-    let mut seen_apps = HashSet::new();
-    let mut records = Vec::new();
+    let (mut seen_apps, mut records) = (HashSet::new(), Vec::new());
 
     for entry in results {
-        let Some(app_num) = entry
-            .get("application_number")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let Some(app_key) = json_str(entry, "application_number").map(|s| s.to_ascii_uppercase())
         else {
             continue;
         };
-        let app_key = app_num.to_ascii_uppercase();
         if !seen_apps.insert(app_key.clone()) {
             continue;
         }
-
         let application_type = infer_application_type(&app_key);
-        let sponsor_name = entry
-            .get("sponsor_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
         let openfda = entry.get("openfda");
         let mut brand_names = collect_unique_strings(openfda.and_then(|o| o.get("brand_name")));
         let generic_names = collect_unique_strings(openfda.and_then(|o| o.get("generic_name")));
+        let (mut active_ingredients, mut te_codes) = (Vec::new(), Vec::new());
 
-        let mut active_ingredients: Vec<String> = Vec::new();
-        let mut te_codes: Vec<String> = Vec::new();
-        if let Some(products) = entry.get("products").and_then(Value::as_array) {
-            for prod in products {
-                if let Some(bn) = prod
-                    .get("brand_name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    push_unique_ci(&mut brand_names, bn);
-                }
-                if let Some(te) = prod
-                    .get("te_code")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    push_unique_ci(&mut te_codes, te);
-                }
-                if let Some(ings) = prod.get("active_ingredients").and_then(Value::as_array) {
-                    for ing in ings {
-                        if let Some(name) = ing
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            push_unique_ci(&mut active_ingredients, name);
-                        }
-                    }
+        for prod in entry
+            .get("products")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(bn) = json_str(prod, "brand_name") {
+                push_unique_ci(&mut brand_names, &bn);
+            }
+            if let Some(te) = json_str(prod, "te_code") {
+                push_unique_ci(&mut te_codes, &te);
+            }
+            for ing in prod
+                .get("active_ingredients")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = json_str(ing, "name") {
+                    push_unique_ci(&mut active_ingredients, &name);
                 }
             }
         }
 
-        let mut approval_date: Option<NaiveDate> = None;
-        let mut submission_class_codes: Vec<String> = Vec::new();
-        let mut is_accelerated_approval = false;
-        let mut is_orphan_designated = false;
-        let mut is_type_1_nme = false;
+        let (mut approval_date, mut submission_class_codes) = (None::<NaiveDate>, Vec::new());
+        let (mut is_accelerated_approval, mut is_orphan_designated, mut is_type_1_nme) =
+            (false, false, false);
 
-        if let Some(submissions) = entry.get("submissions").and_then(Value::as_array) {
-            for sub in submissions {
-                let sub_type = sub
-                    .get("submission_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
-                let sub_status = sub
-                    .get("submission_status")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
-
-                if sub_type == "ORIG"
-                    && sub_status == "AP"
-                    && let Some(date) = sub
-                        .get("submission_status_date")
-                        .and_then(Value::as_str)
-                        .and_then(parse_openfda_yyyymmdd)
-                {
-                    approval_date = Some(match approval_date {
-                        Some(prev) => prev.min(date),
-                        None => date,
-                    });
+        for sub in entry
+            .get("submissions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let sub_type = json_str(sub, "submission_type")
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let sub_status = json_str(sub, "submission_status")
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if sub_type == "ORIG"
+                && sub_status == "AP"
+                && let Some(date) = non_empty_str(sub.get("submission_status_date"))
+                    .as_deref()
+                    .and_then(parse_openfda_yyyymmdd)
+            {
+                approval_date = Some(approval_date.map_or(date, |prev| prev.min(date)));
+            }
+            if let Some(priority) = json_str(sub, "review_priority") {
+                push_unique_ci(&mut submission_class_codes, &priority);
+                if priority.to_ascii_uppercase().contains("ORPHAN") {
+                    is_orphan_designated = true;
                 }
-
-                if let Some(priority) = sub
-                    .get("review_priority")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    push_unique_ci(&mut submission_class_codes, priority);
-                    if priority.to_ascii_uppercase().contains("ORPHAN") {
-                        is_orphan_designated = true;
-                    }
+            }
+            if let Some(code) = json_str(sub, "submission_class_code") {
+                push_unique_ci(&mut submission_class_codes, &code);
+                let upper = code.to_ascii_uppercase();
+                if upper == "TYPE 1" || upper == "1" {
+                    is_type_1_nme = true;
                 }
-
-                if let Some(code) = sub
-                    .get("submission_class_code")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    push_unique_ci(&mut submission_class_codes, code);
-                    let upper = code.to_ascii_uppercase();
-                    if upper == "TYPE 1" || upper == "1" {
-                        is_type_1_nme = true;
-                    }
-                }
-
-                if let Some(desc) = sub
-                    .get("submission_class_code_description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let upper = desc.to_ascii_uppercase();
-                    if upper.contains("NEW MOLECULAR ENTITY") || upper.contains("TYPE 1") {
-                        is_type_1_nme = true;
-                    }
-                    if upper.contains("ORPHAN") {
-                        is_orphan_designated = true;
-                    }
-                    if upper.contains("ACCELERATED")
-                        || upper.contains("SUBPART H")
-                        || upper.contains("SUBPART E")
-                    {
-                        is_accelerated_approval = true;
-                    }
-                }
-
-                if let Some(notes) = sub.get("submission_public_notes").and_then(Value::as_str) {
-                    let upper = notes.to_ascii_uppercase();
-                    if upper.contains("ACCELERATED APPROVAL") || upper.contains("SUBPART H") {
-                        is_accelerated_approval = true;
-                    }
-                    if upper.contains("ORPHAN") {
-                        is_orphan_designated = true;
-                    }
-                }
+            }
+            if let Some(desc) = json_str(sub, "submission_class_code_description") {
+                let upper = desc.to_ascii_uppercase();
+                is_type_1_nme |= upper.contains("NEW MOLECULAR ENTITY") || upper.contains("TYPE 1");
+                is_orphan_designated |= upper.contains("ORPHAN");
+                is_accelerated_approval |= ["ACCELERATED", "SUBPART H", "SUBPART E"]
+                    .iter()
+                    .any(|k| upper.contains(k));
+            }
+            if let Some(notes) = sub.get("submission_public_notes").and_then(Value::as_str) {
+                let upper = notes.to_ascii_uppercase();
+                is_accelerated_approval |=
+                    upper.contains("ACCELERATED APPROVAL") || upper.contains("SUBPART H");
+                is_orphan_designated |= upper.contains("ORPHAN");
             }
         }
 
@@ -237,7 +175,7 @@ pub fn parse_drugsfda_json(root: &Value) -> Vec<FdaApplicationRecord> {
         records.push(FdaApplicationRecord {
             application_number: app_key,
             application_type,
-            sponsor_name,
+            sponsor_name: json_str(entry, "sponsor_name"),
             brand_names,
             generic_names,
             active_ingredients,
@@ -250,11 +188,9 @@ pub fn parse_drugsfda_json(root: &Value) -> Vec<FdaApplicationRecord> {
             te_codes,
         });
     }
-
     records
 }
 
-/// Converts a parsed [`FdaApplicationRecord`] into a baseline [`IpExclusivityProfile`].
 pub fn infer_ip_profile_from_application(record: &FdaApplicationRecord) -> IpExclusivityProfile {
     let source = if record.application_type == "BLA" {
         "openfda_drugsfda_purple_book_inferred"
@@ -271,15 +207,11 @@ pub fn infer_ip_profile_from_application(record: &FdaApplicationRecord) -> IpExc
 }
 
 fn infer_application_type(app_num: &str) -> String {
-    if app_num.starts_with("BLA") {
-        "BLA".into()
-    } else if app_num.starts_with("ANDA") {
-        "ANDA".into()
-    } else if app_num.starts_with("NDA") {
-        "NDA".into()
-    } else {
-        "OTHER".into()
-    }
+    ["BLA", "ANDA", "NDA"]
+        .into_iter()
+        .find(|p| app_num.starts_with(p))
+        .unwrap_or("OTHER")
+        .into()
 }
 
 fn infer_statutory_exclusivity(
@@ -291,63 +223,29 @@ fn infer_statutory_exclusivity(
     let Some(app_date) = approval_date else {
         return (None, None);
     };
+    let add_years = |yrs| {
+        let y = app_date.year() + yrs;
+        NaiveDate::from_ymd_opt(y, app_date.month(), app_date.day())
+            .or_else(|| NaiveDate::from_ymd_opt(y, app_date.month(), 28))
+    };
     if application_type == "BLA" {
-        return (
-            Some(ExclusivityType::Biologic12Yr),
-            add_years_clamped(app_date, 12),
-        );
+        (Some(ExclusivityType::Biologic12Yr), add_years(12))
+    } else if application_type == "NDA" && is_orphan_designated {
+        (Some(ExclusivityType::Orphan7Yr), add_years(7))
+    } else if application_type == "NDA" && is_type_1_nme {
+        (Some(ExclusivityType::Nce), add_years(5))
+    } else {
+        (None, None)
     }
-    if application_type == "NDA" {
-        if is_orphan_designated {
-            return (
-                Some(ExclusivityType::Orphan7Yr),
-                add_years_clamped(app_date, 7),
-            );
-        }
-        if is_type_1_nme {
-            return (Some(ExclusivityType::Nce), add_years_clamped(app_date, 5));
-        }
-    }
-    (None, None)
-}
-
-fn add_years_clamped(date: NaiveDate, years: i32) -> Option<NaiveDate> {
-    let target_year = date.year() + years;
-    NaiveDate::from_ymd_opt(target_year, date.month(), date.day())
-        .or_else(|| NaiveDate::from_ymd_opt(target_year, date.month(), 28))
 }
 
 fn parse_openfda_yyyymmdd(raw: &str) -> Option<NaiveDate> {
     let s = raw.trim();
-    if s.len() < 8 {
-        return None;
-    }
-    let y: i32 = s.get(0..4)?.parse().ok()?;
-    let m: u32 = s.get(4..6)?.parse().ok()?;
-    let d: u32 = s.get(6..8)?.parse().ok()?;
-    NaiveDate::from_ymd_opt(y, m, d)
-}
-
-fn collect_unique_strings(val: Option<&Value>) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return out;
-    };
-    for item in arr {
-        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            push_unique_ci(&mut out, s);
-        }
-    }
-    out
-}
-
-fn push_unique_ci(vec: &mut Vec<String>, item: &str) {
-    if !vec
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(item))
-    {
-        vec.push(item.to_string());
-    }
+    NaiveDate::from_ymd_opt(
+        s.get(0..4)?.parse().ok()?,
+        s.get(4..6)?.parse().ok()?,
+        s.get(6..8)?.parse().ok()?,
+    )
 }
 
 #[cfg(test)]
@@ -364,101 +262,88 @@ mod tests {
                 {
                     "application_number": "NDA211675",
                     "sponsor_name": "ABBVIE INC",
-                    "openfda": {
-                        "brand_name": ["RINVOQ"],
-                        "generic_name": ["UPADACITINIB"]
-                    },
-                    "products": [
-                        {
-                            "brand_name": "RINVOQ",
-                            "te_code": "AB",
-                            "active_ingredients": [
-                                { "name": "UPADACITINIB", "strength": "15MG" }
-                            ]
-                        }
-                    ],
-                    "submissions": [
-                        {
-                            "submission_type": "ORIG",
-                            "submission_status": "AP",
-                            "submission_status_date": "20190816",
-                            "review_priority": "PRIORITY",
-                            "submission_class_code": "TYPE 1",
-                            "submission_class_code_description": "Type 1 - New Molecular Entity"
-                        }
-                    ]
+                    "openfda": { "brand_name": ["RINVOQ"], "generic_name": ["UPADACITINIB"] },
+                    "products": [{ "brand_name": "RINVOQ", "te_code": "AB", "active_ingredients": [{ "name": "UPADACITINIB", "strength": "15MG" }] }],
+                    "submissions": [{
+                        "submission_type": "ORIG",
+                        "submission_status": "AP",
+                        "submission_status_date": "20190816",
+                        "review_priority": "PRIORITY",
+                        "submission_class_code": "TYPE 1",
+                        "submission_class_code_description": "Type 1 - New Molecular Entity"
+                    }]
                 },
-                {
-                    "application_number": "NDA211675",
-                    "sponsor_name": "DUPLICATE IGNORED"
-                }
+                { "application_number": "NDA211675", "sponsor_name": "DUPLICATE IGNORED" }
             ]
         });
-
         let records = parse_drugsfda_json(&fixture);
         assert_eq!(records.len(), 1);
         let r = &records[0];
-        assert_eq!(r.application_number, "NDA211675");
-        assert_eq!(r.application_type, "NDA");
-        assert_eq!(r.sponsor_name.as_deref(), Some("ABBVIE INC"));
-        assert_eq!(r.brand_names, vec!["RINVOQ"]);
-        assert_eq!(r.active_ingredients, vec!["UPADACITINIB"]);
-        assert_eq!(r.te_codes, vec!["AB"]);
-        assert_eq!(r.approval_date, NaiveDate::from_ymd_opt(2019, 8, 16));
-        assert_eq!(r.inferred_exclusivity_type, Some(ExclusivityType::Nce));
         assert_eq!(
-            r.inferred_fda_exclusivity_end,
-            NaiveDate::from_ymd_opt(2024, 8, 16)
+            (
+                r.application_number.as_str(),
+                r.application_type.as_str(),
+                r.sponsor_name.as_deref()
+            ),
+            ("NDA211675", "NDA", Some("ABBVIE INC"))
         );
-        assert!(!r.is_accelerated_approval);
-        assert!(!r.is_orphan_designated);
+        assert_eq!(
+            (&r.brand_names, &r.active_ingredients, &r.te_codes),
+            (
+                &vec!["RINVOQ".into()],
+                &vec!["UPADACITINIB".into()],
+                &vec!["AB".into()]
+            )
+        );
+        assert_eq!(
+            (
+                r.approval_date,
+                r.inferred_exclusivity_type,
+                r.inferred_fda_exclusivity_end
+            ),
+            (
+                NaiveDate::from_ymd_opt(2019, 8, 16),
+                Some(ExclusivityType::Nce),
+                NaiveDate::from_ymd_opt(2024, 8, 16)
+            )
+        );
+        assert!(!r.is_accelerated_approval && !r.is_orphan_designated);
     }
 
     #[test]
     fn parses_bla_orphan_accelerated_approval_and_infers_12yr_biologic_exclusivity() {
         let fixture = json!({
-            "results": [
-                {
-                    "application_number": "BLA125514",
-                    "sponsor_name": "MERCK SHARP DOHME",
-                    "openfda": {
-                        "brand_name": ["KEYTRUDA"],
-                        "generic_name": ["PEMBROLIZUMAB"]
-                    },
-                    "products": [
-                        {
-                            "brand_name": "KEYTRUDA",
-                            "active_ingredients": [
-                                { "name": "PEMBROLIZUMAB", "strength": "100MG/4ML" }
-                            ]
-                        }
-                    ],
-                    "submissions": [
-                        {
-                            "submission_type": "ORIG",
-                            "submission_status": "AP",
-                            "submission_status_date": "20140904",
-                            "review_priority": "PRIORITY ORPHAN",
-                            "submission_public_notes": "Accelerated Approval under Subpart E"
-                        }
-                    ]
-                }
-            ]
+            "results": [{
+                "application_number": "BLA125514",
+                "sponsor_name": "MERCK SHARP DOHME",
+                "openfda": { "brand_name": ["KEYTRUDA"], "generic_name": ["PEMBROLIZUMAB"] },
+                "products": [{ "brand_name": "KEYTRUDA", "active_ingredients": [{ "name": "PEMBROLIZUMAB", "strength": "100MG/4ML" }] }],
+                "submissions": [{
+                    "submission_type": "ORIG",
+                    "submission_status": "AP",
+                    "submission_status_date": "20140904",
+                    "review_priority": "PRIORITY ORPHAN",
+                    "submission_public_notes": "Accelerated Approval under Subpart E"
+                }]
+            }]
         });
-
         let records = parse_drugsfda_json(&fixture);
         assert_eq!(records.len(), 1);
         let r = &records[0];
-        assert_eq!(r.application_type, "BLA");
-        assert!(r.is_accelerated_approval);
-        assert!(r.is_orphan_designated);
         assert_eq!(
-            r.inferred_exclusivity_type,
-            Some(ExclusivityType::Biologic12Yr)
+            (
+                r.application_type.as_str(),
+                r.is_accelerated_approval,
+                r.is_orphan_designated
+            ),
+            ("BLA", true, true)
         );
         assert_eq!(
-            r.inferred_fda_exclusivity_end,
-            NaiveDate::from_ymd_opt(2026, 9, 4)
+            (r.inferred_exclusivity_type, r.inferred_fda_exclusivity_end),
+            (
+                Some(ExclusivityType::Biologic12Yr),
+                NaiveDate::from_ymd_opt(2026, 9, 4)
+            )
         );
 
         let ip = infer_ip_profile_from_application(r);

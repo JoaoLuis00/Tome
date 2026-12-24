@@ -43,3 +43,33 @@ pub(super) async fn send_json(
     let status = resp.status();
     (status, body_json(resp).await)
 }
+
+#[allow(dead_code)]
+pub(super) async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    send_json(app, Method::GET, uri, None).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    send_json(app, Method::POST, uri, Some(body)).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn post_empty(app: &Router, uri: &str) -> (StatusCode, Value) {
+    send_json(app, Method::POST, uri, None).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn put_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    send_json(app, Method::PUT, uri, Some(body)).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn patch_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    send_json(app, Method::PATCH, uri, Some(body)).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn delete_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    send_json(app, Method::DELETE, uri, None).await
+}

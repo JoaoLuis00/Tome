@@ -1,9 +1,3 @@
-//! Axum HTTP handlers for Phase 7B:
-//! - Structured `BiologicalTarget` CRUD & Target / Pathway Hub
-//! - Open Targets GraphQL live search & profile sync
-//! - Many-to-many `DrugProgram` <-> `BiologicalTarget` linking (bispecifics, ADCs, combos)
-//! - Europe PMC literature live search, auto-sync, and Preclinical Rigor Checklist CRUD
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::Json;
@@ -12,14 +6,17 @@ use axum::http::StatusCode;
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{ApiError, AppState};
+use super::{
+    ApiError, AppState, deleted_or_404, deserialize_double_option, ensure_asset, opt_trimmed,
+    require_row, validate_optional_http_url,
+};
 use crate::app::storage::{LiteratureFilter, Store};
 use crate::domain::research::{ClinicalTrial, DrugModality, DrugProgram, ProgramStage};
 use crate::domain::target_biology::{
-    BiologicalTarget, LiteraturePaper, LiteratureSearchHit, OpenTargetsSearchHit,
-    PreclinicalRigorChecklist, PreclinicalRigorSummary, ProgramTargetBadge, ProgramTargetLink,
-    PublicationSource, TargetActionType, TargetBiologyProfile, TargetBiologySummary,
-    normalize_ensembl_id, normalize_hgnc_symbol,
+    BiologicalTarget, GeneticValidationTier, LiteraturePaper, LiteratureSearchHit,
+    OpenTargetsSearchHit, PreclinicalRigorChecklist, PreclinicalRigorSummary, ProgramTargetBadge,
+    ProgramTargetLink, PublicationSource, TargetActionType, TargetBiologyProfile,
+    TargetBiologySummary, normalize_ensembl_id, normalize_hgnc_symbol,
 };
 use crate::engine::alerts::is_trial_halt_status;
 use crate::engine::target_biology::{
@@ -28,10 +25,6 @@ use crate::engine::target_biology::{
 use crate::engine::trial_analysis::compute_lead_trial_rigor;
 use crate::ids::{AssetId, BiologicalTargetId, DrugProgramId, LiteraturePaperId};
 use crate::market_data::MarketDataProvider;
-
-// ---------------------------------------------------------------------------
-// Response & Request DTOs
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 pub(super) struct TargetLinkedProgramRow {
@@ -101,14 +94,6 @@ pub(super) struct CreateTargetRequest {
     biology_summary: String,
     #[serde(default)]
     auto_sync: bool,
-}
-
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -237,10 +222,6 @@ pub(super) struct UpdateLiteratureRequest {
     preclinical_rigor: Option<Option<PreclinicalRigorChecklist>>,
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 fn to_literature_view(paper: LiteraturePaper) -> LiteraturePaperView {
     let rigor_summary = paper
         .preclinical_rigor
@@ -252,25 +233,66 @@ fn to_literature_view(paper: LiteraturePaper) -> LiteraturePaperView {
     }
 }
 
-fn load_held_and_watchlisted_sets(
+fn check_lit_scope(
     store: &Store,
-) -> Result<(HashSet<AssetId>, HashSet<AssetId>), ApiError> {
-    let held = store.list_held_asset_ids()?;
-    let watchlisted = store.list_all_watchlisted_asset_ids()?;
-    Ok((held, watchlisted))
+    asset_id: Option<AssetId>,
+    program_id: Option<DrugProgramId>,
+    target_id: Option<BiologicalTargetId>,
+) -> Result<(Option<AssetId>, Option<DrugProgram>), ApiError> {
+    let mut aid = asset_id;
+    if let Some(id) = aid {
+        ensure_asset(store, id)?;
+    }
+    let prog = match program_id {
+        Some(pid) => {
+            let p = require_row(store.get_drug_program(pid)?, "drug program", pid)?;
+            if let Some(id) = aid {
+                if id != p.asset_id {
+                    return Err(ApiError::BadRequest(
+                        "program_id does not belong to asset_id".into(),
+                    ));
+                }
+            } else {
+                aid = Some(p.asset_id);
+            }
+            Some(p)
+        }
+        None => None,
+    };
+    if let Some(tid) = target_id {
+        require_row(store.get_biological_target(tid)?, "biological target", tid)?;
+    }
+    Ok((aid, prog))
 }
 
-fn validate_optional_http_url(raw: Option<&str>) -> Result<Option<String>, ApiError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err(ApiError::BadRequest(
-            "url must start with http:// or https://".into(),
-        ));
+fn require_target(store: &Store, id: BiologicalTargetId) -> Result<BiologicalTarget, ApiError> {
+    require_row(store.get_biological_target(id)?, "biological target", id)
+}
+
+fn new_target_record(
+    hgnc_symbol: String,
+    name: String,
+    ensembl_id: Option<String>,
+    uniprot_id: Option<String>,
+    pathway: Option<String>,
+    biology_summary: String,
+) -> BiologicalTarget {
+    let now = Utc::now();
+    BiologicalTarget {
+        id: BiologicalTargetId::new(),
+        hgnc_symbol,
+        name,
+        ensembl_id,
+        uniprot_id,
+        biotype: None,
+        pathway,
+        biology_summary,
+        directionality_verified: None,
+        open_targets_profile: None,
+        synced_at: None,
+        created_at: now,
+        updated_at: now,
     }
-    Ok(Some(trimmed.to_string()))
 }
 
 fn build_linked_program_rows_by_target(
@@ -280,22 +302,20 @@ fn build_linked_program_rows_by_target(
     if links.is_empty() {
         return Ok(HashMap::new());
     }
-
-    let (held_set, watch_set) = load_held_and_watchlisted_sets(store)?;
-    let assets_by_id: HashMap<AssetId, crate::domain::asset::Asset> = store
+    let held_set = store.list_held_asset_ids()?;
+    let watch_set = store.list_all_watchlisted_asset_ids()?;
+    let assets_by_id: HashMap<AssetId, _> = store
         .list_assets()?
         .into_iter()
         .map(|a| (a.id(), a))
         .collect();
-    let programs_grouped = store.list_all_drug_programs_grouped()?;
-    let mut programs_by_id: HashMap<DrugProgramId, DrugProgram> = HashMap::new();
-    for (_aid, progs) in programs_grouped {
-        for p in progs {
-            programs_by_id.insert(p.id, p);
-        }
-    }
+    let programs_by_id: HashMap<DrugProgramId, DrugProgram> = store
+        .list_all_drug_programs_grouped()?
+        .into_values()
+        .flatten()
+        .map(|p| (p.id, p))
+        .collect();
 
-    // Group trials by program_id for active/halted counts & rigor grade
     let mut trials_by_prog: HashMap<DrugProgramId, Vec<ClinicalTrial>> = HashMap::new();
     for aid in assets_by_id.keys().copied() {
         for t in store.list_clinical_trials(aid)? {
@@ -325,9 +345,8 @@ fn build_linked_program_rows_by_target(
         let active_trial_count = prog_trials
             .iter()
             .filter(|t| {
-                let s = t.overall_status.to_ascii_uppercase();
                 matches!(
-                    s.as_str(),
+                    t.overall_status.to_ascii_uppercase().as_str(),
                     "RECRUITING"
                         | "ACTIVE_NOT_RECRUITING"
                         | "NOT_YET_RECRUITING"
@@ -367,7 +386,6 @@ fn build_linked_program_rows_by_target(
                 .then_with(|| a.program_name.cmp(&b.program_name))
         });
     }
-
     Ok(out)
 }
 
@@ -376,39 +394,31 @@ fn evaluate_target_across_programs(
     linked_programs: &mut [TargetLinkedProgramRow],
 ) -> Option<TargetBiologySummary> {
     let profile = profile?;
+    let rank = |s: &TargetBiologySummary| {
+        let tier_r = match s.genetic_validation_tier {
+            GeneticValidationTier::Strong => 4u8,
+            GeneticValidationTier::Moderate => 3,
+            GeneticValidationTier::Weak => 2,
+            GeneticValidationTier::None => 1,
+        };
+        (
+            s.matched_disease.is_some(),
+            tier_r,
+            s.genetic_validation_score,
+        )
+    };
     let mut best: Option<TargetBiologySummary> = None;
-
     for row in linked_programs.iter_mut() {
         let hint = row.indication.trim();
         if hint.is_empty() {
             continue;
         }
         let summary = summarize_target_biology(profile, Some(hint));
-        let is_better = match &best {
-            None => true,
-            Some(prev) => {
-                let rank = |s: &TargetBiologySummary| {
-                    let tier_r = match s.genetic_validation_tier {
-                        crate::domain::target_biology::GeneticValidationTier::Strong => 4u8,
-                        crate::domain::target_biology::GeneticValidationTier::Moderate => 3,
-                        crate::domain::target_biology::GeneticValidationTier::Weak => 2,
-                        crate::domain::target_biology::GeneticValidationTier::None => 1,
-                    };
-                    (
-                        s.matched_disease.is_some(),
-                        tier_r,
-                        s.genetic_validation_score,
-                    )
-                };
-                rank(&summary) > rank(prev)
-            }
-        };
-        if is_better {
+        if best.as_ref().is_none_or(|prev| rank(&summary) > rank(prev)) {
             best = Some(summary.clone());
         }
         row.indication_summary = Some(summary);
     }
-
     best.or_else(|| Some(summarize_target_biology(profile, None)))
 }
 
@@ -429,7 +439,6 @@ fn build_target_detail(
         .into_iter()
         .map(to_literature_view)
         .collect();
-
     Ok(TargetDetailResponse {
         target,
         biology_summary,
@@ -437,10 +446,6 @@ fn build_target_detail(
         literature,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Target Hub & CRUD Handlers
-// ---------------------------------------------------------------------------
 
 pub(super) async fn list_targets<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
@@ -456,10 +461,8 @@ pub(super) async fn list_targets<P: MarketDataProvider>(
     let mut rows = Vec::with_capacity(targets.len());
 
     for target in targets {
-        if let Some(ref p) = target.pathway
-            && !p.trim().is_empty()
-        {
-            pathways_set.insert(p.trim().to_string());
+        if let Some(p) = opt_trimmed(target.pathway.as_deref()) {
+            pathways_set.insert(p);
         }
         let mut linked = by_target.remove(&target.id).unwrap_or_default();
         total_programs_linked += linked.len();
@@ -467,7 +470,6 @@ pub(super) async fn list_targets<P: MarketDataProvider>(
             evaluate_target_across_programs(target.open_targets_profile.as_ref(), &mut linked);
         let literature_count = lit_counts.get(&target.id).copied().unwrap_or(0);
         total_papers += literature_count;
-
         rows.push(TargetHubRow {
             target,
             biology_summary,
@@ -489,9 +491,7 @@ pub(super) async fn get_target<P: MarketDataProvider>(
     Path(target_id): Path<BiologicalTargetId>,
 ) -> Result<Json<TargetDetailResponse>, ApiError> {
     let store = state.lock_store()?;
-    let target = store
-        .get_biological_target(target_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("biological target {target_id} not found")))?;
+    let target = require_target(&store, target_id)?;
     Ok(Json(build_target_detail(&store, target)?))
 }
 
@@ -500,42 +500,15 @@ pub(super) async fn create_target<P: MarketDataProvider>(
     Json(req): Json<CreateTargetRequest>,
 ) -> Result<(StatusCode, Json<TargetDetailResponse>), ApiError> {
     let hgnc_symbol = normalize_hgnc_symbol(&req.hgnc_symbol).map_err(ApiError::BadRequest)?;
-    let name = if req.name.trim().is_empty() {
-        hgnc_symbol.clone()
-    } else {
-        req.name.trim().to_string()
-    };
-    let ensembl_id = normalize_ensembl_id(req.ensembl_id.as_deref());
-    let uniprot_id = req
-        .uniprot_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pathway = req
-        .pathway
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    let now = Utc::now();
-    let target = BiologicalTarget {
-        id: BiologicalTargetId::new(),
-        hgnc_symbol: hgnc_symbol.clone(),
+    let name = opt_trimmed(Some(&req.name)).unwrap_or_else(|| hgnc_symbol.clone());
+    let target = new_target_record(
+        hgnc_symbol.clone(),
         name,
-        ensembl_id: ensembl_id.clone(),
-        uniprot_id,
-        biotype: None,
-        pathway,
-        biology_summary: req.biology_summary.trim().to_string(),
-        directionality_verified: None,
-        open_targets_profile: None,
-        synced_at: None,
-        created_at: now,
-        updated_at: now,
-    };
-
+        normalize_ensembl_id(req.ensembl_id.as_deref()),
+        opt_trimmed(req.uniprot_id.as_deref()),
+        opt_trimmed(req.pathway.as_deref()),
+        req.biology_summary.trim().to_string(),
+    );
     {
         let store = state.lock_store()?;
         if store
@@ -556,10 +529,11 @@ pub(super) async fn create_target<P: MarketDataProvider>(
     } else {
         target
     };
-
     let store = state.lock_store()?;
-    let detail = build_target_detail(&store, final_target)?;
-    Ok((StatusCode::CREATED, Json(detail)))
+    Ok((
+        StatusCode::CREATED,
+        Json(build_target_detail(&store, final_target)?),
+    ))
 }
 
 pub(super) async fn update_target<P: MarketDataProvider>(
@@ -568,39 +542,25 @@ pub(super) async fn update_target<P: MarketDataProvider>(
     Json(req): Json<UpdateTargetRequest>,
 ) -> Result<Json<TargetDetailResponse>, ApiError> {
     let store = state.lock_store()?;
-    let mut target = store
-        .get_biological_target(target_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("biological target {target_id} not found")))?;
-
+    let mut target = require_target(&store, target_id)?;
     if let Some(name) = req.name {
-        if name.trim().is_empty() {
-            return Err(ApiError::BadRequest("target name cannot be empty".into()));
-        }
-        target.name = name.trim().to_string();
+        target.name = opt_trimmed(Some(&name))
+            .ok_or_else(|| ApiError::BadRequest("target name cannot be empty".into()))?;
     }
     if let Some(eid) = req.ensembl_id {
         target.ensembl_id = normalize_ensembl_id(eid.as_deref());
     }
     if let Some(uid) = req.uniprot_id {
-        target.uniprot_id = uid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        target.uniprot_id = opt_trimmed(uid.as_deref());
     }
     if let Some(pw) = req.pathway {
-        target.pathway = pw
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        target.pathway = opt_trimmed(pw.as_deref());
     }
     if let Some(summary) = req.biology_summary {
         target.biology_summary = summary.trim().to_string();
     }
     target.updated_at = Utc::now();
     store.update_biological_target(&target)?;
-
     Ok(Json(build_target_detail(&store, target)?))
 }
 
@@ -609,17 +569,12 @@ pub(super) async fn delete_target<P: MarketDataProvider>(
     Path(target_id): Path<BiologicalTargetId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if !store.delete_biological_target(target_id)? {
-        return Err(ApiError::NotFound(format!(
-            "biological target {target_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_biological_target(target_id)?,
+        "biological target",
+        target_id,
+    )
 }
-
-// ---------------------------------------------------------------------------
-// Open Targets Search & Sync
-// ---------------------------------------------------------------------------
 
 pub(super) async fn search_open_targets<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
@@ -630,12 +585,13 @@ pub(super) async fn search_open_targets<P: MarketDataProvider>(
         return Err(ApiError::BadRequest("query 'q' cannot be empty".into()));
     }
     let limit = params.limit.unwrap_or(10).clamp(1, 25);
-    let hits = state
-        .research
-        .target_biology
-        .search_targets(q, limit)
-        .await?;
-    Ok(Json(hits))
+    Ok(Json(
+        state
+            .research
+            .target_biology
+            .search_targets(q, limit)
+            .await?,
+    ))
 }
 
 pub(super) async fn sync_target<P: MarketDataProvider>(
@@ -651,23 +607,16 @@ async fn sync_target_profile_inner<P: MarketDataProvider>(
     state: &AppState<P>,
     target_id: BiologicalTargetId,
 ) -> Result<BiologicalTarget, ApiError> {
-    let target = {
-        let store = state.lock_store()?;
-        store
-            .get_biological_target(target_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("biological target {target_id} not found")))?
-    };
-
-    let ensembl_id = match target.ensembl_id.clone() {
-        Some(eid) if !eid.trim().is_empty() => eid,
-        _ => {
+    let target = state.with_store(|store| require_target(store, target_id))?;
+    let ensembl_id = match target.ensembl_id.clone().filter(|e| !e.trim().is_empty()) {
+        Some(eid) => eid,
+        None => {
             let hits = state
                 .research
                 .target_biology
                 .search_targets(&target.hgnc_symbol, 10)
                 .await?;
-            let exact = hits
-                .iter()
+            hits.iter()
                 .find(|h| h.approved_symbol.eq_ignore_ascii_case(&target.hgnc_symbol))
                 .or_else(|| hits.first())
                 .ok_or_else(|| {
@@ -675,11 +624,11 @@ async fn sync_target_profile_inner<P: MarketDataProvider>(
                         "Open Targets could not resolve gene symbol '{}'",
                         target.hgnc_symbol
                     ))
-                })?;
-            exact.ensembl_id.clone()
+                })?
+                .ensembl_id
+                .clone()
         }
     };
-
     let profile = state
         .research
         .target_biology
@@ -688,14 +637,9 @@ async fn sync_target_profile_inner<P: MarketDataProvider>(
 
     let now = Utc::now();
     let store = state.lock_store()?;
-    let mut fresh = store
-        .get_biological_target(target_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("biological target {target_id} not found")))?;
-
+    let mut fresh = require_target(&store, target_id)?;
     fresh.ensembl_id = Some(profile.ensembl_id.clone());
-    if fresh.uniprot_id.is_none() || profile.uniprot_id.is_some() {
-        fresh.uniprot_id = profile.uniprot_id.clone().or(fresh.uniprot_id);
-    }
+    fresh.uniprot_id = profile.uniprot_id.clone().or(fresh.uniprot_id);
     fresh.biotype = profile.biotype.clone().or(fresh.biotype);
     if !profile.approved_name.is_empty()
         && (fresh.name.is_empty() || fresh.name.eq_ignore_ascii_case(&fresh.hgnc_symbol))
@@ -721,20 +665,16 @@ async fn sync_target_profile_inner<P: MarketDataProvider>(
     Ok(fresh)
 }
 
-// ---------------------------------------------------------------------------
-// Many-to-Many Program <-> Target Links
-// ---------------------------------------------------------------------------
-
 pub(super) async fn list_program_targets<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(program_id): Path<DrugProgramId>,
 ) -> Result<Json<Vec<ProgramTargetBadge>>, ApiError> {
     let store = state.lock_store()?;
-    if store.get_drug_program(program_id)?.is_none() {
-        return Err(ApiError::NotFound(format!(
-            "drug program {program_id} not found"
-        )));
-    }
+    require_row(
+        store.get_drug_program(program_id)?,
+        "drug program",
+        program_id,
+    )?;
     Ok(Json(store.list_targets_for_program(program_id)?))
 }
 
@@ -744,51 +684,28 @@ pub(super) async fn link_program_target<P: MarketDataProvider>(
     Json(req): Json<LinkProgramTargetRequest>,
 ) -> Result<(StatusCode, Json<Vec<ProgramTargetBadge>>), ApiError> {
     let store = state.lock_store()?;
-    if store.get_drug_program(program_id)?.is_none() {
-        return Err(ApiError::NotFound(format!(
-            "drug program {program_id} not found"
-        )));
-    }
+    require_row(
+        store.get_drug_program(program_id)?,
+        "drug program",
+        program_id,
+    )?;
 
     let now = Utc::now();
     let target_id = if let Some(tid) = req.target_id {
-        if store.get_biological_target(tid)?.is_none() {
-            return Err(ApiError::NotFound(format!(
-                "biological target {tid} not found"
-            )));
-        }
-        tid
+        require_target(&store, tid)?.id
     } else if let Some(raw_sym) = req.hgnc_symbol.as_deref() {
         let sym = normalize_hgnc_symbol(raw_sym).map_err(ApiError::BadRequest)?;
         if let Some(existing) = store.get_biological_target_by_symbol(&sym)? {
             existing.id
         } else {
-            let new_target = BiologicalTarget {
-                id: BiologicalTargetId::new(),
-                hgnc_symbol: sym.clone(),
-                name: req
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&sym)
-                    .to_string(),
-                ensembl_id: normalize_ensembl_id(req.ensembl_id.as_deref()),
-                uniprot_id: None,
-                biotype: None,
-                pathway: req
-                    .pathway
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-                biology_summary: String::new(),
-                directionality_verified: None,
-                open_targets_profile: None,
-                synced_at: None,
-                created_at: now,
-                updated_at: now,
-            };
+            let new_target = new_target_record(
+                sym.clone(),
+                opt_trimmed(req.name.as_deref()).unwrap_or(sym),
+                normalize_ensembl_id(req.ensembl_id.as_deref()),
+                None,
+                opt_trimmed(req.pathway.as_deref()),
+                String::new(),
+            );
             store.create_biological_target(&new_target)?;
             new_target.id
         }
@@ -798,17 +715,17 @@ pub(super) async fn link_program_target<P: MarketDataProvider>(
         ));
     };
 
-    let link = ProgramTargetLink {
+    store.upsert_program_target_link(&ProgramTargetLink {
         program_id,
         target_id,
         action_type: req.action_type,
         notes: req.notes.trim().to_string(),
         created_at: now,
-    };
-    store.upsert_program_target_link(&link)?;
-
-    let badges = store.list_targets_for_program(program_id)?;
-    Ok((StatusCode::CREATED, Json(badges)))
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        Json(store.list_targets_for_program(program_id)?),
+    ))
 }
 
 pub(super) async fn unlink_program_target<P: MarketDataProvider>(
@@ -824,10 +741,6 @@ pub(super) async fn unlink_program_target<P: MarketDataProvider>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---------------------------------------------------------------------------
-// Literature (Europe PMC) & Preclinical Rigor Handlers
-// ---------------------------------------------------------------------------
-
 pub(super) async fn search_literature<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(params): Query<SearchQueryParams>,
@@ -837,8 +750,9 @@ pub(super) async fn search_literature<P: MarketDataProvider>(
         return Err(ApiError::BadRequest("query 'q' cannot be empty".into()));
     }
     let limit = params.limit.unwrap_or(15).clamp(1, 50);
-    let hits = state.research.literature.search_papers(q, limit).await?;
-    Ok(Json(hits))
+    Ok(Json(
+        state.research.literature.search_papers(q, limit).await?,
+    ))
 }
 
 pub(super) async fn list_literature<P: MarketDataProvider>(
@@ -846,17 +760,11 @@ pub(super) async fn list_literature<P: MarketDataProvider>(
     Query(params): Query<ListLiteratureQuery>,
 ) -> Result<Json<Vec<LiteraturePaperView>>, ApiError> {
     let store = state.lock_store()?;
-    let nct_id = params
-        .nct_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let papers = store.list_literature_papers(&LiteratureFilter {
         asset_id: params.asset_id,
         program_id: params.program_id,
         target_id: params.target_id,
-        nct_id,
+        nct_id: opt_trimmed(params.nct_id.as_deref()),
         limit: params.limit.or(Some(100)),
     })?;
     Ok(Json(papers.into_iter().map(to_literature_view).collect()))
@@ -866,57 +774,15 @@ pub(super) async fn save_literature<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<SaveLiteratureRequest>,
 ) -> Result<(StatusCode, Json<LiteraturePaperView>), ApiError> {
-    let title = req.title.trim().to_string();
-    if title.is_empty() {
-        return Err(ApiError::BadRequest("paper title cannot be empty".into()));
-    }
+    let title = opt_trimmed(Some(&req.title))
+        .ok_or_else(|| ApiError::BadRequest("paper title cannot be empty".into()))?;
     let url = validate_optional_http_url(req.url.as_deref())?;
-    let pmid = req
-        .pmid
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let pmcid = req
-        .pmcid
-        .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let doi = req
-        .doi
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let nct_id = req
-        .nct_id
-        .as_deref()
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
-    let journal = req
-        .journal
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let abstract_text = req
-        .abstract_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let query_tag = req
-        .query_tag
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let pmid = opt_trimmed(req.pmid.as_deref());
+    let pmcid = opt_trimmed(req.pmcid.as_deref()).map(|s| s.to_ascii_uppercase());
+    let doi = opt_trimmed(req.doi.as_deref()).map(|s| s.to_ascii_lowercase());
+    let nct_id = opt_trimmed(req.nct_id.as_deref()).map(|s| s.to_ascii_uppercase());
 
-    let now = Utc::now();
-    let external_key = req
-        .external_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let external_key = opt_trimmed(req.external_key.as_deref())
         .map(|s| s.to_ascii_lowercase())
         .or_else(|| pmid.as_deref().map(|p| format!("pmid:{p}")))
         .or_else(|| doi.as_deref().map(|d| format!("doi:{d}")))
@@ -928,35 +794,8 @@ pub(super) async fn save_literature<P: MarketDataProvider>(
         .unwrap_or_else(|| format!("manual:{}", LiteraturePaperId::new()));
 
     let store = state.lock_store()?;
-    let mut asset_id = req.asset_id;
-    if let Some(aid) = asset_id
-        && store.get_asset(aid)?.is_none()
-    {
-        return Err(ApiError::NotFound(format!("asset {aid} not found")));
-    }
-    if let Some(pid) = req.program_id {
-        let prog = store
-            .get_drug_program(pid)?
-            .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-        if let Some(aid) = asset_id {
-            if aid != prog.asset_id {
-                return Err(ApiError::BadRequest(
-                    "program_id does not belong to asset_id".into(),
-                ));
-            }
-        } else {
-            asset_id = Some(prog.asset_id);
-        }
-    }
-    if let Some(tid) = req.target_id
-        && store.get_biological_target(tid)?.is_none()
-    {
-        return Err(ApiError::NotFound(format!(
-            "biological target {tid} not found"
-        )));
-    }
-
-    let is_preprint = req.is_preprint.unwrap_or(false) || req.source.is_preprint();
+    let (asset_id, _) = check_lit_scope(&store, req.asset_id, req.program_id, req.target_id)?;
+    let now = Utc::now();
     let paper = LiteraturePaper {
         id: LiteraturePaperId::new(),
         external_key,
@@ -970,20 +809,19 @@ pub(super) async fn save_literature<P: MarketDataProvider>(
         source: req.source,
         title,
         authors: req.authors.trim().to_string(),
-        journal,
+        journal: opt_trimmed(req.journal.as_deref()),
         pub_year: req.pub_year,
         published_date: req.published_date,
-        abstract_text,
+        abstract_text: opt_trimmed(req.abstract_text.as_deref()),
         cited_by_count: req.cited_by_count,
         is_open_access: req.is_open_access,
-        is_preprint,
+        is_preprint: req.is_preprint.unwrap_or(false) || req.source.is_preprint(),
         url,
-        query_tag,
+        query_tag: opt_trimmed(req.query_tag.as_deref()),
         preclinical_rigor: req.preclinical_rigor,
         created_at: now,
         updated_at: now,
     };
-
     let saved = store.upsert_literature_paper(&paper)?;
     Ok((StatusCode::CREATED, Json(to_literature_view(saved))))
 }
@@ -993,51 +831,16 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
     Json(req): Json<SyncLiteratureRequest>,
 ) -> Result<Json<SyncLiteratureResponse>, ApiError> {
     let limit = req.limit.unwrap_or(10).clamp(1, 30);
-
-    // Build queries and resolve linked entity scope without holding store lock across .await
     let (resolved_asset_id, resolved_program_id, resolved_target_id, resolved_nct, queries) = {
         let store = state.lock_store()?;
-        let mut asset_id = req.asset_id;
-        let program_id = req.program_id;
-        let target_id = req.target_id;
-        let nct_id = req
-            .nct_id
-            .as_deref()
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty());
-
-        if let Some(aid) = asset_id
-            && store.get_asset(aid)?.is_none()
-        {
-            return Err(ApiError::NotFound(format!("asset {aid} not found")));
-        }
-
-        let program = match program_id {
-            Some(pid) => {
-                let p = store
-                    .get_drug_program(pid)?
-                    .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-                if let Some(aid) = asset_id {
-                    if aid != p.asset_id {
-                        return Err(ApiError::BadRequest(
-                            "program_id does not belong to asset_id".into(),
-                        ));
-                    }
-                } else {
-                    asset_id = Some(p.asset_id);
-                }
-                Some(p)
-            }
-            None => None,
-        };
+        let nct_id = opt_trimmed(req.nct_id.as_deref()).map(|s| s.to_ascii_uppercase());
+        let (asset_id, program) =
+            check_lit_scope(&store, req.asset_id, req.program_id, req.target_id)?;
 
         let mut targets = Vec::new();
-        if let Some(tid) = target_id {
-            let t = store
-                .get_biological_target(tid)?
-                .ok_or_else(|| ApiError::NotFound(format!("biological target {tid} not found")))?;
-            targets.push(t);
-        } else if let Some(pid) = program_id {
+        if let Some(tid) = req.target_id {
+            targets.push(require_target(&store, tid)?);
+        } else if let Some(pid) = req.program_id {
             for badge in store.list_targets_for_program(pid)? {
                 if let Some(t) = store.get_biological_target(badge.target_id)? {
                     targets.push(t);
@@ -1048,7 +851,7 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
         let mut ncts = Vec::new();
         if let Some(ref n) = nct_id {
             ncts.push(n.clone());
-        } else if let Some(pid) = program_id
+        } else if let Some(pid) = req.program_id
             && let Some(aid) = asset_id
         {
             for tr in store.list_clinical_trials(aid)? {
@@ -1057,23 +860,18 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
                 }
             }
         } else if let Some(aid) = asset_id
-            && program_id.is_none()
-            && target_id.is_none()
+            && req.program_id.is_none()
+            && req.target_id.is_none()
         {
             for tr in store.list_clinical_trials(aid)?.into_iter().take(3) {
                 ncts.push(tr.nct_id);
             }
         }
 
-        let mut built_queries = if let Some(ref custom) = req.query
-            && !custom.trim().is_empty()
-        {
-            vec![("custom".to_string(), custom.trim().to_string())]
-        } else {
-            build_literature_search_queries(program.as_ref(), &targets, &ncts)
+        let mut built_queries = match opt_trimmed(req.query.as_deref()) {
+            Some(custom) => vec![("custom".to_string(), custom)],
+            None => build_literature_search_queries(program.as_ref(), &targets, &ncts),
         };
-
-        // Fallback to asset name/ticker if syncing at asset level with no programs/trials yet
         if built_queries.is_empty()
             && let Some(aid) = asset_id
             && let Some(asset) = store.get_asset(aid)?
@@ -1086,36 +884,33 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
                 ));
             }
         }
-
         if built_queries.is_empty() {
             return Err(ApiError::BadRequest(
                 "provide 'query', 'target_id', 'program_id', 'asset_id', or 'nct_id' to sync literature".into(),
             ));
         }
-
-        (asset_id, program_id, target_id, nct_id, built_queries)
+        (
+            asset_id,
+            req.program_id,
+            req.target_id,
+            nct_id,
+            built_queries,
+        )
     };
 
-    let mut collected: Vec<(String, LiteratureSearchHit)> = Vec::new();
+    let mut collected = Vec::new();
     let mut queries_run = Vec::new();
     let mut errors = Vec::new();
-
     for (tag, q) in queries.into_iter().take(4) {
         queries_run.push(q.clone());
         match state.research.literature.search_papers(&q, limit).await {
-            Ok(hits) => {
-                for h in hits {
-                    collected.push((tag.clone(), h));
-                }
-            }
-            Err(err) => {
-                errors.push(format!("{q}: {err}"));
-            }
+            Ok(hits) => collected.extend(hits.into_iter().map(|h| (tag.clone(), h))),
+            Err(err) => errors.push(format!("{q}: {err}")),
         }
     }
 
     let now = Utc::now();
-    let mut synced_ids: HashSet<LiteraturePaperId> = HashSet::new();
+    let mut synced_ids = HashSet::new();
     let papers = {
         let store = state.lock_store()?;
         for (tag, hit) in collected {
@@ -1148,10 +943,8 @@ pub(super) async fn sync_literature<P: MarketDataProvider>(
                 created_at: now,
                 updated_at: now,
             };
-            let saved = store.upsert_literature_paper(&paper)?;
-            synced_ids.insert(saved.id);
+            synced_ids.insert(store.upsert_literature_paper(&paper)?.id);
         }
-
         store
             .list_literature_papers(&LiteratureFilter {
                 asset_id: resolved_asset_id,
@@ -1179,14 +972,14 @@ pub(super) async fn update_literature<P: MarketDataProvider>(
     Json(req): Json<UpdateLiteratureRequest>,
 ) -> Result<Json<LiteraturePaperView>, ApiError> {
     let store = state.lock_store()?;
-    let existing = store
-        .get_literature_paper(paper_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("literature paper {paper_id} not found")))?;
-
+    let existing = require_row(
+        store.get_literature_paper(paper_id)?,
+        "literature paper",
+        paper_id,
+    )?;
     if let Some(rigor_opt) = req.preclinical_rigor {
         store.update_literature_paper_rigor(paper_id, rigor_opt.as_ref(), Utc::now())?;
     }
-
     let updated = store.get_literature_paper(paper_id)?.unwrap_or(existing);
     Ok(Json(to_literature_view(updated)))
 }
@@ -1196,59 +989,54 @@ pub(super) async fn delete_literature<P: MarketDataProvider>(
     Path(paper_id): Path<LiteraturePaperId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if !store.delete_literature_paper(paper_id)? {
-        return Err(ApiError::NotFound(format!(
-            "literature paper {paper_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_literature_paper(paper_id)?,
+        "literature paper",
+        paper_id,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use axum::http::{Method, StatusCode};
-    use chrono::Utc;
+    use axum::http::StatusCode;
+    use chrono::{NaiveDate, Utc};
     use rust_decimal::dec;
     use serde_json::{Value, json};
 
+    use crate::app::server::test_support::{get_json, patch_json, post_empty, post_json};
     use crate::app::server::{AppState, ResearchServices, router};
     use crate::app::storage::Store;
     use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
+    use crate::domain::portfolio::Portfolio;
     use crate::domain::research::{ClinicalTrialSearchHit, DatePrecision, TrialProtocolDetails};
     use crate::domain::target_biology::{
         LiteratureSearchHit, OpenTargetsSearchHit, PublicationSource, TargetBiologyProfile,
         TargetDiseaseAssociation, TargetSafetyLiability, TargetTractabilityBucket,
     };
+    use crate::domain::transaction::{Transaction, TransactionType};
+    use crate::ids::AssetId;
     use crate::market_data::MockProvider;
     use crate::research_data::MockResearchProvider;
 
-    use crate::app::server::test_support::send_json as json_req;
+    fn bio(sym: &str, name: &str) -> Asset {
+        Asset::new(
+            Ticker::new(sym),
+            name,
+            "NASDAQ",
+            Currency::Usd,
+            AssetType::Stock,
+        )
+    }
 
     #[tokio::test]
     async fn target_hub_sync_literature_and_class_read_through_flow() {
         let store = Store::open_in_memory().unwrap();
         let now = Utc::now();
-
-        let my_asset = Asset::new(
-            Ticker::new("MINE"),
-            "Mine Therapeutics",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        let rival_asset = Asset::new(
-            Ticker::new("RIVL"),
-            "Rival Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let (my_asset, rival_asset) = (bio("MINE", "Mine Therapeutics"), bio("RIVL", "Rival Bio"));
         store.upsert_asset(&my_asset).unwrap();
         store.upsert_asset(&rival_asset).unwrap();
-
-        // Watchlist MINE so it is in AlertScope::Watchlist and receives ClassReadThrough alerts
         let wls = store.list_watchlists().unwrap();
         store
             .add_watchlist_member(wls[0].id, my_asset.id())
@@ -1357,12 +1145,10 @@ mod tests {
             .with_research_services(services);
         let app = router(state.clone());
 
-        // 1. Create KRAS target & sync Open Targets profile
-        let (st, created) = json_req(
+        let (st, created) = post_json(
             &app,
-            Method::POST,
             "/api/targets",
-            Some(json!({ "hgnc_symbol": "kras", "auto_sync": true })),
+            json!({ "hgnc_symbol": "kras", "auto_sync": true }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
@@ -1374,128 +1160,100 @@ mod tests {
             "strong"
         );
 
-        // 2. Create programs on MINE and RIVL and link both to KRAS (plus second target EGFR on MINE)
-        let (st, my_prog) = json_req(
+        let (st, my_prog) = post_json(
             &app,
-            Method::POST,
             &format!("/api/assets/{}/programs", my_asset.id()),
-            Some(json!({ "name": "MINE-101", "indication": "NSCLC" })),
+            json!({ "name": "MINE-101", "indication": "NSCLC" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let my_prog_id = my_prog["id"].as_str().unwrap().to_string();
 
-        let (st, rival_prog) = json_req(
+        let (st, rival_prog) = post_json(
             &app,
-            Method::POST,
             &format!("/api/assets/{}/programs", rival_asset.id()),
-            Some(json!({ "name": "RIVL-1", "indication": "NSCLC" })),
+            json!({ "name": "RIVL-1", "indication": "NSCLC" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let rival_prog_id = rival_prog["id"].as_str().unwrap().to_string();
 
-        let (st, _) = json_req(
+        let uri = format!("/api/programs/{my_prog_id}/targets");
+        let (st, _) = post_json(
             &app,
-            Method::POST,
-            &format!("/api/programs/{my_prog_id}/targets"),
-            Some(json!({ "target_id": target_id, "action_type": "inhibitor" })),
+            &uri,
+            json!({ "target_id": target_id, "action_type": "inhibitor" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        let (st, badges) = json_req(
+        let (st, badges) = post_json(
             &app,
-            Method::POST,
-            &format!("/api/programs/{my_prog_id}/targets"),
-            Some(json!({ "hgnc_symbol": "EGFR", "action_type": "binder" })),
+            &uri,
+            json!({ "hgnc_symbol": "EGFR", "action_type": "binder" }),
         )
         .await;
-        assert_eq!(st, StatusCode::CREATED);
-        assert_eq!(badges.as_array().unwrap().len(), 2);
+        assert_eq!(
+            (st, badges.as_array().unwrap().len()),
+            (StatusCode::CREATED, 2)
+        );
 
-        let (st, _) = json_req(
+        let r_uri = format!("/api/programs/{rival_prog_id}/targets");
+        let (st, _) = post_json(
             &app,
-            Method::POST,
-            &format!("/api/programs/{rival_prog_id}/targets"),
-            Some(json!({ "target_id": target_id, "action_type": "inhibitor" })),
+            &r_uri,
+            json!({ "target_id": target_id, "action_type": "inhibitor" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
 
-        // 3. Sync literature for target KRAS and save preclinical rigor checklist
-        let (st, lit_sync) = json_req(
+        let (st, lit_sync) = post_json(
             &app,
-            Method::POST,
             "/api/literature/sync",
-            Some(json!({ "target_id": target_id })),
+            json!({ "target_id": target_id }),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
-        assert_eq!(lit_sync["synced"], 1);
+        assert_eq!((st, lit_sync["synced"].as_u64()), (StatusCode::OK, Some(1)));
         let paper_id = lit_sync["papers"][0]["id"].as_str().unwrap().to_string();
 
-        let (st, patched_paper) = json_req(
+        let (st, patched) = patch_json(
             &app,
-            Method::PATCH,
             &format!("/api/literature/{paper_id}"),
-            Some(json!({
-                "preclinical_rigor": {
-                    "randomized": true,
-                    "blinded_assessment": true,
-                    "independent_replication": false,
-                    "peer_reviewed": true
-                }
-            })),
+            json!({ "preclinical_rigor": { "randomized": true, "blinded_assessment": true, "independent_replication": false, "peer_reviewed": true } }),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        assert!(patched_paper["rigor_summary"]["grade"].as_str().is_some());
+        assert!(patched["rigor_summary"]["grade"].as_str().is_some());
 
-        // 4. Track RIVL trial as RECRUITING (offline manual), then sync -> TERMINATED -> triggers ClassReadThrough on MINE!
-        let (st, _) = json_req(
+        let (st, _) = post_json(
             &app,
-            Method::POST,
             &format!("/api/assets/{}/trials", rival_asset.id()),
-            Some(json!({
-                "nct_id": "NCT05559999",
-                "program_id": rival_prog_id,
-                "brief_title": "RIVL Phase 2 KRAS Trial",
-                "overall_status": "RECRUITING"
-            })),
+            json!({ "nct_id": "NCT05559999", "program_id": rival_prog_id, "brief_title": "RIVL Phase 2 KRAS Trial", "overall_status": "RECRUITING" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(
+            post_empty(
+                &app,
+                &format!("/api/assets/{}/trials/sync", rival_asset.id())
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
 
-        let (st, _) = json_req(
+        let (st, _) = post_json(
             &app,
-            Method::POST,
-            &format!("/api/assets/{}/trials/sync", rival_asset.id()),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        // 5. Record a missed catalyst on RIVL -> triggers second ClassReadThrough alert on MINE!
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
             &format!("/api/assets/{}/catalysts", rival_asset.id()),
-            Some(json!({
-                "title": "RIVL Phase 2 Readout",
-                "program_id": rival_prog_id,
-                "date_precision": "exact",
-                "target_date": "2026-12-08",
-                "outcome": "miss",
-                "outcome_notes": "Missed ORR threshold"
-            })),
+            json!({ "title": "RIVL Phase 2 Readout", "program_id": rival_prog_id, "date_precision": "exact", "target_date": "2026-12-08", "outcome": "miss", "outcome_notes": "Missed ORR threshold" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
 
-        let (st, alerts_resp) = json_req(&app, Method::GET, "/api/alerts", None).await;
+        let (st, alerts_resp) = get_json(&app, "/api/alerts").await;
         assert_eq!(st, StatusCode::OK);
-        let items = alerts_resp["alerts"].as_array().unwrap();
-        let rt_alerts: Vec<&Value> = items
+        let rt_alerts: Vec<&Value> = alerts_resp["alerts"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter(|a| a["kind"] == "class_read_through")
             .collect();
@@ -1506,8 +1264,7 @@ mod tests {
                 .all(|a| a["asset_id"] == my_asset.id().to_string())
         );
 
-        // 6. Verify Target Hub lists KRAS with both MINE & RIVL programs and 1 paper
-        let (st, hub) = json_req(&app, Method::GET, "/api/targets", None).await;
+        let (st, hub) = get_json(&app, "/api/targets").await;
         assert_eq!(st, StatusCode::OK);
         let kras_row = hub["targets"]
             .as_array()
@@ -1518,171 +1275,107 @@ mod tests {
         assert_eq!(kras_row["linked_programs"].as_array().unwrap().len(), 2);
         assert_eq!(kras_row["literature_count"], 1);
 
-        // 7. Verify Asset Dossier JSON includes linked targets and literature
-        let (st, dossier_json) = json_req(
+        let (st, dossier) = get_json(
             &app,
-            Method::GET,
             &format!("/api/assets/{}/dossier?format=json", my_asset.id()),
-            None,
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        let dossier_targets = dossier_json["targets"].as_array().unwrap();
-        assert_eq!(dossier_targets.len(), 2);
-        assert!(dossier_targets.iter().any(|t| t["hgnc_symbol"] == "KRAS"));
+        let dt = dossier["targets"].as_array().unwrap();
+        assert_eq!(dt.len(), 2);
+        assert!(dt.iter().any(|t| t["hgnc_symbol"] == "KRAS"));
 
-        // 8. Save literature validation: empty pmid/doi don't collide, invalid URL -> 400, bad asset -> 404, cross-asset -> 400
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
-            "/api/literature",
-            Some(json!({
-                "title": "Bad URL paper",
-                "url": "javascript:alert(1)"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/literature",
+                json!({ "title": "Bad URL", "url": "javascript:alert(1)" })
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/literature",
+                json!({ "title": "Missing", "asset_id": AssetId::new().to_string() })
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(post_json(&app, "/api/literature", json!({ "title": "Cross", "asset_id": my_asset.id().to_string(), "program_id": rival_prog_id })).await.0, StatusCode::BAD_REQUEST);
 
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
-            "/api/literature",
-            Some(json!({
-                "title": "Unknown asset",
-                "asset_id": crate::ids::AssetId::new().to_string()
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
-            "/api/literature",
-            Some(json!({
-                "title": "Cross-asset mismatch",
-                "asset_id": my_asset.id().to_string(),
-                "program_id": rival_prog_id
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
-
-        let (st, p1) = json_req(
-            &app,
-            Method::POST,
-            "/api/literature",
-            Some(json!({
-                "title": "Manual paper 1",
-                "asset_id": my_asset.id().to_string(),
-                "pmid": "   ",
-                "doi": " "
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-        let (st, p2) = json_req(
-            &app,
-            Method::POST,
-            "/api/literature",
-            Some(json!({
-                "title": "Manual paper 2",
-                "asset_id": my_asset.id().to_string(),
-                "pmid": "",
-                "doi": ""
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
+        let (st1, p1) = post_json(&app, "/api/literature", json!({ "title": "Manual 1", "asset_id": my_asset.id().to_string(), "pmid": "   ", "doi": " " })).await;
+        let (st2, p2) = post_json(&app, "/api/literature", json!({ "title": "Manual 2", "asset_id": my_asset.id().to_string(), "pmid": "", "doi": "" })).await;
+        assert_eq!((st1, st2), (StatusCode::CREATED, StatusCode::CREATED));
         assert_ne!(p1["id"], p2["id"]);
 
-        // 9. PATCH catalyst transition Upcoming -> Miss fires once; editing notes on already-Miss does NOT fire for newly watchlisted peer
-        let (st, upcoming_cat) = json_req(
+        let (st, upcoming) = post_json(
             &app,
-            Method::POST,
             &format!("/api/assets/{}/catalysts", rival_asset.id()),
-            Some(json!({
-                "title": "RIVL Phase 3 Interim",
-                "program_id": rival_prog_id,
-                "date_precision": "exact",
-                "target_date": "2027-01-15",
-                "outcome": "upcoming"
-            })),
+            json!({ "title": "RIVL Phase 3 Interim", "program_id": rival_prog_id, "date_precision": "exact", "target_date": "2027-01-15", "outcome": "upcoming" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
-        let cat_id = upcoming_cat["id"].as_str().unwrap().to_string();
+        let cat_id = upcoming["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            patch_json(
+                &app,
+                &format!("/api/catalysts/{cat_id}"),
+                json!({ "outcome": "miss", "outcome_notes": "Interim futility stop" })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
 
-        let (st, _) = json_req(
-            &app,
-            Method::PATCH,
-            &format!("/api/catalysts/{cat_id}"),
-            Some(json!({
-                "outcome": "miss",
-                "outcome_notes": "Interim futility stop"
-            })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-
-        let (st, alerts_after_patch) = json_req(&app, Method::GET, "/api/alerts", None).await;
-        assert_eq!(st, StatusCode::OK);
-        let rt_count_after_miss = alerts_after_patch["alerts"]
+        let rt_count = get_json(&app, "/api/alerts").await.1["alerts"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|a| a["kind"] == "class_read_through")
             .count();
-        assert_eq!(rt_count_after_miss, 3);
+        assert_eq!(rt_count, 3);
 
-        // Add a brand-new peer sharing KRAS and edit notes on the already-Miss catalyst -> must NOT emit a new alert
-        let late_peer = Asset::new(
-            Ticker::new("LATE"),
-            "Late Peer Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
+        let late_peer = bio("LATE", "Late Peer Bio");
         {
             let store = state.lock_store().unwrap();
             store.upsert_asset(&late_peer).unwrap();
             let wl = store.list_watchlists().unwrap().into_iter().next().unwrap();
             store.add_watchlist_member(wl.id, late_peer.id()).unwrap();
         }
-        let (st, late_prog) = json_req(
+        let (st, late_prog) = post_json(
             &app,
-            Method::POST,
             &format!("/api/assets/{}/programs", late_peer.id()),
-            Some(json!({
-                "name": "LATE-1",
-                "stage": "phase1",
-                "indication": "NSCLC"
-            })),
+            json!({ "name": "LATE-1", "stage": "phase1", "indication": "NSCLC" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let late_prog_id = late_prog["id"].as_str().unwrap();
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
-            &format!("/api/programs/{late_prog_id}/targets"),
-            Some(json!({ "hgnc_symbol": "KRAS", "action_type": "inhibitor" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(
+            post_json(
+                &app,
+                &format!("/api/programs/{late_prog_id}/targets"),
+                json!({ "hgnc_symbol": "KRAS", "action_type": "inhibitor" })
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            patch_json(
+                &app,
+                &format!("/api/catalysts/{cat_id}"),
+                json!({ "notes": "Added post-hoc commentary" })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
 
-        let (st, _) = json_req(
-            &app,
-            Method::PATCH,
-            &format!("/api/catalysts/{cat_id}"),
-            Some(json!({ "notes": "Added post-hoc commentary" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
-        let (st, alerts_after_note_edit) = json_req(&app, Method::GET, "/api/alerts", None).await;
-        assert_eq!(st, StatusCode::OK);
-        let late_peer_alerts = alerts_after_note_edit["alerts"]
+        let late_alerts = get_json(&app, "/api/alerts").await.1["alerts"]
             .as_array()
             .unwrap()
             .iter()
@@ -1690,43 +1383,28 @@ mod tests {
                 a["kind"] == "class_read_through" && a["asset_id"] == late_peer.id().to_string()
             })
             .count();
-        assert_eq!(late_peer_alerts, 0);
+        assert_eq!(late_alerts, 0);
     }
 
     #[tokio::test]
     async fn target_hub_does_not_flag_closed_positions_as_held() {
-        use chrono::NaiveDate;
-
-        use crate::domain::portfolio::Portfolio;
-        use crate::domain::transaction::{Transaction, TransactionType};
-
         let store = Store::open_in_memory().unwrap();
         let portfolio = Portfolio::new("Main");
         store.upsert_portfolio(&portfolio).unwrap();
-
-        let sold_asset = Asset::new(
-            Ticker::new("SOLD"),
-            "Sold Bio",
-            "NASDAQ",
-            Currency::Usd,
-            AssetType::Stock,
-        );
-        store.upsert_asset(&sold_asset).unwrap();
-
-        let d1 = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
-        let d2 = NaiveDate::from_ymd_opt(2026, 2, 10).unwrap();
+        let sold = bio("SOLD", "Sold Bio");
+        store.upsert_asset(&sold).unwrap();
         let buy = Transaction::new(
             portfolio.id(),
-            sold_asset.id(),
-            d1,
+            sold.id(),
+            NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(),
             TransactionType::buy(dec!(100), dec!(10)).unwrap(),
             None,
         )
         .unwrap();
         let sell = Transaction::new(
             portfolio.id(),
-            sold_asset.id(),
-            d2,
+            sold.id(),
+            NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
             TransactionType::sell(dec!(100), dec!(15)).unwrap(),
             None,
         )
@@ -1734,29 +1412,30 @@ mod tests {
         store.upsert_transaction(&buy).unwrap();
         store.upsert_transaction(&sell).unwrap();
 
-        let state = AppState::new(store, MockProvider::new(), chrono::Duration::minutes(15));
-        let app = router(state);
-
-        let (st, prog) = json_req(
+        let app = router(AppState::new(
+            store,
+            MockProvider::new(),
+            chrono::Duration::minutes(15),
+        ));
+        let (st, prog) = post_json(
             &app,
-            Method::POST,
-            &format!("/api/assets/{}/programs", sold_asset.id()),
-            Some(json!({ "name": "SOLD-1", "stage": "phase2", "indication": "NSCLC" })),
+            &format!("/api/assets/{}/programs", sold.id()),
+            json!({ "name": "SOLD-1", "stage": "phase2", "indication": "NSCLC" }),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
         let prog_id = prog["id"].as_str().unwrap();
-
-        let (st, _) = json_req(
-            &app,
-            Method::POST,
-            &format!("/api/programs/{prog_id}/targets"),
-            Some(json!({ "hgnc_symbol": "EGFR", "action_type": "inhibitor" })),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED);
-
-        let (st, hub) = json_req(&app, Method::GET, "/api/targets", None).await;
+        assert_eq!(
+            post_json(
+                &app,
+                &format!("/api/programs/{prog_id}/targets"),
+                json!({ "hgnc_symbol": "EGFR", "action_type": "inhibitor" })
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (st, hub) = get_json(&app, "/api/targets").await;
         assert_eq!(st, StatusCode::OK);
         let egfr = hub["targets"]
             .as_array()

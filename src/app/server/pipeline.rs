@@ -1,6 +1,3 @@
-//! Axum REST handlers for Phase 6C: Drug Pipeline (rNPV-lite), ClinicalTrials.gov
-//! discovery & NCT sync, and exact/fuzzy Catalysts.
-
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
@@ -12,12 +9,15 @@ use rust_decimal::{Decimal, dec};
 use serde::{Deserialize, Serialize};
 
 use super::clinical_evidence::assemble_asset_program_evidence;
-use super::{ApiError, AppState};
+use super::{
+    ApiError, AppState, deleted_or_404, deserialize_double_option, ensure_asset, opt_trimmed,
+    require_asset, require_row,
+};
 use crate::app::poller::{
     dispatch_instant_alerts, load_class_read_through_peers, resolve_asset_scope,
 };
 use crate::app::storage::{CatalystFilter, StorageError, Store};
-use crate::domain::alerts::NewResearchAlert;
+use crate::domain::alerts::{NotificationChannel, ResearchAlert};
 use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{TherapeuticArea, TranslationalScoreSummary};
 use crate::domain::research::{
@@ -39,11 +39,6 @@ use crate::engine::trial_analysis::{apply_trial_hit, score_trial_design, summari
 use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
 use crate::market_data::{FxRates, MarketDataProvider};
 
-// ---- Shared Cached-FX Helper (Zero Network I/O) ----
-
-/// Loads any cached FX pairs involving USD from SQLite so EV / rNPV-lite comparisons
-/// stay aligned across currencies (including non-core reporting currencies like DKK,
-/// SEK, CAD, AUD, HKD) without triggering network requests.
 pub(crate) fn load_cached_usd_fx_rates(store: &Store) -> Result<FxRates, StorageError> {
     let mut fx = FxRates::new();
     let mut codes: HashSet<String> = ["EUR", "GBP", "CHF", "JPY"]
@@ -57,14 +52,10 @@ pub(crate) fn load_cached_usd_fx_rates(store: &Store) -> Result<FxRates, Storage
         }
     }
     for code in codes {
-        let direct = FxRates::yahoo_symbol_code(&code, "USD");
-        if let Some(cached) = store.get_cached_price(&direct)? {
-            fx.insert_code(&code, "USD", cached.price);
-            continue;
-        }
-        let inverse = FxRates::yahoo_symbol_code("USD", &code);
-        if let Some(cached) = store.get_cached_price(&inverse)? {
-            fx.insert_code("USD", &code, cached.price);
+        if let Some(c) = store.get_cached_price(&FxRates::yahoo_symbol_code(&code, "USD"))? {
+            fx.insert_code(&code, "USD", c.price);
+        } else if let Some(c) = store.get_cached_price(&FxRates::yahoo_symbol_code("USD", &code))? {
+            fx.insert_code("USD", &code, c.price);
         }
     }
     Ok(fx)
@@ -78,8 +69,10 @@ pub(super) fn compute_cached_asset_ev_usd(
 ) -> Result<Option<Decimal>, StorageError> {
     let sym = asset.market_symbol();
     let quote = store.get_cached_quote(sym)?;
-    let fundamentals = store.get_cached_fundamentals(sym)?;
-    let market_cap = fundamentals.and_then(|f| f.market_cap).map(Decimal::from);
+    let market_cap = store
+        .get_cached_fundamentals(sym)?
+        .and_then(|f| f.market_cap)
+        .map(Decimal::from);
     let financials = store.get_biotech_financials(asset.id())?;
     let runway = super::filings::compute_asset_runway_from_store(
         store,
@@ -88,10 +81,10 @@ pub(super) fn compute_cached_asset_ev_usd(
         financials.as_ref(),
         today,
     )?;
-    let (effective_mcap, _) =
+    let (mcap, _) =
         resolve_pro_forma_market_cap(market_cap, quote.as_ref().map(|q| q.price), runway.as_ref());
     Ok(compute_enterprise_value_usd(
-        effective_mcap,
+        mcap,
         asset.currency(),
         runway.as_ref().and_then(|r| r.total_cash),
         runway.as_ref().and_then(|r| r.total_debt),
@@ -102,8 +95,6 @@ pub(super) fn compute_cached_asset_ev_usd(
         fx,
     ))
 }
-
-// ---- Drug Programs ----
 
 #[derive(Serialize)]
 pub(super) struct DrugProgramView {
@@ -153,18 +144,6 @@ pub(super) struct CreateProgramRequest {
     position: Option<i64>,
 }
 
-/// Deserializes an explicit JSON `null` as `Some(None)` and a present value as `Some(Some(v))`,
-/// while `#[serde(default)]` handles an omitted key as `None` (no change).
-pub(super) fn deserialize_double_option<'de, T, D>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(deserializer).map(Some)
-}
-
 #[derive(Deserialize)]
 pub(super) struct UpdateProgramRequest {
     name: Option<String>,
@@ -199,30 +178,22 @@ fn validate_program_inputs(
     if name.trim().is_empty() {
         return Err(ApiError::BadRequest("program name cannot be empty".into()));
     }
-    if let Some(v) = peak_sales_usd
-        && v < Decimal::ZERO
-    {
+    if peak_sales_usd.is_some_and(|v| v < Decimal::ZERO) {
         return Err(ApiError::BadRequest(
             "peak_sales_usd cannot be negative".into(),
         ));
     }
-    if let Some(v) = pos
-        && !(Decimal::ZERO..=dec!(100)).contains(&v)
-    {
+    if pos.is_some_and(|v| !(Decimal::ZERO..=dec!(100)).contains(&v)) {
         return Err(ApiError::BadRequest(
             "probability_of_success must be between 0 and 100".into(),
         ));
     }
-    if let Some(v) = ownership_pct
-        && !(Decimal::ZERO..=dec!(100)).contains(&v)
-    {
+    if ownership_pct.is_some_and(|v| !(Decimal::ZERO..=dec!(100)).contains(&v)) {
         return Err(ApiError::BadRequest(
             "ownership_pct must be between 0 and 100".into(),
         ));
     }
-    if let Some(v) = multiple
-        && v < Decimal::ZERO
-    {
+    if multiple.is_some_and(|v| v < Decimal::ZERO) {
         return Err(ApiError::BadRequest(
             "peak_sales_multiple cannot be negative".into(),
         ));
@@ -236,62 +207,77 @@ fn parse_patch_decimal(
 ) -> Result<Option<Option<Decimal>>, ApiError> {
     match field {
         None => Ok(None),
-        Some(None) => Ok(Some(None)),
-        Some(Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Ok(Some(None))
-            } else {
-                let d = Decimal::from_str(trimmed).map_err(|_| {
-                    ApiError::BadRequest(format!("invalid decimal for {name}: '{raw}'"))
-                })?;
-                Ok(Some(Some(d)))
-            }
-        }
+        Some(o) => match opt_trimmed(o.as_deref()) {
+            None => Ok(Some(None)),
+            Some(trimmed) => Decimal::from_str(&trimmed)
+                .map(|d| Some(Some(d)))
+                .map_err(|_| {
+                    ApiError::BadRequest(format!("invalid decimal for {name}: '{trimmed}'"))
+                }),
+        },
     }
+}
+
+fn check_prog_for_asset(
+    store: &Store,
+    pid: DrugProgramId,
+    asset_id: AssetId,
+) -> Result<(), ApiError> {
+    let prog = require_row(store.get_drug_program(pid)?, "drug program", pid)?;
+    if prog.asset_id != asset_id {
+        return Err(ApiError::BadRequest(
+            "program_id does not belong to this asset".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_trial_for_asset(
+    store: &Store,
+    tid: ClinicalTrialId,
+    asset_id: AssetId,
+) -> Result<(), ApiError> {
+    let trial = require_row(store.get_clinical_trial(tid)?, "clinical trial", tid)?;
+    if trial.asset_id != asset_id {
+        return Err(ApiError::BadRequest(
+            "trial_id does not belong to this asset".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn list_programs<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<AssetProgramsResponse>, ApiError> {
-    let today = Utc::now().date_naive();
     let store = state.lock_store()?;
-    let asset = store
-        .get_asset(asset_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
+    let asset = require_asset(&store, asset_id)?;
     let programs = store.list_drug_programs(asset_id)?;
-    let mut evidence = assemble_asset_program_evidence(&store, asset_id, &programs)?;
+    let mut ev = assemble_asset_program_evidence(&store, asset_id, &programs)?;
     let fx = load_cached_usd_fx_rates(&store)?;
-    let ev_usd = compute_cached_asset_ev_usd(&store, &asset, &fx, today)?;
-    let valuation =
-        compute_pipeline_valuation_with_evidence(&programs, ev_usd, &evidence.calibrations);
+    let ev_usd = compute_cached_asset_ev_usd(&store, &asset, &fx, Utc::now().date_naive())?;
+    let valuation = compute_pipeline_valuation_with_evidence(&programs, ev_usd, &ev.calibrations);
 
     let views = programs
         .into_iter()
         .map(|program| {
-            let targets = evidence
-                .program_target_badges
-                .remove(&program.id)
-                .unwrap_or_default();
-            let translational_summary = evidence.translational_summaries.remove(&program.id);
-            let fda_labels = evidence
+            let fda = ev
                 .fda_labels_by_program
                 .get(&program.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let fda_label_count = fda_labels.len();
-            let boxed_warning_count = fda_labels.iter().filter(|l| l.has_boxed_warning).count();
             DrugProgramView {
+                targets: ev
+                    .program_target_badges
+                    .remove(&program.id)
+                    .unwrap_or_default(),
+                translational_summary: ev.translational_summaries.remove(&program.id),
+                fda_label_count: fda.len(),
+                boxed_warning_count: fda.iter().filter(|l| l.has_boxed_warning).count(),
                 program,
-                targets,
-                translational_summary,
-                fda_label_count,
-                boxed_warning_count,
             }
         })
         .collect();
-
     Ok(Json(AssetProgramsResponse {
         asset_id,
         programs: views,
@@ -311,12 +297,8 @@ pub(super) async fn create_program<P: MarketDataProvider>(
         req.ownership_pct,
         req.peak_sales_multiple,
     )?;
-
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-
+    ensure_asset(&store, asset_id)?;
     let existing_count = store.list_drug_programs(asset_id)?.len() as i64;
     let now = Utc::now();
     let program = DrugProgram {
@@ -329,10 +311,7 @@ pub(super) async fn create_program<P: MarketDataProvider>(
         therapeutic_area: req.therapeutic_area,
         stage: req.stage,
         is_lead: req.is_lead,
-        partner_name: req
-            .partner_name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        partner_name: opt_trimmed(req.partner_name.as_deref()),
         peak_sales_usd: req.peak_sales_usd,
         probability_of_success: req.probability_of_success,
         ownership_pct: req.ownership_pct,
@@ -359,66 +338,63 @@ pub(super) async fn update_program<P: MarketDataProvider>(
     let mult_patch = parse_patch_decimal(req.peak_sales_multiple, "peak_sales_multiple")?;
 
     let store = state.lock_store()?;
-    let mut program = store
-        .get_drug_program(program_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?;
-
-    if let Some(name) = req.name {
-        program.name = name.trim().to_string();
+    let mut p = require_row(
+        store.get_drug_program(program_id)?,
+        "drug program",
+        program_id,
+    )?;
+    if let Some(v) = req.name {
+        p.name = v.trim().to_string();
     }
-    if let Some(modality) = req.modality {
-        program.modality = modality;
+    if let Some(v) = req.modality {
+        p.modality = v;
     }
-    if let Some(moa) = req.mechanism_of_action {
-        program.mechanism_of_action = moa.trim().to_string();
+    if let Some(v) = req.mechanism_of_action {
+        p.mechanism_of_action = v.trim().to_string();
     }
-    if let Some(indication) = req.indication {
-        program.indication = indication.trim().to_string();
+    if let Some(v) = req.indication {
+        p.indication = v.trim().to_string();
     }
-    if let Some(ta_opt) = req.therapeutic_area {
-        program.therapeutic_area = ta_opt;
+    if let Some(v) = req.therapeutic_area {
+        p.therapeutic_area = v;
     }
-    if let Some(stage) = req.stage {
-        program.stage = stage;
+    if let Some(v) = req.stage {
+        p.stage = v;
     }
-    if let Some(is_lead) = req.is_lead {
-        program.is_lead = is_lead;
+    if let Some(v) = req.is_lead {
+        p.is_lead = v;
     }
-    if let Some(partner_opt) = req.partner_name {
-        program.partner_name = partner_opt
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    if let Some(v) = req.partner_name {
+        p.partner_name = opt_trimmed(v.as_deref());
     }
     if let Some(v) = peak_patch {
-        program.peak_sales_usd = v;
+        p.peak_sales_usd = v;
     }
     if let Some(v) = pos_patch {
-        program.probability_of_success = v;
+        p.probability_of_success = v;
     }
     if let Some(v) = own_patch {
-        program.ownership_pct = v;
+        p.ownership_pct = v;
     }
     if let Some(v) = mult_patch {
-        program.peak_sales_multiple = v;
+        p.peak_sales_multiple = v;
     }
-    if let Some(notes) = req.notes {
-        program.notes = notes.trim().to_string();
+    if let Some(v) = req.notes {
+        p.notes = v.trim().to_string();
     }
-    if let Some(pos) = req.position {
-        program.position = pos;
+    if let Some(v) = req.position {
+        p.position = v;
     }
-
     validate_program_inputs(
-        &program.name,
-        program.peak_sales_usd,
-        program.probability_of_success,
-        program.ownership_pct,
-        program.peak_sales_multiple,
+        &p.name,
+        p.peak_sales_usd,
+        p.probability_of_success,
+        p.ownership_pct,
+        p.peak_sales_multiple,
     )?;
-
-    program.updated_at = Utc::now();
-    store.update_drug_program(&program)?;
-    Ok(Json(program))
+    p.updated_at = Utc::now();
+    store.update_drug_program(&p)?;
+    Ok(Json(p))
 }
 
 pub(super) async fn delete_program<P: MarketDataProvider>(
@@ -426,16 +402,12 @@ pub(super) async fn delete_program<P: MarketDataProvider>(
     Path(program_id): Path<DrugProgramId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    let deleted = store.delete_drug_program(program_id)?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!(
-            "drug program {program_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_drug_program(program_id)?,
+        "drug program",
+        program_id,
+    )
 }
-
-// ---- ClinicalTrials.gov Search & Tracked Trials ----
 
 #[derive(Deserialize)]
 pub(super) struct ClinicalTrialsSearchQuery {
@@ -463,12 +435,13 @@ pub(super) async fn search_clinical_trials<P: MarketDataProvider>(
         ));
     }
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
-    let hits = state
-        .research
-        .clinical_trials
-        .search_studies(q, sponsor, limit)
-        .await?;
-    Ok(Json(hits))
+    Ok(Json(
+        state
+            .research
+            .clinical_trials
+            .search_studies(q, sponsor, limit)
+            .await?,
+    ))
 }
 
 #[derive(Serialize)]
@@ -499,21 +472,22 @@ pub(super) async fn list_trials<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<Vec<ClinicalTrialView>>, ApiError> {
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
+    ensure_asset(&store, asset_id)?;
     let trials = store.list_clinical_trials(asset_id)?;
     let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
     let readout_counts = store.count_trial_readouts_by_asset(asset_id)?;
-    let views = trials
-        .into_iter()
-        .map(|t| {
-            let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
-            let r_cnt = readout_counts.get(&t.id).copied().unwrap_or(0);
-            to_trial_view(t, cnt, r_cnt)
-        })
-        .collect();
-    Ok(Json(views))
+    Ok(Json(
+        trials
+            .into_iter()
+            .map(|t| {
+                let (rc, roc) = (
+                    rev_counts.get(&t.id).copied().unwrap_or(0),
+                    readout_counts.get(&t.id).copied().unwrap_or(0),
+                );
+                to_trial_view(t, rc, roc)
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -563,22 +537,10 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
     if req.enrollment.is_some_and(|e| e < 0) {
         return Err(ApiError::BadRequest("enrollment cannot be negative".into()));
     }
-
-    // Validate asset, optional program ownership, and duplicate NCT before any HTTP call.
-    {
-        let store = state.lock_store()?;
-        if store.get_asset(asset_id)?.is_none() {
-            return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-        }
+    state.with_store(|store| {
+        ensure_asset(store, asset_id)?;
         if let Some(pid) = req.program_id {
-            let prog = store
-                .get_drug_program(pid)?
-                .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-            if prog.asset_id != asset_id {
-                return Err(ApiError::BadRequest(
-                    "program_id does not belong to this asset".into(),
-                ));
-            }
+            check_prog_for_asset(store, pid, asset_id)?;
         }
         if store
             .get_clinical_trial_by_nct(asset_id, &nct_id)?
@@ -588,16 +550,15 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
                 "trial {nct_id} is already tracked for this asset"
             )));
         }
-    }
+        Ok(())
+    })?;
 
-    // If caller supplied only an NCT ID (without metadata from search modal), fetch from provider.
     let needs_fetch = req
         .brief_title
         .as_deref()
         .map(str::trim)
         .unwrap_or("")
         .is_empty();
-
     let fetched = if needs_fetch {
         Some(state.research.clinical_trials.fetch_study(&nct_id).await?)
     } else {
@@ -605,9 +566,9 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
     };
 
     let now = Utc::now();
-    let provider_key = state.research.clinical_trials.provider_key().to_string();
-    let trial = if let Some(hit) = fetched {
-        ClinicalTrial {
+    let source = state.research.clinical_trials.provider_key().to_string();
+    let trial = match fetched {
+        Some(hit) => ClinicalTrial {
             id: ClinicalTrialId::new(),
             asset_id,
             program_id: req.program_id,
@@ -625,15 +586,14 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
             prev_primary_completion_date: None,
             protocol: hit.protocol,
             endpoint_hardness_override: None,
-            source: provider_key,
+            source,
             external_id: Some(hit.nct_id),
             last_synced_at: Some(now),
             notes: req.notes.trim().to_string(),
             created_at: now,
             updated_at: now,
-        }
-    } else {
-        ClinicalTrial {
+        },
+        None => ClinicalTrial {
             id: ClinicalTrialId::new(),
             asset_id,
             program_id: req.program_id,
@@ -651,17 +611,15 @@ pub(super) async fn track_trial<P: MarketDataProvider>(
             prev_primary_completion_date: None,
             protocol: req.protocol,
             endpoint_hardness_override: None,
-            source: provider_key,
+            source,
             external_id: Some(nct_id),
             last_synced_at: None,
             notes: req.notes.trim().to_string(),
             created_at: now,
             updated_at: now,
-        }
+        },
     };
-
-    let store = state.lock_store()?;
-    store.create_clinical_trial(&trial)?;
+    state.with_store(|s| Ok(s.create_clinical_trial(&trial)?))?;
     Ok((StatusCode::CREATED, Json(to_trial_view(trial, 0, 0))))
 }
 
@@ -671,20 +629,14 @@ pub(super) async fn update_trial<P: MarketDataProvider>(
     Json(req): Json<UpdateTrialRequest>,
 ) -> Result<Json<ClinicalTrialView>, ApiError> {
     let store = state.lock_store()?;
-    let mut trial = store
-        .get_clinical_trial(trial_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("clinical trial {trial_id} not found")))?;
-
+    let mut trial = require_row(
+        store.get_clinical_trial(trial_id)?,
+        "clinical trial",
+        trial_id,
+    )?;
     if let Some(pid_opt) = req.program_id {
         if let Some(pid) = pid_opt {
-            let prog = store
-                .get_drug_program(pid)?
-                .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-            if prog.asset_id != trial.asset_id {
-                return Err(ApiError::BadRequest(
-                    "program_id does not belong to this asset".into(),
-                ));
-            }
+            check_prog_for_asset(&store, pid, trial.asset_id)?;
         }
         trial.program_id = pid_opt;
     }
@@ -696,17 +648,17 @@ pub(super) async fn update_trial<P: MarketDataProvider>(
     }
     trial.updated_at = Utc::now();
     store.update_clinical_trial(&trial)?;
-    let rev_count = store
+    let rev = store
         .count_trial_revisions_by_asset(trial.asset_id)?
         .get(&trial.id)
         .copied()
         .unwrap_or(0);
-    let readout_count = store
+    let ro = store
         .count_trial_readouts_by_asset(trial.asset_id)?
         .get(&trial.id)
         .copied()
         .unwrap_or(0);
-    Ok(Json(to_trial_view(trial, rev_count, readout_count)))
+    Ok(Json(to_trial_view(trial, rev, ro)))
 }
 
 #[derive(Deserialize)]
@@ -720,13 +672,15 @@ pub(super) async fn list_trial_revisions<P: MarketDataProvider>(
     Query(params): Query<RevisionsQuery>,
 ) -> Result<Json<Vec<TrialRevision>>, ApiError> {
     let store = state.lock_store()?;
-    if store.get_clinical_trial(trial_id)?.is_none() {
-        return Err(ApiError::NotFound(format!(
-            "clinical trial {trial_id} not found"
-        )));
-    }
-    let revisions = store.list_trial_revisions(trial_id, params.limit.unwrap_or(50))?;
-    Ok(Json(revisions))
+    require_row(
+        store.get_clinical_trial(trial_id)?,
+        "clinical trial",
+        trial_id,
+    )?;
+    Ok(Json(store.list_trial_revisions(
+        trial_id,
+        params.limit.unwrap_or(50),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -741,14 +695,12 @@ pub(super) struct LandscapeQueryParams {
 fn split_csv(raw: Option<String>) -> Vec<String> {
     raw.unwrap_or_default()
         .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .filter_map(|s| opt_trimmed(Some(s)))
         .collect()
 }
 
 fn validate_landscape_statuses(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
-    const VALID_STATUSES: &[&str] = &[
+    const VALID: &[&str] = &[
         "ACTIVE_NOT_RECRUITING",
         "COMPLETED",
         "ENROLLING_BY_INVITATION",
@@ -764,38 +716,39 @@ fn validate_landscape_statuses(raw: Vec<String>) -> Result<Vec<String>, ApiError
         "WITHHELD",
         "UNKNOWN",
     ];
-    let mut out = Vec::with_capacity(raw.len());
-    for s in raw {
-        let upper = s.trim().to_ascii_uppercase();
-        if !VALID_STATUSES.contains(&upper.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "invalid clinical trial status filter '{s}'"
-            )));
-        }
-        out.push(upper);
-    }
-    Ok(out)
+    raw.into_iter()
+        .map(|s| {
+            let up = s.trim().to_ascii_uppercase();
+            if VALID.contains(&up.as_str()) {
+                Ok(up)
+            } else {
+                Err(ApiError::BadRequest(format!(
+                    "invalid clinical trial status filter '{s}'"
+                )))
+            }
+        })
+        .collect()
 }
 
 fn validate_landscape_phases(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let mut out = Vec::with_capacity(raw.len());
-    for p in raw {
-        let canonical = match p.trim().to_ascii_uppercase().as_str() {
-            "EARLY_PHASE1" | "EARLY_PHASE_1" | "EARLY PHASE 1" => "EARLY_PHASE1",
-            "PHASE1" | "PHASE 1" | "1" => "PHASE1",
-            "PHASE2" | "PHASE 2" | "2" => "PHASE2",
-            "PHASE3" | "PHASE 3" | "3" => "PHASE3",
-            "PHASE4" | "PHASE 4" | "4" => "PHASE4",
-            "NA" | "N/A" => "NA",
-            _ => {
-                return Err(ApiError::BadRequest(format!(
-                    "invalid clinical trial phase filter '{p}'"
-                )));
+    raw.into_iter()
+        .map(|p| {
+            Ok(match p.trim().to_ascii_uppercase().as_str() {
+                "EARLY_PHASE1" | "EARLY_PHASE_1" | "EARLY PHASE 1" => "EARLY_PHASE1",
+                "PHASE1" | "PHASE 1" | "1" => "PHASE1",
+                "PHASE2" | "PHASE 2" | "2" => "PHASE2",
+                "PHASE3" | "PHASE 3" | "3" => "PHASE3",
+                "PHASE4" | "PHASE 4" | "4" => "PHASE4",
+                "NA" | "N/A" => "NA",
+                _ => {
+                    return Err(ApiError::BadRequest(format!(
+                        "invalid clinical trial phase filter '{p}'"
+                    )));
+                }
             }
-        };
-        out.push(canonical.to_string());
-    }
-    Ok(out)
+            .to_string())
+        })
+        .collect()
 }
 
 pub(super) async fn search_clinical_landscape<P: MarketDataProvider>(
@@ -827,36 +780,34 @@ pub(super) async fn get_program_landscape<P: MarketDataProvider>(
     Path(program_id): Path<DrugProgramId>,
     Query(params): Query<LandscapeQueryParams>,
 ) -> Result<Json<ProgramLandscapeResponse>, ApiError> {
-    let (program, linked_target_symbols) = {
-        let store = state.lock_store()?;
-        let prog = store
-            .get_drug_program(program_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("drug program {program_id} not found")))?;
-        let symbols: Vec<String> = store
+    let (program, symbols) = state.with_store(|store| {
+        let prog = require_row(
+            store.get_drug_program(program_id)?,
+            "drug program",
+            program_id,
+        )?;
+        let syms: Vec<String> = store
             .list_targets_for_program(program_id)?
             .into_iter()
-            .map(|b| b.hgnc_symbol)
-            .filter(|s| !s.trim().is_empty())
+            .filter_map(|b| opt_trimmed(Some(&b.hgnc_symbol)))
             .collect();
-        (prog, symbols)
-    };
+        Ok((prog, syms))
+    })?;
 
-    let condition = match params.condition {
-        Some(c) => c.trim().to_string(),
-        None => program.indication.trim().to_string(),
-    };
+    let condition = params
+        .condition
+        .map(|c| c.trim().to_string())
+        .unwrap_or_else(|| program.indication.trim().to_string());
     let terms = match params.terms {
         Some(t) => t.trim().to_string(),
-        None if !linked_target_symbols.is_empty() => linked_target_symbols.join(" OR "),
+        None if !symbols.is_empty() => symbols.join(" OR "),
         None => program.mechanism_of_action.trim().to_string(),
     };
-
     if condition.is_empty() && terms.is_empty() {
         return Err(ApiError::BadRequest(
             "program has no indication or mechanism of action; pass ?condition= or ?terms=".into(),
         ));
     }
-
     let query = LandscapeQuery {
         condition,
         terms,
@@ -877,13 +828,11 @@ pub(super) async fn delete_trial<P: MarketDataProvider>(
     Path(trial_id): Path<ClinicalTrialId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    let deleted = store.delete_clinical_trial(trial_id)?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!(
-            "clinical trial {trial_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_clinical_trial(trial_id)?,
+        "clinical trial",
+        trial_id,
+    )
 }
 
 #[derive(Serialize)]
@@ -901,16 +850,11 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<TrialsSyncResponse>, ApiError> {
     let _guard = state.try_begin_sync(asset_id, crate::app::poller::SYNC_KIND_TRIALS)?;
-
-    let existing_trials = {
-        let store = state.lock_store()?;
-        if store.get_asset(asset_id)?.is_none() {
-            return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-        }
-        store.list_clinical_trials(asset_id)?
-    };
-
-    if existing_trials.is_empty() {
+    let existing = state.with_store(|store| {
+        ensure_asset(store, asset_id)?;
+        Ok(store.list_clinical_trials(asset_id)?)
+    })?;
+    if existing.is_empty() {
         return Ok(Json(TrialsSyncResponse {
             asset_id,
             synced: 0,
@@ -926,8 +870,7 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
     let mut revisions = Vec::new();
     let mut diffs = Vec::new();
     let mut errors = Vec::new();
-
-    for trial in existing_trials {
+    for trial in existing {
         match state
             .research
             .clinical_trials
@@ -944,32 +887,27 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                 }
                 updated_trials.push(next);
             }
-            Err(e) => {
-                errors.push(format!("{}: {e}", trial.nct_id));
-            }
+            Err(e) => errors.push(format!("{}: {e}", trial.nct_id)),
         }
     }
 
     let (updated_ids, trial_views, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
-        let updated_ids = if !updated_trials.is_empty() {
-            store.update_clinical_trials_batch(&updated_trials)?
-        } else {
+        let updated_ids = if updated_trials.is_empty() {
             HashSet::new()
+        } else {
+            store.update_clinical_trials_batch(&updated_trials)?
         };
-        let persisted_revs: Vec<TrialRevision> = revisions
+        let persisted_revs: Vec<_> = revisions
             .into_iter()
             .filter(|r| updated_ids.contains(&r.trial_id))
             .collect();
         if !persisted_revs.is_empty() {
             store.insert_trial_revisions(&persisted_revs)?;
         }
-
         let trials = store.list_clinical_trials(asset_id)?;
         let rev_counts = store.count_trial_revisions_by_asset(asset_id)?;
 
-        // Emit TrialShift alerts for changed trials on Held/Watchlist assets, plus
-        // ClassReadThrough alerts for Held/Watchlist peers sharing a target with any halted trial.
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
         if !diffs.is_empty()
@@ -977,19 +915,17 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         {
             let policies = policy_map(&store.list_alert_policies()?);
             let trials_by_id: HashMap<_, _> = trials.iter().map(|t| (t.id, t)).collect();
-            let mut cands: Vec<NewResearchAlert> = Vec::new();
-
+            let mut cands = Vec::new();
             if let Some(scope) = resolve_asset_scope(&store, asset_id)? {
                 for d in diffs.iter().filter(|d| updated_ids.contains(&d.trial_id)) {
                     if let Some(t) = trials_by_id.get(&d.trial_id)
-                        && let Some(alert) =
+                        && let Some(a) =
                             evaluate_trial_shift_alert(&asset, scope, t, d, &policies, now)
                     {
-                        cands.push(alert);
+                        cands.push(a);
                     }
                 }
             }
-
             for d in diffs
                 .iter()
                 .filter(|d| d.status_changed && updated_ids.contains(&d.trial_id))
@@ -1015,7 +951,6 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
                     now,
                 ));
             }
-
             if !cands.is_empty() {
                 new_alerts = store.insert_alerts_deduped(&cands)?;
                 if !new_alerts.is_empty() {
@@ -1031,9 +966,11 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
         let views = trials
             .into_iter()
             .map(|t| {
-                let cnt = rev_counts.get(&t.id).copied().unwrap_or(0);
-                let r_cnt = readout_counts.get(&t.id).copied().unwrap_or(0);
-                to_trial_view(t, cnt, r_cnt)
+                let (rc, roc) = (
+                    rev_counts.get(&t.id).copied().unwrap_or(0),
+                    readout_counts.get(&t.id).copied().unwrap_or(0),
+                );
+                to_trial_view(t, rc, roc)
             })
             .collect();
         (updated_ids, views, new_alerts, channels)
@@ -1050,20 +987,15 @@ pub(super) async fn sync_trials<P: MarketDataProvider>(
     }
 
     diffs.retain(|d| updated_ids.contains(&d.trial_id));
-    let synced = updated_ids.len();
-    let changed = diffs.len();
-
     Ok(Json(TrialsSyncResponse {
         asset_id,
-        synced,
-        changed,
+        synced: updated_ids.len(),
+        changed: diffs.len(),
         errors,
         diffs,
         trials: trial_views,
     }))
 }
-
-// ---- Catalysts ----
 
 #[derive(Serialize)]
 pub(super) struct CatalystView {
@@ -1145,56 +1077,39 @@ pub(super) struct UpdateCatalystRequest {
     notes: Option<String>,
 }
 
+fn parse_filter_enum<T: FromStr<Err = String>>(raw: Option<&str>) -> Result<Option<T>, ApiError> {
+    match opt_trimmed(raw) {
+        Some(s) if !s.eq_ignore_ascii_case("all") => {
+            T::from_str(&s).map(Some).map_err(ApiError::BadRequest)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<ListCatalystsQuery>,
 ) -> Result<Json<Vec<CrossPortfolioCatalystRow>>, ApiError> {
     let today = Utc::now().date_naive();
-    let catalyst_type = q
-        .catalyst_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(CatalystType::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-    let impact = q
-        .impact
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(CatalystImpact::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-    let outcome = q
-        .outcome
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(CatalystOutcome::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-
+    let catalyst_type = parse_filter_enum(q.catalyst_type.as_deref())?;
+    let impact = parse_filter_enum(q.impact.as_deref())?;
+    let outcome = parse_filter_enum(q.outcome.as_deref())?;
     let (from_date, to_date) = match q.days {
-        Some(days) if days < 0 => {
+        Some(d) if d < 0 => {
             return Err(ApiError::BadRequest(
                 "days must be a non-negative integer".into(),
             ));
         }
-        Some(days) => {
-            let end = Duration::try_days(days)
+        Some(d) => {
+            let end = Duration::try_days(d)
                 .and_then(|delta| today.checked_add_signed(delta))
                 .ok_or_else(|| ApiError::BadRequest("days value is out of range".into()))?;
             (q.from.or(Some(today)), q.to.or(Some(end)))
         }
         None => (q.from, q.to),
     };
-
-    let scope_filter = q
-        .scope
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+    let scope_filter = opt_trimmed(q.scope.as_deref())
+        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "all".into());
     if !matches!(scope_filter.as_str(), "all" | "held" | "watchlist") {
         return Err(ApiError::BadRequest(format!(
@@ -1203,21 +1118,20 @@ pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
     }
 
     let store = state.lock_store()?;
-    let held_ids: HashSet<AssetId> = store.list_held_asset_ids()?;
-    let watchlisted_ids: HashSet<AssetId> = store.list_all_watchlisted_asset_ids()?;
-    let assets: HashMap<AssetId, Asset> = store
+    let held_ids = store.list_held_asset_ids()?;
+    let watchlisted_ids = store.list_all_watchlisted_asset_ids()?;
+    let assets: HashMap<_, _> = store
         .list_assets()?
         .into_iter()
         .map(|a| (a.id(), a))
         .collect();
-    let programs_grouped = store.list_all_drug_programs_grouped()?;
-    let mut program_names: HashMap<DrugProgramId, String> = HashMap::new();
-    for list in programs_grouped.values() {
-        for p in list {
-            program_names.insert(p.id, p.name.clone());
-        }
-    }
-
+    let program_names: HashMap<_, _> = store
+        .list_all_drug_programs_grouped()?
+        .into_values()
+        .flatten()
+        .map(|p| (p.id, p.name))
+        .collect();
+    let trial_ncts = store.list_all_trial_ncts()?;
     let catalysts = store.list_catalysts(&CatalystFilter {
         asset_id: None,
         catalyst_type,
@@ -1227,16 +1141,13 @@ pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
         to_date,
     })?;
 
-    let trial_ncts = store.list_all_trial_ncts()?;
-
     let mut rows = Vec::with_capacity(catalysts.len());
     for cat in catalysts {
         let is_held = held_ids.contains(&cat.asset_id);
         let is_watchlisted = watchlisted_ids.contains(&cat.asset_id);
-        match scope_filter.as_str() {
-            "held" if !is_held => continue,
-            "watchlist" if !is_watchlisted => continue,
-            _ => {}
+        if (scope_filter == "held" && !is_held) || (scope_filter == "watchlist" && !is_watchlisted)
+        {
+            continue;
         }
         let Some(asset) = assets.get(&cat.asset_id).cloned() else {
             continue;
@@ -1256,7 +1167,6 @@ pub(super) async fn list_cross_portfolio_catalysts<P: MarketDataProvider>(
             days_until,
         });
     }
-
     Ok(Json(rows))
 }
 
@@ -1266,37 +1176,34 @@ pub(super) async fn list_asset_catalysts<P: MarketDataProvider>(
 ) -> Result<Json<Vec<CatalystView>>, ApiError> {
     let today = Utc::now().date_naive();
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-    let programs: HashMap<DrugProgramId, String> = store
+    ensure_asset(&store, asset_id)?;
+    let programs: HashMap<_, _> = store
         .list_drug_programs(asset_id)?
         .into_iter()
         .map(|p| (p.id, p.name))
         .collect();
-    let trials: HashMap<ClinicalTrialId, String> = store
+    let trials: HashMap<_, _> = store
         .list_clinical_trials(asset_id)?
         .into_iter()
         .map(|t| (t.id, t.nct_id))
         .collect();
-
-    let catalysts = store.list_asset_catalysts(asset_id)?;
-    let views = catalysts
-        .into_iter()
-        .map(|c| {
-            let program_name = c.program_id.and_then(|id| programs.get(&id).cloned());
-            let trial_nct_id = c.trial_id.and_then(|id| trials.get(&id).cloned());
-            let days_until = (c.target_date - today).num_days();
-            CatalystView {
-                catalyst: c,
-                program_name,
-                trial_nct_id,
-                days_until,
-            }
-        })
-        .collect();
-
-    Ok(Json(views))
+    Ok(Json(
+        store
+            .list_asset_catalysts(asset_id)?
+            .into_iter()
+            .map(|c| {
+                let program_name = c.program_id.and_then(|id| programs.get(&id).cloned());
+                let trial_nct_id = c.trial_id.and_then(|id| trials.get(&id).cloned());
+                let days_until = (c.target_date - today).num_days();
+                CatalystView {
+                    catalyst: c,
+                    program_name,
+                    trial_nct_id,
+                    days_until,
+                }
+            })
+            .collect(),
+    ))
 }
 
 pub(super) async fn create_catalyst<P: MarketDataProvider>(
@@ -1318,30 +1225,13 @@ pub(super) async fn create_catalyst<P: MarketDataProvider>(
 
     let (catalyst, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
-        if store.get_asset(asset_id)?.is_none() {
-            return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-        }
+        ensure_asset(&store, asset_id)?;
         if let Some(pid) = req.program_id {
-            let prog = store
-                .get_drug_program(pid)?
-                .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-            if prog.asset_id != asset_id {
-                return Err(ApiError::BadRequest(
-                    "program_id does not belong to this asset".into(),
-                ));
-            }
+            check_prog_for_asset(&store, pid, asset_id)?;
         }
         if let Some(tid) = req.trial_id {
-            let trial = store
-                .get_clinical_trial(tid)?
-                .ok_or_else(|| ApiError::NotFound(format!("clinical trial {tid} not found")))?;
-            if trial.asset_id != asset_id {
-                return Err(ApiError::BadRequest(
-                    "trial_id does not belong to this asset".into(),
-                ));
-            }
+            check_trial_for_asset(&store, tid, asset_id)?;
         }
-
         let now = Utc::now();
         let catalyst = Catalyst {
             id: CatalystId::new(),
@@ -1362,13 +1252,11 @@ pub(super) async fn create_catalyst<P: MarketDataProvider>(
             created_at: now,
             updated_at: now,
         };
-
         store.create_catalyst(&catalyst)?;
         let (alerts, channels) =
             collect_catalyst_read_through_alerts(&store, &catalyst, None, now)?;
         (catalyst, alerts, channels)
     };
-
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
         let _ = dispatch_instant_alerts(
             state.store_arc(),
@@ -1378,7 +1266,6 @@ pub(super) async fn create_catalyst<P: MarketDataProvider>(
         )
         .await;
     }
-
     Ok((StatusCode::CREATED, Json(catalyst)))
 }
 
@@ -1389,10 +1276,10 @@ fn resolve_catalyst_program_id(
     if catalyst.program_id.is_some() {
         return Ok(catalyst.program_id);
     }
-    if let Some(tid) = catalyst.trial_id {
-        return Ok(store.get_clinical_trial(tid)?.and_then(|t| t.program_id));
+    match catalyst.trial_id {
+        Some(tid) => Ok(store.get_clinical_trial(tid)?.and_then(|t| t.program_id)),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 fn collect_catalyst_read_through_alerts(
@@ -1400,13 +1287,7 @@ fn collect_catalyst_read_through_alerts(
     catalyst: &Catalyst,
     previous_outcome: Option<CatalystOutcome>,
     now: chrono::DateTime<Utc>,
-) -> Result<
-    (
-        Vec<crate::domain::alerts::ResearchAlert>,
-        Vec<crate::domain::alerts::NotificationChannel>,
-    ),
-    ApiError,
-> {
+) -> Result<(Vec<ResearchAlert>, Vec<NotificationChannel>), ApiError> {
     if catalyst.outcome != CatalystOutcome::Miss || previous_outcome == Some(CatalystOutcome::Miss)
     {
         return Ok((Vec::new(), Vec::new()));
@@ -1455,48 +1336,37 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
 ) -> Result<Json<Catalyst>, ApiError> {
     let (cat, new_alerts, enabled_channels) = {
         let store = state.lock_store()?;
-        let mut cat = store
-            .get_catalyst(catalyst_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("catalyst {catalyst_id} not found")))?;
+        let mut cat = require_row(store.get_catalyst(catalyst_id)?, "catalyst", catalyst_id)?;
         let prev_outcome = cat.outcome;
-        let prev_effective_program_id = resolve_catalyst_program_id(&store, &cat)?;
+        let prev_pid = resolve_catalyst_program_id(&store, &cat)?;
 
         if let Some(title) = req.title {
-            if title.trim().is_empty() {
-                return Err(ApiError::BadRequest(
-                    "catalyst title cannot be empty".into(),
-                ));
-            }
-            cat.title = title.trim().to_string();
+            cat.title = opt_trimmed(Some(&title))
+                .ok_or_else(|| ApiError::BadRequest("catalyst title cannot be empty".into()))?;
         }
         if let Some(ct) = req.catalyst_type {
             cat.catalyst_type = ct;
         }
         if req.date_precision.is_some() || req.target_date.is_some() || req.date_label.is_some() {
             let next_prec = req.date_precision.unwrap_or(cat.date_precision);
-            let precision_only = req.date_precision.is_some()
+            let prec_only = req.date_precision.is_some()
                 && req.target_date.is_none()
                 && req.date_label.is_none();
-            let next_target = req.target_date.or(if req.date_label.is_none() {
-                Some(cat.target_date)
-            } else {
-                None
-            });
-            let next_label = if precision_only {
+            let next_target = req
+                .target_date
+                .or(req.date_label.is_none().then_some(cat.target_date));
+            let next_label = if prec_only {
                 None
             } else {
-                req.date_label.as_deref().or(if req.target_date.is_none() {
-                    Some(cat.date_label.as_str())
-                } else {
-                    None
-                })
+                req.date_label
+                    .as_deref()
+                    .or(req.target_date.is_none().then_some(cat.date_label.as_str()))
             };
-            let (target_date, date_label) =
-                resolve_catalyst_date(next_prec, next_target, next_label)
-                    .map_err(ApiError::BadRequest)?;
+            let (td, dl) = resolve_catalyst_date(next_prec, next_target, next_label)
+                .map_err(ApiError::BadRequest)?;
             cat.date_precision = next_prec;
-            cat.target_date = target_date;
-            cat.date_label = date_label;
+            cat.target_date = td;
+            cat.date_label = dl;
         }
         if let Some(impact) = req.impact {
             cat.impact = impact;
@@ -1512,45 +1382,24 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
         }
         if let Some(pid_opt) = req.program_id {
             if let Some(pid) = pid_opt {
-                let prog = store
-                    .get_drug_program(pid)?
-                    .ok_or_else(|| ApiError::NotFound(format!("drug program {pid} not found")))?;
-                if prog.asset_id != cat.asset_id {
-                    return Err(ApiError::BadRequest(
-                        "program_id does not belong to this asset".into(),
-                    ));
-                }
+                check_prog_for_asset(&store, pid, cat.asset_id)?;
             }
             cat.program_id = pid_opt;
         }
         if let Some(tid_opt) = req.trial_id {
             if let Some(tid) = tid_opt {
-                let trial = store
-                    .get_clinical_trial(tid)?
-                    .ok_or_else(|| ApiError::NotFound(format!("clinical trial {tid} not found")))?;
-                if trial.asset_id != cat.asset_id {
-                    return Err(ApiError::BadRequest(
-                        "trial_id does not belong to this asset".into(),
-                    ));
-                }
+                check_trial_for_asset(&store, tid, cat.asset_id)?;
             }
             cat.trial_id = tid_opt;
         }
-
         let now = Utc::now();
         cat.updated_at = now;
         store.update_catalyst(&cat)?;
-        let next_effective_program_id = resolve_catalyst_program_id(&store, &cat)?;
-        let effective_prev_outcome = if prev_effective_program_id != next_effective_program_id {
-            None
-        } else {
-            Some(prev_outcome)
-        };
-        let (alerts, channels) =
-            collect_catalyst_read_through_alerts(&store, &cat, effective_prev_outcome, now)?;
+        let next_pid = resolve_catalyst_program_id(&store, &cat)?;
+        let eff_prev = (prev_pid == next_pid).then_some(prev_outcome);
+        let (alerts, channels) = collect_catalyst_read_through_alerts(&store, &cat, eff_prev, now)?;
         (cat, alerts, channels)
     };
-
     if !new_alerts.is_empty() && !enabled_channels.is_empty() {
         let _ = dispatch_instant_alerts(
             state.store_arc(),
@@ -1560,7 +1409,6 @@ pub(super) async fn update_catalyst<P: MarketDataProvider>(
         )
         .await;
     }
-
     Ok(Json(cat))
 }
 
@@ -1569,11 +1417,5 @@ pub(super) async fn delete_catalyst<P: MarketDataProvider>(
     Path(catalyst_id): Path<CatalystId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    let deleted = store.delete_catalyst(catalyst_id)?;
-    if !deleted {
-        return Err(ApiError::NotFound(format!(
-            "catalyst {catalyst_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(store.delete_catalyst(catalyst_id)?, "catalyst", catalyst_id)
 }

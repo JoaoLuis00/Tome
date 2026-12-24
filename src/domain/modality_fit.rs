@@ -15,12 +15,9 @@ use crate::domain::target_biology::{
     GeneticDirectionality, TargetActionType, TargetGeneticConstraint, TargetSafetyLiability,
 };
 
-// ---------------------------------------------------------------------------
 // Modality-to-Target Fit Enums & Inputs
-// ---------------------------------------------------------------------------
 
 string_enum! {
-    /// Overall verdict from the Modality-to-Target Fit Kill-Switch Matrix.
     #[derive(Default)]
     pub enum ModalityFitVerdict {
         StrongFit => ("strong_fit", "Strong Fit"),
@@ -32,7 +29,6 @@ string_enum! {
     from_str: "unknown modality fit verdict";
 }
 
-/// Primary subcellular compartment of the biological target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetLocalization {
@@ -58,7 +54,6 @@ impl TargetLocalization {
     }
 }
 
-/// Biochemical / structural function class of the biological target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetFunctionClass {
@@ -73,7 +68,6 @@ pub enum TargetFunctionClass {
 }
 
 string_enum! {
-    /// ADC cytotoxic or immunomodulatory payload family.
     pub enum AdcPayloadClass {
         Topo1Inhibitor => ("topo1_inhibitor", "Topo1 Inhibitor (DXd/SN-38)"),
         MicrotubuleMmae => ("microtubule_mmae", "Microtubule (MMAE)"),
@@ -86,14 +80,11 @@ string_enum! {
 }
 
 impl AdcPayloadClass {
-    /// Whether this payload belongs to the microtubule-disrupting tubulin family
-    /// (MMAE/DM1 share P-gp/MDR1 efflux and tubulin cross-resistance).
     pub fn is_microtubule_family(self) -> bool {
         matches!(self, Self::MicrotubuleMmae | Self::MicrotubuleDm1)
     }
 }
 
-/// E3 ubiquitin ligase recruited by a PROTAC or molecular glue degrader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum E3LigaseClass {
@@ -116,7 +107,6 @@ impl E3LigaseClass {
     }
 }
 
-/// Tissue delivery route for oligonucleotide modalities (siRNA / RNAi / ASO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryTissueRoute {
@@ -143,7 +133,6 @@ impl DeliveryTissueRoute {
     }
 }
 
-/// Qualitative target mRNA / protein turnover rate for oligo knockdown kinetics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MrnaTurnoverRate {
@@ -154,7 +143,6 @@ pub enum MrnaTurnoverRate {
     Unknown,
 }
 
-/// Tumor vs. normal-organ expression profile reusing [`NormalTissueExpression`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TumorVsNormalExpression {
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -165,7 +153,6 @@ pub struct TumorVsNormalExpression {
     pub normal_tissues: Vec<NormalTissueExpression>,
 }
 
-/// ADC-specific modality fit parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AdcFitParams {
     #[serde(default)]
@@ -180,7 +167,6 @@ pub struct AdcFitParams {
     pub bystander_effect_expected: Option<bool>,
 }
 
-/// PROTAC / molecular glue degrader fit parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProtacFitParams {
     #[serde(default)]
@@ -193,7 +179,6 @@ pub struct ProtacFitParams {
     pub ternary_complex_validated: Option<bool>,
 }
 
-/// siRNA / RNAi / ASO delivery and transcript kinetics parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OligoFitParams {
     #[serde(default)]
@@ -206,7 +191,6 @@ pub struct OligoFitParams {
     pub conjugate_or_carrier: Option<String>,
 }
 
-/// mAb / Bispecific / T-cell engager fit parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BiologicFitParams {
     #[serde(default)]
@@ -219,7 +203,6 @@ pub struct BiologicFitParams {
     pub fc_effector_active: Option<bool>,
 }
 
-/// Category of modality-fit diagnostic or kill-switch finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KillSwitchCategory {
@@ -237,7 +220,6 @@ pub enum KillSwitchCategory {
     HumanGeneticsSafetyLiability,
 }
 
-/// Individual finding produced by `evaluate_modality_fit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalityKillSwitchFlag {
     pub category: KillSwitchCategory,
@@ -247,11 +229,8 @@ pub struct ModalityKillSwitchFlag {
     pub detail: String,
 }
 
-// ---------------------------------------------------------------------------
 // Genetic Directionality & PheWAS On-Target Toxicity Preview
-// ---------------------------------------------------------------------------
 
-/// Outcome of checking human genetic directionality against drug action polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectionalityConcordance {
@@ -260,7 +239,6 @@ pub enum DirectionalityConcordance {
     Unverified,
 }
 
-/// Structured result of LoF vs. GoF polarity concordance verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectionalityCheckResult {
     pub genetic_directionality: GeneticDirectionality,
@@ -269,7 +247,6 @@ pub struct DirectionalityCheckResult {
     pub rationale: String,
 }
 
-/// Single human PheWAS / genetic association input record for on-target toxicity preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhewasAssociation {
     pub phenotype: String,
@@ -284,7 +261,6 @@ pub struct PhewasAssociation {
     pub source: String,
 }
 
-/// Synthesized on-target human-genetics toxicity signal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhewasToxSignal {
     pub organ_system: String,
@@ -294,7 +270,6 @@ pub struct PhewasToxSignal {
     pub rationale: String,
 }
 
-/// Deterministic PheWAS / human-genetics on-target toxicity preview.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhewasToxPreview {
     pub risk_tier: RiskTier,
@@ -304,7 +279,6 @@ pub struct PhewasToxPreview {
     pub summary: String,
 }
 
-/// Full input to `evaluate_modality_fit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalityFitInput {
     pub target_symbol: String,
@@ -335,7 +309,6 @@ pub struct ModalityFitInput {
     pub biologic: Option<BiologicFitParams>,
 }
 
-/// Complete deterministic output of `evaluate_modality_fit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalityFitAssessment {
     pub target_symbol: String,
@@ -352,11 +325,8 @@ pub struct ModalityFitAssessment {
     pub summary: String,
 }
 
-// ---------------------------------------------------------------------------
 // Oncology Escape-Pathway Stress Tester
-// ---------------------------------------------------------------------------
 
-/// Directed biological relationship between two pathway nodes.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -371,7 +341,6 @@ pub enum PathwayEdgeKind {
     Unknown,
 }
 
-/// Directed pathway / interaction edge (e.g. from Reactome Content Service).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathwayInteractionEdge {
     pub source_symbol: String,
@@ -385,7 +354,6 @@ pub struct PathwayInteractionEdge {
 }
 
 string_enum! {
-    /// Mechanistic category of a ranked oncology bypass / escape route.
     #[derive(PartialOrd, Ord)]
     pub enum EscapeRouteCategory {
         ParallelCompensatory => ("parallel_compensatory", "Parallel Compensatory Bypass"),
@@ -396,7 +364,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Whether the trial regimen or eligibility criteria defend against a ranked escape route.
     pub enum EscapeDefenseStatus {
         ComboDefended => ("combo_defended", "Combo-Defended"),
         BiomarkerExcluded => ("biomarker_excluded", "Biomarker-Excluded"),
@@ -405,7 +372,6 @@ string_enum! {
     no_display;
 }
 
-/// Execution status of `stress_test_escape_pathways`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscapeStressTestStatus {
@@ -413,7 +379,6 @@ pub enum EscapeStressTestStatus {
     InsufficientData,
 }
 
-/// One ranked bypass / escape pathway (top 3 returned).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscapeRouteRank {
     pub rank: u8,
@@ -428,7 +393,6 @@ pub struct EscapeRouteRank {
     pub mechanism_summary: String,
 }
 
-/// Input to `stress_test_escape_pathways`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscapeStressTestInput {
     pub target_symbol: String,
@@ -441,7 +405,6 @@ pub struct EscapeStressTestInput {
     pub excluded_biomarkers: Vec<String>,
 }
 
-/// Output of `stress_test_escape_pathways`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscapePathwayStressTest {
     pub target_symbol: String,

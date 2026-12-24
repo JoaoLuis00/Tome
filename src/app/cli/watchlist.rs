@@ -13,7 +13,10 @@ use crate::market_data::MarketDataProvider;
 
 use super::format::{Align, format_money};
 use super::output::OutputOptions;
-use super::{CliError, WatchlistCommand, require_existing_asset, resolve_or_register_asset};
+use super::{
+    CliError, WatchlistCommand, dedupe_tickers, require_existing_asset, resolve_or_register_asset,
+    truncate_opt,
+};
 
 #[derive(Serialize)]
 struct WatchlistOverviewItem {
@@ -163,12 +166,7 @@ fn handle_list<W: Write>(
                 position: w.position,
             })
             .collect();
-        if let Some(lim) = limit
-            && lim > 0
-            && rows.len() > lim
-        {
-            rows.truncate(lim);
-        }
+        truncate_opt(&mut rows, limit);
         if as_json {
             return output.write_json(out, &rows);
         }
@@ -209,12 +207,7 @@ fn handle_list<W: Write>(
         })
         .collect();
 
-    if let Some(lim) = limit
-        && lim > 0
-        && items.len() > lim
-    {
-        items.truncate(lim);
-    }
+    truncate_opt(&mut items, limit);
 
     if as_json {
         return output.write_json(out, &items);
@@ -415,19 +408,4 @@ fn handle_remove<W: Write>(
         }
     }
     Ok(())
-}
-
-fn dedupe_tickers(raw: Vec<String>) -> Result<Vec<String>, CliError> {
-    let mut seen = HashSet::new();
-    let unique: Vec<String> = raw
-        .into_iter()
-        .map(|t| t.trim().to_ascii_uppercase())
-        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-        .collect();
-    if unique.is_empty() {
-        return Err(CliError::InvalidInput(
-            "provide at least one ticker symbol".into(),
-        ));
-    }
-    Ok(unique)
 }

@@ -12,16 +12,12 @@ pub const SETTING_POST_MISS_CASH_HAIRCUT_PCT: &str = "binary_post_miss_cash_hair
 pub const SETTING_FRACTIONAL_KELLY: &str = "binary_fractional_kelly";
 pub const SETTING_MAX_BINARY_LOSS_PCT: &str = "binary_max_loss_pct";
 
-/// User-configurable binary risk & sizing parameters stored in `app_settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinaryRiskSettings {
-    /// Post-miss residual net-cash floor percentage (default `65` = 0.65× net cash).
     #[serde(with = "rust_decimal::serde::str")]
     pub post_miss_cash_haircut_pct: Decimal,
-    /// Fractional Kelly multiplier applied to raw binary Kelly (default `0.25`).
     #[serde(with = "rust_decimal::serde::str")]
     pub fractional_kelly: Decimal,
-    /// Hard maximum single-catalyst portfolio NAV drawdown cap in % (default `3.0`).
     #[serde(with = "rust_decimal::serde::str")]
     pub max_binary_loss_pct: Decimal,
 }
@@ -37,7 +33,6 @@ impl Default for BinaryRiskSettings {
 }
 
 string_enum! {
-    /// Deterministic financing / attribution risk flags around an upcoming catalyst.
     pub enum FinancingTrapFlag {
         PreCatalystDilutionCliff => "pre_catalyst_dilution_cliff",
         FakeBelowCashMirage => "fake_below_cash_mirage",
@@ -47,7 +42,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Deterministic market-vs-evidence mispricing signals.
     pub enum MispricingSignal {
         FreeOptionMoa => "free_option_moa",
         SilentSmartMoneyAccumulation => "silent_smart_money_accumulation",
@@ -55,8 +49,6 @@ string_enum! {
     no_display;
 }
 
-/// Reverse-implied PoS band (Bear / Base / Bull) and implied peak sales backed out
-/// of live Enterprise Value + projected pre-catalyst cash burn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpliedMoaValuation {
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -81,7 +73,6 @@ pub struct ImpliedMoaValuation {
     pub slippage_days_applied: i64,
 }
 
-/// Asymmetric Hit / Miss payoff & sizing guidance for a single upcoming catalyst.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalystPayoffProfile {
     pub catalyst_id: CatalystId,

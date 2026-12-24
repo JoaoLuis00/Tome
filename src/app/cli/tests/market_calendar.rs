@@ -1,23 +1,18 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use clap::Parser;
 use rust_decimal::dec;
 
-use crate::app::server::ResearchServices;
+use super::{cusip_mapping, eq_holding, exec_res_json, filing_13f, mock_services};
 use crate::app::storage::Store;
 use crate::domain::discovery::DiscoveryPdufaEvent;
-use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall, TrackedFund};
+use crate::domain::funds::{FundCategory, TrackedFund};
 use crate::domain::market_calendar::DiscoveryConferenceEvent;
 use crate::domain::research::DatePrecision;
 use crate::ids::TrackedFundId;
 use crate::market_data::MockProvider;
-use crate::research_data::{
-    ClinicalTrialsProvider, Fetched13fFiling, Fetched13fHolding, MockResearchProvider,
-    PressReleaseProvider,
-};
-
-use super::{Cli, execute_with_research};
+use crate::research_data::MockResearchProvider;
 
 #[tokio::test]
 async fn cli_catalysts_market_sync_and_specialist_stage_filters() {
@@ -41,38 +36,26 @@ async fn cli_catalysts_market_sync_and_specialist_stage_filters() {
             f
         }
     };
-    use std::collections::HashMap;
-    let cusip_mapping = CusipTickerMapping {
-        cusip: "670703107".into(),
-        ticker: Some("NUVL".into()),
-        exchange: Some("NASDAQ".into()),
-        name: Some("NUVALENT INC".into()),
-        figi: None,
-        source: "test".into(),
-        updated_at: now,
-    };
+
+    let mapping = cusip_mapping("670703107", "NUVL", "NUVALENT INC", "test");
     store
-        .upsert_cusip_mappings(std::slice::from_ref(&cusip_mapping), true)
+        .upsert_cusip_mappings(std::slice::from_ref(&mapping), true)
         .unwrap();
-    let cusip_map = HashMap::from([("670703107".to_string(), cusip_mapping)]);
+    let cusip_map = HashMap::from([("670703107".to_string(), mapping)]);
     store
         .save_fund_13f_filings(
             fund.id,
-            &[Fetched13fFiling {
-                accession_number: "0001346824-26-000101".into(),
-                period_of_report: today - Duration::days(45),
-                filing_date: today - Duration::days(15),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![Fetched13fHolding {
-                    cusip: "670703107".into(),
-                    put_call: PutCall::Equity,
-                    issuer_name: "NUVALENT INC".into(),
-                    title_of_class: "CL A".into(),
-                    shares: dec!(1_000_000),
-                    value_usd: dec!(85_000_000),
-                }],
-            }],
+            &[filing_13f(
+                "0001346824-26-000101",
+                today - Duration::days(45),
+                today - Duration::days(15),
+                vec![eq_holding(
+                    "670703107",
+                    "NUVALENT INC",
+                    dec!(1_000_000),
+                    dec!(85_000_000),
+                )],
+            )],
             &cusip_map,
             &HashMap::new(),
         )
@@ -110,15 +93,13 @@ async fn cli_catalysts_market_sync_and_specialist_stage_filters() {
                 fetched_at: now,
             }]),
     );
-    let research = ResearchServices {
-        clinical_trials: Arc::clone(&mock) as Arc<dyn ClinicalTrialsProvider>,
-        press_releases: mock as Arc<dyn PressReleaseProvider>,
-        ..ResearchServices::default()
-    };
+    let services = mock_services(mock);
 
-    let mut buf = Vec::new();
-    execute_with_research(
-        Cli::try_parse_from([
+    let val = exec_res_json(
+        &store,
+        &MockProvider::new(),
+        &services,
+        &[
             "tome",
             "--compact",
             "catalysts",
@@ -129,17 +110,9 @@ async fn cli_catalysts_market_sync_and_specialist_stage_filters() {
             "conference",
             "--summary",
             "--json",
-        ])
-        .unwrap(),
-        &store,
-        &MockProvider::new(),
-        &research,
-        &mut buf,
+        ],
     )
-    .await
-    .unwrap();
-
-    let val: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+    .await;
     let events = val["events"].as_array().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["ticker"].as_str(), Some("NUVL"));

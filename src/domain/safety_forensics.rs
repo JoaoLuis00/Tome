@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::domain::protocol_forensics::{ForensicsSeverity, RiskTier};
 use crate::ids::{ClinicalTrialId, ControlBenchmarkId, DrugProgramId, TrialReadoutId};
 
-/// Per-arm intra-trial disposition, adverse event, baseline, and efficacy slice.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ArmSafetySlice {
     pub arm_name: String,
@@ -49,22 +48,16 @@ pub struct ArmSafetySlice {
     pub baseline_age_mean: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub baseline_female_pct: Option<Decimal>,
-    /// Median follow-up duration for this arm in months (Phase 9A Feature #2).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub median_follow_up_months: Option<Decimal>,
-    /// Number of patients requiring >=1 dose reduction in this arm.
     #[serde(default)]
     pub dose_reductions_n: Option<i64>,
-    /// Number of patients requiring >=1 dose interruption/hold in this arm.
     #[serde(default)]
     pub dose_interruptions_n: Option<i64>,
-    /// Number of patients withdrawing consent for non-progressive-disease reasons
-    /// (often masks unreported low-grade chronic intolerance).
     #[serde(default)]
     pub non_pd_consent_withdrawals_n: Option<i64>,
 }
 
-/// Persisted structured safety & disposition profile parsed from CT.gov `resultsSection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialSafetyProfile {
     pub trial_id: ClinicalTrialId,
@@ -78,8 +71,6 @@ pub struct TrialSafetyProfile {
 }
 
 impl TrialSafetyProfile {
-    /// Returns the median follow-up duration across arms that report one
-    /// (falls back to `None` when no arm specifies `median_follow_up_months`).
     #[must_use]
     pub fn effective_median_follow_up_months(&self) -> Option<Decimal> {
         let mut vals: Vec<Decimal> = self
@@ -100,7 +91,6 @@ impl TrialSafetyProfile {
         }
     }
 
-    /// Total dose reductions summed across arms that report `dose_reductions_n`.
     #[must_use]
     pub fn total_dose_reductions_n(&self) -> Option<i64> {
         let mut any = false;
@@ -114,7 +104,6 @@ impl TrialSafetyProfile {
         any.then_some(sum)
     }
 
-    /// Total dose interruptions summed across arms that report `dose_interruptions_n`.
     #[must_use]
     pub fn total_dose_interruptions_n(&self) -> Option<i64> {
         let mut any = false;
@@ -128,7 +117,6 @@ impl TrialSafetyProfile {
         any.then_some(sum)
     }
 
-    /// Total non-PD consent withdrawals summed across arms.
     #[must_use]
     pub fn total_non_pd_consent_withdrawals_n(&self) -> Option<i64> {
         let mut any = false;
@@ -144,7 +132,6 @@ impl TrialSafetyProfile {
 }
 
 string_enum! {
-    /// Category of intra-trial safety / disposition forensic signal.
     pub enum SafetyForensicsFlagKind {
         ToxicityCliff => "toxicity_cliff",
         NonMonotonicDoseResponse => "non_monotonic_dose_response",
@@ -165,16 +152,12 @@ pub struct SafetyForensicsFlag {
     pub detail: String,
 }
 
-/// Top adverse reaction count returned by a lightweight openFDA FAERS count query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaersReactionCount {
     pub term: String,
     pub count: u64,
 }
 
-/// User-pinned external Standard-of-Care or peer-trial control benchmark.
-/// Control stress testing runs strictly against user-pinned benchmarks to avoid
-/// automated CT.gov cross-trial reporting bias.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CuratedControlBenchmark {
     pub id: ControlBenchmarkId,
@@ -197,7 +180,6 @@ pub struct CuratedControlBenchmark {
     pub created_at: DateTime<Utc>,
 }
 
-/// Statistical test method applied in a curated control stress test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStressTestMethod {
@@ -206,7 +188,6 @@ pub enum ControlStressTestMethod {
     InsufficientData,
 }
 
-/// Verdict summarizing whether an active readout survives substitution of a curated SoC control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStressVerdict {
@@ -216,7 +197,6 @@ pub enum ControlStressVerdict {
     InsufficientData,
 }
 
-/// Recomputed statistical stress test against one user-pinned [`CuratedControlBenchmark`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStressTestResult {
     pub benchmark_id: ControlBenchmarkId,
@@ -241,7 +221,6 @@ pub struct ControlStressTestResult {
     pub summary: String,
 }
 
-/// Response envelope for `GET /api/trials/{id}/safety-forensics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialSafetyForensicsResponse {
     pub trial_id: ClinicalTrialId,
@@ -265,14 +244,9 @@ pub struct TrialSafetyForensicsResponse {
     pub summary: String,
 }
 
-// ---------------------------------------------------------------------------
 // Phase 9A Feature #2: Exposure-Normalized Tolerability, Follow-Up Maturity,
 // and Normal-Tissue AE Organ Origin Deconvolution
-// ---------------------------------------------------------------------------
 
-/// Exposure-normalized tolerability metrics for a single trial arm, normalizing
-/// dose modifications, AE discontinuations, and non-PD consent withdrawals per
-/// patient-year of exposure to prevent short-follow-up "clean safety" illusions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureNormalizedTolerability {
     pub arm_name: String,
@@ -296,7 +270,6 @@ pub struct ExposureNormalizedTolerability {
     pub summary: String,
 }
 
-/// Curated drug-class sentinel toxicity median time-to-onset benchmark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrugClassOnsetBenchmark {
     pub drug_class: String,
@@ -307,8 +280,6 @@ pub struct DrugClassOnsetBenchmark {
     pub recommended_maturity_months: Decimal,
 }
 
-/// Result of comparing observed trial follow-up against a class-specific toxicity
-/// time-to-onset benchmark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowUpMaturityAssessment {
     pub drug_class: String,
@@ -327,7 +298,6 @@ pub struct FollowUpMaturityAssessment {
     pub summary: String,
 }
 
-/// Qualitative protein / RNA expression bucket (e.g., Human Protein Atlas IHC).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpressionLevel {
@@ -344,8 +314,6 @@ impl ExpressionLevel {
     }
 }
 
-/// Normal-tissue baseline gene expression entry from GTEx v2, Human Protein Atlas,
-/// or Open Targets baseline expression.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalTissueExpression {
     pub gene_symbol: String,
@@ -358,21 +326,14 @@ pub struct NormalTissueExpression {
     pub source: String,
 }
 
-/// Mechanistic origin classification for an observed adverse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AeOriginTag {
-    /// Target is expressed in the affected normal organ and/or has matching knockout
-    /// safety liabilities — likely an on-target class ceiling.
     OnTargetClassCeiling,
-    /// Target has low/absent expression in the affected organ and no matching knockout
-    /// phenotype — likely a chemical/payload/linker off-target liability.
     OffTargetChemicalLiability,
-    /// Insufficient organ mapping or normal-tissue data to attribute origin.
     Indeterminate,
 }
 
-/// Organ-origin deconvolution result for a single major adverse event term.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AeOrganDeconvolution {
     pub ae_term: String,

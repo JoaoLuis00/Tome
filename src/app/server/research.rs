@@ -31,10 +31,10 @@ use crate::engine::alerts::{parse_hh_mm, parse_timezone, parse_weekday};
 use crate::ids::{AnalystRatingId, AssetId, CatalystId, DrugProgramId, ResearchNoteId};
 use crate::market_data::{AssetFundamentals, MarketDataProvider, QuoteSummary};
 
-use super::pipeline::deserialize_double_option;
-use super::{ApiError, AppState};
-
-// ---- Living Thesis ----
+use super::{
+    ApiError, AppState, deleted_or_404, deserialize_double_option, ensure_asset, opt_trimmed,
+    require_row,
+};
 
 #[derive(Serialize)]
 pub(super) struct ThesisResponse {
@@ -57,9 +57,11 @@ pub(super) async fn get_thesis<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<ThesisResponse>, ApiError> {
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-    let thesis = store.get_thesis(asset_id)?;
-    Ok(Json(ThesisResponse { asset_id, thesis }))
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(ThesisResponse {
+        asset_id,
+        thesis: store.get_thesis(asset_id)?,
+    }))
 }
 
 pub(super) async fn put_thesis<P: MarketDataProvider>(
@@ -68,10 +70,8 @@ pub(super) async fn put_thesis<P: MarketDataProvider>(
     Json(req): Json<UpsertThesisRequest>,
 ) -> Result<Json<AssetThesis>, ApiError> {
     let fair_value = parse_optional_positive_decimal(req.fair_value.as_deref(), "fair_value")?;
-
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-
+    ensure_asset(&store, asset_id)?;
     let thesis = AssetThesis {
         asset_id,
         stance: req.stance,
@@ -83,8 +83,6 @@ pub(super) async fn put_thesis<P: MarketDataProvider>(
     store.upsert_thesis(&thesis)?;
     Ok(Json(thesis))
 }
-
-// ---- Dated Research Journal ----
 
 #[derive(Deserialize)]
 pub(super) struct ListNotesQuery {
@@ -124,9 +122,9 @@ fn validate_note_links(
     program_id: Option<&str>,
     catalyst_id: Option<&str>,
 ) -> Result<(), ApiError> {
-    if let Some(pid_raw) = program_id {
-        let pid = DrugProgramId::from_str(pid_raw)
-            .map_err(|_| ApiError::BadRequest(format!("invalid program_id '{pid_raw}'")))?;
+    if let Some(raw) = program_id {
+        let pid = DrugProgramId::from_str(raw)
+            .map_err(|_| ApiError::BadRequest(format!("invalid program_id '{raw}'")))?;
         let prog = store
             .get_drug_program(pid)?
             .ok_or_else(|| ApiError::BadRequest(format!("program {pid} not found")))?;
@@ -136,9 +134,10 @@ fn validate_note_links(
             ));
         }
     }
-    if let Some(cid_raw) = catalyst_id {
-        let cid = CatalystId::from_str(cid_raw)
-            .map_err(|_| ApiError::BadRequest(format!("invalid catalyst_id '{cid_raw}'")))?;
+    if let Some(raw) = catalyst_id {
+        let cid = CatalystId::from_str(raw).map_err(|_| {
+            ApiError::BadRequest(format!("invalid catalyst_id '{cid_raw}'", cid_raw = raw))
+        })?;
         let cat = store
             .get_catalyst(cid)?
             .ok_or_else(|| ApiError::BadRequest(format!("catalyst {cid} not found")))?;
@@ -160,11 +159,9 @@ pub(super) async fn list_notes<P: MarketDataProvider>(
         None | Some("") | Some("all") => None,
         Some(raw) => Some(NoteCategory::from_str(raw).map_err(ApiError::BadRequest)?),
     };
-
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-    let notes = store.list_research_notes(asset_id, category)?;
-    Ok(Json(notes))
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(store.list_research_notes(asset_id, category)?))
 }
 
 pub(super) async fn create_note<P: MarketDataProvider>(
@@ -172,31 +169,26 @@ pub(super) async fn create_note<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     Json(req): Json<CreateNoteRequest>,
 ) -> Result<(StatusCode, Json<ResearchNote>), ApiError> {
-    let title = req.title.trim();
-    if title.is_empty() {
-        return Err(ApiError::BadRequest("note title cannot be empty".into()));
-    }
-
+    let title = opt_trimmed(Some(&req.title))
+        .ok_or_else(|| ApiError::BadRequest("note title cannot be empty".into()))?;
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-
-    let filing_accession = clean_optional(req.filing_accession);
-    let program_id = clean_optional(req.program_id);
-    let catalyst_id = clean_optional(req.catalyst_id);
+    ensure_asset(&store, asset_id)?;
+    let filing_accession = opt_trimmed(req.filing_accession.as_deref());
+    let program_id = opt_trimmed(req.program_id.as_deref());
+    let catalyst_id = opt_trimmed(req.catalyst_id.as_deref());
     validate_note_links(
         &store,
         asset_id,
         program_id.as_deref(),
         catalyst_id.as_deref(),
     )?;
-
     let now = Utc::now();
     let note = ResearchNote {
         id: ResearchNoteId::new(),
         asset_id,
         note_date: req.note_date.unwrap_or_else(|| now.date_naive()),
         category: req.category,
-        title: title.to_string(),
+        title,
         body_md: req.body_md,
         filing_accession,
         program_id,
@@ -214,45 +206,39 @@ pub(super) async fn update_note<P: MarketDataProvider>(
     Json(req): Json<UpdateNoteRequest>,
 ) -> Result<Json<ResearchNote>, ApiError> {
     let store = state.lock_store()?;
-    let mut note = store
-        .get_research_note(note_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("research note {note_id} not found")))?;
-
-    if let Some(date) = req.note_date {
-        note.note_date = date;
+    let mut note = require_row(store.get_research_note(note_id)?, "research note", note_id)?;
+    if let Some(d) = req.note_date {
+        note.note_date = d;
     }
-    if let Some(category) = req.category {
-        note.category = category;
+    if let Some(c) = req.category {
+        note.category = c;
     }
     if let Some(title) = req.title {
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::BadRequest("note title cannot be empty".into()));
-        }
-        note.title = trimmed.to_string();
+        note.title = opt_trimmed(Some(&title))
+            .ok_or_else(|| ApiError::BadRequest("note title cannot be empty".into()))?;
     }
     if let Some(body) = req.body_md {
         note.body_md = body;
     }
     if let Some(acc) = req.filing_accession {
-        note.filing_accession = clean_optional(acc);
+        note.filing_accession = opt_trimmed(acc.as_deref());
     }
-    let next_program_id = match req.program_id {
-        Some(pid) => clean_optional(pid),
-        None => note.program_id.clone(),
-    };
-    let next_catalyst_id = match req.catalyst_id {
-        Some(cid) => clean_optional(cid),
-        None => note.catalyst_id.clone(),
-    };
+    let next_pid = req
+        .program_id
+        .map(|p| opt_trimmed(p.as_deref()))
+        .unwrap_or_else(|| note.program_id.clone());
+    let next_cid = req
+        .catalyst_id
+        .map(|c| opt_trimmed(c.as_deref()))
+        .unwrap_or_else(|| note.catalyst_id.clone());
     validate_note_links(
         &store,
         note.asset_id,
-        next_program_id.as_deref(),
-        next_catalyst_id.as_deref(),
+        next_pid.as_deref(),
+        next_cid.as_deref(),
     )?;
-    note.program_id = next_program_id;
-    note.catalyst_id = next_catalyst_id;
+    note.program_id = next_pid;
+    note.catalyst_id = next_cid;
     note.updated_at = Utc::now();
     store.upsert_research_note(&note)?;
     Ok(Json(note))
@@ -263,15 +249,12 @@ pub(super) async fn delete_note<P: MarketDataProvider>(
     Path(note_id): Path<ResearchNoteId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if !store.delete_research_note(note_id)? {
-        return Err(ApiError::NotFound(format!(
-            "research note {note_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_research_note(note_id)?,
+        "research note",
+        note_id,
+    )
 }
-
-// ---- Per-Bank Analyst Ratings & Targets ----
 
 #[derive(Deserialize)]
 pub(super) struct CreateAnalystRatingRequest {
@@ -292,9 +275,8 @@ pub(super) async fn list_analyst_ratings<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<Vec<AnalystRating>>, ApiError> {
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-    let ratings = store.list_analyst_ratings(asset_id)?;
-    Ok(Json(ratings))
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(store.list_analyst_ratings(asset_id)?))
 }
 
 pub(super) async fn create_analyst_rating<P: MarketDataProvider>(
@@ -302,35 +284,30 @@ pub(super) async fn create_analyst_rating<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     Json(req): Json<CreateAnalystRatingRequest>,
 ) -> Result<(StatusCode, Json<AnalystRating>), ApiError> {
-    let firm = req.firm.trim();
-    if firm.is_empty() {
-        return Err(ApiError::BadRequest("analyst firm cannot be empty".into()));
-    }
-    let rating_label = req.rating.trim();
-    if rating_label.is_empty() {
-        return Err(ApiError::BadRequest("rating label cannot be empty".into()));
-    }
+    let firm = opt_trimmed(Some(&req.firm))
+        .ok_or_else(|| ApiError::BadRequest("analyst firm cannot be empty".into()))?;
+    let rating = opt_trimmed(Some(&req.rating))
+        .ok_or_else(|| ApiError::BadRequest("rating label cannot be empty".into()))?;
     let price_target =
         parse_optional_positive_decimal(req.price_target.as_deref(), "price_target")?;
     let prior_price_target =
         parse_optional_positive_decimal(req.prior_price_target.as_deref(), "prior_price_target")?;
 
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
-
+    ensure_asset(&store, asset_id)?;
     let now = Utc::now();
     let entry = AnalystRating {
         id: AnalystRatingId::new(),
         asset_id,
-        firm: firm.to_string(),
-        rating: rating_label.to_string(),
+        firm,
+        rating,
         action: req.action,
         price_target,
         prior_price_target,
         rating_date: req.rating_date.unwrap_or_else(|| now.date_naive()),
-        source: "manual".to_string(),
+        source: "manual".into(),
         external_id: None,
-        notes: clean_optional(req.notes),
+        notes: opt_trimmed(req.notes.as_deref()),
         created_at: now,
     };
     store.upsert_analyst_rating(&entry)?;
@@ -342,15 +319,12 @@ pub(super) async fn delete_analyst_rating<P: MarketDataProvider>(
     Path(rating_id): Path<AnalystRatingId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if !store.delete_analyst_rating(rating_id)? {
-        return Err(ApiError::NotFound(format!(
-            "analyst rating {rating_id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_analyst_rating(rating_id)?,
+        "analyst rating",
+        rating_id,
+    )
 }
-
-// ---- Research Hub Overview (Cached-First Bulk Rollup) ----
 
 #[derive(Serialize)]
 pub(super) struct ResearchOverviewRow {
@@ -362,69 +336,55 @@ pub(super) struct ResearchOverviewRow {
     fundamentals: Option<AssetFundamentals>,
 }
 
-/// Bulk cached-first summary of all assets with research coverage (thesis,
-/// journal notes, or bank ratings). Performs zero network I/O.
 pub(super) async fn get_research_overview<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<Vec<ResearchOverviewRow>>, ApiError> {
     let store = state.lock_store()?;
-    let theses = store.list_theses()?;
     let note_counts = store.count_research_notes_by_asset()?;
     let rating_counts = store.count_analyst_ratings_by_asset()?;
-
-    let mut thesis_map: HashMap<AssetId, AssetThesis> = HashMap::with_capacity(theses.len());
-    let mut covered_ids: HashSet<AssetId> = HashSet::new();
-    for t in theses {
-        covered_ids.insert(t.asset_id);
-        thesis_map.insert(t.asset_id, t);
-    }
-    for &id in note_counts.keys() {
-        covered_ids.insert(id);
-    }
-    for &id in rating_counts.keys() {
-        covered_ids.insert(id);
-    }
+    let mut thesis_map: HashMap<AssetId, AssetThesis> = store
+        .list_theses()?
+        .into_iter()
+        .map(|t| (t.asset_id, t))
+        .collect();
+    let mut covered: HashSet<AssetId> = thesis_map.keys().copied().collect();
+    covered.extend(note_counts.keys().copied());
+    covered.extend(rating_counts.keys().copied());
 
     let assets = store.list_assets()?;
-    let covered_symbols: Vec<String> = assets
+    let symbols: Vec<_> = assets
         .iter()
-        .filter(|a| covered_ids.contains(&a.id()))
+        .filter(|a| covered.contains(&a.id()))
         .map(|a| a.market_symbol().trim().to_ascii_uppercase())
         .collect();
-    let quote_map = store.list_cached_quotes_by_symbols(&covered_symbols)?;
-    let fundamentals_map = store.list_cached_fundamentals_by_symbols(&covered_symbols)?;
+    let quote_map = store.list_cached_quotes_by_symbols(&symbols)?;
+    let fund_map = store.list_cached_fundamentals_by_symbols(&symbols)?;
 
-    let mut rows = Vec::new();
-    for asset in assets {
-        if !covered_ids.contains(&asset.id()) {
-            continue;
-        }
-        let id = asset.id();
-        let sym_key = asset.market_symbol().trim().to_ascii_uppercase();
-        let quote = quote_map.get(&sym_key).cloned();
-        let fundamentals = fundamentals_map.get(&sym_key).cloned();
-        rows.push(ResearchOverviewRow {
-            asset,
-            thesis: thesis_map.remove(&id),
-            note_count: note_counts.get(&id).copied().unwrap_or(0),
-            analyst_rating_count: rating_counts.get(&id).copied().unwrap_or(0),
-            quote,
-            fundamentals,
-        });
-    }
-
-    // Most recently updated theses first, then alphabetical by ticker.
+    let mut rows: Vec<_> = assets
+        .into_iter()
+        .filter(|a| covered.contains(&a.id()))
+        .map(|asset| {
+            let id = asset.id();
+            let sym = asset.market_symbol().trim().to_ascii_uppercase();
+            ResearchOverviewRow {
+                quote: quote_map.get(&sym).cloned(),
+                fundamentals: fund_map.get(&sym).cloned(),
+                thesis: thesis_map.remove(&id),
+                note_count: note_counts.get(&id).copied().unwrap_or(0),
+                analyst_rating_count: rating_counts.get(&id).copied().unwrap_or(0),
+                asset,
+            }
+        })
+        .collect();
     rows.sort_by(|a, b| {
-        let a_ts = a.thesis.as_ref().map(|t| t.updated_at);
-        let b_ts = b.thesis.as_ref().map(|t| t.updated_at);
-        b_ts.cmp(&a_ts)
+        b.thesis
+            .as_ref()
+            .map(|t| t.updated_at)
+            .cmp(&a.thesis.as_ref().map(|t| t.updated_at))
             .then_with(|| a.asset.ticker().as_str().cmp(b.asset.ticker().as_str()))
     });
-
     Ok(Json(rows))
 }
-
-// ---- App Settings (Minimal 6A: SEC User-Agent & OpenFIGI API Key) ----
 
 const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
 const KEY_OPENFIGI_API_KEY: &str = "openfigi_api_key";
@@ -486,8 +446,7 @@ pub(super) async fn get_settings<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<AppSettingsResponse>, ApiError> {
     let store = state.lock_store()?;
-    let db_settings = store.list_settings()?;
-    Ok(Json(build_settings_response(&db_settings)))
+    Ok(Json(build_settings_response(&store.list_settings()?)))
 }
 
 fn canonical_weekday(day: chrono::Weekday) -> &'static str {
@@ -502,116 +461,145 @@ fn canonical_weekday(day: chrono::Weekday) -> &'static str {
     }
 }
 
+fn parse_bool_setting(
+    raw: Option<String>,
+    key: &'static str,
+    name: &str,
+    out: &mut Vec<(&'static str, Option<String>)>,
+) -> Result<(), ApiError> {
+    if let Some(val) = raw {
+        let lower = val.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "true" | "false") {
+            return Err(ApiError::BadRequest(format!(
+                "{name} must be 'true' or 'false'"
+            )));
+        }
+        out.push((key, Some(lower)));
+    }
+    Ok(())
+}
+
+fn parse_u64_setting(
+    raw: Option<String>,
+    key: &'static str,
+    name: &str,
+    min: u64,
+    max: u64,
+    out: &mut Vec<(&'static str, Option<String>)>,
+) -> Result<(), ApiError> {
+    if let Some(val) = raw {
+        let n: u64 = val
+            .trim()
+            .parse()
+            .map_err(|_| ApiError::BadRequest(format!("{name} must be an integer")))?;
+        if !(min..=max).contains(&n) {
+            return Err(ApiError::BadRequest(format!(
+                "{name} must be between {min} and {max}"
+            )));
+        }
+        out.push((key, Some(n.to_string())));
+    }
+    Ok(())
+}
+
+fn parse_dec_setting(
+    raw: Option<String>,
+    key: &'static str,
+    name: &str,
+    max: i64,
+    out: &mut Vec<(&'static str, Option<String>)>,
+) -> Result<(), ApiError> {
+    if let Some(val) = raw {
+        let d = Decimal::from_str(val.trim())
+            .map_err(|_| ApiError::BadRequest(format!("{name} must be a number")))?;
+        if d <= Decimal::ZERO || d > Decimal::from(max) {
+            return Err(ApiError::BadRequest(format!(
+                "{name} must be > 0 and <= {max}"
+            )));
+        }
+        out.push((key, Some(d.to_string())));
+    }
+    Ok(())
+}
+
 pub(super) async fn put_settings<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<UpdateSettingsRequest>,
 ) -> Result<Json<AppSettingsResponse>, ApiError> {
-    // Validate and canonicalize every field BEFORE writing to SQLite so an
-    // invalid later field never leaves partial updates committed.
     let mut updates: Vec<(&'static str, Option<String>)> = Vec::new();
-
     if let Some(raw_ua) = req.sec_user_agent {
-        let trimmed = raw_ua.trim();
-        if trimmed.is_empty() {
-            updates.push((KEY_SEC_USER_AGENT, None));
-        } else {
-            validate_sec_user_agent(trimmed)?;
-            updates.push((KEY_SEC_USER_AGENT, Some(trimmed.to_string())));
+        match opt_trimmed(Some(&raw_ua)) {
+            None => updates.push((KEY_SEC_USER_AGENT, None)),
+            Some(ua) => {
+                validate_sec_user_agent(&ua)?;
+                updates.push((KEY_SEC_USER_AGENT, Some(ua)));
+            }
         }
     }
-
     if let Some(raw_key) = req.openfigi_api_key {
-        let trimmed = raw_key.trim();
-        if trimmed.is_empty() {
+        let t = raw_key.trim();
+        if t.is_empty() {
             updates.push((KEY_OPENFIGI_API_KEY, None));
-        } else if !is_masked_placeholder(trimmed) {
-            if trimmed.chars().any(char::is_control) {
+        } else if !t.starts_with("****") {
+            if t.chars().any(char::is_control) {
                 return Err(ApiError::BadRequest(
                     "openfigi_api_key contains invalid control characters".into(),
                 ));
             }
-            updates.push((KEY_OPENFIGI_API_KEY, Some(trimmed.to_string())));
+            updates.push((KEY_OPENFIGI_API_KEY, Some(t.to_string())));
         }
     }
 
-    if let Some(val) = req.poller_enabled {
-        let lower = val.trim().to_ascii_lowercase();
-        if !matches!(lower.as_str(), "true" | "false") {
-            return Err(ApiError::BadRequest(
-                "poller_enabled must be 'true' or 'false'".into(),
-            ));
-        }
-        updates.push((KEY_POLLER_ENABLED, Some(lower)));
-    }
-
-    if let Some(val) = req.intraday_interval_minutes {
-        let mins: u64 = val.trim().parse().map_err(|_| {
-            ApiError::BadRequest("intraday_interval_minutes must be an integer".into())
-        })?;
-        if !(5..=1440).contains(&mins) {
-            return Err(ApiError::BadRequest(
-                "intraday_interval_minutes must be between 5 and 1440".into(),
-            ));
-        }
-        updates.push((KEY_INTRADAY_INTERVAL_MINUTES, Some(mins.to_string())));
-    }
-
-    if let Some(val) = req.trials_interval_hours {
-        let hrs: u64 = val
-            .trim()
-            .parse()
-            .map_err(|_| ApiError::BadRequest("trials_interval_hours must be an integer".into()))?;
-        if !(1..=168).contains(&hrs) {
-            return Err(ApiError::BadRequest(
-                "trials_interval_hours must be between 1 and 168".into(),
-            ));
-        }
-        updates.push((KEY_TRIALS_INTERVAL_HOURS, Some(hrs.to_string())));
-    }
-
-    if let Some(val) = req.sec_auto_sync_enabled {
-        let lower = val.trim().to_ascii_lowercase();
-        if !matches!(lower.as_str(), "true" | "false") {
-            return Err(ApiError::BadRequest(
-                "sec_auto_sync_enabled must be 'true' or 'false'".into(),
-            ));
-        }
-        updates.push((KEY_SEC_AUTO_SYNC_ENABLED, Some(lower)));
-    }
-
-    if let Some(val) = req.sec_held_interval_hours {
-        let hrs: u64 = val.trim().parse().map_err(|_| {
-            ApiError::BadRequest("sec_held_interval_hours must be an integer".into())
-        })?;
-        if !(1..=24).contains(&hrs) {
-            return Err(ApiError::BadRequest(
-                "sec_held_interval_hours must be between 1 and 24".into(),
-            ));
-        }
-        updates.push((KEY_SEC_HELD_INTERVAL_HOURS, Some(hrs.to_string())));
-    }
-
-    if let Some(val) = req.sec_watch_interval_hours {
-        let hrs: u64 = val.trim().parse().map_err(|_| {
-            ApiError::BadRequest("sec_watch_interval_hours must be an integer".into())
-        })?;
-        if !(4..=168).contains(&hrs) {
-            return Err(ApiError::BadRequest(
-                "sec_watch_interval_hours must be between 4 and 168".into(),
-            ));
-        }
-        updates.push((KEY_SEC_WATCH_INTERVAL_HOURS, Some(hrs.to_string())));
-    }
-
-    if let Some(val) = req.funds_auto_sync_enabled {
-        let lower = val.trim().to_ascii_lowercase();
-        if !matches!(lower.as_str(), "true" | "false") {
-            return Err(ApiError::BadRequest(
-                "funds_auto_sync_enabled must be 'true' or 'false'".into(),
-            ));
-        }
-        updates.push((KEY_FUNDS_AUTO_SYNC_ENABLED, Some(lower)));
-    }
+    parse_bool_setting(
+        req.poller_enabled,
+        KEY_POLLER_ENABLED,
+        "poller_enabled",
+        &mut updates,
+    )?;
+    parse_u64_setting(
+        req.intraday_interval_minutes,
+        KEY_INTRADAY_INTERVAL_MINUTES,
+        "intraday_interval_minutes",
+        5,
+        1440,
+        &mut updates,
+    )?;
+    parse_u64_setting(
+        req.trials_interval_hours,
+        KEY_TRIALS_INTERVAL_HOURS,
+        "trials_interval_hours",
+        1,
+        168,
+        &mut updates,
+    )?;
+    parse_bool_setting(
+        req.sec_auto_sync_enabled,
+        KEY_SEC_AUTO_SYNC_ENABLED,
+        "sec_auto_sync_enabled",
+        &mut updates,
+    )?;
+    parse_u64_setting(
+        req.sec_held_interval_hours,
+        KEY_SEC_HELD_INTERVAL_HOURS,
+        "sec_held_interval_hours",
+        1,
+        24,
+        &mut updates,
+    )?;
+    parse_u64_setting(
+        req.sec_watch_interval_hours,
+        KEY_SEC_WATCH_INTERVAL_HOURS,
+        "sec_watch_interval_hours",
+        4,
+        168,
+        &mut updates,
+    )?;
+    parse_bool_setting(
+        req.funds_auto_sync_enabled,
+        KEY_FUNDS_AUTO_SYNC_ENABLED,
+        "funds_auto_sync_enabled",
+        &mut updates,
+    )?;
 
     if let Some(val) = req.weekly_digest_day {
         let day = parse_weekday(val.trim()).map_err(ApiError::BadRequest)?;
@@ -620,7 +608,6 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
             Some(canonical_weekday(day).to_string()),
         ));
     }
-
     if let Some(val) = req.weekly_digest_time {
         let time = parse_hh_mm(val.trim()).map_err(ApiError::BadRequest)?;
         updates.push((
@@ -628,35 +615,31 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
             Some(time.format("%H:%M").to_string()),
         ));
     }
-
     if let Some(val) = req.weekly_digest_timezone {
-        let trimmed = val.trim();
-        let tz = parse_timezone(trimmed).map_err(ApiError::BadRequest)?;
+        let tz = parse_timezone(val.trim()).map_err(ApiError::BadRequest)?;
         updates.push((KEY_WEEKLY_DIGEST_TIMEZONE, Some(tz.name().to_string())));
     }
-
     if let Some(val) = req.weekly_digest_horizon_days {
-        let days: i64 = val.trim().parse().map_err(|_| {
+        let d: i64 = val.trim().parse().map_err(|_| {
             ApiError::BadRequest("weekly_digest_horizon_days must be an integer".into())
         })?;
-        if !(1..=90).contains(&days) {
+        if !(1..=90).contains(&d) {
             return Err(ApiError::BadRequest(
                 "weekly_digest_horizon_days must be between 1 and 90".into(),
             ));
         }
-        updates.push((KEY_WEEKLY_DIGEST_HORIZON_DAYS, Some(days.to_string())));
+        updates.push((KEY_WEEKLY_DIGEST_HORIZON_DAYS, Some(d.to_string())));
     }
-
     if let Some(val) = req.catalyst_lead_days {
-        let trimmed = val.trim();
-        let parsed: Result<Vec<i64>, _> = trimmed
+        let mut days: Vec<i64> = val
+            .trim()
             .split(',')
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().parse::<i64>())
-            .collect();
-        let mut days = parsed.map_err(|_| {
-            ApiError::BadRequest("catalyst_lead_days must be comma-separated integers".into())
-        })?;
+            .filter_map(|s| opt_trimmed(Some(s)))
+            .map(|s| s.parse::<i64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                ApiError::BadRequest("catalyst_lead_days must be comma-separated integers".into())
+            })?;
         if days.is_empty() || days.iter().any(|&d| !(0..=365).contains(&d)) {
             return Err(ApiError::BadRequest(
                 "catalyst_lead_days values must be between 0 and 365".into(),
@@ -664,56 +647,46 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
         }
         days.sort_unstable_by_key(|&d| std::cmp::Reverse(d));
         days.dedup();
-        let canonical = days
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        updates.push((KEY_CATALYST_LEAD_DAYS, Some(canonical)));
+        updates.push((
+            KEY_CATALYST_LEAD_DAYS,
+            Some(
+                days.iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ));
     }
-
-    if let Some(val) = req.runway_warning_months {
-        let d = Decimal::from_str(val.trim())
-            .map_err(|_| ApiError::BadRequest("runway_warning_months must be a number".into()))?;
-        if d <= Decimal::ZERO || d > Decimal::from(120) {
-            return Err(ApiError::BadRequest(
-                "runway_warning_months must be > 0 and <= 120".into(),
-            ));
-        }
-        updates.push((KEY_RUNWAY_WARNING_MONTHS, Some(d.to_string())));
-    }
-
-    if let Some(val) = req.price_spike_held_pct {
-        let d = Decimal::from_str(val.trim())
-            .map_err(|_| ApiError::BadRequest("price_spike_held_pct must be a number".into()))?;
-        if d <= Decimal::ZERO || d > Decimal::from(500) {
-            return Err(ApiError::BadRequest(
-                "price_spike_held_pct must be > 0 and <= 500".into(),
-            ));
-        }
-        updates.push((KEY_PRICE_SPIKE_HELD_PCT, Some(d.to_string())));
-    }
-
-    if let Some(val) = req.price_spike_watch_pct {
-        let d = Decimal::from_str(val.trim())
-            .map_err(|_| ApiError::BadRequest("price_spike_watch_pct must be a number".into()))?;
-        if d <= Decimal::ZERO || d > Decimal::from(500) {
-            return Err(ApiError::BadRequest(
-                "price_spike_watch_pct must be > 0 and <= 500".into(),
-            ));
-        }
-        updates.push((KEY_PRICE_SPIKE_WATCH_PCT, Some(d.to_string())));
-    }
+    parse_dec_setting(
+        req.runway_warning_months,
+        KEY_RUNWAY_WARNING_MONTHS,
+        "runway_warning_months",
+        120,
+        &mut updates,
+    )?;
+    parse_dec_setting(
+        req.price_spike_held_pct,
+        KEY_PRICE_SPIKE_HELD_PCT,
+        "price_spike_held_pct",
+        500,
+        &mut updates,
+    )?;
+    parse_dec_setting(
+        req.price_spike_watch_pct,
+        KEY_PRICE_SPIKE_WATCH_PCT,
+        "price_spike_watch_pct",
+        500,
+        &mut updates,
+    )?;
 
     if let Some(val) = req.pr_keywords {
-        let trimmed = val.trim();
-        if trimmed.is_empty() {
+        if val.trim().is_empty() {
             updates.push((KEY_PR_KEYWORDS, None));
         } else {
-            let tokens: Vec<&str> = trimmed
+            let tokens: Vec<_> = val
+                .trim()
                 .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter_map(|s| opt_trimmed(Some(s)))
                 .collect();
             if tokens.is_empty() {
                 return Err(ApiError::BadRequest(
@@ -724,9 +697,10 @@ pub(super) async fn put_settings<P: MarketDataProvider>(
         }
     }
 
-    let store = state.lock_store()?;
-    store.apply_settings_batch(&updates)?;
-    let db_settings = store.list_settings()?;
+    let db_settings = state.with_store(|store| {
+        store.apply_settings_batch(&updates)?;
+        Ok(store.list_settings()?)
+    })?;
     Ok(Json(build_settings_response(&db_settings)))
 }
 
@@ -746,35 +720,33 @@ fn resolved_setting_field(
 }
 
 fn build_settings_response(db: &HashMap<String, String>) -> AppSettingsResponse {
-    let resolved = ResolvedAlertSettings::from_db(db);
-    let sec_env = read_non_empty_env(ENV_SEC_USER_AGENT);
-    let sec_user_agent = match sec_env {
-        Some(val) => SettingFieldResponse {
-            value: val,
+    let r = ResolvedAlertSettings::from_db(db);
+    let f = |dk, ek, val: String| resolved_setting_field(db, dk, ek, val);
+    let sec_user_agent = match read_non_empty_env(ENV_SEC_USER_AGENT) {
+        Some(value) => SettingFieldResponse {
+            value,
             env_override: true,
             is_set: true,
         },
         None => {
-            let stored = db.get(KEY_SEC_USER_AGENT).cloned().unwrap_or_default();
-            let is_set = !stored.is_empty();
+            let value = db.get(KEY_SEC_USER_AGENT).cloned().unwrap_or_default();
+            let is_set = !value.is_empty();
             SettingFieldResponse {
-                value: stored,
+                value,
                 env_override: false,
                 is_set,
             }
         }
     };
-
-    let figi_env = read_non_empty_env(ENV_OPENFIGI_API_KEY);
-    let openfigi_api_key = match figi_env {
-        Some(val) => SettingFieldResponse {
-            value: mask_secret(&val),
+    let openfigi_api_key = match read_non_empty_env(ENV_OPENFIGI_API_KEY) {
+        Some(v) => SettingFieldResponse {
+            value: mask_secret(&v),
             env_override: true,
             is_set: true,
         },
         None => match db.get(KEY_OPENFIGI_API_KEY) {
-            Some(stored) if !stored.is_empty() => SettingFieldResponse {
-                value: mask_secret(stored),
+            Some(s) if !s.is_empty() => SettingFieldResponse {
+                value: mask_secret(s),
                 env_override: false,
                 is_set: true,
             },
@@ -785,127 +757,100 @@ fn build_settings_response(db: &HashMap<String, String>) -> AppSettingsResponse 
             },
         },
     };
-
-    let lead_days_str = resolved
-        .catalyst_lead_days
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-
     AppSettingsResponse {
         sec_user_agent,
         openfigi_api_key,
-        poller_enabled: resolved_setting_field(
-            db,
+        poller_enabled: f(
             KEY_POLLER_ENABLED,
             ENV_POLLER_ENABLED,
-            resolved.poller_enabled.to_string(),
+            r.poller_enabled.to_string(),
         ),
-        intraday_interval_minutes: resolved_setting_field(
-            db,
+        intraday_interval_minutes: f(
             KEY_INTRADAY_INTERVAL_MINUTES,
             ENV_INTRADAY_INTERVAL_MINUTES,
-            resolved.intraday_interval_minutes.to_string(),
+            r.intraday_interval_minutes.to_string(),
         ),
-        trials_interval_hours: resolved_setting_field(
-            db,
+        trials_interval_hours: f(
             KEY_TRIALS_INTERVAL_HOURS,
             ENV_TRIALS_INTERVAL_HOURS,
-            resolved.trials_interval_hours.to_string(),
+            r.trials_interval_hours.to_string(),
         ),
-        sec_auto_sync_enabled: resolved_setting_field(
-            db,
+        sec_auto_sync_enabled: f(
             KEY_SEC_AUTO_SYNC_ENABLED,
             ENV_SEC_AUTO_SYNC_ENABLED,
-            resolved.sec_auto_sync_enabled.to_string(),
+            r.sec_auto_sync_enabled.to_string(),
         ),
-        sec_held_interval_hours: resolved_setting_field(
-            db,
+        sec_held_interval_hours: f(
             KEY_SEC_HELD_INTERVAL_HOURS,
             ENV_SEC_HELD_INTERVAL_HOURS,
-            resolved.sec_held_interval_hours.to_string(),
+            r.sec_held_interval_hours.to_string(),
         ),
-        sec_watch_interval_hours: resolved_setting_field(
-            db,
+        sec_watch_interval_hours: f(
             KEY_SEC_WATCH_INTERVAL_HOURS,
             ENV_SEC_WATCH_INTERVAL_HOURS,
-            resolved.sec_watch_interval_hours.to_string(),
+            r.sec_watch_interval_hours.to_string(),
         ),
-        funds_auto_sync_enabled: resolved_setting_field(
-            db,
+        funds_auto_sync_enabled: f(
             KEY_FUNDS_AUTO_SYNC_ENABLED,
             ENV_FUNDS_AUTO_SYNC_ENABLED,
-            resolved.funds_auto_sync_enabled.to_string(),
+            r.funds_auto_sync_enabled.to_string(),
         ),
-        weekly_digest_day: resolved_setting_field(
-            db,
+        weekly_digest_day: f(
             KEY_WEEKLY_DIGEST_DAY,
             ENV_WEEKLY_DIGEST_DAY,
-            parse_weekday(&resolved.weekly_digest_day)
-                .map(|d| canonical_weekday(d).to_string())
-                .unwrap_or_else(|_| "monday".to_string()),
+            parse_weekday(&r.weekly_digest_day)
+                .map(|d| canonical_weekday(d).into())
+                .unwrap_or_else(|_| "monday".into()),
         ),
-        weekly_digest_time: resolved_setting_field(
-            db,
+        weekly_digest_time: f(
             KEY_WEEKLY_DIGEST_TIME,
             ENV_WEEKLY_DIGEST_TIME,
-            parse_hh_mm(&resolved.weekly_digest_time)
+            parse_hh_mm(&r.weekly_digest_time)
                 .map(|t| t.format("%H:%M").to_string())
-                .unwrap_or_else(|_| "08:00".to_string()),
+                .unwrap_or_else(|_| "08:00".into()),
         ),
-        weekly_digest_timezone: resolved_setting_field(
-            db,
+        weekly_digest_timezone: f(
             KEY_WEEKLY_DIGEST_TIMEZONE,
             ENV_WEEKLY_DIGEST_TIMEZONE,
-            parse_timezone(&resolved.weekly_digest_timezone)
-                .map(|tz| tz.name().to_string())
-                .unwrap_or_else(|_| "UTC".to_string()),
+            parse_timezone(&r.weekly_digest_timezone)
+                .map(|tz| tz.name().into())
+                .unwrap_or_else(|_| "UTC".into()),
         ),
-        weekly_digest_horizon_days: resolved_setting_field(
-            db,
+        weekly_digest_horizon_days: f(
             KEY_WEEKLY_DIGEST_HORIZON_DAYS,
             ENV_WEEKLY_DIGEST_HORIZON_DAYS,
-            resolved.weekly_digest_horizon_days.to_string(),
+            r.weekly_digest_horizon_days.to_string(),
         ),
-        catalyst_lead_days: resolved_setting_field(
-            db,
+        catalyst_lead_days: f(
             KEY_CATALYST_LEAD_DAYS,
             ENV_CATALYST_LEAD_DAYS,
-            lead_days_str,
+            r.catalyst_lead_days
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
         ),
-        runway_warning_months: resolved_setting_field(
-            db,
+        runway_warning_months: f(
             KEY_RUNWAY_WARNING_MONTHS,
             ENV_RUNWAY_WARNING_MONTHS,
-            resolved.runway_warning_months.to_string(),
+            r.runway_warning_months.to_string(),
         ),
-        price_spike_held_pct: resolved_setting_field(
-            db,
+        price_spike_held_pct: f(
             KEY_PRICE_SPIKE_HELD_PCT,
             ENV_PRICE_SPIKE_HELD_PCT,
-            resolved.price_spike_held_pct.to_string(),
+            r.price_spike_held_pct.to_string(),
         ),
-        price_spike_watch_pct: resolved_setting_field(
-            db,
+        price_spike_watch_pct: f(
             KEY_PRICE_SPIKE_WATCH_PCT,
             ENV_PRICE_SPIKE_WATCH_PCT,
-            resolved.price_spike_watch_pct.to_string(),
+            r.price_spike_watch_pct.to_string(),
         ),
-        pr_keywords: resolved_setting_field(
-            db,
-            KEY_PR_KEYWORDS,
-            ENV_PR_KEYWORDS,
-            resolved.pr_keywords.join(","),
-        ),
+        pr_keywords: f(KEY_PR_KEYWORDS, ENV_PR_KEYWORDS, r.pr_keywords.join(",")),
     }
 }
 
 fn read_non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    std::env::var(name).ok().and_then(|s| opt_trimmed(Some(&s)))
 }
 
 fn validate_sec_user_agent(ua: &str) -> Result<(), ApiError> {
@@ -916,8 +861,7 @@ fn validate_sec_user_agent(ua: &str) -> Result<(), ApiError> {
     }
     if !ua.contains('@') || !ua.contains('.') {
         return Err(ApiError::BadRequest(
-            "SEC EDGAR requires a contact email in User-Agent (e.g. 'TomeResearch you@example.com')"
-                .into(),
+            "SEC EDGAR requires a contact email in User-Agent (e.g. 'TomeResearch you@example.com')".into(),
         ));
     }
     Ok(())
@@ -926,36 +870,20 @@ fn validate_sec_user_agent(ua: &str) -> Result<(), ApiError> {
 fn mask_secret(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
     if chars.len() <= 4 {
-        return "****".to_string();
+        return "****".into();
     }
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("****{tail}")
-}
-
-fn is_masked_placeholder(val: &str) -> bool {
-    val.starts_with("****")
-}
-
-// ---- Shared Helpers ----
-
-fn ensure_asset_exists(
-    store: &crate::app::storage::Store,
-    asset_id: AssetId,
-) -> Result<(), ApiError> {
-    store
-        .get_asset(asset_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
-    Ok(())
 }
 
 fn parse_optional_positive_decimal(
     raw: Option<&str>,
     field: &str,
 ) -> Result<Option<Decimal>, ApiError> {
-    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(text) = opt_trimmed(raw) else {
         return Ok(None);
     };
-    let val = Decimal::from_str(text)
+    let val = Decimal::from_str(&text)
         .map_err(|_| ApiError::BadRequest(format!("invalid decimal for `{field}`: '{text}'")))?;
     if val <= Decimal::ZERO {
         return Err(ApiError::BadRequest(format!(
@@ -963,8 +891,4 @@ fn parse_optional_positive_decimal(
         )));
     }
     Ok(Some(val))
-}
-
-fn clean_optional(raw: Option<String>) -> Option<String> {
-    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }

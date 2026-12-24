@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 use chrono::{NaiveDate, Utc};
-use rust_decimal::{Decimal, dec};
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use super::CliError;
 use super::args::FundsCommand;
+use super::format::{format_compact_prefixed, truncate_ellipsis};
 use super::output::{OutputOptions, render_tsv};
+use super::{resolve_openfigi_key_cli, resolve_sec_user_agent_cli, truncate_opt};
 use crate::app::server::ResearchServices;
 use crate::app::storage::Store;
 use crate::domain::funds::{
@@ -23,11 +25,6 @@ use crate::engine::funds::{
 };
 use crate::ids::{AssetId, TrackedFundId};
 use crate::research_data::ResearchDataError;
-
-const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
-const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
-const KEY_OPENFIGI_API_KEY: &str = "openfigi_api_key";
-const ENV_OPENFIGI_API_KEY: &str = "TOME_OPENFIGI_API_KEY";
 
 #[derive(Serialize)]
 struct TrackedFundListJsonItem {
@@ -101,12 +98,7 @@ fn handle_list<W: Write>(
     out: &mut W,
 ) -> Result<(), CliError> {
     let mut funds = store.list_tracked_funds()?;
-    if let Some(lim) = limit
-        && lim > 0
-        && funds.len() > lim
-    {
-        funds.truncate(lim);
-    }
+    truncate_opt(&mut funds, limit);
     let filings = store.list_all_fund_13f_filings()?;
 
     let mut latest_period: HashMap<TrackedFundId, NaiveDate> = HashMap::new();
@@ -261,8 +253,8 @@ async fn handle_sync<W: Write>(
     out: &mut W,
 ) -> Result<(), CliError> {
     let max_quarters = quarters.clamp(1, 8);
-    let ua = resolve_sec_user_agent(store)?;
-    let openfigi_key = resolve_openfigi_key(store)?;
+    let ua = resolve_sec_user_agent_cli(store)?;
+    let openfigi_key = resolve_openfigi_key_cli(store)?;
 
     let single_target = fund_query.is_some();
     let targets: Vec<TrackedFund> = match fund_query {
@@ -305,15 +297,15 @@ async fn handle_sync<W: Write>(
 
     let mut assets = store.list_assets()?;
     assets.sort_by(|a, b| {
-        let a_us = !matches!(
-            a.exchange().trim().to_ascii_uppercase().as_str(),
-            "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
-        );
-        let b_us = !matches!(
-            b.exchange().trim().to_ascii_uppercase().as_str(),
-            "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
-        );
-        a_us.cmp(&b_us).then_with(|| a.id().cmp(&b.id()))
+        let is_non_us = |ex: &str| {
+            !matches!(
+                ex.trim().to_ascii_uppercase().as_str(),
+                "NASDAQ" | "NYSE" | "AMEX" | "NYSE ARCA" | "BATS" | "US"
+            )
+        };
+        is_non_us(a.exchange())
+            .cmp(&is_non_us(b.exchange()))
+            .then_with(|| a.id().cmp(&b.id()))
     });
     let mut ticker_to_asset: HashMap<String, AssetId> = HashMap::with_capacity(assets.len());
     for a in assets {
@@ -668,9 +660,7 @@ fn handle_consensus<W: Write>(
             }
         }
     }
-    if limit > 0 && rows.len() > limit {
-        rows.truncate(limit);
-    }
+    truncate_opt(&mut rows, (limit > 0).then_some(limit));
 
     if as_json {
         if summary {
@@ -729,7 +719,7 @@ fn handle_consensus<W: Write>(
                     r.added_count.to_string(),
                     r.trimmed_count.to_string(),
                     format_compact_usd(r.total_value_usd),
-                    truncate(&r.issuer_name, 26),
+                    truncate_ellipsis(&r.issuer_name, 26),
                     ipo_tag,
                     fund_list.join(","),
                 ]
@@ -764,7 +754,7 @@ fn handle_consensus<W: Write>(
     writeln!(out, "{}", "-".repeat(96))?;
     for r in rows {
         let sym = r.ticker.as_deref().unwrap_or(&r.cusip);
-        let issuer = truncate(&r.issuer_name, 26);
+        let issuer = truncate_ellipsis(&r.issuer_name, 26);
         let fund_list: Vec<&str> = r.funds.iter().map(|f| f.short_name.as_str()).collect();
         let ipo_suffix = r
             .ipo_status
@@ -803,60 +793,6 @@ fn handle_consensus<W: Write>(
     Ok(())
 }
 
-fn resolve_sec_user_agent(store: &Store) -> Result<String, CliError> {
-    if let Ok(env_val) = std::env::var(ENV_SEC_USER_AGENT) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    if let Some(db_val) = store.get_setting(KEY_SEC_USER_AGENT)? {
-        let trimmed = db_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    Err(CliError::Research(ResearchDataError::NotConfigured(
-        "SEC User-Agent is not configured. Set TOME_SEC_USER_AGENT or configure it in the web UI Settings.".into(),
-    )))
-}
-
-fn resolve_openfigi_key(store: &Store) -> Result<Option<String>, CliError> {
-    if let Ok(env_val) = std::env::var(ENV_OPENFIGI_API_KEY) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
-        }
-    }
-    if let Some(db_val) = store.get_setting(KEY_OPENFIGI_API_KEY)? {
-        let trimmed = db_val.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
-        }
-    }
-    Ok(None)
-}
-
 fn format_compact_usd(v: Decimal) -> String {
-    let abs = v.abs();
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    if abs >= dec!(1_000_000_000) {
-        format!("{sign}${:.2}B", (abs / dec!(1_000_000_000)).round_dp(2))
-    } else if abs >= dec!(1_000_000) {
-        format!("{sign}${:.1}M", (abs / dec!(1_000_000)).round_dp(1))
-    } else if abs >= dec!(1_000) {
-        format!("{sign}${:.1}K", (abs / dec!(1_000)).round_dp(1))
-    } else {
-        format!("{sign}${abs}")
-    }
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    format_compact_prefixed(v, "$")
 }

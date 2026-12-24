@@ -1,345 +1,286 @@
-//! Phase 8A pure engine: Pre-Catalyst Kill-Switch TPP Rubric Evaluation &
-//! Goalpost-Drift Detection (Feature #8b).
-//!
-//! Zero I/O; exact `Decimal` comparisons.
-
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::json;
 
 use crate::domain::catalyst_rubric::{
-    CatalystKillSwitchRubric, RubricBreach, RubricEvaluation, RubricRevision, RubricVerdict,
+    CatalystKillSwitchRubric, RubricBreach, RubricEvaluation, RubricRevision, RubricVerdict::*,
 };
 use crate::domain::clinical_evidence::{
-    ReadoutAnalysisPopulation, ReadoutAuditReport, TrialReadout,
+    ReadoutAnalysisPopulation::*, ReadoutAuditReport, TrialReadout,
 };
 use crate::domain::research::Catalyst;
+use crate::engine::math::pick;
 use crate::ids::RubricRevisionId;
 
-fn check_min_softened(old: Option<Decimal>, new: Option<Decimal>) -> bool {
-    match (old, new) {
-        (Some(o), Some(n)) => n < o,
-        (Some(_), None) => true,
-        _ => false,
-    }
-}
-
-fn check_max_softened(old: Option<Decimal>, new: Option<Decimal>) -> bool {
-    match (old, new) {
-        (Some(o), Some(n)) => n > o,
-        (Some(_), None) => true,
-        _ => false,
-    }
-}
-
-/// Diff an existing locked rubric against a proposed update, producing an append-only
-/// [`RubricRevision`] flagging whether any hurdle was softened.
+/// Diff an existing locked rubric against a proposed update, producing a [`RubricRevision`].
 pub fn build_rubric_revision(
-    existing: &CatalystKillSwitchRubric,
-    updated: &CatalystKillSwitchRubric,
-    catalyst: &Catalyst,
-    has_readout: bool,
+    ex: &CatalystKillSwitchRubric,
+    up: &CatalystKillSwitchRubric,
+    cat: &Catalyst,
+    has_ro: bool,
     now: DateTime<Utc>,
 ) -> Option<RubricRevision> {
-    let mut changes: Vec<serde_json::Value> = Vec::new();
-    let mut summary_parts: Vec<String> = Vec::new();
-    let mut softened = false;
+    let (mut chg, mut sum, mut soft) = (Vec::new(), Vec::new(), false);
+    let is_sf = |o: Option<Decimal>, n: Option<Decimal>, is_min: bool| match (o, n) {
+        (Some(a), Some(b)) => pick(is_min, b < a, b > a),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let fmt = |v: Option<Decimal>| v.map_or_else(|| "none".into(), |d| d.to_string());
 
-    let mut record_opt_dec =
-        |field: &str, old: Option<Decimal>, new: Option<Decimal>, is_soft: bool| {
-            if old != new {
-                if is_soft {
-                    softened = true;
-                }
-                summary_parts.push(format!(
-                    "{field}: {} -> {}{}",
-                    old.map(|d| d.to_string()).unwrap_or_else(|| "none".into()),
-                    new.map(|d| d.to_string()).unwrap_or_else(|| "none".into()),
-                    if is_soft { " (softened)" } else { "" }
-                ));
-                changes.push(json!({
-                    "field": field,
-                    "old": old.map(|d| d.to_string()),
-                    "new": new.map(|d| d.to_string()),
-                    "softened": is_soft,
-                }));
-            }
-        };
-
-    #[rustfmt::skip]
-    let dec_fields: &[(&str, Option<Decimal>, Option<Decimal>, bool)] = &[
-        ("min_delta_pp",               existing.min_delta_pp,               updated.min_delta_pp,               check_min_softened(existing.min_delta_pp, updated.min_delta_pp)),
-        ("max_hr",                     existing.max_hr,                     updated.max_hr,                     check_max_softened(existing.max_hr, updated.max_hr)),
-        ("max_p_value",                existing.max_p_value,                updated.max_p_value,                check_max_softened(existing.max_p_value, updated.max_p_value)),
-        ("max_sae_rate_pct",           existing.max_sae_rate_pct,           updated.max_sae_rate_pct,           check_max_softened(existing.max_sae_rate_pct, updated.max_sae_rate_pct)),
-        ("max_ae_discontinuation_pct", existing.max_ae_discontinuation_pct, updated.max_ae_discontinuation_pct, check_max_softened(existing.max_ae_discontinuation_pct, updated.max_ae_discontinuation_pct)),
-        ("max_dropout_imbalance_pp",   existing.max_dropout_imbalance_pp,   updated.max_dropout_imbalance_pp,   check_max_softened(existing.max_dropout_imbalance_pp, updated.max_dropout_imbalance_pp)),
-    ];
-    for &(field, old, new, is_soft) in dec_fields {
-        record_opt_dec(field, old, new, is_soft);
-    }
-
-    if existing.require_itt != updated.require_itt {
-        let is_soft = existing.require_itt && !updated.require_itt;
-        if is_soft {
-            softened = true;
+    for (f, o, n, is_min) in [
+        ("min_delta_pp", ex.min_delta_pp, up.min_delta_pp, true),
+        ("max_hr", ex.max_hr, up.max_hr, false),
+        ("max_p_value", ex.max_p_value, up.max_p_value, false),
+        (
+            "max_sae_rate_pct",
+            ex.max_sae_rate_pct,
+            up.max_sae_rate_pct,
+            false,
+        ),
+        (
+            "max_ae_discontinuation_pct",
+            ex.max_ae_discontinuation_pct,
+            up.max_ae_discontinuation_pct,
+            false,
+        ),
+        (
+            "max_dropout_imbalance_pp",
+            ex.max_dropout_imbalance_pp,
+            up.max_dropout_imbalance_pp,
+            false,
+        ),
+    ] {
+        if o != n {
+            let s = is_sf(o, n, is_min);
+            soft |= s;
+            sum.push(format!(
+                "{f}: {} -> {}{}",
+                fmt(o),
+                fmt(n),
+                pick(s, " (softened)", "")
+            ));
+            chg.push(json!({ "field": f, "old": o.map(|d| d.to_string()), "new": n.map(|d| d.to_string()), "softened": s }));
         }
-        summary_parts.push(format!(
+    }
+    if ex.require_itt != up.require_itt {
+        let s = ex.require_itt && !up.require_itt;
+        soft |= s;
+        sum.push(format!(
             "require_itt: {} -> {}{}",
-            existing.require_itt,
-            updated.require_itt,
-            if is_soft { " (softened)" } else { "" }
+            ex.require_itt,
+            up.require_itt,
+            pick(s, " (softened)", "")
         ));
-        changes.push(json!({
-            "field": "require_itt",
-            "old": existing.require_itt,
-            "new": updated.require_itt,
-            "softened": is_soft,
-        }));
+        chg.push(json!({ "field": "require_itt", "old": ex.require_itt, "new": up.require_itt, "softened": s }));
     }
-
-    if existing.action_on_hit != updated.action_on_hit
-        || existing.action_on_mixed != updated.action_on_mixed
-        || existing.action_on_kill != updated.action_on_kill
+    if (ex.action_on_hit != up.action_on_hit)
+        || (ex.action_on_mixed != up.action_on_mixed)
+        || (ex.action_on_kill != up.action_on_kill)
     {
-        summary_parts.push("action bindings updated".to_string());
-        changes.push(json!({
+        sum.push("action bindings updated".into());
+        chg.push(json!({
             "field": "actions",
-            "old": {
-                "hit": existing.action_on_hit,
-                "mixed": existing.action_on_mixed,
-                "kill": existing.action_on_kill,
-            },
-            "new": {
-                "hit": updated.action_on_hit,
-                "mixed": updated.action_on_mixed,
-                "kill": updated.action_on_kill,
-            },
-            "softened": false,
+            "old": { "hit": ex.action_on_hit, "mixed": ex.action_on_mixed, "kill": ex.action_on_kill },
+            "new": { "hit": up.action_on_hit, "mixed": up.action_on_mixed, "kill": up.action_on_kill }, "softened": false,
         }));
     }
-
-    if existing.notes != updated.notes && changes.is_empty() {
-        summary_parts.push("notes updated".to_string());
-        changes.push(json!({ "field": "notes", "softened": false }));
+    if ex.notes != up.notes && chg.is_empty() {
+        sum.push("notes updated".into());
+        chg.push(json!({ "field": "notes", "softened": false }));
     }
-
-    if changes.is_empty() {
+    if chg.is_empty() {
         return None;
     }
 
-    let days_before_catalyst = Some((catalyst.target_date - now.date_naive()).num_days());
     Some(RubricRevision {
         id: RubricRevisionId::new(),
-        rubric_id: existing.id,
-        catalyst_id: existing.catalyst_id,
+        rubric_id: ex.id,
+        catalyst_id: ex.catalyst_id,
         changed_at: now,
-        summary: summary_parts.join("; "),
-        softened_threshold: softened,
-        days_before_catalyst,
-        post_readout: has_readout,
-        diff_json: serde_json::to_string(&changes).unwrap_or_else(|_| "[]".to_string()),
+        summary: sum.join("; "),
+        softened_threshold: soft,
+        days_before_catalyst: Some((cat.target_date - now.date_naive()).num_days()),
+        post_readout: has_ro,
+        diff_json: serde_json::to_string(&chg).unwrap_or_else(|_| "[]".into()),
     })
 }
 
-/// Detect goalpost drift: threshold softening occurring within 30 days of catalyst
-/// or after a readout has already landed.
-pub fn detect_goalpost_drift(revisions: &[RubricRevision]) -> (bool, Vec<String>) {
-    let mut reasons = Vec::new();
-    for rev in revisions {
-        if !rev.softened_threshold {
-            continue;
-        }
-        if rev.post_readout {
-            reasons.push(format!(
-                "Post-readout threshold softening on {}: {}",
-                rev.changed_at.format("%Y-%m-%d"),
-                rev.summary
-            ));
-        } else if rev.days_before_catalyst.is_some_and(|d| d <= 30) {
-            reasons.push(format!(
-                "Late threshold softening ({}d before catalyst): {}",
-                rev.days_before_catalyst.unwrap_or(0),
-                rev.summary
-            ));
-        }
-    }
+/// Detect goalpost drift: threshold softening within 30d of catalyst or post-readout.
+pub fn detect_goalpost_drift(revs: &[RubricRevision]) -> (bool, Vec<String>) {
+    let reasons: Vec<_> = revs
+        .iter()
+        .filter(|r| r.softened_threshold)
+        .filter_map(|r| {
+            if r.post_readout {
+                Some(format!(
+                    "Post-readout threshold softening on {}: {}",
+                    r.changed_at.format("%Y-%m-%d"),
+                    r.summary
+                ))
+            } else if r.days_before_catalyst.is_some_and(|d| d <= 30) {
+                Some(format!(
+                    "Late threshold softening ({}d before catalyst): {}",
+                    r.days_before_catalyst.unwrap_or(0),
+                    r.summary
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
     (!reasons.is_empty(), reasons)
 }
 
-/// Deterministically evaluate a locked Kill-Switch TPP rubric against a linked readout
-/// and its revision history.
+/// Deterministically evaluate a locked Kill-Switch TPP rubric against a linked readout.
 pub fn evaluate_catalyst_rubric(
     rubric: &CatalystKillSwitchRubric,
-    revisions: &[RubricRevision],
-    readout_with_audit: Option<(&TrialReadout, &ReadoutAuditReport)>,
+    revs: &[RubricRevision],
+    ro_audit: Option<(&TrialReadout, &ReadoutAuditReport)>,
 ) -> RubricEvaluation {
-    let (goalpost_drift_detected, drift_reasons) = detect_goalpost_drift(revisions);
-
-    let Some((readout, audit)) = readout_with_audit else {
+    let (drift, drift_reasons) = detect_goalpost_drift(revs);
+    let Some((ro, au)) = ro_audit else {
         return RubricEvaluation {
-            verdict: RubricVerdict::Pending,
+            verdict: Pending,
             readout_id: None,
             readout_title: None,
             breaches: Vec::new(),
-            goalpost_drift_detected,
+            goalpost_drift_detected: drift,
             drift_reasons,
         };
     };
-
     let mut breaches = Vec::new();
-
-    if readout.primary_endpoint_met == Some(false) {
+    let mut push = |m: &str, th: String, ob: String, det: String, sev: &str| {
         breaches.push(RubricBreach {
-            metric: "Primary Endpoint".into(),
-            threshold: "Primary endpoint met".into(),
-            observed: "Missed".into(),
-            detail: "Primary endpoint reported as not met.".into(),
-            severity: "critical".into(),
+            metric: m.into(),
+            threshold: th,
+            observed: ob,
+            detail: det,
+            severity: sev.into(),
         });
+    };
+    if ro.primary_endpoint_met == Some(false) {
+        push(
+            "Primary Endpoint",
+            "Primary endpoint met".into(),
+            "Missed".into(),
+            "Primary endpoint reported as not met.".into(),
+            "critical",
+        );
     }
-
-    if let Some(max_p) = rubric.max_p_value {
-        if readout.p_value_is_nominal {
-            breaches.push(RubricBreach {
-                metric: "Alpha / Multiplicity".into(),
-                threshold: format!("p <= {max_p} (adjusted)"),
-                observed: format!(
-                    "nominal p = {}",
-                    readout
-                        .p_value
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "n/a".into())
-                ),
-                detail: "Reported p-value is nominal / unadjusted.".into(),
-                severity: "critical".into(),
-            });
-        } else if let Some(actual_p) = readout.p_value
-            && actual_p > max_p
-        {
-            breaches.push(RubricBreach {
-                metric: "p-value".into(),
-                threshold: format!("p <= {max_p}"),
-                observed: format!("p = {actual_p}"),
-                detail: format!("Observed p={actual_p} exceeds locked bar {max_p}."),
-                severity: "critical".into(),
-            });
+    if let Some(mp) = rubric.max_p_value {
+        if ro.p_value_is_nominal {
+            let ps = ro.p_value.map_or_else(|| "n/a".into(), |v| v.to_string());
+            push(
+                "Alpha / Multiplicity",
+                format!("p <= {mp} (adjusted)"),
+                format!("nominal p = {ps}"),
+                "Reported p-value is nominal / unadjusted.".into(),
+                "critical",
+            );
+        } else if let Some(ap) = ro.p_value.filter(|&p| p > mp) {
+            push(
+                "p-value",
+                format!("p <= {mp}"),
+                format!("p = {ap}"),
+                format!("Observed p={ap} exceeds locked bar {mp}."),
+                "critical",
+            );
         }
     }
-
-    if let (Some(max_hr), Some(actual_hr)) = (rubric.max_hr, readout.hazard_ratio)
-        && actual_hr > max_hr
+    if let (Some(mh), Some(ah)) = (rubric.max_hr, ro.hazard_ratio)
+        && ah > mh
     {
-        breaches.push(RubricBreach {
-            metric: "Hazard Ratio".into(),
-            threshold: format!("HR <= {max_hr}"),
-            observed: format!("HR = {actual_hr}"),
-            detail: format!("Observed HR={actual_hr} exceeds locked bar {max_hr}."),
-            severity: "critical".into(),
-        });
+        push(
+            "Hazard Ratio",
+            format!("HR <= {mh}"),
+            format!("HR = {ah}"),
+            format!("Observed HR={ah} exceeds locked bar {mh}."),
+            "critical",
+        );
     }
-
-    if let Some(min_delta) = rubric.min_delta_pp
-        && let Some(ref pe) = audit.power_estimate
-        && pe.observed_effect < min_delta
+    if let Some(md) = rubric.min_delta_pp
+        && let Some(ref pe) = au.power_estimate
+        && pe.observed_effect < md
     {
-        breaches.push(RubricBreach {
-            metric: "Effect Delta".into(),
-            threshold: format!(">= {min_delta}"),
-            observed: format!("{}", pe.observed_effect),
-            detail: format!(
-                "Observed effect {} fell short of locked hurdle {min_delta}.",
-                pe.observed_effect
+        let oe = pe.observed_effect;
+        push(
+            "Effect Delta",
+            format!(">= {md}"),
+            format!("{oe}"),
+            format!("Observed effect {oe} fell short of locked hurdle {md}."),
+            "critical",
+        );
+    }
+    if rubric.require_itt && ro.analysis_population != Itt {
+        let (ap, sev) = (
+            ro.analysis_population.as_str(),
+            pick(
+                matches!(ro.analysis_population, PostHocSubgroup | PerProtocol),
+                "critical",
+                "warning",
             ),
-            severity: "critical".into(),
-        });
+        );
+        push(
+            "Analysis Population",
+            "ITT required".into(),
+            ap.into(),
+            format!("Readout reported on '{ap}' instead of pre-specified ITT."),
+            sev,
+        );
     }
-
-    if rubric.require_itt && readout.analysis_population != ReadoutAnalysisPopulation::Itt {
-        let severity = match readout.analysis_population {
-            ReadoutAnalysisPopulation::PostHocSubgroup | ReadoutAnalysisPopulation::PerProtocol => {
-                "critical"
-            }
-            _ => "warning",
+    let max_arm =
+        |f: fn(&crate::domain::clinical_evidence::ReadoutArmResult) -> Option<Decimal>| {
+            ro.arms.iter().filter(|a| !a.is_control).filter_map(f).max()
         };
-        breaches.push(RubricBreach {
-            metric: "Analysis Population".into(),
-            threshold: "ITT required".into(),
-            observed: readout.analysis_population.as_str().to_string(),
-            detail: format!(
-                "Readout reported on '{}' instead of pre-specified ITT.",
-                readout.analysis_population.as_str()
-            ),
-            severity: severity.into(),
-        });
-    }
-
-    let max_tx_sae = readout
-        .arms
-        .iter()
-        .filter(|a| !a.is_control)
-        .filter_map(|a| a.sae_rate_pct)
-        .max();
-    if let (Some(max_sae), Some(actual_sae)) = (rubric.max_sae_rate_pct, max_tx_sae)
-        && actual_sae > max_sae
+    if let (Some(ms), Some(act)) = (rubric.max_sae_rate_pct, max_arm(|a| a.sae_rate_pct))
+        && act > ms
     {
-        breaches.push(RubricBreach {
-            metric: "SAE Rate".into(),
-            threshold: format!("<= {max_sae}%"),
-            observed: format!("{actual_sae}%"),
-            detail: format!("Treatment SAE rate {actual_sae}% breached {max_sae}% ceiling."),
-            severity: "critical".into(),
-        });
+        push(
+            "SAE Rate",
+            format!("<= {ms}%"),
+            format!("{act}%"),
+            format!("Treatment SAE rate {act}% breached {ms}% ceiling."),
+            "critical",
+        );
     }
-
-    let max_tx_ae_disc = readout
-        .arms
-        .iter()
-        .filter(|a| !a.is_control)
-        .filter_map(|a| a.ae_discontinuation_pct)
-        .max();
-    if let (Some(max_disc), Some(actual_disc)) = (rubric.max_ae_discontinuation_pct, max_tx_ae_disc)
-        && actual_disc > max_disc
+    if let (Some(md), Some(act)) = (
+        rubric.max_ae_discontinuation_pct,
+        max_arm(|a| a.ae_discontinuation_pct),
+    ) && act > md
     {
-        breaches.push(RubricBreach {
-            metric: "AE Discontinuation".into(),
-            threshold: format!("<= {max_disc}%"),
-            observed: format!("{actual_disc}%"),
-            detail: format!(
-                "Treatment AE discontinuation {actual_disc}% breached {max_disc}% ceiling."
-            ),
-            severity: "critical".into(),
-        });
+        push(
+            "AE Discontinuation",
+            format!("<= {md}%"),
+            format!("{act}%"),
+            format!("Treatment AE discontinuation {act}% breached {md}% ceiling."),
+            "critical",
+        );
     }
-
-    if let (Some(max_imb), Some(actual_imb)) =
-        (rubric.max_dropout_imbalance_pp, audit.dropout_imbalance_pp)
-        && actual_imb > max_imb
+    if let (Some(mi), Some(ai)) = (rubric.max_dropout_imbalance_pp, au.dropout_imbalance_pp)
+        && ai > mi
     {
-        breaches.push(RubricBreach {
-            metric: "Dropout Imbalance".into(),
-            threshold: format!("<= {max_imb}pp"),
-            observed: format!("{actual_imb}pp"),
-            detail: format!("Arm dropout imbalance {actual_imb}pp breached {max_imb}pp ceiling."),
-            severity: "warning".into(),
-        });
+        push(
+            "Dropout Imbalance",
+            format!("<= {mi}pp"),
+            format!("{ai}pp"),
+            format!("Arm dropout imbalance {ai}pp breached {mi}pp ceiling."),
+            "warning",
+        );
     }
-
-    let has_critical = breaches.iter().any(|b| b.severity == "critical");
-    let verdict = if has_critical {
-        RubricVerdict::KillSwitchTripped
+    let verdict = if breaches.iter().any(|b| b.severity == "critical") {
+        KillSwitchTripped
     } else if !breaches.is_empty() {
-        RubricVerdict::MixedBoundary
+        MixedBoundary
     } else {
-        RubricVerdict::ThesisConfirmed
+        ThesisConfirmed
     };
-
     RubricEvaluation {
         verdict,
-        readout_id: Some(readout.id),
-        readout_title: Some(readout.title.clone()),
+        readout_id: Some(ro.id),
+        readout_title: Some(ro.title.clone()),
         breaches,
-        goalpost_drift_detected,
+        goalpost_drift_detected: drift,
         drift_reasons,
     }
 }
@@ -348,10 +289,10 @@ pub fn evaluate_catalyst_rubric(
 mod tests {
     use super::*;
     use crate::domain::clinical_evidence::{ReadoutArmResult, ReadoutEndpointType, ReadoutSource};
-    use crate::domain::research::{CatalystImpact, CatalystOutcome, CatalystType, DatePrecision};
+    use crate::domain::research::{CatalystType, DatePrecision};
     use crate::engine::clinical_evidence::audit_trial_readout;
+    use crate::engine::test_fixtures::{catalyst, ymd};
     use crate::ids::{AssetId, CatalystId, CatalystRubricId, ClinicalTrialId, TrialReadoutId};
-    use chrono::NaiveDate;
     use rust_decimal::dec;
 
     fn sample_rubric() -> CatalystKillSwitchRubric {
@@ -383,49 +324,40 @@ mod tests {
 
     #[test]
     fn late_threshold_softening_triggers_goalpost_drift() {
-        let orig = sample_rubric();
-        let mut softened = orig.clone();
-        softened.max_hr = Some(dec!(0.85)); // softened from 0.75 -> 0.85
-
-        let now = NaiveDate::from_ymd_opt(2026, 6, 15)
-            .unwrap()
-            .and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_utc();
+        let (orig, now) = (
+            sample_rubric(),
+            ymd(2026, 6, 15).and_hms_opt(12, 0, 0).unwrap().and_utc(),
+        );
+        let soft = CatalystKillSwitchRubric {
+            max_hr: Some(dec!(0.85)),
+            ..orig.clone()
+        };
         let cat = Catalyst {
             id: orig.catalyst_id,
-            asset_id: orig.asset_id,
-            program_id: None,
-            trial_id: None,
-            title: "Ph3 OS readout".into(),
-            catalyst_type: CatalystType::Phase3Readout,
             date_precision: DatePrecision::Exact,
-            target_date: NaiveDate::from_ymd_opt(2026, 6, 30).unwrap(),
-            date_label: "2026-06-30".into(),
-            impact: CatalystImpact::Binary,
-            outcome: CatalystOutcome::Upcoming,
-            outcome_notes: String::new(),
-            source: "manual".into(),
-            external_id: None,
-            notes: String::new(),
-            created_at: now,
-            updated_at: now,
+            ..catalyst(orig.asset_id, "Ph3 OS readout", ymd(2026, 6, 30))
         };
-
-        let rev = build_rubric_revision(&orig, &softened, &cat, false, now).expect("revision");
-        assert!(rev.softened_threshold);
-        assert_eq!(rev.days_before_catalyst, Some(15));
-        let eval = evaluate_catalyst_rubric(&softened, &[rev], None);
-        assert!(eval.goalpost_drift_detected);
-        assert_eq!(eval.verdict, RubricVerdict::Pending);
+        let _ = CatalystType::Phase3Readout;
+        let rev = build_rubric_revision(&orig, &soft, &cat, false, now).unwrap();
+        let eval = evaluate_catalyst_rubric(&soft, std::slice::from_ref(&rev), None);
+        assert!(
+            rev.softened_threshold
+                && rev.days_before_catalyst == Some(15)
+                && eval.goalpost_drift_detected
+                && eval.verdict == Pending
+        );
     }
 
     #[test]
     fn breached_hr_and_post_hoc_trips_kill_switch() {
-        let mut rubric = sample_rubric();
-        rubric.min_delta_pp = None;
-        let now = Utc::now();
-        let readout = TrialReadout {
+        let (rubric, now) = (
+            CatalystKillSwitchRubric {
+                min_delta_pp: None,
+                ..sample_rubric()
+            },
+            Utc::now(),
+        );
+        let ro = TrialReadout {
             id: TrialReadoutId::new(),
             trial_id: ClinicalTrialId::new(),
             asset_id: rubric.asset_id,
@@ -437,7 +369,7 @@ mod tests {
             is_interim: false,
             primary_endpoint_name: "OS".into(),
             endpoint_type: ReadoutEndpointType::TimeToEvent,
-            analysis_population: ReadoutAnalysisPopulation::PostHocSubgroup,
+            analysis_population: PostHocSubgroup,
             effect_size_label: "HR 0.82".into(),
             hazard_ratio: Some(dec!(0.82)),
             ci_lower: Some(dec!(0.68)),
@@ -468,15 +400,12 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let audit = audit_trial_readout(&readout);
-        let eval = evaluate_catalyst_rubric(&rubric, &[], Some((&readout, &audit)));
-        assert_eq!(eval.verdict, RubricVerdict::KillSwitchTripped);
-        assert!(eval.breaches.iter().any(|b| b.metric == "Hazard Ratio"));
+        let eval = evaluate_catalyst_rubric(&rubric, &[], Some((&ro, &audit_trial_readout(&ro))));
         assert!(
-            eval.breaches
-                .iter()
-                .any(|b| b.metric == "Analysis Population")
+            eval.verdict == KillSwitchTripped
+                && ["Hazard Ratio", "Analysis Population", "SAE Rate"]
+                    .iter()
+                    .all(|m| eval.breaches.iter().any(|b| b.metric == *m))
         );
-        assert!(eval.breaches.iter().any(|b| b.metric == "SAE Rate"));
     }
 }

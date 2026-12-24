@@ -74,29 +74,26 @@ pub(super) async fn list_transactions<P: MarketDataProvider>(
 ) -> Result<Json<Vec<TransactionEntry>>, ApiError> {
     let store = state.lock_store()?;
     ensure_portfolio_exists(&store, portfolio_id)?;
-
     let txs = store.list_transactions(Some(portfolio_id), query.asset_id)?;
     let assets: HashMap<AssetId, Asset> = store
         .list_assets()?
         .into_iter()
         .map(|a| (a.id(), a))
         .collect();
-
-    let entries = txs
-        .into_iter()
-        .map(|tx| {
-            let asset = assets.get(&tx.asset_id());
-            TransactionEntry {
-                asset_ticker: asset
-                    .map(|a| a.ticker().to_string())
-                    .unwrap_or_else(|| tx.asset_id().to_string()),
-                asset_currency: asset.map(|a| a.currency()).unwrap_or(Currency::Usd),
-                transaction: tx,
-            }
-        })
-        .collect();
-
-    Ok(Json(entries))
+    Ok(Json(
+        txs.into_iter()
+            .map(|transaction| {
+                let asset = assets.get(&transaction.asset_id());
+                TransactionEntry {
+                    asset_ticker: asset
+                        .map(|a| a.ticker().to_string())
+                        .unwrap_or_else(|| transaction.asset_id().to_string()),
+                    asset_currency: asset.map(|a| a.currency()).unwrap_or(Currency::Usd),
+                    transaction,
+                }
+            })
+            .collect(),
+    ))
 }
 
 pub(super) async fn create_transaction<P: MarketDataProvider>(
@@ -104,11 +101,7 @@ pub(super) async fn create_transaction<P: MarketDataProvider>(
     Path(portfolio_id): Path<PortfolioId>,
     Json(req): Json<CreateTransactionRequest>,
 ) -> Result<(StatusCode, Json<Transaction>), ApiError> {
-    {
-        let store = state.lock_store()?;
-        ensure_portfolio_exists(&store, portfolio_id)?;
-    }
-
+    state.with_store(|s| ensure_portfolio_exists(s, portfolio_id))?;
     let is_buy = matches!(req.details, CreateTransactionKind::Buy { .. });
     let tx_type = match req.details {
         CreateTransactionKind::Buy {
@@ -124,7 +117,6 @@ pub(super) async fn create_transaction<P: MarketDataProvider>(
         CreateTransactionKind::Dividend { amount, tax } => TransactionType::dividend(amount, tax)?,
         CreateTransactionKind::Split { ratio } => TransactionType::split(ratio)?,
     };
-
     let asset = resolve_asset_for_tx(
         &state,
         req.asset_id,
@@ -133,7 +125,6 @@ pub(super) async fn create_transaction<P: MarketDataProvider>(
         is_buy && !req.no_lookup,
     )
     .await?;
-
     let date = req.date.unwrap_or_else(|| Utc::now().date_naive());
     let mut tx = Transaction::new(portfolio_id, asset.id(), date, tx_type, req.notes)?;
     if let Some(rate) = req.fx_rate {
@@ -145,7 +136,6 @@ pub(super) async fn create_transaction<P: MarketDataProvider>(
     existing.push(tx.clone());
     build_holdings(&existing)?;
     store.upsert_transaction(&tx)?;
-
     Ok((StatusCode::CREATED, Json(tx)))
 }
 
@@ -155,12 +145,10 @@ pub(super) async fn delete_transaction<P: MarketDataProvider>(
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
     ensure_portfolio_exists(&store, portfolio_id)?;
-
     let tx = store
         .get_transaction(tx_id)?
         .filter(|t| t.portfolio_id() == portfolio_id)
         .ok_or_else(|| ApiError::NotFound(format!("transaction {tx_id} not found")))?;
-
     store.delete_transaction(tx.id())?;
     Ok(StatusCode::NO_CONTENT)
 }

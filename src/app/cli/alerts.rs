@@ -24,7 +24,7 @@ use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 
 use super::output::{OutputOptions, render_tsv, sanitize_tsv_cell};
-use super::{AlertsCommand, CliError, require_existing_asset};
+use super::{AlertsCommand, CliError, require_existing_asset, truncate_opt};
 
 #[derive(Serialize)]
 struct CompactAlertItem {
@@ -100,23 +100,21 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 return Ok(());
             }
 
+            let state_tag = |unread: bool| if unread { "UNREAD" } else { "READ" };
+            let sym_for = |id: Option<AssetId>| {
+                id.and_then(|aid| asset_tickers.get(&aid).cloned())
+                    .unwrap_or_else(|| "—".into())
+            };
+
             if output.compact {
                 let rows: Vec<Vec<String>> = alerts
                     .into_iter()
                     .map(|a| {
-                        let sym = a
-                            .asset_id
-                            .and_then(|id| asset_tickers.get(&id).cloned())
-                            .unwrap_or_else(|| "—".into());
                         vec![
                             a.triggered_at.date_naive().to_string(),
-                            if a.read_at.is_none() {
-                                "UNREAD".into()
-                            } else {
-                                "READ".into()
-                            },
+                            state_tag(a.read_at.is_none()).into(),
                             a.severity.as_str().to_string(),
-                            sym,
+                            sym_for(a.asset_id),
                             a.kind.as_str().to_string(),
                             a.title,
                         ]
@@ -140,21 +138,13 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             )?;
             writeln!(out, "{}", "-".repeat(96))?;
             for a in alerts {
-                let sym = a
-                    .asset_id
-                    .and_then(|id| asset_tickers.get(&id).cloned())
-                    .unwrap_or_else(|| "—".into());
                 writeln!(
                     out,
                     "{:<10} {:<6} {:<8} {:<8} {:<16} {}",
                     a.triggered_at.date_naive(),
-                    if a.read_at.is_none() {
-                        "UNREAD"
-                    } else {
-                        "READ"
-                    },
+                    state_tag(a.read_at.is_none()),
                     a.severity.as_str(),
-                    sym,
+                    sym_for(a.asset_id),
                     a.kind.as_str(),
                     a.title
                 )?;
@@ -325,12 +315,7 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                 push_errors,
                 alerts: inserted,
             };
-            if let Some(lim) = limit
-                && lim > 0
-                && report.alerts.len() > lim
-            {
-                report.alerts.truncate(lim);
-            }
+            truncate_opt(&mut report.alerts, limit);
 
             if as_json {
                 if summary {

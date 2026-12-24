@@ -12,7 +12,6 @@ use crate::domain::research::IpoStatus;
 use crate::ids::AssetId;
 
 string_enum! {
-    /// Evaluation status for an individual scorecard rule.
     #[derive(Default)]
     pub enum RuleStatus {
         Pass => ("pass", "Pass"),
@@ -25,7 +24,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Degree of automation for evaluating a scorecard rule.
     pub enum RuleAutomation {
         Auto => "auto",
         SemiAuto => "semi_auto",
@@ -35,7 +33,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Canonical identifier for each of the 7 biotech investment scorecard rules.
     #[derive(PartialOrd, Ord)]
     pub enum ScorecardRuleKey {
         Rule1Dominance => "rule_1_dominance",
@@ -108,7 +105,6 @@ impl FromStr for ScorecardRuleKey {
     }
 }
 
-/// Optional manual override and rule-specific diligence notes persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScorecardRuleOverride {
     pub asset_id: AssetId,
@@ -128,7 +124,6 @@ pub struct ScorecardRuleOverride {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Evaluated output for a single scorecard rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScorecardRuleResult {
     pub rule_key: ScorecardRuleKey,
@@ -145,7 +140,6 @@ pub struct ScorecardRuleResult {
     pub manual_override: Option<ScorecardRuleOverride>,
 }
 
-/// Full 7-rule scorecard for a biotech asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvestmentScorecard {
     pub asset_id: AssetId,
@@ -165,7 +159,6 @@ pub struct InvestmentScorecard {
     pub ipo_status: Option<IpoStatus>,
 }
 
-/// Compact summary embedded in `BiotechMatrixRow` and Opportunity Discovery cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScorecardCompactSummary {
     pub pass_count: usize,
@@ -175,7 +168,6 @@ pub struct ScorecardCompactSummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub overall_score_pct: Option<Decimal>,
     pub overall_grade: String,
-    /// Ordered rule statuses for Rules 1..=7.
     pub rule_statuses: Vec<RuleStatus>,
 }
 

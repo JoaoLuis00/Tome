@@ -1,1465 +1,1058 @@
-//! Phase 9B Feature #7 deterministic engine:
-//! - Modality-to-Target Fit Kill-Switch Matrix (`evaluate_modality_fit`)
-//! - Genetic Directionality & PheWAS On-Target Toxicity Preview
-//!   (`evaluate_genetic_directionality`, `preview_phewas_on_target_tox`)
-//! - Oncology 2-Hop Escape-Pathway Stress Tester (`stress_test_escape_pathways`)
-//!
-//! Pure, stateless, deterministic Rust — zero I/O, zero LLM, `Decimal` math only.
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use rust_decimal::Decimal;
-use rust_decimal::dec;
+use rust_decimal::{Decimal, dec};
 
-use crate::domain::clinical_evidence::TherapeuticArea;
+use crate::domain::clinical_evidence::TherapeuticArea as Area;
 use crate::domain::modality_fit::{
-    AdcFitParams, BiologicFitParams, DeliveryTissueRoute, DirectionalityCheckResult,
-    DirectionalityConcordance, EscapeDefenseStatus, EscapePathwayStressTest, EscapeRouteCategory,
-    EscapeRouteRank, EscapeStressTestInput, EscapeStressTestStatus, KillSwitchCategory,
-    ModalityFitAssessment, ModalityFitInput, ModalityFitVerdict, ModalityKillSwitchFlag,
-    MrnaTurnoverRate, OligoFitParams, PathwayEdgeKind, PathwayInteractionEdge, PhewasAssociation,
-    PhewasToxPreview, PhewasToxSignal, ProtacFitParams, TargetFunctionClass, TargetLocalization,
-    TumorVsNormalExpression,
+    EscapeDefenseStatus as EDS, EscapeRouteCategory as ERC, KillSwitchCategory as KS,
+    ModalityFitVerdict as MFV, TargetFunctionClass as TF, TargetLocalization as TL, *,
 };
-use crate::domain::protocol_forensics::{ForensicsSeverity, RiskTier};
+use crate::domain::protocol_forensics::{ForensicsSeverity::*, RiskTier as RT};
 use crate::domain::research::DrugModality;
-use crate::domain::safety_forensics::{ExpressionLevel, NormalTissueExpression};
-use crate::domain::target_biology::{
-    GeneticDirectionality, TargetActionType, TargetGeneticConstraint, TargetSafetyLiability,
-};
+use crate::domain::safety_forensics::{ExpressionLevel as EL, NormalTissueExpression};
+use crate::domain::target_biology::{GeneticDirectionality as GD, TargetActionType as TA, *};
+use crate::engine::math::{has_pipe, pick};
 
-/// Vital normal organs where high target expression creates acute on-target
-/// off-tumor toxicity or antigen-sink liabilities for cytotoxic/T-cell modalities.
-const VITAL_ORGANS: &[&str] = &[
-    "heart",
-    "cardiac",
-    "lung",
-    "pulmonary",
-    "liver",
-    "hepatic",
-    "brain",
-    "cns",
-    "nervous system",
-    "kidney",
-    "renal",
-    "bone marrow",
-    "hematopoietic",
-    "gastrointestinal",
-    "colon",
-    "intestine",
-    "eye",
-    "cornea",
-    "retina",
-    "skin",
-];
-
-fn is_vital_organ(organ: &str) -> bool {
-    let lower = organ.trim().to_ascii_lowercase();
-    VITAL_ORGANS.iter().any(|v| lower.contains(v))
+fn is_vital(o: &str) -> bool {
+    has_pipe(
+        &o.trim().to_ascii_lowercase(),
+        "heart|cardiac|lung|pulmonary|liver|hepatic|brain|cns|nervous system|kidney|renal|bone marrow|hematopoietic|gastrointestinal|colon|intestine|eye|cornea|retina|skin",
+    )
 }
-
-fn normalize_symbol(raw: &str) -> String {
+fn norm_sym(raw: &str) -> String {
     raw.trim().to_ascii_uppercase()
 }
 
-// ---------------------------------------------------------------------------
-// 1. Genetic Directionality Concordance
-// ---------------------------------------------------------------------------
-
-/// Verify LoF vs. GoF human-genetics polarity concordance against the program's
-/// pharmacological [`TargetActionType`].
-///
-/// Flags:
-/// - Inhibitor / Antagonist / Degrader / GeneSilencer / Antibody on `LossOfFunctionDisease`
-///   as a hard `DiscordantKillSwitch`.
-/// - Agonist on `GainOfFunctionInhibit` or `LossOfFunctionProtect` as `DiscordantKillSwitch`.
 #[must_use]
-pub fn evaluate_genetic_directionality(
-    directionality: GeneticDirectionality,
-    action_type: TargetActionType,
-) -> DirectionalityCheckResult {
-    if directionality == GeneticDirectionality::Unverified {
-        return DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::Unverified,
-            rationale: format!(
-                "Human genetic directionality is unverified for {} action; causal polarity cannot be confirmed.",
-                action_type.label()
+pub fn evaluate_genetic_directionality(gd: GD, act: TA) -> DirectionalityCheckResult {
+    use DirectionalityConcordance::*;
+    let mk = |c, r| DirectionalityCheckResult {
+        genetic_directionality: gd,
+        action_type: act,
+        concordance: c,
+        rationale: r,
+    };
+    let (al, gl, gs) = (act.label(), gd.label(), gd.as_str());
+    if gd == GD::Unverified {
+        return mk(
+            Unverified,
+            format!(
+                "Human genetic directionality is unverified for {al} action; causal polarity cannot be confirmed."
             ),
-        };
+        );
     }
-
-    let is_antagonistic = matches!(
-        action_type,
-        TargetActionType::Inhibitor
-            | TargetActionType::Antagonist
-            | TargetActionType::Degrader
-            | TargetActionType::GeneSilencer
-            | TargetActionType::Antibody
+    let ant = matches!(
+        act,
+        TA::Inhibitor | TA::Antagonist | TA::Degrader | TA::GeneSilencer | TA::Antibody
     );
-    let is_agonistic = matches!(action_type, TargetActionType::Agonist);
-
-    match (directionality, is_antagonistic, is_agonistic) {
-        (GeneticDirectionality::LossOfFunctionDisease, true, _) => DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::DiscordantKillSwitch,
-            rationale: format!(
-                "Polarity mismatch: human genetics indicates loss-of-function causes disease, but program uses {} (inhibitory/depleting) action.",
-                action_type.label()
-            ),
-        },
-        (
-            GeneticDirectionality::GainOfFunctionInhibit
-            | GeneticDirectionality::LossOfFunctionProtect,
-            _,
-            true,
-        ) => DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::DiscordantKillSwitch,
-            rationale: format!(
-                "Polarity mismatch: human genetics indicates {} ({}) supports inhibition/silencing, but program uses Agonist activation.",
-                directionality.label(),
-                directionality.as_str()
-            ),
-        },
-        (
-            GeneticDirectionality::GainOfFunctionInhibit
-            | GeneticDirectionality::LossOfFunctionProtect,
-            true,
-            _,
-        ) => DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::Concordant,
-            rationale: format!(
-                "Polarity concordant: {} aligns with {} pharmacology.",
-                directionality.label(),
-                action_type.label()
-            ),
-        },
-        (GeneticDirectionality::LossOfFunctionDisease, _, true) => DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::Concordant,
-            rationale: "Polarity concordant: LoF disease-causing genetics supports Agonist / functional restoration."
-                .into(),
-        },
-        // Binder (e.g., ADC target), Modulator, Other
-        _ => DirectionalityCheckResult {
-            genetic_directionality: directionality,
-            action_type,
-            concordance: DirectionalityConcordance::Concordant,
-            rationale: format!(
-                "Verified genetics ({}) paired with {} action (non-strict polarity class; confirm mechanistic relevance).",
-                directionality.label(),
-                action_type.label()
-            ),
-        },
+    let ag = act == TA::Agonist;
+    match (gd, ant, ag) {
+        (GD::LossOfFunctionDisease, true, _) => mk(DiscordantKillSwitch, format!("Polarity mismatch: human genetics indicates loss-of-function causes disease, but program uses {al} (inhibitory/depleting) action.")),
+        (GD::GainOfFunctionInhibit | GD::LossOfFunctionProtect, _, true) => mk(DiscordantKillSwitch, format!("Polarity mismatch: human genetics indicates {gl} ({gs}) supports inhibition/silencing, but program uses Agonist activation.")),
+        (GD::GainOfFunctionInhibit | GD::LossOfFunctionProtect, true, _) => mk(Concordant, format!("Polarity concordant: {gl} aligns with {al} pharmacology.")),
+        (GD::LossOfFunctionDisease, _, true) => mk(Concordant, "Polarity concordant: LoF disease-causing genetics supports Agonist / functional restoration.".into()),
+        _ => mk(Concordant, format!("Verified genetics ({gl}) paired with {al} action (non-strict polarity class; confirm mechanistic relevance).")),
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Deterministic PheWAS / Human-Genetics On-Target Toxicity Preview
-// ---------------------------------------------------------------------------
-
-/// Synthesize a deterministic on-target toxicity preview from PheWAS associations,
-/// Open Targets safety liabilities, vital-organ normal tissue expression, and
-/// gnomAD genetic constraint (`pLI` / `LOEUF`).
 #[must_use]
 pub fn preview_phewas_on_target_tox(
-    target_symbol: &str,
-    phewas_associations: &[PhewasAssociation],
-    safety_liabilities: &[TargetSafetyLiability],
-    normal_tissues: &[NormalTissueExpression],
-    genetic_constraint: Option<&TargetGeneticConstraint>,
+    tgt: &str,
+    assocs: &[PhewasAssociation],
+    liabs: &[TargetSafetyLiability],
+    nts: &[NormalTissueExpression],
+    gc: Option<&TargetGeneticConstraint>,
 ) -> PhewasToxPreview {
-    let symbol = normalize_symbol(target_symbol);
-    let mut signals: Vec<PhewasToxSignal> = Vec::new();
-    let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
-
-    // 1. PheWAS associations
-    for assoc in phewas_associations {
-        let organ = if assoc.organ_system.trim().is_empty() {
-            "systemic".to_string()
-        } else {
-            assoc.organ_system.trim().to_ascii_lowercase()
-        };
-        let pheno = assoc.phenotype.trim().to_string();
-        if pheno.is_empty() {
-            continue;
-        }
-        let genome_wide_sig = assoc.p_value_neg_log10.is_some_and(|p| p >= dec!(7.3));
-        let suggestive_sig = assoc.p_value_neg_log10.is_some_and(|p| p >= dec!(5.0));
-        let is_protective = assoc
-            .effect_direction
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains("protect"));
-
-        if is_protective && !assoc.is_severe_adverse {
-            continue;
-        }
-
-        let severity = if assoc.is_severe_adverse && (genome_wide_sig || is_vital_organ(&organ)) {
-            ForensicsSeverity::Critical
-        } else if assoc.is_severe_adverse || genome_wide_sig {
-            ForensicsSeverity::Warning
-        } else if suggestive_sig {
-            ForensicsSeverity::Info
-        } else {
-            continue;
-        };
-
-        let key = (organ.clone(), pheno.to_ascii_lowercase());
-        if seen_keys.insert(key) {
-            let p_note = assoc
-                .p_value_neg_log10
-                .map(|p| format!(" (-log10 p = {p})"))
-                .unwrap_or_default();
-            let src = if assoc.source.trim().is_empty() {
-                "phewas".to_string()
-            } else {
-                assoc.source.trim().to_string()
-            };
-            signals.push(PhewasToxSignal {
-                organ_system: organ.clone(),
-                phenotype: pheno.clone(),
-                severity,
+    let sym = norm_sym(tgt);
+    let (mut sigs, mut seen) = (Vec::new(), BTreeSet::new());
+    let mut add = |org: String, ph: String, sv, src: String, r: String| {
+        if seen.insert((org.clone(), ph.to_ascii_lowercase())) {
+            sigs.push(PhewasToxSignal {
+                organ_system: org,
+                phenotype: ph,
+                severity: sv,
                 evidence_source: src,
-                rationale: format!(
-                    "Human PheWAS links {symbol} to {pheno} in {organ}{p_note}; monitor for on-target class toxicity."
-                ),
+                rationale: r,
             });
         }
-    }
-
-    // 2. Open Targets / curated target safety liabilities
-    for liab in safety_liabilities {
-        let event = liab.event.trim();
-        if event.is_empty() {
+    };
+    for a in assocs {
+        let org = pick(
+            a.organ_system.trim().is_empty(),
+            "systemic".into(),
+            a.organ_system.trim().to_ascii_lowercase(),
+        );
+        let ph = a.phenotype.trim();
+        let (gw, sug) = (
+            a.p_value_neg_log10.is_some_and(|p| p >= dec!(7.3)),
+            a.p_value_neg_log10.is_some_and(|p| p >= dec!(5.0)),
+        );
+        if ph.is_empty()
+            || (a
+                .effect_direction
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains("protect"))
+                && !a.is_severe_adverse)
+        {
             continue;
         }
-        let organ = liab
+        let sv = if a.is_severe_adverse && (gw || is_vital(&org)) {
+            Critical
+        } else if a.is_severe_adverse || gw {
+            Warning
+        } else if sug {
+            Info
+        } else {
+            continue;
+        };
+        let pn = a
+            .p_value_neg_log10
+            .map_or_else(String::new, |p| format!(" (-log10 p = {p})"));
+        let src = pick(a.source.trim().is_empty(), "phewas", a.source.trim()).into();
+        let r = format!(
+            "Human PheWAS links {sym} to {ph} in {org}{pn}; monitor for on-target class toxicity."
+        );
+        add(org, ph.into(), sv, src, r);
+    }
+    for l in liabs {
+        let ev = l.event.trim();
+        if ev.is_empty() {
+            continue;
+        }
+        let org = l
             .tissues
             .first()
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "systemic".to_string());
-        let severity = if is_vital_organ(&organ) {
-            ForensicsSeverity::Critical
-        } else {
-            ForensicsSeverity::Warning
-        };
-        let key = (organ.clone(), event.to_ascii_lowercase());
-        if seen_keys.insert(key) {
-            signals.push(PhewasToxSignal {
-                organ_system: organ.clone(),
-                phenotype: event.to_string(),
-                severity,
-                evidence_source: liab
-                    .datasource
-                    .clone()
-                    .unwrap_or_else(|| "open_targets_safety".into()),
-                rationale: format!(
-                    "Curated target safety liability for {symbol}: {event} ({organ})."
-                ),
-            });
-        }
+            .unwrap_or_else(|| "systemic".into());
+        let sv = pick(is_vital(&org), Critical, Warning);
+        let r = format!("Curated target safety liability for {sym}: {ev} ({org}).");
+        add(
+            org,
+            ev.into(),
+            sv,
+            l.datasource
+                .clone()
+                .unwrap_or_else(|| "open_targets_safety".into()),
+            r,
+        );
     }
-
-    // 3. Vital-organ high normal-tissue expression preview
-    for nt in normal_tissues {
-        if !is_vital_organ(&nt.organ) {
-            continue;
-        }
-        let high_protein = nt.protein_level == Some(ExpressionLevel::High);
-        let high_rna = nt.rna_tpm.is_some_and(|tpm| tpm >= dec!(50));
-        if !high_protein && !high_rna {
-            continue;
-        }
-        let organ = nt.organ.trim().to_ascii_lowercase();
-        let pheno = format!("High normal {} expression", nt.tissue_name.trim());
-        let key = (organ.clone(), pheno.to_ascii_lowercase());
-        if seen_keys.insert(key) {
-            let tpm_note = nt
-                .rna_tpm
-                .map(|t| format!(" (RNA {t} TPM)"))
-                .unwrap_or_default();
-            signals.push(PhewasToxSignal {
-                organ_system: organ.clone(),
-                phenotype: pheno,
-                severity: ForensicsSeverity::Warning,
-                evidence_source: nt.source.clone(),
-                rationale: format!(
-                    "Elevated baseline {symbol} expression in vital organ {}{tpm_note} creates on-target toxicity liability.",
-                    nt.tissue_name.trim()
-                ),
-            });
-        }
+    for nt in nts.iter().filter(|n| {
+        is_vital(&n.organ)
+            && (n.protein_level == Some(EL::High) || n.rna_tpm.is_some_and(|t| t >= dec!(50)))
+    }) {
+        let tm = nt.tissue_name.trim();
+        let (org, ph) = (
+            nt.organ.trim().to_ascii_lowercase(),
+            format!("High normal {tm} expression"),
+        );
+        let tn = nt
+            .rna_tpm
+            .map_or_else(String::new, |t| format!(" (RNA {t} TPM)"));
+        let r = format!(
+            "Elevated baseline {sym} expression in vital organ {tm}{tn} creates on-target toxicity liability."
+        );
+        add(org, ph, Warning, nt.source.clone(), r);
     }
-
-    // 4. gnomAD genetic constraint (contextual haploinsufficiency flag, not blunt penalty)
-    let high_constraint_warning = genetic_constraint.is_some_and(|gc| {
-        gc.pli.is_some_and(|p| p >= dec!(0.90)) || gc.loeuf.is_some_and(|l| l <= dec!(0.35))
+    let hcw = gc.is_some_and(|g| {
+        g.pli.is_some_and(|p| p >= dec!(0.90)) || g.loeuf.is_some_and(|l| l <= dec!(0.35))
     });
-
-    // Deterministic sort: Critical > Warning > Info, then organ_system, then phenotype
-    signals.sort_by(|a, b| {
+    sigs.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then_with(|| a.organ_system.cmp(&b.organ_system))
             .then_with(|| a.phenotype.cmp(&b.phenotype))
     });
-
-    let critical_count = signals
-        .iter()
-        .filter(|s| s.severity == ForensicsSeverity::Critical)
-        .count();
-    let warning_count = signals
-        .iter()
-        .filter(|s| s.severity == ForensicsSeverity::Warning)
-        .count();
-
-    let risk_tier = if critical_count > 0 || warning_count >= 3 {
-        RiskTier::High
-    } else if warning_count > 0 || high_constraint_warning {
-        RiskTier::Moderate
+    let (cr, wr) = (
+        sigs.iter().filter(|s| s.severity == Critical).count(),
+        sigs.iter().filter(|s| s.severity == Warning).count(),
+    );
+    let tier = if cr > 0 || wr >= 3 {
+        RT::High
     } else {
-        RiskTier::Low
+        pick(wr > 0 || hcw, RT::Moderate, RT::Low)
     };
-
-    let summary = if signals.is_empty() && !high_constraint_warning {
+    let sum = if sigs.is_empty() && !hcw {
         format!(
-            "No adverse PheWAS, safety liability, or vital-organ expression signals detected for {symbol}."
+            "No adverse PheWAS, safety liability, or vital-organ expression signals detected for {sym}."
         )
     } else {
-        let constraint_note = if high_constraint_warning {
-            " High gnomAD LoF constraint (pLI >= 0.90 or LOEUF <= 0.35) noted."
-        } else {
-            ""
-        };
+        let cn = pick(
+            hcw,
+            " High gnomAD LoF constraint (pLI >= 0.90 or LOEUF <= 0.35) noted.",
+            "",
+        );
         format!(
-            "{symbol} on-target toxicity preview ({risk_tier} risk): {critical_count} critical, {warning_count} warning signal(s).{constraint_note}"
+            "{sym} on-target toxicity preview ({tier} risk): {cr} critical, {wr} warning signal(s).{cn}"
         )
     };
-
     PhewasToxPreview {
-        risk_tier,
-        signals,
-        high_constraint_warning,
-        summary,
+        risk_tier: tier,
+        signals: sigs,
+        high_constraint_warning: hcw,
+        summary: sum,
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Modality-to-Target Fit Kill-Switch Matrix
-// ---------------------------------------------------------------------------
+fn kf(
+    fl: &mut Vec<ModalityKillSwitchFlag>,
+    c: KS,
+    (s, ks): (crate::domain::protocol_forensics::ForensicsSeverity, bool),
+    t: impl Into<String>,
+    d: impl Into<String>,
+) {
+    fl.push(ModalityKillSwitchFlag {
+        category: c,
+        severity: s,
+        is_kill_switch: ks,
+        title: t.into(),
+        detail: d.into(),
+    });
+}
 
-/// Evaluate biological and translational fit between a drug modality and its
-/// biological target, surfacing hard kill-switches and structured risk flags.
 #[must_use]
-pub fn evaluate_modality_fit(input: &ModalityFitInput) -> ModalityFitAssessment {
-    let symbol = normalize_symbol(&input.target_symbol);
-    let mut flags: Vec<ModalityKillSwitchFlag> = Vec::new();
-
-    // 1. Genetic directionality concordance
-    let directionality_check =
-        evaluate_genetic_directionality(input.genetic_directionality, input.action_type);
-    if directionality_check.concordance == DirectionalityConcordance::DiscordantKillSwitch {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::GeneticDirectionalityMismatch,
-            severity: ForensicsSeverity::Critical,
-            is_kill_switch: true,
-            title: "Genetic directionality polarity mismatch".into(),
-            detail: directionality_check.rationale.clone(),
-        });
+pub fn evaluate_modality_fit(inp: &ModalityFitInput) -> ModalityFitAssessment {
+    let sym = norm_sym(&inp.target_symbol);
+    let mut flags = Vec::new();
+    let dc = evaluate_genetic_directionality(inp.genetic_directionality, inp.action_type);
+    if dc.concordance == DirectionalityConcordance::DiscordantKillSwitch {
+        kf(
+            &mut flags,
+            KS::GeneticDirectionalityMismatch,
+            (Critical, true),
+            "Genetic directionality polarity mismatch",
+            dc.rationale.clone(),
+        );
     }
-
-    // 2. PheWAS / human-genetics on-target toxicity preview
-    let phewas_tox_preview = preview_phewas_on_target_tox(
-        &symbol,
-        &input.phewas_associations,
-        &input.safety_liabilities,
-        &input.expression.normal_tissues,
-        input.genetic_constraint.as_ref(),
+    let px = preview_phewas_on_target_tox(
+        &sym,
+        &inp.phewas_associations,
+        &inp.safety_liabilities,
+        &inp.expression.normal_tissues,
+        inp.genetic_constraint.as_ref(),
     );
-    for sig in phewas_tox_preview
-        .signals
-        .iter()
-        .filter(|s| s.severity == ForensicsSeverity::Critical)
-    {
-        flags.push(ModalityKillSwitchFlag {
-            category: KillSwitchCategory::HumanGeneticsSafetyLiability,
-            severity: ForensicsSeverity::Warning,
-            is_kill_switch: false,
-            title: format!("On-target genetics liability ({})", sig.organ_system),
-            detail: sig.rationale.clone(),
-        });
+    for sig in px.signals.iter().filter(|s| s.severity == Critical) {
+        kf(
+            &mut flags,
+            KS::HumanGeneticsSafetyLiability,
+            (Warning, false),
+            format!("On-target genetics liability ({})", sig.organ_system),
+            sig.rationale.clone(),
+        );
     }
-
-    // 3. Modality-specific kill-switch evaluation
-    match input.modality {
-        DrugModality::Adc => evaluate_adc_fit(
-            &symbol,
-            input.localization,
-            &input.expression,
-            input.adc.as_ref(),
+    match inp.modality {
+        DrugModality::Adc => eval_adc(
+            &sym,
+            inp.localization,
+            &inp.expression,
+            inp.adc.as_ref(),
             &mut flags,
         ),
-        DrugModality::Degrader => evaluate_protac_fit(
-            &symbol,
-            input.localization,
-            input.function_class,
-            input.protac.as_ref(),
+        DrugModality::Degrader => eval_protac(
+            &sym,
+            inp.localization,
+            inp.function_class,
+            inp.protac.as_ref(),
             &mut flags,
         ),
-        DrugModality::Rnai | DrugModality::Aso => {
-            evaluate_oligo_fit(&symbol, input.oligo.as_ref(), &mut flags);
-        }
-        DrugModality::Antibody | DrugModality::Bispecific => evaluate_biologic_fit(
-            &symbol,
-            input.modality,
-            input.localization,
-            &input.expression,
-            input.biologic.as_ref(),
+        DrugModality::Rnai | DrugModality::Aso => eval_oligo(&sym, inp.oligo.as_ref(), &mut flags),
+        DrugModality::Antibody | DrugModality::Bispecific => eval_biologic(
+            &sym,
+            inp.modality,
+            inp.localization,
+            &inp.expression,
+            inp.biologic.as_ref(),
             &mut flags,
         ),
-        DrugModality::Radioligand | DrugModality::CellTherapy => {
-            if input.localization.is_intracellular()
-                || input.localization == TargetLocalization::Secreted
-            {
-                flags.push(ModalityKillSwitchFlag {
-                    category: KillSwitchCategory::TargetLocalizationMismatch,
-                    severity: ForensicsSeverity::Critical,
-                    is_kill_switch: true,
-                    title: format!("{} requires cell-surface target", input.modality.label()),
-                    detail: format!(
-                        "{symbol} is localized as {:?}, which is inaccessible to {} surface binding.",
-                        input.localization,
-                        input.modality.label()
-                    ),
-                });
-            }
-        }
-        DrugModality::SmallMolecule
-            if input.function_class == TargetFunctionClass::ScaffoldingNonEnzymatic =>
+        DrugModality::Radioligand | DrugModality::CellTherapy
+            if inp.localization.is_intracellular() || inp.localization == TL::Secreted =>
         {
-            flags.push(ModalityKillSwitchFlag {
-                category: KillSwitchCategory::TargetFunctionMismatch,
-                severity: ForensicsSeverity::Warning,
-                is_kill_switch: false,
-                title: "Non-enzymatic scaffolding target for small molecule".into(),
-                detail: format!(
-                    "{symbol} is classified as a non-enzymatic scaffold; occupancy-driven small molecules often fail to ablate scaffolding signaling (consider PROTAC/degrader)."
+            let (ml, loc) = (inp.modality.label(), inp.localization);
+            kf(
+                &mut flags,
+                KS::TargetLocalizationMismatch,
+                (Critical, true),
+                format!("{ml} requires cell-surface target"),
+                format!(
+                    "{sym} is localized as {loc:?}, which is inaccessible to {ml} surface binding."
                 ),
-            });
+            );
+        }
+        DrugModality::SmallMolecule if inp.function_class == TF::ScaffoldingNonEnzymatic => {
+            let d = format!(
+                "{sym} is classified as a non-enzymatic scaffold; occupancy-driven small molecules often fail to ablate scaffolding signaling (consider PROTAC/degrader)."
+            );
+            kf(
+                &mut flags,
+                KS::TargetFunctionMismatch,
+                (Warning, false),
+                "Non-enzymatic scaffolding target for small molecule",
+                d,
+            );
         }
         _ => {}
     }
 
-    // Check if we have meaningful inputs at all
-    let has_any_signal = input.localization != TargetLocalization::Unknown
-        || input.function_class != TargetFunctionClass::Unknown
-        || input.genetic_directionality != GeneticDirectionality::Unverified
-        || !input.expression.normal_tissues.is_empty()
-        || input.expression.tumor_rna_tpm.is_some()
-        || input.adc.is_some()
-        || input.protac.is_some()
-        || input.oligo.is_some()
-        || input.biologic.is_some()
-        || !input.phewas_associations.is_empty()
-        || !input.safety_liabilities.is_empty();
-
-    // Sort flags deterministically: kill_switch desc, severity desc, title asc
+    let has_any = inp.localization != TL::Unknown
+        || inp.function_class != TF::Unknown
+        || inp.genetic_directionality != GD::Unverified
+        || !inp.expression.normal_tissues.is_empty()
+        || inp.expression.tumor_rna_tpm.is_some()
+        || inp.adc.is_some()
+        || inp.protac.is_some()
+        || inp.oligo.is_some()
+        || inp.biologic.is_some()
+        || !inp.phewas_associations.is_empty()
+        || !inp.safety_liabilities.is_empty();
     flags.sort_by(|a, b| {
         b.is_kill_switch
             .cmp(&a.is_kill_switch)
             .then_with(|| b.severity.cmp(&a.severity))
             .then_with(|| a.title.cmp(&b.title))
     });
-
-    let kill_switch_count = flags.iter().filter(|f| f.is_kill_switch).count();
-    let warning_count = flags
-        .iter()
-        .filter(|f| !f.is_kill_switch && f.severity == ForensicsSeverity::Warning)
-        .count();
-
-    let mut score = dec!(100);
-    for flag in &flags {
-        if flag.is_kill_switch {
-            score -= dec!(40);
-        } else if flag.severity == ForensicsSeverity::Critical {
-            score -= dec!(25);
-        } else if flag.severity == ForensicsSeverity::Warning {
-            score -= dec!(15);
-        }
-    }
-    if score < Decimal::ZERO {
-        score = Decimal::ZERO;
-    }
-
-    let (verdict, risk_tier) = if !has_any_signal {
-        (ModalityFitVerdict::InsufficientData, RiskTier::Moderate)
-    } else if kill_switch_count > 0 {
-        (ModalityFitVerdict::KillSwitchTriggered, RiskTier::High)
-    } else if warning_count > 0 || score < dec!(80) {
+    let (ksc, wc) = (
+        flags.iter().filter(|f| f.is_kill_switch).count(),
+        flags
+            .iter()
+            .filter(|f| !f.is_kill_switch && f.severity == Warning)
+            .count(),
+    );
+    let sc = (dec!(100)
+        - flags
+            .iter()
+            .map(|f| {
+                if f.is_kill_switch {
+                    dec!(40)
+                } else if f.severity == Critical {
+                    dec!(25)
+                } else {
+                    pick(f.severity == Warning, dec!(15), Decimal::ZERO)
+                }
+            })
+            .sum::<Decimal>())
+    .max(Decimal::ZERO);
+    let (ver, rt) = if !has_any {
+        (MFV::InsufficientData, RT::Moderate)
+    } else if ksc > 0 {
+        (MFV::KillSwitchTriggered, RT::High)
+    } else if wc > 0 || sc < dec!(80) {
         (
-            ModalityFitVerdict::ConditionalFit,
-            if warning_count >= 2 || score < dec!(65) {
-                RiskTier::High
-            } else {
-                RiskTier::Moderate
-            },
+            MFV::ConditionalFit,
+            pick(wc >= 2 || sc < dec!(65), RT::High, RT::Moderate),
         )
     } else {
-        (ModalityFitVerdict::StrongFit, RiskTier::Low)
+        (MFV::StrongFit, RT::Low)
     };
-
-    let summary = match verdict {
-        ModalityFitVerdict::InsufficientData => format!(
-            "Insufficient target/modality inputs to score {} fit for {symbol}.",
-            input.modality.label()
-        ),
-        ModalityFitVerdict::KillSwitchTriggered => format!(
-            "{} on {symbol}: {} hard kill-switch(es) triggered (score {score}/100).",
-            input.modality.label(),
-            kill_switch_count
-        ),
-        ModalityFitVerdict::ConditionalFit => format!(
-            "{} on {symbol}: conditional fit with {warning_count} warning(s) (score {score}/100).",
-            input.modality.label()
-        ),
-        ModalityFitVerdict::StrongFit => format!(
-            "{} on {symbol}: strong biological & translational fit (score {score}/100).",
-            input.modality.label()
-        ),
+    let m = inp.modality.label();
+    let sum = match ver {
+        MFV::InsufficientData => {
+            format!("Insufficient target/modality inputs to score {m} fit for {sym}.")
+        }
+        MFV::KillSwitchTriggered => {
+            format!("{m} on {sym}: {ksc} hard kill-switch(es) triggered (score {sc}/100).")
+        }
+        MFV::ConditionalFit => {
+            format!("{m} on {sym}: conditional fit with {wc} warning(s) (score {sc}/100).")
+        }
+        MFV::StrongFit => {
+            format!("{m} on {sym}: strong biological & translational fit (score {sc}/100).")
+        }
     };
-
     ModalityFitAssessment {
-        target_symbol: symbol,
-        modality: input.modality,
-        verdict,
-        fit_score: score,
-        risk_tier,
-        kill_switch_count,
+        target_symbol: sym,
+        modality: inp.modality,
+        verdict: ver,
+        fit_score: sc,
+        risk_tier: rt,
+        kill_switch_count: ksc,
         flags,
-        directionality_check,
-        phewas_tox_preview,
-        summary,
+        directionality_check: dc,
+        phewas_tox_preview: px,
+        summary: sum,
     }
 }
 
-fn push_flag(
-    flags: &mut Vec<ModalityKillSwitchFlag>,
-    category: KillSwitchCategory,
-    severity: ForensicsSeverity,
-    is_kill_switch: bool,
-    title: impl Into<String>,
-    detail: impl Into<String>,
-) {
-    flags.push(ModalityKillSwitchFlag {
-        category,
-        severity,
-        is_kill_switch,
-        title: title.into(),
-        detail: detail.into(),
-    });
-}
-
-fn evaluate_adc_fit(
-    symbol: &str,
-    localization: TargetLocalization,
-    expression: &TumorVsNormalExpression,
+fn eval_adc(
+    sym: &str,
+    loc: TL,
+    ex: &TumorVsNormalExpression,
     adc: Option<&AdcFitParams>,
-    flags: &mut Vec<ModalityKillSwitchFlag>,
+    fl: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    if localization.is_intracellular() || localization == TargetLocalization::Secreted {
-        push_flag(
-            flags,
-            KillSwitchCategory::TargetLocalizationMismatch,
-            ForensicsSeverity::Critical,
-            true,
+    if loc.is_intracellular() || loc == TL::Secreted {
+        kf(
+            fl,
+            KS::TargetLocalizationMismatch,
+            (Critical, true),
             "ADC target is not cell-surface localized",
             format!(
-                "{symbol} is {:?}; ADCs require cell-surface/transmembrane antigen engagement for targeted payload delivery.",
-                localization
+                "{sym} is {loc:?}; ADCs require cell-surface/transmembrane antigen engagement for targeted payload delivery."
             ),
         );
     }
-
-    let mut high_sink_organs: Vec<String> = Vec::new();
-    let mut moderate_sink_organs: Vec<String> = Vec::new();
-    let mut worst_ratio: Option<(Decimal, String)> = None;
-
-    for nt in &expression.normal_tissues {
-        if !is_vital_organ(&nt.organ) {
-            continue;
-        }
-        let high = nt.protein_level == Some(ExpressionLevel::High)
-            || nt.rna_tpm.is_some_and(|t| t >= dec!(50));
-        let med = nt.protein_level == Some(ExpressionLevel::Medium)
-            || nt.rna_tpm.is_some_and(|t| t >= dec!(15) && t < dec!(50));
-
-        if high {
-            high_sink_organs.push(nt.organ.clone());
-        } else if med {
-            moderate_sink_organs.push(nt.organ.clone());
-        }
-
-        if let (Some(tumor_tpm), Some(normal_tpm)) = (expression.tumor_rna_tpm, nt.rna_tpm)
-            && normal_tpm > Decimal::ZERO
+    let (mut hs, mut ms, mut wr) = (Vec::new(), Vec::new(), None::<(Decimal, String)>);
+    for nt in ex.normal_tissues.iter().filter(|n| is_vital(&n.organ)) {
+        if nt.protein_level == Some(EL::High) || nt.rna_tpm.is_some_and(|t| t >= dec!(50)) {
+            hs.push(nt.organ.clone());
+        } else if nt.protein_level == Some(EL::Medium)
+            || nt.rna_tpm.is_some_and(|t| t >= dec!(15) && t < dec!(50))
         {
-            let ratio = (tumor_tpm / normal_tpm).round_dp(2);
-            if worst_ratio.as_ref().is_none_or(|(r, _)| ratio < *r) {
-                worst_ratio = Some((ratio, nt.organ.clone()));
+            ms.push(nt.organ.clone());
+        }
+        if let (Some(tt), Some(np)) = (ex.tumor_rna_tpm, nt.rna_tpm.filter(|&v| v > Decimal::ZERO))
+        {
+            let r = (tt / np).round_dp(2);
+            if wr.as_ref().is_none_or(|(x, _)| r < *x) {
+                wr = Some((r, nt.organ.clone()));
             }
         }
     }
-
-    if !high_sink_organs.is_empty() || worst_ratio.as_ref().is_some_and(|(r, _)| *r < dec!(2.0)) {
-        let ratio_note = worst_ratio
-            .as_ref()
-            .map(|(r, org)| format!(" Worst tumor/normal ratio is {r}x in {org}."))
-            .unwrap_or_default();
-        let orgs = if high_sink_organs.is_empty() {
-            "tumor/normal ratio < 2x".to_string()
+    if !hs.is_empty() || wr.as_ref().is_some_and(|(r, _)| *r < dec!(2.0)) {
+        let rn = wr.as_ref().map_or_else(String::new, |(r, o)| {
+            format!(" Worst tumor/normal ratio is {r}x in {o}.")
+        });
+        let orgs = if hs.is_empty() {
+            "tumor/normal ratio < 2x".into()
         } else {
-            high_sink_organs.join(", ")
+            hs.join(", ")
         };
-        push_flag(
-            flags,
-            KillSwitchCategory::NormalOrganAntigenSink,
-            ForensicsSeverity::Critical,
-            true,
+        kf(
+            fl,
+            KS::NormalOrganAntigenSink,
+            (Critical, true),
             "Severe normal-organ ADC antigen sink risk",
             format!(
-                "{symbol} shows high expression in vital normal organ(s) ({orgs}){ratio_note} Narrow ADC therapeutic index."
+                "{sym} shows high expression in vital normal organ(s) ({orgs}){rn} Narrow ADC therapeutic index."
             ),
         );
-    } else if !moderate_sink_organs.is_empty()
-        || worst_ratio.as_ref().is_some_and(|(r, _)| *r < dec!(5.0))
-    {
-        let orgs = if moderate_sink_organs.is_empty() {
-            "tumor/normal ratio < 5x".to_string()
+    } else if !ms.is_empty() || wr.as_ref().is_some_and(|(r, _)| *r < dec!(5.0)) {
+        let orgs = if ms.is_empty() {
+            "tumor/normal ratio < 5x".into()
         } else {
-            moderate_sink_organs.join(", ")
+            ms.join(", ")
         };
-        push_flag(
-            flags,
-            KillSwitchCategory::NormalOrganAntigenSink,
-            ForensicsSeverity::Warning,
-            false,
+        kf(
+            fl,
+            KS::NormalOrganAntigenSink,
+            (Warning, false),
             "Moderate normal-organ ADC expression window",
             format!(
-                "{symbol} has moderate normal-organ expression ({orgs}); monitor for on-target ADC toxicity and TMDD."
+                "{sym} has moderate normal-organ expression ({orgs}); monitor for on-target ADC toxicity and TMDD."
             ),
         );
     }
-
-    let Some(params) = adc else {
-        return;
-    };
-
-    match params.internalization_rate {
-        Some(ExpressionLevel::None) => push_flag(
-            flags,
-            KillSwitchCategory::InternalizationOrShedding,
-            ForensicsSeverity::Critical,
-            true,
+    let Some(p) = adc else { return };
+    match p.internalization_rate {
+        Some(EL::None) => kf(
+            fl,
+            KS::InternalizationOrShedding,
+            (Critical, true),
             "Non-internalizing ADC target",
             format!(
-                "{symbol} exhibits negligible receptor internalization; intracellular payload release is blocked unless non-internalizing extracellular cleavage is engineered."
+                "{sym} exhibits negligible receptor internalization; intracellular payload release is blocked unless non-internalizing extracellular cleavage is engineered."
             ),
         ),
-        Some(ExpressionLevel::Low) if params.bystander_effect_expected != Some(true) => push_flag(
-            flags,
-            KillSwitchCategory::InternalizationOrShedding,
-            ForensicsSeverity::Warning,
-            false,
+        Some(EL::Low) if p.bystander_effect_expected != Some(true) => kf(
+            fl,
+            KS::InternalizationOrShedding,
+            (Warning, false),
             "Low ADC target internalization rate",
             format!(
-                "{symbol} has slow internalization without confirmed bystander effect, risking sub-therapeutic intracellular payload accumulation."
+                "{sym} has slow internalization without confirmed bystander effect, risking sub-therapeutic intracellular payload accumulation."
             ),
         ),
         _ => {}
     }
-
-    if params.soluble_shedding_present == Some(true) {
-        push_flag(
-            flags,
-            KillSwitchCategory::InternalizationOrShedding,
-            ForensicsSeverity::Warning,
-            false,
+    if p.soluble_shedding_present == Some(true) {
+        kf(
+            fl,
+            KS::InternalizationOrShedding,
+            (Warning, false),
             "Soluble antigen shedding decoy risk",
             format!(
-                "Circulating shed {symbol} ectodomain can sequester ADC in plasma, reducing tumor exposure and driving non-target clearance."
+                "Circulating shed {sym} ectodomain can sequester ADC in plasma, reducing tumor exposure and driving non-target clearance."
             ),
         );
     }
-
-    if let Some(payload) = params.payload_class {
-        let same_class_overlap = params.prior_line_payload_classes.contains(&payload);
-        let microtubule_cross_overlap = payload.is_microtubule_family()
-            && params
-                .prior_line_payload_classes
-                .iter()
-                .any(|prior| prior.is_microtubule_family() && *prior != payload);
-
-        if same_class_overlap {
-            push_flag(
-                flags,
-                KillSwitchCategory::PayloadCrossResistance,
-                ForensicsSeverity::Critical,
-                true,
+    if let Some(pl) = p.payload_class {
+        let lb = pl.label();
+        if p.prior_line_payload_classes.contains(&pl) {
+            kf(
+                fl,
+                KS::PayloadCrossResistance,
+                (Critical, true),
+                format!("Same-class ADC payload cross-resistance ({lb})"),
                 format!(
-                    "Same-class ADC payload cross-resistance ({})",
-                    payload.label()
-                ),
-                format!(
-                    "Target population has prior-line exposure to {}; sequencing the same payload class risks rapid cross-resistance (efflux/target-site resistance) and attenuated ORR/PFS.",
-                    payload.label()
+                    "Target population has prior-line exposure to {lb}; sequencing the same payload class risks rapid cross-resistance (efflux/target-site resistance) and attenuated ORR/PFS."
                 ),
             );
-        } else if microtubule_cross_overlap {
-            push_flag(
-                flags,
-                KillSwitchCategory::PayloadCrossResistance,
-                ForensicsSeverity::Warning,
-                false,
+        } else if pl.is_microtubule_family()
+            && p.prior_line_payload_classes
+                .iter()
+                .any(|pr| pr.is_microtubule_family() && *pr != pl)
+        {
+            kf(
+                fl,
+                KS::PayloadCrossResistance,
+                (Warning, false),
                 "Microtubule payload family cross-resistance (MMAE/DM1)",
                 format!(
-                    "Program uses {} after prior microtubule ADC exposure; MMAE and DM1 share P-gp/MDR1 efflux and tubulin resistance mechanisms.",
-                    payload.label()
+                    "Program uses {lb} after prior microtubule ADC exposure; MMAE and DM1 share P-gp/MDR1 efflux and tubulin resistance mechanisms."
                 ),
             );
         }
     }
 }
 
-fn evaluate_protac_fit(
-    symbol: &str,
-    localization: TargetLocalization,
-    function_class: TargetFunctionClass,
-    protac: Option<&ProtacFitParams>,
-    flags: &mut Vec<ModalityKillSwitchFlag>,
+fn eval_protac(
+    sym: &str,
+    loc: TL,
+    fc: TF,
+    pr: Option<&ProtacFitParams>,
+    fl: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    if localization == TargetLocalization::Secreted {
-        push_flag(
-            flags,
-            KillSwitchCategory::TargetLocalizationMismatch,
-            ForensicsSeverity::Critical,
-            true,
+    if loc == TL::Secreted {
+        kf(
+            fl,
+            KS::TargetLocalizationMismatch,
+            (Critical, true),
             "Secreted target incompatible with intracellular PROTAC/degrader",
             format!(
-                "{symbol} is secreted/extracellular; cytosolic E3 ubiquitin ligases (CRBN/VHL) and the 26S proteasome cannot degrade secreted targets."
+                "{sym} is secreted/extracellular; cytosolic E3 ubiquitin ligases (CRBN/VHL) and the 26S proteasome cannot degrade secreted targets."
             ),
         );
-    } else if localization == TargetLocalization::CellSurface {
-        push_flag(
-            flags,
-            KillSwitchCategory::TargetLocalizationMismatch,
-            ForensicsSeverity::Warning,
-            false,
+    } else if loc == TL::CellSurface {
+        kf(
+            fl,
+            KS::TargetLocalizationMismatch,
+            (Warning, false),
             "Cell-surface target constraint for cytosolic degrader",
             format!(
-                "{symbol} is cell-surface localized; standard CRBN/VHL degraders require an accessible cytosolic domain (otherwise require LYTAC/AbTAC lysosomal degradation)."
+                "{sym} is cell-surface localized; standard CRBN/VHL degraders require an accessible cytosolic domain (otherwise require LYTAC/AbTAC lysosomal degradation)."
             ),
         );
     }
-
-    if matches!(
-        function_class,
-        TargetFunctionClass::ScaffoldingNonEnzymatic | TargetFunctionClass::TranscriptionFactor
-    ) {
-        push_flag(
-            flags,
-            KillSwitchCategory::TargetFunctionMismatch,
-            ForensicsSeverity::Info,
-            false,
+    if matches!(fc, TF::ScaffoldingNonEnzymatic | TF::TranscriptionFactor) {
+        kf(
+            fl,
+            KS::TargetFunctionMismatch,
+            (Info, false),
             "Strong degrader rationale on non-enzymatic/scaffolding target",
             format!(
-                "{symbol} is {:?}; event-driven degradation ablates scaffolding/transcriptional functions inaccessible to occupancy-driven inhibitors.",
-                function_class
+                "{sym} is {fc:?}; event-driven degradation ablates scaffolding/transcriptional functions inaccessible to occupancy-driven inhibitors."
             ),
         );
     }
-
-    let Some(params) = protac else {
-        return;
-    };
-
-    if let Some(level @ (ExpressionLevel::None | ExpressionLevel::Low)) =
-        params.e3_ligase_tissue_expression
-    {
-        let ligase_label = params.e3_ligase.map_or("E3 ligase", |e| e.label());
-        push_flag(
-            flags,
-            KillSwitchCategory::E3LigaseExpressionGap,
-            ForensicsSeverity::Critical,
-            true,
-            format!("Insufficient {ligase_label} expression in target tissue"),
+    let Some(p) = pr else { return };
+    if let Some(lv @ (EL::None | EL::Low)) = p.e3_ligase_tissue_expression {
+        let lig = p.e3_ligase.map_or("E3 ligase", |e| e.label());
+        kf(
+            fl,
+            KS::E3LigaseExpressionGap,
+            (Critical, true),
+            format!("Insufficient {lig} expression in target tissue"),
             format!(
-                "{ligase_label} expression is {:?} in the target tissue, creating intrinsic resistance and poor ternary-complex ubiquitination of {symbol}.",
-                level
+                "{lig} expression is {lv:?} in the target tissue, creating intrinsic resistance and poor ternary-complex ubiquitination of {sym}."
             ),
         );
     }
-
-    if params.hook_effect_risk == Some(true) {
-        push_flag(
-            flags,
-            KillSwitchCategory::HookEffectOrDegradationConstraint,
-            ForensicsSeverity::Warning,
-            false,
+    if p.hook_effect_risk == Some(true) {
+        kf(
+            fl,
+            KS::HookEffectOrDegradationConstraint,
+            (Warning, false),
             "PROTAC hook-effect dosing window risk",
             format!(
-                "High-concentration binary complex saturation (hook effect) flagged for {symbol} degrader; requires tight PK/PD Cmax-Cmin window control."
+                "High-concentration binary complex saturation (hook effect) flagged for {sym} degrader; requires tight PK/PD Cmax-Cmin window control."
             ),
         );
     }
-    if params.ternary_complex_validated == Some(false) {
-        push_flag(
-            flags,
-            KillSwitchCategory::HookEffectOrDegradationConstraint,
-            ForensicsSeverity::Warning,
-            false,
+    if p.ternary_complex_validated == Some(false) {
+        kf(
+            fl,
+            KS::HookEffectOrDegradationConstraint,
+            (Warning, false),
             "Unvalidated ternary complex cooperativity",
             format!(
-                "No validated cooperative E3-degrader-{symbol} ternary complex reported; cellular DC50/Dmax translation remains uncertain."
+                "No validated cooperative E3-degrader-{sym} ternary complex reported; cellular DC50/Dmax translation remains uncertain."
             ),
         );
     }
 }
 
-fn evaluate_oligo_fit(
-    symbol: &str,
-    oligo: Option<&OligoFitParams>,
-    flags: &mut Vec<ModalityKillSwitchFlag>,
-) {
-    let Some(params) = oligo else {
-        return;
-    };
-
-    match params.delivery_route {
-        Some(DeliveryTissueRoute::HepaticGalNac) => push_flag(
-            flags,
-            KillSwitchCategory::DeliveryFeasibilityBarrier,
-            ForensicsSeverity::Info,
-            false,
+fn eval_oligo(sym: &str, oligo: Option<&OligoFitParams>, fl: &mut Vec<ModalityKillSwitchFlag>) {
+    use DeliveryTissueRoute::*;
+    let Some(p) = oligo else { return };
+    match p.delivery_route {
+        Some(HepaticGalNac) => kf(
+            fl,
+            KS::DeliveryFeasibilityBarrier,
+            (Info, false),
             "Validated hepatic GalNAc delivery route",
             format!(
-                "ASGPR-mediated GalNAc delivery for {symbol} is clinically de-risked with durable hepatic knockdown."
+                "ASGPR-mediated GalNAc delivery for {sym} is clinically de-risked with durable hepatic knockdown."
             ),
         ),
-        Some(DeliveryTissueRoute::CnsIntrathecal) => push_flag(
-            flags,
-            KillSwitchCategory::DeliveryFeasibilityBarrier,
-            ForensicsSeverity::Warning,
-            false,
+        Some(CnsIntrathecal) => kf(
+            fl,
+            KS::DeliveryFeasibilityBarrier,
+            (Warning, false),
             "CNS intrathecal oligo delivery constraint",
             format!(
-                "Intrathecal administration for {symbol} is clinically feasible but carries invasive lumbar-puncture burden and rostral-caudal CSF distribution gradients."
+                "Intrathecal administration for {sym} is clinically feasible but carries invasive lumbar-puncture burden and rostral-caudal CSF distribution gradients."
             ),
         ),
-        Some(route @ (DeliveryTissueRoute::LungInhaled | DeliveryTissueRoute::MuscleConjugate)) => {
-            let route_label = route.label();
-            push_flag(
-                flags,
-                KillSwitchCategory::DeliveryFeasibilityBarrier,
-                ForensicsSeverity::Warning,
-                false,
-                format!("Emerging extra-hepatic delivery ({route_label})"),
+        Some(r @ (LungInhaled | MuscleConjugate)) => {
+            let lb = r.label();
+            kf(
+                fl,
+                KS::DeliveryFeasibilityBarrier,
+                (Warning, false),
+                format!("Emerging extra-hepatic delivery ({lb})"),
                 format!(
-                    "{route_label} delivery for {symbol} has higher endosomal-escape and tissue-penetration translational risk than hepatic GalNAc."
+                    "{lb} delivery for {sym} has higher endosomal-escape and tissue-penetration translational risk than hepatic GalNAc."
                 ),
             );
         }
-        Some(DeliveryTissueRoute::OcularIntravitreal) => push_flag(
-            flags,
-            KillSwitchCategory::DeliveryFeasibilityBarrier,
-            ForensicsSeverity::Warning,
-            false,
+        Some(OcularIntravitreal) => kf(
+            fl,
+            KS::DeliveryFeasibilityBarrier,
+            (Warning, false),
             "Local ocular intravitreal delivery burden",
             format!(
-                "Intravitreal oligo delivery for {symbol} avoids systemic barriers but requires repeat intraocular injection durability."
+                "Intravitreal oligo delivery for {sym} avoids systemic barriers but requires repeat intraocular injection durability."
             ),
         ),
-        Some(route @ (DeliveryTissueRoute::TumorSystemic | DeliveryTissueRoute::SystemicOther)) => {
-            let route_label = route.label();
-            push_flag(
-                flags,
-                KillSwitchCategory::DeliveryFeasibilityBarrier,
-                ForensicsSeverity::Critical,
-                true,
-                format!("Extra-hepatic delivery kill-switch ({route_label})"),
+        Some(r @ (TumorSystemic | SystemicOther)) => {
+            let lb = r.label();
+            kf(
+                fl,
+                KS::DeliveryFeasibilityBarrier,
+                (Critical, true),
+                format!("Extra-hepatic delivery kill-switch ({lb})"),
                 format!(
-                    "Systemic extra-hepatic oligo delivery ({route_label}) for {symbol} faces severe endothelial, renal-clearance, and endosomal-escape barriers without a validated tissue-tropic conjugate."
+                    "Systemic extra-hepatic oligo delivery ({lb}) for {sym} faces severe endothelial, renal-clearance, and endosomal-escape barriers without a validated tissue-tropic conjugate."
                 ),
             );
         }
         None => {
-            if let Some(organ) = params.target_organ.as_deref() {
-                let lower = organ.trim().to_ascii_lowercase();
-                if !lower.is_empty() && !lower.contains("liver") && !lower.contains("hepatic") {
-                    push_flag(
-                        flags,
-                        KillSwitchCategory::DeliveryFeasibilityBarrier,
-                        ForensicsSeverity::Warning,
-                        false,
-                        format!("Unspecified extra-hepatic delivery route ({organ})"),
-                        format!(
-                            "Target organ '{organ}' for {symbol} is extra-hepatic; specify a validated delivery conjugate/route."
-                        ),
-                    );
-                }
+            if let Some(org) =
+                p.target_organ.as_deref().map(str::trim).filter(|o| {
+                    !o.is_empty() && !has_pipe(&o.to_ascii_lowercase(), "liver|hepatic")
+                })
+            {
+                kf(
+                    fl,
+                    KS::DeliveryFeasibilityBarrier,
+                    (Warning, false),
+                    format!("Unspecified extra-hepatic delivery route ({org})"),
+                    format!(
+                        "Target organ '{org}' for {sym} is extra-hepatic; specify a validated delivery conjugate/route."
+                    ),
+                );
             }
         }
     }
-
-    match params.mrna_turnover {
-        Some(MrnaTurnoverRate::Slow) => push_flag(
-            flags,
-            KillSwitchCategory::MrnaTurnoverMismatch,
-            ForensicsSeverity::Warning,
-            false,
+    match p.mrna_turnover {
+        Some(MrnaTurnoverRate::Slow) => kf(
+            fl,
+            KS::MrnaTurnoverMismatch,
+            (Warning, false),
             "Slow target protein/mRNA turnover",
             format!(
-                "Slow turnover of {symbol} delays pharmacodynamic knockdown onset and can mask efficacy in short-duration clinical readouts."
+                "Slow turnover of {sym} delays pharmacodynamic knockdown onset and can mask efficacy in short-duration clinical readouts."
             ),
         ),
-        Some(MrnaTurnoverRate::Fast) => push_flag(
-            flags,
-            KillSwitchCategory::MrnaTurnoverMismatch,
-            ForensicsSeverity::Info,
-            false,
+        Some(MrnaTurnoverRate::Fast) => kf(
+            fl,
+            KS::MrnaTurnoverMismatch,
+            (Info, false),
             "Fast mRNA turnover supports rapid knockdown readout",
             format!(
-                "Rapid {symbol} transcript turnover enables quick biomarker knockdown once RISC/RNase-H loading is achieved."
+                "Rapid {sym} transcript turnover enables quick biomarker knockdown once RISC/RNase-H loading is achieved."
             ),
         ),
         _ => {}
     }
 }
 
-fn evaluate_biologic_fit(
-    symbol: &str,
-    modality: DrugModality,
-    localization: TargetLocalization,
-    expression: &TumorVsNormalExpression,
-    biologic: Option<&BiologicFitParams>,
-    flags: &mut Vec<ModalityKillSwitchFlag>,
+fn eval_biologic(
+    sym: &str,
+    m: DrugModality,
+    loc: TL,
+    ex: &TumorVsNormalExpression,
+    bio: Option<&BiologicFitParams>,
+    fl: &mut Vec<ModalityKillSwitchFlag>,
 ) {
-    if localization.is_intracellular() {
-        push_flag(
-            flags,
-            KillSwitchCategory::TargetLocalizationMismatch,
-            ForensicsSeverity::Critical,
-            true,
-            format!("{} cannot engage intracellular target", modality.label()),
+    let ml = m.label();
+    if loc.is_intracellular() {
+        kf(
+            fl,
+            KS::TargetLocalizationMismatch,
+            (Critical, true),
+            format!("{ml} cannot engage intracellular target"),
             format!(
-                "{symbol} is intracellular ({:?}); standard mAbs and bispecifics cannot cross intact plasma membranes.",
-                localization
+                "{sym} is intracellular ({loc:?}); standard mAbs and bispecifics cannot cross intact plasma membranes."
             ),
         );
     }
-
-    let is_tce = biologic.is_some_and(|b| b.is_t_cell_engager);
-    let vital_elevated_organs: Vec<String> = expression
+    let tce = bio.is_some_and(|b| b.is_t_cell_engager);
+    let vit: Vec<_> = ex
         .normal_tissues
         .iter()
-        .filter(|nt| {
-            is_vital_organ(&nt.organ)
-                && (nt.protein_level.is_some_and(|l| l.is_elevated())
-                    || nt.rna_tpm.is_some_and(|t| t >= dec!(20)))
+        .filter(|n| {
+            is_vital(&n.organ)
+                && (n.protein_level.is_some_and(|l| l.is_elevated())
+                    || n.rna_tpm.is_some_and(|t| t >= dec!(20)))
         })
-        .map(|nt| nt.organ.clone())
+        .map(|n| n.organ.clone())
         .collect();
-
-    if is_tce && !vital_elevated_organs.is_empty() {
-        push_flag(
-            flags,
-            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            ForensicsSeverity::Critical,
-            true,
+    if tce && !vit.is_empty() {
+        let vs = vit.join(", ");
+        kf(
+            fl,
+            KS::CytokineReleaseOrOffTumorSink,
+            (Critical, true),
             "T-cell engager on-target off-tumor & CRS kill-switch",
             format!(
-                "T-cell engager targeting {symbol} overlaps elevated normal expression in vital organ(s) ({}); high risk of severe CRS and fatal on-target off-tumor cytotoxicity.",
-                vital_elevated_organs.join(", ")
+                "T-cell engager targeting {sym} overlaps elevated normal expression in vital organ(s) ({vs}); high risk of severe CRS and fatal on-target off-tumor cytotoxicity."
             ),
         );
-    } else if is_tce {
-        push_flag(
-            flags,
-            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            ForensicsSeverity::Warning,
-            false,
+    } else if tce {
+        kf(
+            fl,
+            KS::CytokineReleaseOrOffTumorSink,
+            (Warning, false),
             "T-cell engager CRS / step-up dosing liability",
             format!(
-                "T-cell engaging bispecific on {symbol} carries inherent CRS/ICANS risk requiring step-up dosing and inpatient monitoring."
+                "T-cell engaging bispecific on {sym} carries inherent CRS/ICANS risk requiring step-up dosing and inpatient monitoring."
             ),
         );
-    } else if !vital_elevated_organs.is_empty()
-        || biologic.is_some_and(|b| b.high_circulating_antigen_sink == Some(true))
+    } else if !vit.is_empty() || bio.is_some_and(|b| b.high_circulating_antigen_sink == Some(true))
     {
-        let sink = if vital_elevated_organs.is_empty() {
-            "high circulating antigen".to_string()
+        let sink = if vit.is_empty() {
+            "high circulating antigen".into()
         } else {
-            vital_elevated_organs.join(", ")
+            vit.join(", ")
         };
-        push_flag(
-            flags,
-            KillSwitchCategory::CytokineReleaseOrOffTumorSink,
-            ForensicsSeverity::Warning,
-            false,
+        kf(
+            fl,
+            KS::CytokineReleaseOrOffTumorSink,
+            (Warning, false),
             "Normal-organ or circulating antigen sink (TMDD)",
             format!(
-                "{} targeting {symbol} faces normal-tissue/circulating antigen sink ({sink}), potentially driving non-linear TMDD clearance and higher dosing requirements.",
-                modality.label()
+                "{ml} targeting {sym} faces normal-tissue/circulating antigen sink ({sink}), potentially driving non-linear TMDD clearance and higher dosing requirements."
             ),
         );
     }
-
-    if biologic.is_some_and(|b| b.soluble_decoy_or_shedding == Some(true)) {
-        push_flag(
-            flags,
-            KillSwitchCategory::InternalizationOrShedding,
-            ForensicsSeverity::Warning,
-            false,
+    if bio.is_some_and(|b| b.soluble_decoy_or_shedding == Some(true)) {
+        kf(
+            fl,
+            KS::InternalizationOrShedding,
+            (Warning, false),
             "Soluble decoy / receptor shedding risk",
             format!(
-                "Soluble shed {symbol} acts as a decoy sink in circulation, neutralizing {} binding before target-tissue engagement.",
-                modality.label()
+                "Soluble shed {sym} acts as a decoy sink in circulation, neutralizing {ml} binding before target-tissue engagement."
             ),
         );
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Oncology Escape-Pathway Stress Tester (2-Hop Directed Graph)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct CandidateRoute {
-    category: EscapeRouteCategory,
-    node_path: Vec<String>,
-    escape_gene: String,
-    pathway_name: String,
-    risk_score: Decimal,
-    mechanism_summary: String,
+struct CandRoute {
+    cat: EscapeRouteCategory,
+    path: Vec<String>,
+    gene: String,
+    pw: String,
+    risk: Decimal,
+    sum: String,
 }
 
-fn edge_confidence_or_default(edge: &PathwayInteractionEdge) -> Decimal {
-    edge.confidence
+fn ec(e: &PathwayInteractionEdge) -> Decimal {
+    e.confidence
         .unwrap_or(dec!(0.70))
         .clamp(dec!(0.10), dec!(1.00))
 }
-
-fn score_candidate(base: Decimal, confidence: Decimal, convergence_bonus: Decimal) -> Decimal {
-    let scaled = (base * (dec!(0.60) + dec!(0.40) * confidence)) + convergence_bonus;
-    scaled.round_dp(1).clamp(Decimal::ZERO, dec!(100))
+fn sc_c(base: Decimal, conf: Decimal, bon: Decimal) -> Decimal {
+    ((base * (dec!(0.60) + dec!(0.40) * conf)) + bon)
+        .round_dp(1)
+        .clamp(Decimal::ZERO, dec!(100))
 }
 
-fn matches_gene_token(gene: &str, tokens: &[String]) -> Option<String> {
-    let g = normalize_symbol(gene);
-    if g.is_empty() {
-        return None;
-    }
-    for raw in tokens {
-        let upper = raw.trim().to_ascii_uppercase();
-        if upper.is_empty() {
-            continue;
-        }
-        // Exact match or token boundary match (e.g. "KRAS G12C", "MET amplification")
-        if upper == g
-            || upper
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .any(|part| part == g)
-        {
-            return Some(raw.trim().to_string());
-        }
-    }
-    None
+fn m_gene(g: &str, toks: &[String]) -> Option<String> {
+    let gn = norm_sym(g);
+    (!gn.is_empty())
+        .then(|| {
+            toks.iter().find_map(|raw| {
+                let u = raw.trim().to_ascii_uppercase();
+                (!u.is_empty()
+                    && (u == gn
+                        || u.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                            .any(|p| p == gn)))
+                .then(|| raw.trim().into())
+            })
+        })
+        .flatten()
 }
 
-/// Stress-test oncology escape/bypass pathways from directed 2-hop pathway edges
-/// around `input.target_symbol`.
-///
-/// - Strictly gated to `TherapeuticArea::Oncology` (returns `InsufficientData` otherwise).
-/// - Returns `InsufficientData` when `edges` is empty or no valid escape paths connect
-///   to `target_symbol` — never fabricates bypasses.
-/// - Ranks the top 3 routes across `ParallelCompensatory`, `DownstreamReactivation`,
-///   and `UpstreamFeedback`, and evaluates trial defense (`ComboDefended`,
-///   `BiomarkerExcluded`, `UndefendedEscape`).
+fn insuff(t: String, ta: Area, r: String) -> EscapePathwayStressTest {
+    EscapePathwayStressTest {
+        target_symbol: t,
+        therapeutic_area: ta,
+        status: EscapeStressTestStatus::InsufficientData,
+        insufficient_data_reason: Some(r.clone()),
+        top_routes: Vec::new(),
+        overall_risk_tier: RT::Low,
+        undefended_count: 0,
+        summary: r,
+    }
+}
+
 #[must_use]
-pub fn stress_test_escape_pathways(input: &EscapeStressTestInput) -> EscapePathwayStressTest {
-    let target = normalize_symbol(&input.target_symbol);
-
-    if input.therapeutic_area != TherapeuticArea::Oncology {
-        let reason = format!(
-            "Escape-pathway stress testing is strictly gated to oncology (received {}).",
-            input.therapeutic_area.as_str()
+pub fn stress_test_escape_pathways(inp: &EscapeStressTestInput) -> EscapePathwayStressTest {
+    let tgt = norm_sym(&inp.target_symbol);
+    if inp.therapeutic_area != Area::Oncology {
+        return insuff(
+            tgt,
+            inp.therapeutic_area,
+            format!(
+                "Escape-pathway stress testing is strictly gated to oncology (received {}).",
+                inp.therapeutic_area.as_str()
+            ),
         );
-        return EscapePathwayStressTest {
-            target_symbol: target,
-            therapeutic_area: input.therapeutic_area,
-            status: EscapeStressTestStatus::InsufficientData,
-            insufficient_data_reason: Some(reason.clone()),
-            top_routes: Vec::new(),
-            overall_risk_tier: RiskTier::Low,
-            undefended_count: 0,
-            summary: reason,
-        };
     }
-
-    if target.is_empty() || input.edges.is_empty() {
-        let reason = if target.is_empty() {
-            "Target gene symbol is empty; cannot evaluate escape pathways.".to_string()
+    if tgt.is_empty() || inp.edges.is_empty() {
+        let r = if tgt.is_empty() {
+            "Target gene symbol is empty; cannot evaluate escape pathways.".into()
         } else {
             format!(
-                "No directed pathway interaction edges supplied for {target}; returning InsufficientData rather than fabricating bypasses."
+                "No directed pathway interaction edges supplied for {tgt}; returning InsufficientData rather than fabricating bypasses."
             )
         };
-        return EscapePathwayStressTest {
-            target_symbol: target,
-            therapeutic_area: input.therapeutic_area,
-            status: EscapeStressTestStatus::InsufficientData,
-            insufficient_data_reason: Some(reason.clone()),
-            top_routes: Vec::new(),
-            overall_risk_tier: RiskTier::Low,
-            undefended_count: 0,
-            summary: reason,
-        };
+        return insuff(tgt, inp.therapeutic_area, r);
     }
 
-    // Normalize edges and build adjacency indices
-    let normalized_edges: Vec<PathwayInteractionEdge> = input
+    let edges: Vec<_> = inp
         .edges
         .iter()
         .filter_map(|e| {
-            let src = normalize_symbol(&e.source_symbol);
-            let dst = normalize_symbol(&e.target_symbol);
-            if src.is_empty() || dst.is_empty() || src == dst {
-                return None;
-            }
-            Some(PathwayInteractionEdge {
-                source_symbol: src,
-                target_symbol: dst,
-                edge_kind: e.edge_kind,
-                pathway_id: e.pathway_id.clone(),
-                pathway_name: e.pathway_name.clone(),
-                confidence: e.confidence,
-                source_database: e.source_database.clone(),
+            let (s, d) = (norm_sym(&e.source_symbol), norm_sym(&e.target_symbol));
+            (!s.is_empty() && !d.is_empty() && s != d).then(|| PathwayInteractionEdge {
+                source_symbol: s,
+                target_symbol: d,
+                ..e.clone()
             })
         })
         .collect();
-
-    let mut outgoing: BTreeMap<String, Vec<&PathwayInteractionEdge>> = BTreeMap::new();
-    let mut incoming: BTreeMap<String, Vec<&PathwayInteractionEdge>> = BTreeMap::new();
-    for edge in &normalized_edges {
-        outgoing
-            .entry(edge.source_symbol.clone())
-            .or_default()
-            .push(edge);
-        incoming
-            .entry(edge.target_symbol.clone())
-            .or_default()
-            .push(edge);
+    let mut out_m: BTreeMap<String, Vec<&PathwayInteractionEdge>> = BTreeMap::new();
+    let mut in_m = out_m.clone();
+    for e in &edges {
+        out_m.entry(e.source_symbol.clone()).or_default().push(e);
+        in_m.entry(e.target_symbol.clone()).or_default().push(e);
     }
 
-    let mut candidates: Vec<CandidateRoute> = Vec::new();
-
-    // A. Explicit ParallelCompensatory edges touching target
-    for edge in &normalized_edges {
-        if edge.edge_kind == PathwayEdgeKind::CompensatesParallel {
-            let bypass_gene = if edge.source_symbol == target {
-                edge.target_symbol.clone()
-            } else if edge.target_symbol == target {
-                edge.source_symbol.clone()
-            } else {
-                continue;
-            };
-            let conf = edge_confidence_or_default(edge);
-            candidates.push(CandidateRoute {
-                category: EscapeRouteCategory::ParallelCompensatory,
-                node_path: vec![target.clone(), bypass_gene.clone()],
-                escape_gene: bypass_gene.clone(),
-                pathway_name: edge.pathway_name.clone(),
-                risk_score: score_candidate(dec!(84), conf, dec!(4)),
-                mechanism_summary: format!(
-                    "{bypass_gene} provides a direct parallel compensatory bypass around {target} inhibition in {}.",
-                    edge.pathway_name
-                ),
-            });
-        }
-    }
-
-    // B. 1-hop & 2-hop downstream nodes from target
-    if let Some(hop1_edges) = outgoing.get(&target) {
-        for e1 in hop1_edges {
-            let mid = &e1.target_symbol;
-            let conf1 = edge_confidence_or_default(e1);
-
-            // B1. Parallel compensatory convergence: target -> mid (Activates) AND parallel P -> mid (Activates)
-            if e1.edge_kind == PathwayEdgeKind::Activates
-                && let Some(inc_mid) = incoming.get(mid)
-            {
-                for alt in inc_mid {
-                    if alt.source_symbol != target && alt.edge_kind == PathwayEdgeKind::Activates {
-                        let conf_alt = edge_confidence_or_default(alt);
-                        let avg_conf = (conf1 + conf_alt) / dec!(2);
-                        candidates.push(CandidateRoute {
-                            category: EscapeRouteCategory::ParallelCompensatory,
-                            node_path: vec![target.clone(), alt.source_symbol.clone(), mid.clone()],
-                            escape_gene: alt.source_symbol.clone(),
-                            pathway_name: alt.pathway_name.clone(),
-                            risk_score: score_candidate(dec!(82), avg_conf, dec!(3)),
-                            mechanism_summary: format!(
-                                "Parallel receptor/node {} bypasses {target} blockade by independently activating shared downstream effector {mid} ({}).",
-                                alt.source_symbol, alt.pathway_name
-                            ),
-                        });
-                    }
-                }
-            }
-
-            // B2. 2-hop DownstreamReactivation: target -> mid (Activates) -> leaf (Activates)
-            if e1.edge_kind == PathwayEdgeKind::Activates
-                && let Some(hop2_edges) = outgoing.get(mid)
-            {
-                for e2 in hop2_edges {
-                    if e2.target_symbol == target {
-                        continue;
-                    }
-                    if e2.edge_kind == PathwayEdgeKind::Activates {
-                        let conf2 = edge_confidence_or_default(e2);
-                        let avg_conf = (conf1 + conf2) / dec!(2);
-                        candidates.push(CandidateRoute {
-                            category: EscapeRouteCategory::DownstreamReactivation,
-                            node_path: vec![target.clone(), mid.clone(), e2.target_symbol.clone()],
-                            escape_gene: mid.clone(),
-                            pathway_name: e2.pathway_name.clone(),
-                            risk_score: score_candidate(dec!(76), avg_conf, Decimal::ZERO),
-                            mechanism_summary: format!(
-                                "Downstream reactivation via {mid} -> {} can restore pathway flux independent of upstream {target} inhibition ({}).",
-                                e2.target_symbol, e2.pathway_name
-                            ),
-                        });
-                    } else if e2.edge_kind == PathwayEdgeKind::FeedbackLoop
-                        || e2.edge_kind == PathwayEdgeKind::Inhibits
-                    {
-                        // Relief of negative feedback: target -> mid --| upstream/target
-                        let conf2 = edge_confidence_or_default(e2);
-                        let avg_conf = (conf1 + conf2) / dec!(2);
-                        candidates.push(CandidateRoute {
-                            category: EscapeRouteCategory::UpstreamFeedback,
-                            node_path: vec![target.clone(), mid.clone(), e2.target_symbol.clone()],
-                            escape_gene: e2.target_symbol.clone(),
-                            pathway_name: e2.pathway_name.clone(),
-                            risk_score: score_candidate(dec!(72), avg_conf, Decimal::ZERO),
-                            mechanism_summary: format!(
-                                "Inhibiting {target} relieves {mid}-mediated negative feedback on {}, driving rebound signaling ({}).",
-                                e2.target_symbol, e2.pathway_name
-                            ),
-                        });
-                    }
-                }
-            }
-
-            // B3. Explicit FeedbackLoop edge from target -> mid
-            if e1.edge_kind == PathwayEdgeKind::FeedbackLoop {
-                candidates.push(CandidateRoute {
-                    category: EscapeRouteCategory::UpstreamFeedback,
-                    node_path: vec![target.clone(), mid.clone()],
-                    escape_gene: mid.clone(),
-                    pathway_name: e1.pathway_name.clone(),
-                    risk_score: score_candidate(dec!(74), conf1, dec!(2)),
-                    mechanism_summary: format!(
-                        "Direct feedback loop between {target} and {mid} can trigger rebound pathway activation upon target inhibition ({}).",
-                        e1.pathway_name
-                    ),
-                });
-            }
-        }
-    }
-
-    // C. Incoming FeedbackLoop edges into target (upstream feedback relief)
-    if let Some(inc_target) = incoming.get(&target) {
-        for e_in in inc_target {
-            if e_in.edge_kind == PathwayEdgeKind::FeedbackLoop {
-                let conf = edge_confidence_or_default(e_in);
-                candidates.push(CandidateRoute {
-                    category: EscapeRouteCategory::UpstreamFeedback,
-                    node_path: vec![e_in.source_symbol.clone(), target.clone()],
-                    escape_gene: e_in.source_symbol.clone(),
-                    pathway_name: e_in.pathway_name.clone(),
-                    risk_score: score_candidate(dec!(73), conf, dec!(2)),
-                    mechanism_summary: format!(
-                        "Upstream feedback regulator {} can drive adaptive rebound reactivation of {target} signaling ({}).",
-                        e_in.source_symbol, e_in.pathway_name
-                    ),
-                });
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        let reason = format!(
-            "Supplied pathway edges contain no connected 2-hop escape routes around {target}; returning InsufficientData."
-        );
-        return EscapePathwayStressTest {
-            target_symbol: target,
-            therapeutic_area: input.therapeutic_area,
-            status: EscapeStressTestStatus::InsufficientData,
-            insufficient_data_reason: Some(reason.clone()),
-            top_routes: Vec::new(),
-            overall_risk_tier: RiskTier::Low,
-            undefended_count: 0,
-            summary: reason,
+    let mut cands = Vec::new();
+    let mut add_c = |cat, path, gene, pw: &str, rsk, sum| {
+        cands.push(CandRoute {
+            cat,
+            path,
+            gene,
+            pw: pw.into(),
+            risk: rsk,
+            sum,
+        })
+    };
+    for e in edges
+        .iter()
+        .filter(|e| e.edge_kind == PathwayEdgeKind::CompensatesParallel)
+    {
+        let by = if e.source_symbol == tgt {
+            &e.target_symbol
+        } else if e.target_symbol == tgt {
+            &e.source_symbol
+        } else {
+            continue;
         };
+        let pw = &e.pathway_name;
+        add_c(
+            ERC::ParallelCompensatory,
+            vec![tgt.clone(), by.clone()],
+            by.clone(),
+            pw,
+            sc_c(dec!(84), ec(e), dec!(4)),
+            format!(
+                "{by} provides a direct parallel compensatory bypass around {tgt} inhibition in {pw}."
+            ),
+        );
     }
-
-    // Deduplicate by (escape_gene, category), retaining highest risk_score
-    let mut best_by_key: BTreeMap<(String, EscapeRouteCategory), CandidateRoute> = BTreeMap::new();
-    for cand in candidates {
-        let key = (cand.escape_gene.clone(), cand.category);
-        match best_by_key.get(&key) {
-            Some(existing) if existing.risk_score >= cand.risk_score => {}
-            _ => {
-                best_by_key.insert(key, cand);
+    if let Some(h1) = out_m.get(&tgt) {
+        for e1 in h1 {
+            let (mid, c1, pw1) = (&e1.target_symbol, ec(e1), &e1.pathway_name);
+            if e1.edge_kind == PathwayEdgeKind::Activates {
+                if let Some(inc) = in_m.get(mid) {
+                    for alt in inc.iter().filter(|a| {
+                        a.source_symbol != tgt && a.edge_kind == PathwayEdgeKind::Activates
+                    }) {
+                        let (asrc, apw) = (&alt.source_symbol, &alt.pathway_name);
+                        add_c(
+                            ERC::ParallelCompensatory,
+                            vec![tgt.clone(), asrc.clone(), mid.clone()],
+                            asrc.clone(),
+                            apw,
+                            sc_c(dec!(82), (c1 + ec(alt)) / dec!(2), dec!(3)),
+                            format!(
+                                "Parallel receptor/node {asrc} bypasses {tgt} blockade by independently activating shared downstream effector {mid} ({apw})."
+                            ),
+                        );
+                    }
+                }
+                if let Some(h2) = out_m.get(mid) {
+                    for e2 in h2.iter().filter(|x| x.target_symbol != tgt) {
+                        let (av, dt, pw2) =
+                            ((c1 + ec(e2)) / dec!(2), &e2.target_symbol, &e2.pathway_name);
+                        if e2.edge_kind == PathwayEdgeKind::Activates {
+                            add_c(
+                                ERC::DownstreamReactivation,
+                                vec![tgt.clone(), mid.clone(), dt.clone()],
+                                mid.clone(),
+                                pw2,
+                                sc_c(dec!(76), av, Decimal::ZERO),
+                                format!(
+                                    "Downstream reactivation via {mid} -> {dt} can restore pathway flux independent of upstream {tgt} inhibition ({pw2})."
+                                ),
+                            );
+                        } else if matches!(
+                            e2.edge_kind,
+                            PathwayEdgeKind::FeedbackLoop | PathwayEdgeKind::Inhibits
+                        ) {
+                            add_c(
+                                ERC::UpstreamFeedback,
+                                vec![tgt.clone(), mid.clone(), dt.clone()],
+                                dt.clone(),
+                                pw2,
+                                sc_c(dec!(72), av, Decimal::ZERO),
+                                format!(
+                                    "Inhibiting {tgt} relieves {mid}-mediated negative feedback on {dt}, driving rebound signaling ({pw2})."
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if e1.edge_kind == PathwayEdgeKind::FeedbackLoop {
+                add_c(
+                    ERC::UpstreamFeedback,
+                    vec![tgt.clone(), mid.clone()],
+                    mid.clone(),
+                    pw1,
+                    sc_c(dec!(74), c1, dec!(2)),
+                    format!(
+                        "Direct feedback loop between {tgt} and {mid} can trigger rebound pathway activation upon target inhibition ({pw1})."
+                    ),
+                );
             }
         }
     }
+    if let Some(inc) = in_m.get(&tgt) {
+        for e in inc
+            .iter()
+            .filter(|e| e.edge_kind == PathwayEdgeKind::FeedbackLoop)
+        {
+            let (sr, pw) = (&e.source_symbol, &e.pathway_name);
+            add_c(
+                ERC::UpstreamFeedback,
+                vec![sr.clone(), tgt.clone()],
+                sr.clone(),
+                pw,
+                sc_c(dec!(73), ec(e), dec!(2)),
+                format!(
+                    "Upstream feedback regulator {sr} can drive adaptive rebound reactivation of {tgt} signaling ({pw})."
+                ),
+            );
+        }
+    }
+    if cands.is_empty() {
+        return insuff(
+            tgt.clone(),
+            inp.therapeutic_area,
+            format!(
+                "Supplied pathway edges contain no connected 2-hop escape routes around {tgt}; returning InsufficientData."
+            ),
+        );
+    }
 
-    let mut ranked: Vec<CandidateRoute> = best_by_key.into_values().collect();
+    let mut best: BTreeMap<(String, ERC), CandRoute> = BTreeMap::new();
+    for c in cands {
+        let k = (c.gene.clone(), c.cat);
+        if best.get(&k).is_none_or(|x| c.risk > x.risk) {
+            best.insert(k, c);
+        }
+    }
+    let mut ranked: Vec<_> = best.into_values().collect();
     ranked.sort_by(|a, b| {
-        b.risk_score
-            .cmp(&a.risk_score)
-            .then_with(|| a.escape_gene.cmp(&b.escape_gene))
-            .then_with(|| a.category.as_str().cmp(b.category.as_str()))
+        b.risk
+            .cmp(&a.risk)
+            .then_with(|| a.gene.cmp(&b.gene))
+            .then_with(|| a.cat.as_str().cmp(b.cat.as_str()))
     });
     ranked.truncate(3);
 
-    let top_routes: Vec<EscapeRouteRank> = ranked
-        .into_iter()
-        .enumerate()
-        .map(|(idx, cand)| {
-            let non_target_nodes: Vec<&str> = cand
-                .node_path
-                .iter()
-                .map(String::as_str)
-                .filter(|n| *n != target)
-                .collect();
-
-            let combo_hit = non_target_nodes
-                .iter()
-                .find_map(|gene| matches_gene_token(gene, &input.combination_targets));
-            let biomarker_hit = non_target_nodes
-                .iter()
-                .find_map(|gene| matches_gene_token(gene, &input.excluded_biomarkers));
-
-            let (defense_status, defense_rationale) = if let Some(matched) = combo_hit {
-                (
-                    EscapeDefenseStatus::ComboDefended,
-                    format!(
-                        "Regimen co-targets {matched}, directly defending against {} escape.",
-                        cand.escape_gene
-                    ),
-                )
-            } else if let Some(matched) = biomarker_hit {
-                (
-                    EscapeDefenseStatus::BiomarkerExcluded,
-                    format!(
-                        "Trial eligibility excludes biomarker '{matched}', mitigating pre-existing {} escape clones.",
-                        cand.escape_gene
-                    ),
-                )
-            } else {
-                (
-                    EscapeDefenseStatus::UndefendedEscape,
-                    format!(
-                        "No combination co-target or eligibility exclusion covers {} ({}).",
-                        cand.escape_gene,
-                        cand.category.label()
-                    ),
-                )
-            };
-
-            EscapeRouteRank {
-                rank: (idx + 1) as u8,
-                category: cand.category,
-                node_path: cand.node_path,
-                escape_gene: cand.escape_gene,
-                pathway_name: cand.pathway_name,
-                risk_score: cand.risk_score,
-                defense_status,
-                defense_rationale,
-                mechanism_summary: cand.mechanism_summary,
-            }
-        })
-        .collect();
-
-    let undefended_count = top_routes
+    let top: Vec<_> = ranked.into_iter().enumerate().map(|(i, c)| {
+        let nds: Vec<_> = c.path.iter().map(String::as_str).filter(|n| *n != tgt).collect();
+        let g = &c.gene;
+        let (st, rat) = if let Some(m) = nds.iter().find_map(|x| m_gene(x, &inp.combination_targets)) {
+            (EDS::ComboDefended, format!("Regimen co-targets {m}, directly defending against {g} escape."))
+        } else if let Some(m) = nds.iter().find_map(|x| m_gene(x, &inp.excluded_biomarkers)) {
+            (EDS::BiomarkerExcluded, format!("Trial eligibility excludes biomarker '{m}', mitigating pre-existing {g} escape clones."))
+        } else {
+            let lb = c.cat.label();
+            (EDS::UndefendedEscape, format!("No combination co-target or eligibility exclusion covers {g} ({lb})."))
+        };
+        EscapeRouteRank { rank: (i + 1) as u8, category: c.cat, node_path: c.path, escape_gene: c.gene, pathway_name: c.pw, risk_score: c.risk, defense_status: st, defense_rationale: rat, mechanism_summary: c.sum }
+    }).collect();
+    let undef = top
         .iter()
-        .filter(|r| r.defense_status == EscapeDefenseStatus::UndefendedEscape)
+        .filter(|r| r.defense_status == EDS::UndefendedEscape)
         .count();
-    let max_undefended_score = top_routes
+    let max_u = top
         .iter()
-        .filter(|r| r.defense_status == EscapeDefenseStatus::UndefendedEscape)
+        .filter(|r| r.defense_status == EDS::UndefendedEscape)
         .map(|r| r.risk_score)
         .max()
         .unwrap_or(Decimal::ZERO);
-
-    let overall_risk_tier = if undefended_count >= 2 || max_undefended_score >= dec!(75) {
-        RiskTier::High
-    } else if undefended_count == 1 {
-        RiskTier::Moderate
+    let rt = if undef >= 2 || max_u >= dec!(75) {
+        RT::High
     } else {
-        RiskTier::Low
+        pick(undef == 1, RT::Moderate, RT::Low)
     };
-
-    let summary = format!(
-        "{target} escape-pathway stress test ({overall_risk_tier} risk): ranked {} route(s), {} undefended.",
-        top_routes.len(),
-        undefended_count
-    );
-
+    let tl = top.len();
     EscapePathwayStressTest {
-        target_symbol: target,
-        therapeutic_area: input.therapeutic_area,
+        target_symbol: tgt.clone(),
+        therapeutic_area: inp.therapeutic_area,
         status: EscapeStressTestStatus::Evaluated,
         insufficient_data_reason: None,
-        top_routes,
-        overall_risk_tier,
-        undefended_count,
-        summary,
+        top_routes: top,
+        overall_risk_tier: rt,
+        undefended_count: undef,
+        summary: format!(
+            "{tgt} escape-pathway stress test ({rt} risk): ranked {tl} route(s), {undef} undefended."
+        ),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::modality_fit::AdcPayloadClass;
 
-    fn base_input(
-        target: &str,
-        modality: DrugModality,
-        action: TargetActionType,
-    ) -> ModalityFitInput {
+    fn bi(t: &str, m: DrugModality, a: TA) -> ModalityFitInput {
         ModalityFitInput {
-            target_symbol: target.into(),
-            modality,
-            action_type: action,
-            therapeutic_area: TherapeuticArea::Oncology,
-            localization: TargetLocalization::CellSurface,
-            function_class: TargetFunctionClass::ReceptorSignaling,
+            target_symbol: t.into(),
+            modality: m,
+            action_type: a,
+            therapeutic_area: Area::Oncology,
+            localization: TL::CellSurface,
+            function_class: TF::ReceptorSignaling,
             expression: TumorVsNormalExpression::default(),
-            genetic_directionality: GeneticDirectionality::GainOfFunctionInhibit,
+            genetic_directionality: GD::GainOfFunctionInhibit,
             genetic_constraint: None,
             safety_liabilities: Vec::new(),
             phewas_associations: Vec::new(),
@@ -1469,173 +1062,144 @@ mod tests {
             biologic: None,
         }
     }
-
-    fn normal_tissue(
-        organ: &str,
-        tissue: &str,
-        tpm: Decimal,
-        prot: Option<ExpressionLevel>,
-    ) -> NormalTissueExpression {
+    fn nt(o: &str, t: &str, tpm: Decimal, p: Option<EL>) -> NormalTissueExpression {
         NormalTissueExpression {
             gene_symbol: "ERBB2".into(),
-            organ: organ.into(),
-            tissue_name: tissue.into(),
+            organ: o.into(),
+            tissue_name: t.into(),
             rna_tpm: Some(tpm),
-            protein_level: prot,
+            protein_level: p,
             source: "gtex_v8".into(),
         }
+    }
+    fn edge(s: &str, d: &str, k: PathwayEdgeKind, pw: &str, c: Decimal) -> PathwayInteractionEdge {
+        PathwayInteractionEdge {
+            source_symbol: s.into(),
+            target_symbol: d.into(),
+            edge_kind: k,
+            pathway_id: "R-HSA-177929".into(),
+            pathway_name: pw.into(),
+            confidence: Some(c),
+            source_database: "reactome".into(),
+        }
+    }
+    fn has_ks(r: &ModalityFitAssessment, cat: KS, ks: bool) -> bool {
+        r.flags
+            .iter()
+            .any(|f| f.category == cat && f.is_kill_switch == ks)
     }
 
     #[test]
     fn adc_kill_switches_trigger_on_antigen_sink_and_same_class_payload_overlap() {
-        let mut input = base_input("HER3", DrugModality::Adc, TargetActionType::Binder);
-        input.expression = TumorVsNormalExpression {
+        let mut inp = bi("HER3", DrugModality::Adc, TA::Binder);
+        inp.expression = TumorVsNormalExpression {
             tumor_rna_tpm: Some(dec!(80)),
-            tumor_protein_level: Some(ExpressionLevel::High),
-            normal_tissues: vec![normal_tissue(
-                "lung",
-                "Lung",
-                dec!(60),
-                Some(ExpressionLevel::High),
-            )],
+            tumor_protein_level: Some(EL::High),
+            normal_tissues: vec![nt("lung", "Lung", dec!(60), Some(EL::High))],
         };
-        input.adc = Some(AdcFitParams {
+        inp.adc = Some(AdcFitParams {
             payload_class: Some(AdcPayloadClass::Topo1Inhibitor),
             prior_line_payload_classes: vec![AdcPayloadClass::Topo1Inhibitor],
-            internalization_rate: Some(ExpressionLevel::High),
+            internalization_rate: Some(EL::High),
             soluble_shedding_present: Some(true),
             bystander_effect_expected: Some(true),
         });
-
-        let res = evaluate_modality_fit(&input);
-        assert_eq!(res.verdict, ModalityFitVerdict::KillSwitchTriggered);
-        assert_eq!(res.risk_tier, RiskTier::High);
-        assert!(res.kill_switch_count >= 2);
+        let r = evaluate_modality_fit(&inp);
         assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::NormalOrganAntigenSink
-                    && f.is_kill_switch)
+            r.verdict == MFV::KillSwitchTriggered
+                && r.risk_tier == RT::High
+                && r.kill_switch_count >= 2
         );
         assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::PayloadCrossResistance
-                    && f.is_kill_switch)
-        );
-        assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::InternalizationOrShedding)
+            has_ks(&r, KS::NormalOrganAntigenSink, true)
+                && has_ks(&r, KS::PayloadCrossResistance, true)
+                && r.flags
+                    .iter()
+                    .any(|f| f.category == KS::InternalizationOrShedding)
         );
     }
 
     #[test]
     fn adc_microtubule_mmae_after_dm1_flags_cross_resistance_warning() {
-        let mut input = base_input("TROP2", DrugModality::Adc, TargetActionType::Binder);
-        input.expression.tumor_rna_tpm = Some(dec!(120));
-        input.adc = Some(AdcFitParams {
+        let mut inp = bi("TROP2", DrugModality::Adc, TA::Binder);
+        inp.expression.tumor_rna_tpm = Some(dec!(120));
+        inp.adc = Some(AdcFitParams {
             payload_class: Some(AdcPayloadClass::MicrotubuleMmae),
             prior_line_payload_classes: vec![AdcPayloadClass::MicrotubuleDm1],
-            internalization_rate: Some(ExpressionLevel::Medium),
+            internalization_rate: Some(EL::Medium),
             soluble_shedding_present: Some(false),
             bystander_effect_expected: Some(true),
         });
-
-        let res = evaluate_modality_fit(&input);
-        assert_eq!(res.verdict, ModalityFitVerdict::ConditionalFit);
-        assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::PayloadCrossResistance
-                    && !f.is_kill_switch)
-        );
+        let r = evaluate_modality_fit(&inp);
+        assert!(r.verdict == MFV::ConditionalFit && has_ks(&r, KS::PayloadCrossResistance, false));
     }
 
     #[test]
     fn protac_kill_switches_on_low_e3_ligase_and_secreted_target() {
-        let mut input = base_input("IRAK4", DrugModality::Degrader, TargetActionType::Degrader);
-        input.localization = TargetLocalization::IntracellularCytoplasmic;
-        input.function_class = TargetFunctionClass::ScaffoldingNonEnzymatic;
-        input.protac = Some(ProtacFitParams {
-            e3_ligase: Some(crate::domain::modality_fit::E3LigaseClass::Crbn),
-            e3_ligase_tissue_expression: Some(ExpressionLevel::Low),
+        let mut inp = bi("IRAK4", DrugModality::Degrader, TA::Degrader);
+        (inp.localization, inp.function_class) =
+            (TL::IntracellularCytoplasmic, TF::ScaffoldingNonEnzymatic);
+        inp.protac = Some(ProtacFitParams {
+            e3_ligase: Some(E3LigaseClass::Crbn),
+            e3_ligase_tissue_expression: Some(EL::Low),
             hook_effect_risk: Some(true),
             ternary_complex_validated: Some(true),
         });
-
-        let res = evaluate_modality_fit(&input);
-        assert_eq!(res.verdict, ModalityFitVerdict::KillSwitchTriggered);
+        let r = evaluate_modality_fit(&inp);
         assert!(
-            res.flags.iter().any(
-                |f| f.category == KillSwitchCategory::E3LigaseExpressionGap && f.is_kill_switch
-            )
+            r.verdict == MFV::KillSwitchTriggered
+                && has_ks(&r, KS::E3LigaseExpressionGap, true)
+                && has_ks(&r, KS::HookEffectOrDegradationConstraint, false)
         );
         assert!(
-            res.flags
+            r.flags
                 .iter()
-                .any(|f| f.category == KillSwitchCategory::HookEffectOrDegradationConstraint)
+                .any(|f| f.category == KS::TargetFunctionMismatch && f.severity == Info)
         );
-        assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::TargetFunctionMismatch
-                    && f.severity == ForensicsSeverity::Info)
-        );
-
-        // Secreted target is also a hard kill-switch for intracellular PROTAC
-        input.localization = TargetLocalization::Secreted;
-        let res_sec = evaluate_modality_fit(&input);
-        assert!(res_sec.flags.iter().any(|f| f.category
-            == KillSwitchCategory::TargetLocalizationMismatch
-            && f.is_kill_switch));
+        inp.localization = TL::Secreted;
+        assert!(has_ks(
+            &evaluate_modality_fit(&inp),
+            KS::TargetLocalizationMismatch,
+            true
+        ));
     }
 
     #[test]
     fn oligo_hepatic_galnac_strong_fit_vs_systemic_tumor_kill_switch() {
-        let mut hepatic = base_input("PCSK9", DrugModality::Rnai, TargetActionType::GeneSilencer);
-        hepatic.therapeutic_area = TherapeuticArea::Cardiometabolic;
-        hepatic.genetic_directionality = GeneticDirectionality::LossOfFunctionProtect;
-        hepatic.oligo = Some(OligoFitParams {
+        let mut hep = bi("PCSK9", DrugModality::Rnai, TA::GeneSilencer);
+        (hep.therapeutic_area, hep.genetic_directionality) =
+            (Area::Cardiometabolic, GD::LossOfFunctionProtect);
+        hep.oligo = Some(OligoFitParams {
             delivery_route: Some(DeliveryTissueRoute::HepaticGalNac),
             target_organ: Some("liver".into()),
             mrna_turnover: Some(MrnaTurnoverRate::Fast),
             conjugate_or_carrier: Some("GalNAc".into()),
         });
-
-        let res_hep = evaluate_modality_fit(&hepatic);
-        assert_eq!(res_hep.verdict, ModalityFitVerdict::StrongFit);
-        assert_eq!(res_hep.fit_score, dec!(100));
-
-        let mut tumor_aso = base_input("KRAS", DrugModality::Aso, TargetActionType::GeneSilencer);
-        tumor_aso.oligo = Some(OligoFitParams {
+        let rh = evaluate_modality_fit(&hep);
+        assert!(rh.verdict == MFV::StrongFit && rh.fit_score == dec!(100));
+        let mut tum = bi("KRAS", DrugModality::Aso, TA::GeneSilencer);
+        tum.oligo = Some(OligoFitParams {
             delivery_route: Some(DeliveryTissueRoute::TumorSystemic),
             target_organ: Some("pancreas".into()),
             mrna_turnover: Some(MrnaTurnoverRate::Slow),
             conjugate_or_carrier: None,
         });
-
-        let res_tumor = evaluate_modality_fit(&tumor_aso);
-        assert_eq!(res_tumor.verdict, ModalityFitVerdict::KillSwitchTriggered);
-        assert!(res_tumor.flags.iter().any(|f| f.category
-            == KillSwitchCategory::DeliveryFeasibilityBarrier
-            && f.is_kill_switch));
+        let rt = evaluate_modality_fit(&tum);
         assert!(
-            res_tumor
-                .flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::MrnaTurnoverMismatch)
+            rt.verdict == MFV::KillSwitchTriggered
+                && has_ks(&rt, KS::DeliveryFeasibilityBarrier, true)
+                && has_ks(&rt, KS::MrnaTurnoverMismatch, false)
         );
     }
 
     #[test]
     fn biologic_tce_kill_switch_on_intracellular_or_vital_organ_overlap() {
-        let mut tce = base_input("DLL3", DrugModality::Bispecific, TargetActionType::Antibody);
-        tce.expression.normal_tissues = vec![normal_tissue(
+        let mut tce = bi("DLL3", DrugModality::Bispecific, TA::Antibody);
+        tce.expression.normal_tissues = vec![nt(
             "heart",
             "Heart - Left Ventricle",
             dec!(35),
-            Some(ExpressionLevel::Medium),
+            Some(EL::Medium),
         )];
         tce.biologic = Some(BiologicFitParams {
             is_t_cell_engager: true,
@@ -1643,82 +1207,52 @@ mod tests {
             high_circulating_antigen_sink: Some(false),
             fc_effector_active: Some(false),
         });
-
-        let res = evaluate_modality_fit(&tce);
-        assert_eq!(res.verdict, ModalityFitVerdict::KillSwitchTriggered);
-        assert!(res.flags.iter().any(|f| f.category
-            == KillSwitchCategory::CytokineReleaseOrOffTumorSink
-            && f.is_kill_switch));
+        let r = evaluate_modality_fit(&tce);
         assert!(
-            res.flags
-                .iter()
-                .any(|f| f.category == KillSwitchCategory::InternalizationOrShedding)
+            r.verdict == MFV::KillSwitchTriggered
+                && has_ks(&r, KS::CytokineReleaseOrOffTumorSink, true)
+                && has_ks(&r, KS::InternalizationOrShedding, false)
         );
-
-        let mut intra_mab = base_input("TP53", DrugModality::Antibody, TargetActionType::Antibody);
-        intra_mab.localization = TargetLocalization::IntracellularNuclear;
-        let res_intra = evaluate_modality_fit(&intra_mab);
-        assert_eq!(res_intra.verdict, ModalityFitVerdict::KillSwitchTriggered);
-        assert!(res_intra.flags.iter().any(|f| f.category
-            == KillSwitchCategory::TargetLocalizationMismatch
-            && f.is_kill_switch));
+        let mut intra = bi("TP53", DrugModality::Antibody, TA::Antibody);
+        intra.localization = TL::IntracellularNuclear;
+        let ri = evaluate_modality_fit(&intra);
+        assert!(
+            ri.verdict == MFV::KillSwitchTriggered
+                && has_ks(&ri, KS::TargetLocalizationMismatch, true)
+        );
     }
 
     #[test]
     fn genetic_directionality_polarity_mismatch_triggers_kill_switch() {
-        let lof_inhibit = evaluate_genetic_directionality(
-            GeneticDirectionality::LossOfFunctionDisease,
-            TargetActionType::Inhibitor,
+        use DirectionalityConcordance::*;
+        for (gd, act, exp) in [
+            (
+                GD::LossOfFunctionDisease,
+                TA::Inhibitor,
+                DiscordantKillSwitch,
+            ),
+            (
+                GD::LossOfFunctionDisease,
+                TA::Degrader,
+                DiscordantKillSwitch,
+            ),
+            (GD::GainOfFunctionInhibit, TA::Agonist, DiscordantKillSwitch),
+            (GD::LossOfFunctionProtect, TA::Inhibitor, Concordant),
+        ] {
+            assert_eq!(evaluate_genetic_directionality(gd, act).concordance, exp);
+        }
+        let mut inp = bi("BRCA1", DrugModality::SmallMolecule, TA::Inhibitor);
+        inp.genetic_directionality = GD::LossOfFunctionDisease;
+        let fit = evaluate_modality_fit(&inp);
+        assert!(
+            fit.verdict == MFV::KillSwitchTriggered
+                && has_ks(&fit, KS::GeneticDirectionalityMismatch, true)
         );
-        assert_eq!(
-            lof_inhibit.concordance,
-            DirectionalityConcordance::DiscordantKillSwitch
-        );
-
-        let lof_degrader = evaluate_genetic_directionality(
-            GeneticDirectionality::LossOfFunctionDisease,
-            TargetActionType::Degrader,
-        );
-        assert_eq!(
-            lof_degrader.concordance,
-            DirectionalityConcordance::DiscordantKillSwitch
-        );
-
-        let gof_agonist = evaluate_genetic_directionality(
-            GeneticDirectionality::GainOfFunctionInhibit,
-            TargetActionType::Agonist,
-        );
-        assert_eq!(
-            gof_agonist.concordance,
-            DirectionalityConcordance::DiscordantKillSwitch
-        );
-
-        let lof_protect_inhibitor = evaluate_genetic_directionality(
-            GeneticDirectionality::LossOfFunctionProtect,
-            TargetActionType::Inhibitor,
-        );
-        assert_eq!(
-            lof_protect_inhibitor.concordance,
-            DirectionalityConcordance::Concordant
-        );
-
-        // End-to-end through evaluate_modality_fit
-        let mut input = base_input(
-            "BRCA1",
-            DrugModality::SmallMolecule,
-            TargetActionType::Inhibitor,
-        );
-        input.genetic_directionality = GeneticDirectionality::LossOfFunctionDisease;
-        let fit = evaluate_modality_fit(&input);
-        assert_eq!(fit.verdict, ModalityFitVerdict::KillSwitchTriggered);
-        assert!(fit.flags.iter().any(|f| f.category
-            == KillSwitchCategory::GeneticDirectionalityMismatch
-            && f.is_kill_switch));
     }
 
     #[test]
     fn phewas_tox_preview_synthesizes_genetics_and_constraint() {
-        let preview = preview_phewas_on_target_tox(
+        let pv = preview_phewas_on_target_tox(
             "ERBB2",
             &[PhewasAssociation {
                 phenotype: "Dilated cardiomyopathy".into(),
@@ -1736,135 +1270,101 @@ mod tests {
                 oe_lof: Some(dec!(0.15)),
             }),
         );
-
-        assert_eq!(preview.risk_tier, RiskTier::High);
-        assert!(preview.high_constraint_warning);
-        assert_eq!(preview.signals.len(), 1);
-        assert_eq!(preview.signals[0].severity, ForensicsSeverity::Critical);
-    }
-
-    fn edge(
-        src: &str,
-        dst: &str,
-        kind: PathwayEdgeKind,
-        pw: &str,
-        conf: Decimal,
-    ) -> PathwayInteractionEdge {
-        PathwayInteractionEdge {
-            source_symbol: src.into(),
-            target_symbol: dst.into(),
-            edge_kind: kind,
-            pathway_id: "R-HSA-177929".into(),
-            pathway_name: pw.into(),
-            confidence: Some(conf),
-            source_database: "reactome".into(),
-        }
+        assert!(
+            pv.risk_tier == RT::High
+                && pv.high_constraint_warning
+                && pv.signals.len() == 1
+                && pv.signals[0].severity == Critical
+        );
     }
 
     #[test]
     fn escape_pathway_stress_test_ranks_top_3_and_evaluates_defenses() {
-        #[rustfmt::skip]
+        use PathwayEdgeKind::*;
         let edges = vec![
-            // Parallel bypass: EGFR -> PIK3CA and MET -> PIK3CA
-            edge("EGFR", "PIK3CA", PathwayEdgeKind::Activates, "Signaling by EGFR", dec!(0.95)),
-            edge("MET", "PIK3CA", PathwayEdgeKind::Activates, "Signaling by MET", dec!(0.92)),
-            // Direct parallel compensatory: EGFR <-> ERBB3
-            edge("EGFR", "ERBB3", PathwayEdgeKind::CompensatesParallel, "Signaling by ERBB2/3", dec!(0.90)),
-            // Downstream reactivation: EGFR -> KRAS -> RAF1
-            edge("EGFR", "KRAS", PathwayEdgeKind::Activates, "MAPK cascade", dec!(0.90)),
-            edge("KRAS", "RAF1", PathwayEdgeKind::Activates, "MAPK cascade", dec!(0.88)),
-            // Upstream feedback: DUSP6 -> EGFR feedback
-            edge("DUSP6", "EGFR", PathwayEdgeKind::FeedbackLoop, "MAPK negative feedback", dec!(0.80)),
+            edge("EGFR", "PIK3CA", Activates, "Signaling by EGFR", dec!(0.95)),
+            edge("MET", "PIK3CA", Activates, "Signaling by MET", dec!(0.92)),
+            edge(
+                "EGFR",
+                "ERBB3",
+                CompensatesParallel,
+                "Signaling by ERBB2/3",
+                dec!(0.90),
+            ),
+            edge("EGFR", "KRAS", Activates, "MAPK cascade", dec!(0.90)),
+            edge("KRAS", "RAF1", Activates, "MAPK cascade", dec!(0.88)),
+            edge(
+                "DUSP6",
+                "EGFR",
+                FeedbackLoop,
+                "MAPK negative feedback",
+                dec!(0.80),
+            ),
         ];
-        let input = EscapeStressTestInput {
+        let r = stress_test_escape_pathways(&EscapeStressTestInput {
             target_symbol: "EGFR".into(),
-            therapeutic_area: TherapeuticArea::Oncology,
+            therapeutic_area: Area::Oncology,
             edges,
             combination_targets: vec!["MET".into()],
             excluded_biomarkers: vec!["KRAS G12C".into()],
-        };
-
-        let res = stress_test_escape_pathways(&input);
-        assert_eq!(res.status, EscapeStressTestStatus::Evaluated);
-        assert_eq!(res.top_routes.len(), 3);
-        assert_eq!(res.top_routes[0].rank, 1);
-        assert_eq!(res.top_routes[1].rank, 2);
-        assert_eq!(res.top_routes[2].rank, 3);
-
-        // ERBB3 is undefended, MET is combo-defended, KRAS is biomarker-excluded
-        let erbb3 = res
-            .top_routes
-            .iter()
-            .find(|r| r.escape_gene == "ERBB3")
-            .unwrap();
-        assert_eq!(erbb3.defense_status, EscapeDefenseStatus::UndefendedEscape);
-        assert_eq!(erbb3.category, EscapeRouteCategory::ParallelCompensatory);
-
-        let met = res
-            .top_routes
-            .iter()
-            .find(|r| r.escape_gene == "MET")
-            .unwrap();
-        assert_eq!(met.defense_status, EscapeDefenseStatus::ComboDefended);
-
-        let kras = res
-            .top_routes
-            .iter()
-            .find(|r| r.escape_gene == "KRAS")
-            .unwrap();
-        assert_eq!(kras.defense_status, EscapeDefenseStatus::BiomarkerExcluded);
-        assert_eq!(kras.category, EscapeRouteCategory::DownstreamReactivation);
-
-        assert_eq!(res.undefended_count, 1);
-        assert_eq!(res.overall_risk_tier, RiskTier::High); // ERBB3 risk_score >= 75
+        });
+        assert!(
+            r.status == EscapeStressTestStatus::Evaluated
+                && r.top_routes.len() == 3
+                && r.top_routes[0].rank == 1
+                && r.top_routes[1].rank == 2
+                && r.top_routes[2].rank == 3
+        );
+        let bg = |g: &str| r.top_routes.iter().find(|x| x.escape_gene == g).unwrap();
+        assert!(
+            bg("ERBB3").defense_status == EDS::UndefendedEscape
+                && bg("ERBB3").category == ERC::ParallelCompensatory
+        );
+        assert!(
+            bg("MET").defense_status == EDS::ComboDefended
+                && bg("KRAS").defense_status == EDS::BiomarkerExcluded
+                && bg("KRAS").category == ERC::DownstreamReactivation
+        );
+        assert!(r.undefended_count == 1 && r.overall_risk_tier == RT::High);
     }
 
     #[test]
     fn escape_pathway_stress_test_returns_insufficient_data_outside_oncology_or_when_empty() {
-        let non_onc = stress_test_escape_pathways(&EscapeStressTestInput {
-            target_symbol: "PCSK9".into(),
-            therapeutic_area: TherapeuticArea::Cardiometabolic,
-            edges: vec![edge(
+        for (sym, area, edges) in [
+            (
                 "PCSK9",
-                "LDLR",
-                PathwayEdgeKind::Inhibits,
-                "LDL clearance",
-                dec!(0.9),
-            )],
-            combination_targets: Vec::new(),
-            excluded_biomarkers: Vec::new(),
-        });
-        assert_eq!(non_onc.status, EscapeStressTestStatus::InsufficientData);
-        assert!(non_onc.top_routes.is_empty());
-        assert!(non_onc.insufficient_data_reason.is_some());
-
-        let empty_edges = stress_test_escape_pathways(&EscapeStressTestInput {
-            target_symbol: "EGFR".into(),
-            therapeutic_area: TherapeuticArea::Oncology,
-            edges: Vec::new(),
-            combination_targets: Vec::new(),
-            excluded_biomarkers: Vec::new(),
-        });
-        assert_eq!(empty_edges.status, EscapeStressTestStatus::InsufficientData);
-        assert!(empty_edges.top_routes.is_empty());
-
-        let disconnected = stress_test_escape_pathways(&EscapeStressTestInput {
-            target_symbol: "EGFR".into(),
-            therapeutic_area: TherapeuticArea::Oncology,
-            edges: vec![edge(
-                "CDK4",
-                "RB1",
-                PathwayEdgeKind::Inhibits,
-                "Cell cycle",
-                dec!(0.9),
-            )],
-            combination_targets: Vec::new(),
-            excluded_biomarkers: Vec::new(),
-        });
-        assert_eq!(
-            disconnected.status,
-            EscapeStressTestStatus::InsufficientData
-        );
-        assert!(disconnected.top_routes.is_empty());
+                Area::Cardiometabolic,
+                vec![edge(
+                    "PCSK9",
+                    "LDLR",
+                    PathwayEdgeKind::Inhibits,
+                    "LDL clearance",
+                    dec!(0.9),
+                )],
+            ),
+            ("EGFR", Area::Oncology, Vec::new()),
+            (
+                "EGFR",
+                Area::Oncology,
+                vec![edge(
+                    "CDK4",
+                    "RB1",
+                    PathwayEdgeKind::Inhibits,
+                    "Cell cycle",
+                    dec!(0.9),
+                )],
+            ),
+        ] {
+            let r = stress_test_escape_pathways(&EscapeStressTestInput {
+                target_symbol: sym.into(),
+                therapeutic_area: area,
+                edges,
+                combination_targets: Vec::new(),
+                excluded_biomarkers: Vec::new(),
+            });
+            assert!(
+                r.status == EscapeStressTestStatus::InsufficientData && r.top_routes.is_empty()
+            );
+        }
     }
 }

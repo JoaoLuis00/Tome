@@ -22,16 +22,14 @@ use crate::domain::research::{
 use crate::engine::filing_extract::extract_filing_signals;
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
 use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
-use crate::engine::trial_analysis::is_active_phase1_to_3_trial;
 use crate::market_data::MarketDataProvider;
 
-use super::format::format_money;
+use super::format::{format_compact, format_money, truncate_trimmed};
 use super::output::{OutputOptions, sanitize_tsv_cell};
 use super::quick_screen::{
-    QuickScreenCliSyncSummary, resolve_or_register_for_quick_screen, run_resilient_full_sync,
-    truncate_text,
+    QuickScreenCliSyncSummary, collect_trial_pcd_catalysts, resolve_or_register_for_quick_screen,
+    run_resilient_full_sync,
 };
-use super::research::format_compact;
 use super::{CliError, require_existing_asset};
 
 #[derive(Serialize)]
@@ -368,11 +366,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
                     title: r.title,
                     status: r.effective_status.label().to_string(),
                     flags: r.flags,
-                    evidence: if output.compact {
-                        None
-                    } else {
-                        Some(truncate_text(&r.evidence, 120))
-                    },
+                    evidence: (!output.compact).then(|| truncate_trimmed(&r.evidence, 120)),
                 })
                 .collect()
         },
@@ -397,50 +391,18 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
     top_catalysts.truncate(item_limit);
 
     if top_catalysts.is_empty() {
-        let mut trial_cats: Vec<BriefCatalyst> = store
-            .list_clinical_trials(asset.id())?
+        top_catalysts = collect_trial_pcd_catalysts(store, asset.id(), today, item_limit, 64)?
             .into_iter()
-            .filter_map(|t| {
-                let pcd = t.primary_completion_date?;
-                if pcd < today {
-                    return None;
-                }
-                let probe = crate::domain::research::ClinicalTrialSearchHit {
-                    nct_id: t.nct_id.clone(),
-                    brief_title: t.brief_title.clone(),
-                    sponsor: String::new(),
-                    phase: t.phase.clone(),
-                    overall_status: t.overall_status.clone(),
-                    conditions: t.conditions.clone(),
-                    interventions: t.interventions.clone(),
-                    enrollment: t.enrollment,
-                    primary_completion_date: t.primary_completion_date,
-                    primary_completion_precision: t.primary_completion_precision,
-                    completion_date: t.completion_date,
-                    protocol: t.protocol.clone(),
-                };
-                if !is_active_phase1_to_3_trial(&probe) {
-                    return None;
-                }
-                let phase_tag = if t.phase.is_empty() {
-                    "trial_pcd".to_string()
-                } else {
-                    t.phase.clone()
-                };
-                Some(BriefCatalyst {
-                    days_until: (pcd - today).num_days(),
-                    date: pcd,
-                    date_label: pcd.to_string(),
-                    kind: phase_tag,
-                    impact: "high".to_string(),
-                    title: format!("{} {}", t.nct_id, truncate_text(&t.brief_title, 64)),
-                    source: "trial_pcd",
-                })
+            .map(|c| BriefCatalyst {
+                days_until: c.days_until,
+                date: c.date,
+                date_label: c.date_label,
+                kind: c.kind,
+                impact: "high".to_string(),
+                title: c.title,
+                source: "trial_pcd",
             })
             .collect();
-        trial_cats.sort_by_key(|c| c.date);
-        trial_cats.truncate(item_limit);
-        top_catalysts = trial_cats;
     }
 
     // 5. 13F Specialist Ownership
@@ -535,11 +497,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
                 unread: a.read_at.is_none(),
                 triggered_at: a.triggered_at.date_naive().to_string(),
                 title: a.title,
-                body: if summary || output.compact {
-                    None
-                } else {
-                    Some(truncate_text(&a.body, 140))
-                },
+                body: (!(summary || output.compact)).then(|| truncate_trimmed(&a.body, 140)),
             })
             .collect(),
     };
@@ -552,7 +510,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
             date: pr.published_at.date_naive(),
             source: pr.source,
             is_material_pr: pr.is_material_pr,
-            title: truncate_text(&pr.title, 140),
+            title: truncate_trimmed(&pr.title, 140),
             url: if summary || output.compact {
                 None
             } else {
@@ -581,7 +539,7 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
                     .unwrap_or_else(|| doc.doc_type.clone()),
                 doc_role: doc.doc_role,
                 accession_number: doc.accession_number,
-                excerpt: truncate_text(&doc.excerpt, 160),
+                excerpt: truncate_trimmed(&doc.excerpt, 160),
                 nct_ids: sig.nct_ids,
                 p_values: sig.p_values,
                 hazard_ratios: sig.hazard_ratios,

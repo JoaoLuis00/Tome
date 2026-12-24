@@ -27,7 +27,7 @@ pub(super) struct PerformanceQuery {
 }
 
 fn default_perf_range() -> String {
-    "1y".to_string()
+    "1y".into()
 }
 
 #[derive(Serialize)]
@@ -62,7 +62,6 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
     let now = Utc::now();
     let today = now.date_naive();
 
-    // Phase 1: Read portfolio, transactions, assets, and cached daily series.
     let (
         portfolio,
         txs,
@@ -91,25 +90,22 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
                 series: Vec::new(),
             }));
         }
-
         let assets: HashMap<AssetId, Asset> = store
             .list_assets()?
             .into_iter()
             .map(|a| (a.id(), a))
             .collect();
-
         let first_tx_date = txs.iter().map(|t| t.date()).min().unwrap();
         let last_tx_date = txs.iter().map(|t| t.date()).max().unwrap();
         let end_date = today.max(last_tx_date);
         let buffered_start = first_tx_date - Duration::days(7);
 
         let mut referenced_assets = Vec::new();
-        let mut seen_assets = HashSet::new();
+        let mut seen = HashSet::new();
         let mut needed_fx = HashSet::new();
         let base_ccy = portfolio.base_currency();
-
         for tx in &txs {
-            if seen_assets.insert(tx.asset_id()) {
+            if seen.insert(tx.asset_id()) {
                 let asset = assets
                     .get(&tx.asset_id())
                     .cloned()
@@ -121,8 +117,18 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
             }
         }
 
-        let mut daily_prices = HashMap::new();
-        let mut price_misses = Vec::new();
+        let is_fresh = |sym: &str,
+                        cached: &std::collections::BTreeMap<NaiveDate, Decimal>|
+         -> Result<bool, ApiError> {
+            Ok(store.get_daily_price_meta(sym)?.is_some_and(|m| {
+                m.earliest_date <= buffered_start
+                    && m.latest_date >= end_date
+                    && now - m.as_of <= ttl
+                    && !cached.is_empty()
+            }))
+        };
+
+        let (mut daily_prices, mut price_misses) = (HashMap::new(), Vec::new());
         for asset in referenced_assets {
             let sym = asset.market_symbol();
             let cached = store.get_daily_prices(sym, buffered_start, end_date)?;
@@ -133,20 +139,14 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
                 }
                 return Err(MarketDataError::NotFound(asset.id()).into());
             }
-            if let Some(meta) = store.get_daily_price_meta(sym)?
-                && meta.earliest_date <= buffered_start
-                && meta.latest_date >= end_date
-                && now - meta.as_of <= ttl
-                && !cached.is_empty()
-            {
+            if is_fresh(sym, &cached)? {
                 daily_prices.insert(asset.id(), cached);
-                continue;
+            } else {
+                price_misses.push(asset);
             }
-            price_misses.push(asset);
         }
 
-        let mut fx_map = HashMap::new();
-        let mut fx_misses = Vec::new();
+        let (mut fx_map, mut fx_misses) = (HashMap::new(), Vec::new());
         for (from, to) in needed_fx {
             let sym = FxRates::yahoo_symbol(from, to);
             let cached = store.get_daily_prices(&sym, buffered_start, end_date)?;
@@ -157,18 +157,12 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
                 }
                 return Err(MarketDataError::FxNotFound { from, to }.into());
             }
-            if let Some(meta) = store.get_daily_price_meta(&sym)?
-                && meta.earliest_date <= buffered_start
-                && meta.latest_date >= end_date
-                && now - meta.as_of <= ttl
-                && !cached.is_empty()
-            {
+            if is_fresh(&sym, &cached)? {
                 fx_map.insert((from, to), cached);
-                continue;
+            } else {
+                fx_misses.push((from, to));
             }
-            fx_misses.push((from, to));
         }
-
         (
             portfolio,
             txs,
@@ -182,37 +176,28 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
         )
     };
 
-    // Phase 2: Concurrently fetch missing daily closes and FX series without holding the DB lock.
     let provider = &state.provider;
-    let fetched_prices = if !price_misses.is_empty() {
-        let futures = price_misses.iter().map(|asset| async move {
-            let series = provider
-                .daily_closes(asset, buffered_start, end_date)
-                .await?;
-            Ok::<_, MarketDataError>((asset.clone(), series))
-        });
-        try_join_all(futures).await?
-    } else {
-        Vec::new()
-    };
-
-    let fetched_fx = if !fx_misses.is_empty() {
-        let futures = fx_misses.iter().map(|&(from, to)| async move {
-            let series = provider
+    let fetched_prices = try_join_all(price_misses.iter().map(|a| async move {
+        Ok::<_, MarketDataError>((
+            a.clone(),
+            provider.daily_closes(a, buffered_start, end_date).await?,
+        ))
+    }))
+    .await?;
+    let fetched_fx = try_join_all(fx_misses.iter().map(|&(from, to)| async move {
+        Ok::<_, MarketDataError>((
+            from,
+            to,
+            provider
                 .daily_fx_rates(from, to, buffered_start, end_date)
-                .await?;
-            Ok::<_, MarketDataError>((from, to, series))
-        });
-        try_join_all(futures).await?
-    } else {
-        Vec::new()
-    };
+                .await?,
+        ))
+    }))
+    .await?;
 
-    // Phase 3: Persist newly fetched history and overlay today's spot prices/FX.
     {
         let store = state.lock_store()?;
         let fetched_at = Utc::now();
-
         for (asset, series) in fetched_prices {
             store.upsert_daily_prices(
                 asset.market_symbol(),
@@ -224,11 +209,15 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
             daily_prices.insert(asset.id(), series);
         }
         for (from, to, series) in fetched_fx {
-            let sym = FxRates::yahoo_symbol(from, to);
-            store.upsert_daily_prices(&sym, &series, buffered_start, end_date, fetched_at)?;
+            store.upsert_daily_prices(
+                &FxRates::yahoo_symbol(from, to),
+                &series,
+                buffered_start,
+                end_date,
+                fetched_at,
+            )?;
             fx_map.insert((from, to), series);
         }
-
         if end_date >= today {
             for asset_id in daily_prices.keys().copied().collect::<Vec<_>>() {
                 if let Some(asset) = assets.get(&asset_id)
@@ -242,8 +231,7 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
                 }
             }
             for ((from, to), series) in &mut fx_map {
-                let sym = FxRates::yahoo_symbol(*from, *to);
-                if let Some(spot) = store.get_cached_price(&sym)?
+                if let Some(spot) = store.get_cached_price(&FxRates::yahoo_symbol(*from, *to))?
                     && spot.as_of.date_naive() == today
                 {
                     series.insert(today, spot.price);
@@ -256,7 +244,6 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
     for ((from, to), series) in fx_map {
         daily_fx.insert(from, to, series);
     }
-
     let perf = compute_performance(
         portfolio.base_currency(),
         &txs,
@@ -266,7 +253,6 @@ pub(super) async fn get_performance<P: MarketDataProvider>(
         range,
         end_date,
     )?;
-
     Ok(Json(PerformanceResponse {
         portfolio,
         range: perf.range,

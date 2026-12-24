@@ -446,6 +446,65 @@ fn holding_13f(
     }
 }
 
+fn demo_fund_or_create(
+    store: &Store,
+    cik: &str,
+    name: &str,
+    short_name: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<TrackedFund, Error> {
+    if let Some(existing) = store.get_tracked_fund_by_cik(cik)? {
+        return Ok(existing);
+    }
+    let f = TrackedFund {
+        id: TrackedFundId::new(),
+        cik: cik.into(),
+        name: name.into(),
+        short_name: short_name.into(),
+        category: FundCategory::BiotechSpecialist,
+        enabled: true,
+        created_at: now,
+    };
+    store.create_tracked_fund(&f)?;
+    Ok(f)
+}
+
+fn demo_13f(
+    acc: &str,
+    period: NaiveDate,
+    filing: NaiveDate,
+    holdings: Vec<Fetched13fHolding>,
+) -> Fetched13fFiling {
+    Fetched13fFiling {
+        accession_number: acc.into(),
+        period_of_report: period,
+        filing_date: filing,
+        is_amendment: false,
+        amendment_type: None,
+        holdings,
+    }
+}
+
+fn demo_readout_arm(
+    arm_name: &str,
+    is_control: bool,
+    counts: (i64, i64, i64, i64),
+    rate: Decimal,
+    sae: Decimal,
+) -> ReadoutArmResult {
+    ReadoutArmResult {
+        arm_name: arm_name.into(),
+        is_control,
+        enrolled_n: Some(counts.0),
+        analyzed_n: Some(counts.1),
+        discontinued_n: Some(counts.2),
+        responder_n: Some(counts.3),
+        response_rate_pct: Some(rate),
+        sae_rate_pct: Some(sae),
+        ..Default::default()
+    }
+}
+
 /// Seeds a fresh [`Store`] with Tome's interactive demo dataset.
 ///
 /// Dates are computed relative to `Utc::now()` so the 1Y equity curve, recent
@@ -931,36 +990,14 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         multiplicity_adjusted: true,
         primary_endpoint_met: Some(true),
         arms: vec![
-            ReadoutArmResult {
-                arm_name: "VK-2735 15mg QW".into(),
-                is_control: false,
-                enrolled_n: Some(88),
-                analyzed_n: Some(84),
-                discontinued_n: Some(4),
-                responder_n: Some(64),
-                response_rate_pct: Some(dec!(76.2)),
-                mean_change: None,
-                sd: None,
-                median_tte_months: None,
-                sae_rate_pct: Some(dec!(1.1)),
-                ae_discontinuation_pct: None,
-                ..Default::default()
-            },
-            ReadoutArmResult {
-                arm_name: "Placebo".into(),
-                is_control: true,
-                enrolled_n: Some(88),
-                analyzed_n: Some(83),
-                discontinued_n: Some(5),
-                responder_n: Some(15),
-                response_rate_pct: Some(dec!(18.0)),
-                mean_change: None,
-                sd: None,
-                median_tte_months: None,
-                sae_rate_pct: Some(dec!(1.2)),
-                ae_discontinuation_pct: None,
-                ..Default::default()
-            },
+            demo_readout_arm(
+                "VK-2735 15mg QW",
+                false,
+                (88, 84, 4, 64),
+                dec!(76.2),
+                dec!(1.1),
+            ),
+            demo_readout_arm("Placebo", true, (88, 83, 5, 15), dec!(18.0), dec!(1.2)),
         ],
         raw_notes:
             "Pre-specified ITT primary endpoint met across all doses with balanced GI tolerability."
@@ -1082,85 +1119,72 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     }
 
     // 11. Phase 8A Fixtures: SEC 8-K items (Operational Convergence) & Locked Kill-Switch TPP Rubric
-    store.upsert_sec_filings_batch(&[
-        SecFiling {
+    let sec_filing =
+        |acc: &str, days_ago: i64, rpt_ago: i64, doc: &str, desc: &str, items: &[&str]| SecFiling {
             asset_id: vktx.id(),
-            accession_number: "0001564590-26-004999".into(),
+            accession_number: acc.into(),
             form_type: "8-K".into(),
             category: FilingCategory::Material,
-            filing_date: today - Duration::days(6),
-            report_date: Some(today - Duration::days(6)),
-            primary_document: Some("vktx-8k-701.htm".into()),
-            description: Some("Current Report — Regulation FD & Clinical Update (Ex. 99.1)".into()),
-            sec_url:
-                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/vktx-8k-701.htm"
-                    .into(),
-            source: "manual".into(),
-            items: vec!["7.01".into(), "8.01".into(), "9.01".into()],
-        },
-        SecFiling {
-            asset_id: vktx.id(),
-            accession_number: "0001564590-26-004120".into(),
-            form_type: "8-K".into(),
-            category: FilingCategory::Material,
-            filing_date: today - Duration::days(18),
-            report_date: Some(today - Duration::days(19)),
-            primary_document: Some("vktx-8k-502.htm".into()),
-            description: Some(
-                "Current Report — Departure/Appointment of Principal Officers".into(),
+            filing_date: today - Duration::days(days_ago),
+            report_date: Some(today - Duration::days(rpt_ago)),
+            primary_document: Some(doc.into()),
+            description: Some(desc.into()),
+            sec_url: format!(
+                "https://www.sec.gov/Archives/edgar/data/1607678/{}/{doc}",
+                acc.replace('-', "")
             ),
-            sec_url:
-                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004120/vktx-8k-502.htm"
-                    .into(),
             source: "manual".into(),
-            items: vec!["5.02".into(), "9.01".into()],
-        },
-        SecFiling {
-            asset_id: vktx.id(),
-            accession_number: "0001564590-26-003810".into(),
-            form_type: "8-K".into(),
-            category: FilingCategory::Material,
-            filing_date: today - Duration::days(42),
-            report_date: Some(today - Duration::days(43)),
-            primary_document: Some("vktx-8k-102.htm".into()),
-            description: Some("Current Report — Manufacturing Supply Agreement Amendment".into()),
-            sec_url:
-                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026003810/vktx-8k-102.htm"
-                    .into(),
-            source: "manual".into(),
-            items: vec!["1.01".into(), "8.01".into()],
-        },
+            items: items.iter().map(|s| (*s).to_string()).collect(),
+        };
+    store.upsert_sec_filings_batch(&[
+        sec_filing(
+            "0001564590-26-004999",
+            6,
+            6,
+            "vktx-8k-701.htm",
+            "Current Report — Regulation FD & Clinical Update (Ex. 99.1)",
+            &["7.01", "8.01", "9.01"],
+        ),
+        sec_filing(
+            "0001564590-26-004120",
+            18,
+            19,
+            "vktx-8k-502.htm",
+            "Current Report — Departure/Appointment of Principal Officers",
+            &["5.02", "9.01"],
+        ),
+        sec_filing(
+            "0001564590-26-003810",
+            42,
+            43,
+            "vktx-8k-102.htm",
+            "Current Report — Manufacturing Supply Agreement Amendment",
+            &["1.01", "8.01"],
+        ),
     ])?;
 
     let vktx_8k_body = "Item 7.01 Regulation FD Disclosure\nOn the date hereof, Viking Therapeutics, Inc. issued a press release announcing Phase 2b oral VK2735 clinical readout and corporate cash guidance.\nA copy of the press release is furnished as Exhibit 99.1 hereto.\n\nItem 8.01 Other Events\nCash, cash equivalents and short-term investments of $903 million are expected to fund operations into 2028.";
     let vktx_ex99_1 = "Viking Therapeutics Announces Positive Phase 2b Oral VK2735 Topline Results from VENTURE Trial (NCT06068946)\n\nSAN DIEGO — Viking Therapeutics, Inc. reported that the randomized, double-blind, placebo-controlled Phase 2b trial (NCT06068946) met its primary endpoint in the intent-to-treat (ITT) population.\n\nDose Arm | Mean Weight Loss | Placebo-Adjusted | p-value\nVK2735 15mg | 14.7% | 13.0% | p < 0.0001\nVK2735 10mg | 12.1% | 10.4% | p < 0.0001\nPlacebo | 1.7% | — | —\n\nCash, cash equivalents and short-term investments of $903 million as of quarter-end are expected to fund operations into 2028 through Phase 3 initiation.";
+    let sec_doc = |role: &str, ty: &str, file: &str, desc: &str, text: &str, excerpt: &str| {
+        SecFilingDocument {
+            asset_id: vktx.id(),
+            accession_number: "0001564590-26-004999".into(),
+            doc_role: role.into(),
+            doc_type: ty.into(),
+            filename: file.into(),
+            description: Some(desc.into()),
+            sec_url: format!(
+                "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/{file}"
+            ),
+            plain_text: text.into(),
+            char_count: text.chars().count(),
+            excerpt: excerpt.into(),
+            fetched_at: now,
+        }
+    };
     store.upsert_sec_filing_documents_batch(&[
-        SecFilingDocument {
-            asset_id: vktx.id(),
-            accession_number: "0001564590-26-004999".into(),
-            doc_role: "primary".into(),
-            doc_type: "8-K".into(),
-            filename: "vktx-8k-701.htm".into(),
-            description: Some("Current Report Body".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/vktx-8k-701.htm".into(),
-            plain_text: vktx_8k_body.into(),
-            char_count: vktx_8k_body.chars().count(),
-            excerpt: "Item 7.01 Regulation FD Disclosure — Viking Therapeutics oral VK2735 readout & $903M cash runway into 2028".into(),
-            fetched_at: now,
-        },
-        SecFilingDocument {
-            asset_id: vktx.id(),
-            accession_number: "0001564590-26-004999".into(),
-            doc_role: "ex99_1".into(),
-            doc_type: "EX-99.1".into(),
-            filename: "ex99-1.htm".into(),
-            description: Some("Phase 2b VENTURE Press Release".into()),
-            sec_url: "https://www.sec.gov/Archives/edgar/data/1607678/000156459026004999/ex99-1.htm".into(),
-            plain_text: vktx_ex99_1.into(),
-            char_count: vktx_ex99_1.chars().count(),
-            excerpt: "Viking Therapeutics Announces Positive Phase 2b Oral VK2735 Topline Results from VENTURE Trial (NCT06068946)".into(),
-            fetched_at: now,
-        },
+        sec_doc("primary", "8-K", "vktx-8k-701.htm", "Current Report Body", vktx_8k_body, "Item 7.01 Regulation FD Disclosure — Viking Therapeutics oral VK2735 readout & $903M cash runway into 2028"),
+        sec_doc("ex99_1", "EX-99.1", "ex99-1.htm", "Phase 2b VENTURE Press Release", vktx_ex99_1, "Viking Therapeutics Announces Positive Phase 2b Oral VK2735 Topline Results from VENTURE Trial (NCT06068946)"),
     ])?;
 
     store.insert_catalyst_rubric(&CatalystKillSwitchRubric {
@@ -1331,44 +1355,45 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         store.create_biological_target(target)?;
     }
 
-    for link in [
-        ProgramTargetLink {
-            program_id: vk2735.id,
-            target_id: glp1r.id,
-            action_type: TargetActionType::Agonist,
-            notes: "Dual GLP-1R/GIPR peptide agonist".into(),
-            created_at: now,
-        },
-        ProgramTargetLink {
-            program_id: gsbr1290.id,
-            target_id: glp1r.id,
-            action_type: TargetActionType::Agonist,
-            notes: "Oral small-molecule GLP-1R agonist peer".into(),
-            created_at: now,
-        },
-        ProgramTargetLink {
-            program_id: vk2809.id,
-            target_id: thrb.id,
-            action_type: TargetActionType::Agonist,
-            notes: "Liver-directed THR-beta prodrug agonist".into(),
-            created_at: now,
-        },
-        ProgramTargetLink {
-            program_id: vx548.id,
-            target_id: scn10a.id,
-            action_type: TargetActionType::Inhibitor,
-            notes: "Selective peripheral NaV1.8 channel blocker".into(),
-            created_at: now,
-        },
-        ProgramTargetLink {
-            program_id: vyvgart.id,
-            target_id: fcgrt.id,
-            action_type: TargetActionType::Antagonist,
-            notes: "Human IgG1 Fc fragment blocking FcRn".into(),
-            created_at: now,
-        },
+    for (program_id, target_id, action_type, notes) in [
+        (
+            vk2735.id,
+            glp1r.id,
+            TargetActionType::Agonist,
+            "Dual GLP-1R/GIPR peptide agonist",
+        ),
+        (
+            gsbr1290.id,
+            glp1r.id,
+            TargetActionType::Agonist,
+            "Oral small-molecule GLP-1R agonist peer",
+        ),
+        (
+            vk2809.id,
+            thrb.id,
+            TargetActionType::Agonist,
+            "Liver-directed THR-beta prodrug agonist",
+        ),
+        (
+            vx548.id,
+            scn10a.id,
+            TargetActionType::Inhibitor,
+            "Selective peripheral NaV1.8 channel blocker",
+        ),
+        (
+            vyvgart.id,
+            fcgrt.id,
+            TargetActionType::Antagonist,
+            "Human IgG1 Fc fragment blocking FcRn",
+        ),
     ] {
-        store.upsert_program_target_link(&link)?;
+        store.upsert_program_target_link(&ProgramTargetLink {
+            program_id,
+            target_id,
+            action_type,
+            notes: notes.into(),
+            created_at: now,
+        })?;
     }
 
     // Structured CT.gov safety/dropout profile on VENTURE (multi-dose arms)
@@ -1549,38 +1574,20 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     })?;
 
     // 15. Opportunity Discovery Radar Demo Fixtures (4 High-Signal Feeds)
-    let baker_bros = match store.get_tracked_fund_by_cik("0001263508")? {
-        Some(existing) => existing,
-        None => {
-            let f = TrackedFund {
-                id: TrackedFundId::new(),
-                cik: "0001263508".into(),
-                name: "Baker Bros Advisors LP".into(),
-                short_name: "Baker Bros".into(),
-                category: FundCategory::BiotechSpecialist,
-                enabled: true,
-                created_at: now,
-            };
-            store.create_tracked_fund(&f)?;
-            f
-        }
-    };
-    let ra_capital = match store.get_tracked_fund_by_cik("0001346824")? {
-        Some(existing) => existing,
-        None => {
-            let f = TrackedFund {
-                id: TrackedFundId::new(),
-                cik: "0001346824".into(),
-                name: "RA Capital Management LP".into(),
-                short_name: "RA Capital".into(),
-                category: FundCategory::BiotechSpecialist,
-                enabled: true,
-                created_at: now,
-            };
-            store.create_tracked_fund(&f)?;
-            f
-        }
-    };
+    let baker_bros = demo_fund_or_create(
+        store,
+        "0001263508",
+        "Baker Bros Advisors LP",
+        "Baker Bros",
+        now,
+    )?;
+    let ra_capital = demo_fund_or_create(
+        store,
+        "0001346824",
+        "RA Capital Management LP",
+        "RA Capital",
+        now,
+    )?;
 
     let cusip_mappings: Vec<CusipTickerMapping> = [
         ("92686J106", "VKTX", "Viking Therapeutics Inc."),
@@ -1608,19 +1615,17 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         ("GPCR".to_string(), gpcr.id()),
     ]);
 
-    let q_prior = today - Duration::days(135);
-    let q_latest = today - Duration::days(45);
+    let (q_prior, q_latest) = (today - Duration::days(135), today - Duration::days(45));
+    let (f_prior, f_latest) = (q_prior + Duration::days(40), q_latest + Duration::days(35));
 
     store.save_fund_13f_filings(
         baker_bros.id,
         &[
-            Fetched13fFiling {
-                accession_number: "0001263508-26-000101".into(),
-                period_of_report: q_prior,
-                filing_date: q_prior + Duration::days(40),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![
+            demo_13f(
+                "0001263508-26-000101",
+                q_prior,
+                f_prior,
+                vec![
                     holding_13f(
                         "92686J106",
                         "Viking Therapeutics Inc.",
@@ -1634,14 +1639,12 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                         dec!(31_000_000),
                     ),
                 ],
-            },
-            Fetched13fFiling {
-                accession_number: "0001263508-26-000202".into(),
-                period_of_report: q_latest,
-                filing_date: q_latest + Duration::days(35),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![
+            ),
+            demo_13f(
+                "0001263508-26-000202",
+                q_latest,
+                f_latest,
+                vec![
                     holding_13f(
                         "92686J106",
                         "Viking Therapeutics Inc.",
@@ -1661,7 +1664,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                         dec!(28_000_000),
                     ),
                 ],
-            },
+            ),
         ],
         &cusip_lookup,
         &ticker_to_asset,
@@ -1670,13 +1673,11 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
     store.save_fund_13f_filings(
         ra_capital.id,
         &[
-            Fetched13fFiling {
-                accession_number: "0001346824-26-000101".into(),
-                period_of_report: q_prior,
-                filing_date: q_prior + Duration::days(40),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![
+            demo_13f(
+                "0001346824-26-000101",
+                q_prior,
+                f_prior,
+                vec![
                     holding_13f(
                         "92686J106",
                         "Viking Therapeutics Inc.",
@@ -1690,14 +1691,12 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                         dec!(16_000_000),
                     ),
                 ],
-            },
-            Fetched13fFiling {
-                accession_number: "0001346824-26-000202".into(),
-                period_of_report: q_latest,
-                filing_date: q_latest + Duration::days(35),
-                is_amendment: false,
-                amendment_type: None,
-                holdings: vec![
+            ),
+            demo_13f(
+                "0001346824-26-000202",
+                q_latest,
+                f_latest,
+                vec![
                     holding_13f(
                         "92686J106",
                         "Viking Therapeutics Inc.",
@@ -1711,7 +1710,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
                         dec!(24_000_000),
                     ),
                 ],
-            },
+            ),
         ],
         &cusip_lookup,
         &ticker_to_asset,

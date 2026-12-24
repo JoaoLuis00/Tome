@@ -1,26 +1,21 @@
-//! Zero-key SEC EDGAR alpha filing parsers and deterministic text extractors
-//! for Phase 9C Feature #9 (Apex Specialist Cap-Table Cornering Engine).
-//!
-//! All parsers operate offline on SEC EDGAR JSON/XML/text payloads with zero
-//! LLM calls and zero external API keys.
+//! Zero-key SEC EDGAR alpha filing parsers and deterministic text extractors.
 
 use std::str::FromStr;
 
 use chrono::NaiveDate;
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use rust_decimal::Decimal;
-use rust_decimal::dec;
+use rust_decimal::{Decimal, dec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::http::fetch_err;
 use crate::domain::captable_forensics::{
     BlockerCap, CicRetention8kInput, ExecutiveRole, InsiderBuyInput,
 };
 use crate::domain::research::normalize_sec_cik;
 use crate::research_data::ResearchDataError;
 
-/// Category of an alpha-relevant SEC filing extracted from `submissions/CIK*.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlphaFilingKind {
@@ -31,7 +26,6 @@ pub enum AlphaFilingKind {
     PipeOrShelfOffering,
 }
 
-/// Reference to an alpha-relevant SEC filing parsed from EDGAR submissions JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecAlphaFilingRef {
     pub accession_number: String,
@@ -49,7 +43,6 @@ pub struct SecAlphaFilingRef {
     pub sec_url: String,
 }
 
-/// Categorized alpha filings extracted from an issuer's EDGAR submissions JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SecAlphaSubmissionsSummary {
     pub cik: String,
@@ -65,7 +58,6 @@ pub struct SecAlphaSubmissionsSummary {
     pub offering_filings: Vec<SecAlphaFilingRef>,
 }
 
-/// Deterministic extraction result from 8-K Item 5.02 filing text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Cic8kTextSignal {
     pub is_cic_or_retention_agreement: bool,
@@ -99,8 +91,8 @@ fn json_items_array(val: Option<&Value>) -> Vec<Vec<String>> {
                         .collect(),
                     Value::String(s) => s
                         .split(',')
-                        .map(|part| part.trim().to_string())
-                        .filter(|part| !part.is_empty())
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
                         .collect(),
                     _ => Vec::new(),
                 })
@@ -109,82 +101,65 @@ fn json_items_array(val: Option<&Value>) -> Vec<Vec<String>> {
         .unwrap_or_default()
 }
 
-/// Parses an SEC EDGAR `data.sec.gov/submissions/CIK{cik}.json` payload offline and
-/// extracts 13D/13G beneficial ownership filings, Form 4 insider filings, 8-K Item 5.02
-/// CIC/retention filings, and 424B5/S-3/8-K Item 3.02 PIPE/offering filings.
 pub fn parse_submissions_alpha_filings(
     cik: &str,
     root: &Value,
 ) -> Result<SecAlphaSubmissionsSummary, ResearchDataError> {
-    let norm_cik = normalize_sec_cik(cik).map_err(|reason| ResearchDataError::FetchFailed {
-        provider: "sec_filings_alpha".into(),
-        reason,
-    })?;
-
+    let norm_cik =
+        normalize_sec_cik(cik).map_err(|reason| fetch_err("sec_filings_alpha", reason))?;
     let entity_name = root
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-
     let recent = root
         .pointer("/filings/recent")
         .and_then(Value::as_object)
-        .ok_or_else(|| ResearchDataError::FetchFailed {
-            provider: "sec_filings_alpha".into(),
-            reason: "missing `filings.recent` object in SEC submissions payload".into(),
+        .ok_or_else(|| {
+            fetch_err(
+                "sec_filings_alpha",
+                "missing `filings.recent` object in SEC submissions payload",
+            )
         })?;
 
-    let accessions = json_str_array(recent.get("accessionNumber"));
-    let forms = json_str_array(recent.get("form"));
-    let filing_dates = json_str_array(recent.get("filingDate"));
-    let report_dates = json_str_array(recent.get("reportDate"));
-    let primary_docs = json_str_array(recent.get("primaryDocument"));
-    let descriptions = json_str_array(recent.get("primaryDocDescription"));
-    let items_rows = json_items_array(recent.get("items"));
+    let (accessions, forms, filing_dates, report_dates, primary_docs, descriptions, items_rows) = (
+        json_str_array(recent.get("accessionNumber")),
+        json_str_array(recent.get("form")),
+        json_str_array(recent.get("filingDate")),
+        json_str_array(recent.get("reportDate")),
+        json_str_array(recent.get("primaryDocument")),
+        json_str_array(recent.get("primaryDocDescription")),
+        json_items_array(recent.get("items")),
+    );
 
     let cik_num = norm_cik.trim_start_matches('0');
-    let cik_path = if cik_num.is_empty() { "0" } else { cik_num };
-
+    let cik_path = if cik_num.is_empty() { "0" } else { cik_num }.to_string();
     let mut summary = SecAlphaSubmissionsSummary {
-        cik: norm_cik.clone(),
+        cik: norm_cik,
         entity_name,
         ..Default::default()
     };
 
-    let len = accessions.len().min(forms.len()).min(filing_dates.len());
-    for i in 0..len {
-        let acc = accessions[i].trim();
-        let form = forms[i].trim();
-        let fdate_raw = filing_dates[i].trim();
+    let opt_str = |v: &[String], idx: usize| {
+        v.get(idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    for i in 0..accessions.len().min(forms.len()).min(filing_dates.len()) {
+        let (acc, form) = (accessions[i].trim(), forms[i].trim());
+        let Ok(filing_date) = NaiveDate::parse_from_str(filing_dates[i].trim(), "%Y-%m-%d") else {
+            continue;
+        };
         if acc.is_empty() || form.is_empty() {
             continue;
         }
-        let Ok(filing_date) = NaiveDate::parse_from_str(fdate_raw, "%Y-%m-%d") else {
-            continue;
-        };
-
-        let report_date = report_dates
-            .get(i)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-
-        let primary_document = primary_docs
-            .get(i)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let description = descriptions
-            .get(i)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
+        let report_date =
+            opt_str(&report_dates, i).and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok());
+        let primary_document = opt_str(&primary_docs, i);
+        let description = opt_str(&descriptions, i);
         let items = items_rows.get(i).cloned().unwrap_or_default();
-
         let acc_nodash = acc.replace('-', "");
         let sec_url = match primary_document.as_deref() {
             Some(doc) => {
@@ -195,8 +170,7 @@ pub fn parse_submissions_alpha_filings(
             ),
         };
 
-        let form_upper = form.to_ascii_uppercase();
-        let make_ref = |kind: AlphaFilingKind| SecAlphaFilingRef {
+        let make_ref = |kind| SecAlphaFilingRef {
             accession_number: acc.to_string(),
             form_type: form.to_string(),
             kind,
@@ -208,6 +182,7 @@ pub fn parse_submissions_alpha_filings(
             sec_url: sec_url.clone(),
         };
 
+        let form_upper = form.to_ascii_uppercase();
         if form_upper.starts_with("SC 13D") || form_upper.starts_with("SCHEDULE 13D") {
             summary
                 .beneficial_ownership_filings
@@ -226,7 +201,6 @@ pub fn parse_submissions_alpha_filings(
                     .item_502_8k_filings
                     .push(make_ref(AlphaFilingKind::Material8kItem502));
             }
-            // Item 3.02 = Unregistered Sales of Equity Securities (standard PIPE disclosure)
             if items.iter().any(|it| it == "3.02") {
                 summary
                     .offering_filings
@@ -241,51 +215,45 @@ pub fn parse_submissions_alpha_filings(
                 .push(make_ref(AlphaFilingKind::PipeOrShelfOffering));
         }
     }
-
     Ok(summary)
 }
 
-/// Extracts all percentage numbers (e.g. `"4.99%"` -> `Decimal::from_str("4.99")`) from a slice.
 fn extract_percentages(text: &str) -> Vec<Decimal> {
     let bytes = text.as_bytes();
     let mut results = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let mut start = i;
-            // Skip optional spaces between number and '%'
-            while start > 0 && bytes[start - 1] == b' ' {
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'%' {
+            continue;
+        }
+        let mut start = i;
+        while start > 0 && bytes[start - 1] == b' ' {
+            start -= 1;
+        }
+        let num_end = start;
+        let mut dot_seen = false;
+        while start > 0 {
+            let c = bytes[start - 1];
+            if c.is_ascii_digit() {
                 start -= 1;
-            }
-            let num_end = start;
-            let mut dot_seen = false;
-            while start > 0 {
-                let c = bytes[start - 1];
-                if c.is_ascii_digit() {
-                    start -= 1;
-                } else if c == b'.' && !dot_seen {
-                    dot_seen = true;
-                    start -= 1;
-                } else {
-                    break;
-                }
-            }
-            if start < num_end
-                && let Ok(num) = Decimal::from_str(&text[start..num_end])
-            {
-                results.push(num);
+            } else if c == b'.' && !dot_seen {
+                dot_seen = true;
+                start -= 1;
+            } else {
+                break;
             }
         }
-        i += 1;
+        if start < num_end
+            && let Ok(num) = Decimal::from_str(&text[start..num_end])
+        {
+            results.push(num);
+        }
     }
     results
 }
 
-/// Deterministically extracts a beneficial ownership blocker cap (4.99%, 9.99%, 19.99%, or custom)
-/// from Schedule 13G/13D footnote or pre-funded warrant prospectus text.
 pub fn extract_blocker_cap_from_text(text: &str) -> Option<BlockerCap> {
     let lower = text.to_ascii_lowercase();
-    const BLOCKER_CUES: &[&str] = &[
+    const CUES: &[&str] = &[
         "beneficial ownership limitation",
         "beneficial ownership blocker",
         "beneficial ownership cap",
@@ -296,14 +264,10 @@ pub fn extract_blocker_cap_from_text(text: &str) -> Option<BlockerCap> {
         "exceeding",
         "blocker",
     ];
-
-    let has_cue = BLOCKER_CUES.iter().any(|cue| lower.contains(cue));
-    if !has_cue {
+    if !CUES.iter().any(|c| lower.contains(c)) {
         return None;
     }
-
     let pcts = extract_percentages(&lower);
-    // Prefer canonical biotech blocker caps first (4.99%, 9.99%, 19.99%).
     for &p in &pcts {
         if p == dec!(4.99) {
             return Some(BlockerCap::Cap499);
@@ -315,95 +279,93 @@ pub fn extract_blocker_cap_from_text(text: &str) -> Option<BlockerCap> {
             return Some(BlockerCap::Cap1999);
         }
     }
-
-    // Fall back to any plausible blocker percentage in (0, 25].
     pcts.into_iter()
         .find(|&p| p > Decimal::ZERO && p <= dec!(25))
         .map(BlockerCap::Custom)
 }
 
-/// Deterministically extracts kicker warrant coverage percentage (0–200%) from
-/// 424B5 / S-3 / 8-K PIPE offering text.
-///
-/// Pre-funded warrants offered in lieu of common shares with no accompanying kicker
-/// warrants return `Some(dec!(0))`.
 pub fn extract_warrant_coverage_from_text(text: &str) -> Option<Decimal> {
     let lower = text.to_ascii_lowercase();
-
-    // 1. Explicit zero-warrant phrases.
-    const ZERO_WARRANT_CUES: &[&str] = &[
+    if [
         "no warrants",
         "zero warrants",
         "without warrants",
         "without accompanying warrants",
         "no accompanying warrants",
-    ];
-    if ZERO_WARRANT_CUES.iter().any(|cue| lower.contains(cue)) {
+    ]
+    .iter()
+    .any(|c| lower.contains(c))
+    {
         return Some(Decimal::ZERO);
     }
-
-    // 2. Explicit "<N>% warrant coverage" or "warrant coverage of <N>%".
     if let Some(idx) = lower.find("warrant coverage") {
-        let window_start = idx.saturating_sub(24);
-        let window_end = (idx + "warrant coverage".len() + 24).min(lower.len());
-        let pcts = extract_percentages(&lower[window_start..window_end]);
-        if let Some(&p) = pcts.first() {
+        let slice =
+            &lower[idx.saturating_sub(24)..(idx + "warrant coverage".len() + 24).min(lower.len())];
+        if let Some(&p) = extract_percentages(slice).first() {
             return Some(p.round_dp(2));
         }
     }
-
-    // 3. Fractional / per-share accompanying warrant phrases.
-    if lower.contains("one-half of one warrant")
-        || lower.contains("half-warrant")
-        || lower.contains("half warrant")
-        || lower.contains("0.5 warrant")
-        || lower.contains("0.50 warrant")
-        || lower.contains("warrant to purchase 0.5")
-    {
-        return Some(dec!(50));
+    let frac_rules: &[(&[&str], Decimal)] = &[
+        (
+            &[
+                "one-half of one warrant",
+                "half-warrant",
+                "half warrant",
+                "0.5 warrant",
+                "0.50 warrant",
+                "warrant to purchase 0.5",
+            ],
+            dec!(50),
+        ),
+        (
+            &[
+                "three-quarters of one warrant",
+                "0.75 warrant",
+                "warrant to purchase 0.75",
+            ],
+            dec!(75),
+        ),
+        (
+            &[
+                "one-quarter of one warrant",
+                "0.25 warrant",
+                "warrant to purchase 0.25",
+            ],
+            dec!(25),
+        ),
+        (
+            &[
+                "full warrant",
+                "1.0 warrant",
+                "one whole warrant",
+                "accompanying warrant to purchase one share",
+                "accompanying warrant to purchase 1 share",
+            ],
+            dec!(100),
+        ),
+    ];
+    for (cues, pct) in frac_rules {
+        if cues.iter().any(|c| lower.contains(c)) {
+            return Some(*pct);
+        }
     }
-    if lower.contains("three-quarters of one warrant")
-        || lower.contains("0.75 warrant")
-        || lower.contains("warrant to purchase 0.75")
-    {
-        return Some(dec!(75));
-    }
-    if lower.contains("one-quarter of one warrant")
-        || lower.contains("0.25 warrant")
-        || lower.contains("warrant to purchase 0.25")
-    {
-        return Some(dec!(25));
-    }
-    if lower.contains("full warrant")
-        || lower.contains("1.0 warrant")
-        || lower.contains("one whole warrant")
-        || lower.contains("accompanying warrant to purchase one share")
-        || lower.contains("accompanying warrant to purchase 1 share")
-    {
-        return Some(dec!(100));
-    }
-
-    // 4. Pre-funded warrants in lieu of common shares without any mention of accompanying/common warrants.
     let mentions_prefunded =
         lower.contains("pre-funded warrant") || lower.contains("prefunded warrant");
-    let mentions_kicker = lower.contains("accompanying warrant")
-        || lower.contains("common stock warrant")
-        || lower.contains("series a warrant")
-        || lower.contains("warrant coverage");
-    if mentions_prefunded && !mentions_kicker {
-        return Some(Decimal::ZERO);
-    }
-
-    None
+    let mentions_kicker = [
+        "accompanying warrant",
+        "common stock warrant",
+        "series a warrant",
+        "warrant coverage",
+    ]
+    .iter()
+    .any(|c| lower.contains(c));
+    (mentions_prefunded && !mentions_kicker).then_some(Decimal::ZERO)
 }
 
-/// Deterministically scans 8-K Item 5.02 text for Change-in-Control (CIC) / executive
-/// retention agreements, accelerated vesting provisions, and covered executive roles.
 pub fn extract_cic_retention_from_8k_text(text: &str) -> Cic8kTextSignal {
     let lower = text.to_ascii_lowercase();
     let mut matched_phrases = Vec::new();
-
-    const CIC_CUES: &[&str] = &[
+    for cue in [
         "change in control",
         "change of control",
         "retention agreement",
@@ -411,52 +373,49 @@ pub fn extract_cic_retention_from_8k_text(text: &str) -> Cic8kTextSignal {
         "executive severance",
         "double-trigger",
         "single-trigger",
-    ];
-    for &cue in CIC_CUES {
+    ] {
         if lower.contains(cue) {
             matched_phrases.push(cue.to_string());
         }
     }
     let is_cic_or_retention_agreement = !matched_phrases.is_empty();
 
-    const ACCEL_CUES: &[&str] = &[
+    let mut accelerated_vesting_on_cic = false;
+    for cue in [
         "accelerated vesting",
         "100% vesting",
         "full acceleration",
         "immediate vesting",
         "accelerate vesting",
-    ];
-    let mut accelerated_vesting_on_cic = false;
-    for &cue in ACCEL_CUES {
+    ] {
         if lower.contains(cue) {
             accelerated_vesting_on_cic = true;
             matched_phrases.push(cue.to_string());
         }
     }
 
-    let mut covered_roles = Vec::new();
-    if lower.contains("chief executive officer")
-        || lower.contains(" ceo ")
-        || lower.contains("(ceo)")
-    {
-        covered_roles.push(ExecutiveRole::Ceo);
-    }
-    if lower.contains("chief medical officer") || lower.contains(" cmo ") || lower.contains("(cmo)")
-    {
-        covered_roles.push(ExecutiveRole::Cmo);
-    }
-    if lower.contains("chief scientific officer")
-        || lower.contains(" cso ")
-        || lower.contains("(cso)")
-    {
-        covered_roles.push(ExecutiveRole::Cso);
-    }
-    if lower.contains("chief financial officer")
-        || lower.contains(" cfo ")
-        || lower.contains("(cfo)")
-    {
-        covered_roles.push(ExecutiveRole::Cfo);
-    }
+    let role_rules = [
+        (
+            ExecutiveRole::Ceo,
+            &["chief executive officer", " ceo ", "(ceo)"][..],
+        ),
+        (
+            ExecutiveRole::Cmo,
+            &["chief medical officer", " cmo ", "(cmo)"][..],
+        ),
+        (
+            ExecutiveRole::Cso,
+            &["chief scientific officer", " cso ", "(cso)"][..],
+        ),
+        (
+            ExecutiveRole::Cfo,
+            &["chief financial officer", " cfo ", "(cfo)"][..],
+        ),
+    ];
+    let covered_roles = role_rules
+        .into_iter()
+        .filter_map(|(r, cues)| cues.iter().any(|c| lower.contains(c)).then_some(r))
+        .collect();
 
     Cic8kTextSignal {
         is_cic_or_retention_agreement,
@@ -466,8 +425,6 @@ pub fn extract_cic_retention_from_8k_text(text: &str) -> Cic8kTextSignal {
     }
 }
 
-/// Convenience builder converting a parsed `SecAlphaFilingRef` + 8-K text into a
-/// `CicRetention8kInput` ready for `evaluate_captable_cornering`.
 pub fn build_cic_8k_input(filing: &SecAlphaFilingRef, text: &str) -> CicRetention8kInput {
     let sig = extract_cic_retention_from_8k_text(text);
     CicRetention8kInput {
@@ -498,17 +455,13 @@ fn classify_executive_role(officer_title: &str, is_director: bool) -> ExecutiveR
         ExecutiveRole::Ceo
     } else if lower.contains("chief financial") || lower == "cfo" || lower.contains(" cfo") {
         ExecutiveRole::Cfo
-    } else if !lower.trim().is_empty() {
+    } else if !lower.trim().is_empty() || !is_director {
         ExecutiveRole::OtherOfficer
-    } else if is_director {
-        ExecutiveRole::BoardDirector
     } else {
-        ExecutiveRole::OtherOfficer
+        ExecutiveRole::BoardDirector
     }
 }
 
-/// Parses an SEC Form 4 XML document offline and extracts open-market purchase
-/// transactions (`transactionCode == "P"`) with `is_10b5_1_plan` detection.
 pub fn parse_form4_xml_open_market_buys(
     xml: &str,
     filing_date: NaiveDate,
@@ -516,28 +469,19 @@ pub fn parse_form4_xml_open_market_buys(
 ) -> Vec<InsiderBuyInput> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
-
-    let mut path: Vec<String> = Vec::new();
-    let mut owner_name = String::new();
-    let mut officer_title = String::new();
-    let mut is_director = false;
-    let mut aff_10b5_one = false;
-    let mut footnote_mentions_10b5_1 = false;
-
-    // Current nonDerivativeTransaction accumulator
-    let mut in_nonderiv_tx = false;
-    let mut tx_code = String::new();
-    let mut tx_shares = Decimal::ZERO;
-    let mut tx_price = Decimal::ZERO;
-
-    let mut raw_buys: Vec<(Decimal, Decimal)> = Vec::new();
+    let (mut path, mut owner_name, mut officer_title) =
+        (Vec::<String>::new(), String::new(), String::new());
+    let (mut is_director, mut aff_10b5_one, mut footnote_10b5_1) = (false, false, false);
+    let (mut in_tx, mut tx_code, mut tx_shares, mut tx_price) =
+        (false, String::new(), Decimal::ZERO, Decimal::ZERO);
+    let mut raw_buys = Vec::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "nonDerivativeTransaction" {
-                    in_nonderiv_tx = true;
+                    in_tx = true;
                     tx_code.clear();
                     tx_shares = Decimal::ZERO;
                     tx_price = Decimal::ZERO;
@@ -546,11 +490,11 @@ pub fn parse_form4_xml_open_market_buys(
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
-                if tag == "nonDerivativeTransaction" && in_nonderiv_tx {
+                if tag == "nonDerivativeTransaction" && in_tx {
                     if tx_code.eq_ignore_ascii_case("P") && tx_shares > Decimal::ZERO {
                         raw_buys.push((tx_shares, tx_price));
                     }
-                    in_nonderiv_tx = false;
+                    in_tx = false;
                 }
                 path.pop();
             }
@@ -560,36 +504,27 @@ pub fn parse_form4_xml_open_market_buys(
                     continue;
                 }
                 let current = path.last().map(String::as_str).unwrap_or("");
-                let parent = if path.len() >= 2 {
-                    path[path.len() - 2].as_str()
-                } else {
-                    ""
-                };
-
+                let parent = path
+                    .len()
+                    .checked_sub(2)
+                    .map(|i| path[i].as_str())
+                    .unwrap_or("");
+                let is_one = text == "1" || text.eq_ignore_ascii_case("true");
                 match current {
                     "rptOwnerName" => owner_name = text,
                     "officerTitle" => officer_title = text,
-                    "isDirector" => {
-                        is_director = text == "1" || text.eq_ignore_ascii_case("true");
+                    "isDirector" => is_director = is_one,
+                    "aff10b5One" => aff_10b5_one = is_one,
+                    "footnote" if text.to_ascii_lowercase().contains("10b5-1") => {
+                        footnote_10b5_1 = true
                     }
-                    "aff10b5One" => {
-                        aff_10b5_one = text == "1" || text.eq_ignore_ascii_case("true");
-                    }
-                    "footnote" => {
-                        let low = text.to_ascii_lowercase();
-                        if low.contains("10b5-1") || low.contains("10b5-1 trading plan") {
-                            footnote_mentions_10b5_1 = true;
-                        }
-                    }
-                    "transactionCode" if in_nonderiv_tx => {
-                        tx_code = text;
-                    }
-                    "value" if in_nonderiv_tx && parent == "transactionShares" => {
+                    "transactionCode" if in_tx => tx_code = text,
+                    "value" if in_tx && parent == "transactionShares" => {
                         if let Ok(v) = Decimal::from_str(&text) {
                             tx_shares = v;
                         }
                     }
-                    "value" if in_nonderiv_tx && parent == "transactionPricePerShare" => {
+                    "value" if in_tx && parent == "transactionPricePerShare" => {
                         if let Ok(v) = Decimal::from_str(&text) {
                             tx_price = v;
                         }
@@ -597,15 +532,13 @@ pub fn parse_form4_xml_open_market_buys(
                     _ => {}
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
 
     let role = classify_executive_role(&officer_title, is_director);
-    let is_10b5_1_plan = aff_10b5_one || footnote_mentions_10b5_1;
-
+    let is_10b5_1_plan = aff_10b5_one || footnote_10b5_1;
     raw_buys
         .into_iter()
         .map(|(shares, price)| InsiderBuyInput {
@@ -641,99 +574,72 @@ mod tests {
             "name": "Example Biotech Therapeutics, Inc.",
             "filings": {
                 "recent": {
-                    "accessionNumber": [
-                        "0001193125-26-000001",
-                        "0001193125-26-000002",
-                        "0001193125-26-000003",
-                        "0001193125-26-000004",
-                        "0001193125-26-000005",
-                        "0001193125-26-000006"
-                    ],
+                    "accessionNumber": ["0001193125-26-000001", "0001193125-26-000002", "0001193125-26-000003", "0001193125-26-000004", "0001193125-26-000005", "0001193125-26-000006"],
                     "form": ["SC 13G/A", "SC 13D", "4", "8-K", "424B5", "10-Q"],
-                    "filingDate": [
-                        "2026-02-14",
-                        "2026-02-20",
-                        "2026-03-01",
-                        "2026-03-05",
-                        "2026-03-10",
-                        "2026-03-15"
-                    ],
+                    "filingDate": ["2026-02-14", "2026-02-20", "2026-03-01", "2026-03-05", "2026-03-10", "2026-03-15"],
                     "reportDate": ["", "", "2026-02-28", "2026-03-04", "", "2026-03-31"],
-                    "primaryDocument": [
-                        "sc13ga.htm",
-                        "sc13d.htm",
-                        "xslF345X05/form4.xml",
-                        "d8k.htm",
-                        "d424b5.htm",
-                        "d10q.htm"
-                    ],
-                    "primaryDocDescription": [
-                        "SCHEDULE 13G/A",
-                        "SCHEDULE 13D",
-                        "FORM 4",
-                        "8-K CIC RETENTION",
-                        "PROSPECTUS SUPPLEMENT",
-                        "10-Q"
-                    ],
-                    "items": [
-                        [],
-                        [],
-                        [],
-                        ["5.02", "3.02"],
-                        [],
-                        []
-                    ]
+                    "primaryDocument": ["sc13ga.htm", "sc13d.htm", "xslF345X05/form4.xml", "d8k.htm", "d424b5.htm", "d10q.htm"],
+                    "primaryDocDescription": ["SCHEDULE 13G/A", "SCHEDULE 13D", "FORM 4", "8-K CIC RETENTION", "PROSPECTUS SUPPLEMENT", "10-Q"],
+                    "items": [[], [], [], ["5.02", "3.02"], [], []]
                 }
             }
         });
-
-        let summary = parse_submissions_alpha_filings("1812345", &payload).unwrap();
-        assert_eq!(summary.cik, "0001812345");
+        let s = parse_submissions_alpha_filings("1812345", &payload).unwrap();
         assert_eq!(
-            summary.entity_name.as_deref(),
-            Some("Example Biotech Therapeutics, Inc.")
+            (s.cik.as_str(), s.entity_name.as_deref()),
+            ("0001812345", Some("Example Biotech Therapeutics, Inc."))
         );
-        assert_eq!(summary.beneficial_ownership_filings.len(), 2);
+        assert_eq!(s.beneficial_ownership_filings.len(), 2);
         assert_eq!(
-            summary.beneficial_ownership_filings[0].kind,
-            AlphaFilingKind::BeneficialOwnership13G
+            (
+                s.beneficial_ownership_filings[0].kind,
+                s.beneficial_ownership_filings[1].kind
+            ),
+            (
+                AlphaFilingKind::BeneficialOwnership13G,
+                AlphaFilingKind::BeneficialOwnership13D
+            )
         );
         assert_eq!(
-            summary.beneficial_ownership_filings[1].kind,
-            AlphaFilingKind::BeneficialOwnership13D
+            (
+                s.form4_filings.len(),
+                s.item_502_8k_filings.len(),
+                s.offering_filings.len()
+            ),
+            (1, 1, 2)
         );
-        assert_eq!(summary.form4_filings.len(), 1);
-        assert_eq!(summary.item_502_8k_filings.len(), 1);
-        // Both the 8-K Item 3.02 and the 424B5 are captured as offering filings.
-        assert_eq!(summary.offering_filings.len(), 2);
         assert_eq!(
-            summary.offering_filings[1].sec_url,
+            s.offering_filings[1].sec_url,
             "https://www.sec.gov/Archives/edgar/data/1812345/000119312526000005/d424b5.htm"
         );
     }
 
     #[test]
     fn extract_blocker_cap_detects_499_999_1999_and_ignores_unrelated_pcts() {
-        let text_999 = "Each pre-funded warrant contains a beneficial ownership limitation that prohibits the holder from exercising if the holder would beneficially own in excess of 9.99% of our outstanding common stock.";
         assert_eq!(
-            extract_blocker_cap_from_text(text_999),
+            extract_blocker_cap_from_text(
+                "Each pre-funded warrant contains a beneficial ownership limitation that prohibits the holder from exercising if the holder would beneficially own in excess of 9.99% of our outstanding common stock."
+            ),
             Some(BlockerCap::Cap999)
         );
-
-        let text_499 = "Subject to a 4.99% beneficial ownership blocker, the holder may not exercise the pre-funded warrants.";
         assert_eq!(
-            extract_blocker_cap_from_text(text_499),
+            extract_blocker_cap_from_text(
+                "Subject to a 4.99% beneficial ownership blocker, the holder may not exercise the pre-funded warrants."
+            ),
             Some(BlockerCap::Cap499)
         );
-
-        let text_1999 = "The maximum percentage blocker cap on conversion of Series A Preferred Stock is 19.99%.";
         assert_eq!(
-            extract_blocker_cap_from_text(text_1999),
+            extract_blocker_cap_from_text(
+                "The maximum percentage blocker cap on conversion of Series A Preferred Stock is 19.99%."
+            ),
             Some(BlockerCap::Cap1999)
         );
-
-        let unrelated = "Revenue increased 14.5% year-over-year in the fourth quarter.";
-        assert_eq!(extract_blocker_cap_from_text(unrelated), None);
+        assert_eq!(
+            extract_blocker_cap_from_text(
+                "Revenue increased 14.5% year-over-year in the fourth quarter."
+            ),
+            None
+        );
     }
 
     #[test]
@@ -772,122 +678,78 @@ mod tests {
 
     #[test]
     fn extract_cic_retention_8k_detects_acceleration_and_roles() {
-        let text = "Under Item 5.02, the Board approved an Executive Retention Agreement and Change in Control severance plan for the Chief Executive Officer and Chief Medical Officer providing 100% accelerated vesting upon a double-trigger change in control.";
-        let sig = extract_cic_retention_from_8k_text(text);
-        assert!(sig.is_cic_or_retention_agreement);
-        assert!(sig.accelerated_vesting_on_cic);
-        assert!(sig.covered_roles.contains(&ExecutiveRole::Ceo));
-        assert!(sig.covered_roles.contains(&ExecutiveRole::Cmo));
+        let sig = extract_cic_retention_from_8k_text(
+            "Under Item 5.02, the Board approved an Executive Retention Agreement and Change in Control severance plan for the Chief Executive Officer and Chief Medical Officer providing 100% accelerated vesting upon a double-trigger change in control.",
+        );
+        assert!(sig.is_cic_or_retention_agreement && sig.accelerated_vesting_on_cic);
+        assert!(
+            sig.covered_roles.contains(&ExecutiveRole::Ceo)
+                && sig.covered_roles.contains(&ExecutiveRole::Cmo)
+        );
     }
 
     #[test]
     fn parse_form4_xml_extracts_non_10b5_1_cmo_buy_and_flags_10b5_1() {
         let xml_discretionary = r#"
-        <ownershipDocument>
-            <aff10b5One>0</aff10b5One>
-            <reportingOwner>
-                <reportingOwnerId>
-                    <rptOwnerName>Vance Elena MD</rptOwnerName>
-                </reportingOwnerId>
-                <reportingOwnerRelationship>
-                    <isDirector>0</isDirector>
-                    <isOfficer>1</isOfficer>
-                    <officerTitle>Chief Medical Officer</officerTitle>
-                </reportingOwnerRelationship>
-            </reportingOwner>
+        <ownershipDocument><aff10b5One>0</aff10b5One>
+            <reportingOwner><reportingOwnerId><rptOwnerName>Vance Elena MD</rptOwnerName></reportingOwnerId>
+                <reportingOwnerRelationship><isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>Chief Medical Officer</officerTitle></reportingOwnerRelationship></reportingOwner>
             <nonDerivativeTable>
-                <nonDerivativeTransaction>
-                    <transactionCoding>
-                        <transactionCode>P</transactionCode>
-                    </transactionCoding>
-                    <transactionAmounts>
-                        <transactionShares><value>12000</value></transactionShares>
-                        <transactionPricePerShare><value>15.25</value></transactionPricePerShare>
-                    </transactionAmounts>
-                </nonDerivativeTransaction>
-                <nonDerivativeTransaction>
-                    <transactionCoding>
-                        <transactionCode>S</transactionCode>
-                    </transactionCoding>
-                    <transactionAmounts>
-                        <transactionShares><value>500</value></transactionShares>
-                        <transactionPricePerShare><value>16.00</value></transactionPricePerShare>
-                    </transactionAmounts>
-                </nonDerivativeTransaction>
-            </nonDerivativeTable>
-        </ownershipDocument>
-        "#;
-
+                <nonDerivativeTransaction><transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+                    <transactionAmounts><transactionShares><value>12000</value></transactionShares><transactionPricePerShare><value>15.25</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>
+                <nonDerivativeTransaction><transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+                    <transactionAmounts><transactionShares><value>500</value></transactionShares><transactionPricePerShare><value>16.00</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>
+            </nonDerivativeTable></ownershipDocument>"#;
         let buys = parse_form4_xml_open_market_buys(
             xml_discretionary,
             d(2026, 3, 1),
             Some("0001209191-26-000111".into()),
         );
         assert_eq!(buys.len(), 1);
-        assert_eq!(buys[0].insider_name, "Vance Elena MD");
-        assert_eq!(buys[0].role, ExecutiveRole::Cmo);
-        assert_eq!(buys[0].shares_purchased, dec!(12000));
-        assert_eq!(buys[0].price_per_share, dec!(15.25));
-        assert_eq!(buys[0].total_value_usd, dec!(183000.00));
-        assert!(!buys[0].is_10b5_1_plan);
-        assert!(buys[0].is_open_market_purchase);
+        assert_eq!(
+            (
+                buys[0].insider_name.as_str(),
+                buys[0].role,
+                buys[0].shares_purchased,
+                buys[0].price_per_share,
+                buys[0].total_value_usd
+            ),
+            (
+                "Vance Elena MD",
+                ExecutiveRole::Cmo,
+                dec!(12000),
+                dec!(15.25),
+                dec!(183000.00)
+            )
+        );
+        assert!(!buys[0].is_10b5_1_plan && buys[0].is_open_market_purchase);
 
-        let xml_10b5 = r#"
-        <ownershipDocument>
-            <aff10b5One>1</aff10b5One>
-            <reportingOwner>
-                <reportingOwnerId><rptOwnerName>Doe Jane</rptOwnerName></reportingOwnerId>
-                <reportingOwnerRelationship>
-                    <isDirector>1</isDirector>
-                    <isOfficer>0</isOfficer>
-                    <officerTitle></officerTitle>
-                </reportingOwnerRelationship>
-            </reportingOwner>
-            <nonDerivativeTable>
-                <nonDerivativeTransaction>
-                    <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
-                    <transactionAmounts>
-                        <transactionShares><value>1000</value></transactionShares>
-                        <transactionPricePerShare><value>10.00</value></transactionPricePerShare>
-                    </transactionAmounts>
-                </nonDerivativeTransaction>
-            </nonDerivativeTable>
-        </ownershipDocument>
-        "#;
+        let xml_10b5 = r#"<ownershipDocument><aff10b5One>1</aff10b5One>
+            <reportingOwner><reportingOwnerId><rptOwnerName>Doe Jane</rptOwnerName></reportingOwnerId>
+                <reportingOwnerRelationship><isDirector>1</isDirector><isOfficer>0</isOfficer><officerTitle></officerTitle></reportingOwnerRelationship></reportingOwner>
+            <nonDerivativeTable><nonDerivativeTransaction><transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+                <transactionAmounts><transactionShares><value>1000</value></transactionShares><transactionPricePerShare><value>10.00</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>"#;
         let buys_10b5 = parse_form4_xml_open_market_buys(xml_10b5, d(2026, 3, 2), None);
-        assert_eq!(buys_10b5.len(), 1);
-        assert_eq!(buys_10b5[0].role, ExecutiveRole::BoardDirector);
-        assert!(buys_10b5[0].is_10b5_1_plan);
+        assert_eq!(
+            (
+                buys_10b5.len(),
+                buys_10b5[0].role,
+                buys_10b5[0].is_10b5_1_plan
+            ),
+            (1, ExecutiveRole::BoardDirector, true)
+        );
 
-        // Footnote 10b5-1 detection even without aff10b5One tag
-        let xml_footnote = r#"
-        <ownershipDocument>
-            <reportingOwner>
-                <reportingOwnerId><rptOwnerName>Chief Scientist</rptOwnerName></reportingOwnerId>
-                <reportingOwnerRelationship>
-                    <isDirector>0</isDirector>
-                    <isOfficer>1</isOfficer>
-                    <officerTitle>Chief Scientific Officer</officerTitle>
-                </reportingOwnerRelationship>
-            </reportingOwner>
-            <nonDerivativeTable>
-                <nonDerivativeTransaction>
-                    <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
-                    <transactionAmounts>
-                        <transactionShares><value>2500</value></transactionShares>
-                        <transactionPricePerShare><value>12.00</value></transactionPricePerShare>
-                    </transactionAmounts>
-                </nonDerivativeTransaction>
-            </nonDerivativeTable>
-            <footnotes>
-                <footnote id="F1">Purchased pursuant to a Rule 10b5-1 trading plan adopted in 2025.</footnote>
-            </footnotes>
-        </ownershipDocument>
-        "#;
+        let xml_footnote = r#"<ownershipDocument>
+            <reportingOwner><reportingOwnerId><rptOwnerName>Chief Scientist</rptOwnerName></reportingOwnerId>
+                <reportingOwnerRelationship><isDirector>0</isDirector><isOfficer>1</isOfficer><officerTitle>Chief Scientific Officer</officerTitle></reportingOwnerRelationship></reportingOwner>
+            <nonDerivativeTable><nonDerivativeTransaction><transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+                <transactionAmounts><transactionShares><value>2500</value></transactionShares><transactionPricePerShare><value>12.00</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable>
+            <footnotes><footnote id="F1">Purchased pursuant to a Rule 10b5-1 trading plan adopted in 2025.</footnote></footnotes></ownershipDocument>"#;
         let buys_fn = parse_form4_xml_open_market_buys(xml_footnote, d(2026, 3, 3), None);
-        assert_eq!(buys_fn.len(), 1);
-        assert_eq!(buys_fn[0].role, ExecutiveRole::Cso);
-        assert!(buys_fn[0].is_10b5_1_plan);
+        assert_eq!(
+            (buys_fn.len(), buys_fn[0].role, buys_fn[0].is_10b5_1_plan),
+            (1, ExecutiveRole::Cso, true)
+        );
     }
 
     #[test]
@@ -908,9 +770,11 @@ mod tests {
             &filing,
             "The company adopted a change in control retention bonus plan with immediate vesting for its Chief Scientific Officer.",
         );
-        assert!(input.has_item_502);
-        assert!(input.is_cic_or_retention_agreement);
-        assert!(input.accelerated_vesting_on_cic);
+        assert!(
+            input.has_item_502
+                && input.is_cic_or_retention_agreement
+                && input.accelerated_vesting_on_cic
+        );
         assert_eq!(input.covered_roles, vec![ExecutiveRole::Cso]);
     }
 }

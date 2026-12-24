@@ -1,6 +1,3 @@
-//! Phase 6E HTTP handlers: Press Releases & IR Feeds, Alerts Inbox, Alert
-//! Policies, Notification Channels, Weekly Digest, and Asset Dossier Export.
-
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -26,11 +23,9 @@ use crate::engine::dossier::render_dossier_markdown;
 use crate::ids::{AssetId, NotificationChannelId, ResearchAlertId};
 use crate::market_data::MarketDataProvider;
 
-use super::{ApiError, AppState};
-
-// ---------------------------------------------------------------------------
-// Press Releases & Asset IR Feed
-// ---------------------------------------------------------------------------
+use super::{
+    ApiError, AppState, deleted_or_404, ensure_asset, opt_trimmed, require_asset, require_row,
+};
 
 #[derive(Deserialize, Default)]
 pub(super) struct PressReleasesQuery {
@@ -51,9 +46,7 @@ pub(super) async fn list_press_releases<P: MarketDataProvider>(
     Query(q): Query<PressReleasesQuery>,
 ) -> Result<Json<AssetPressReleasesResponse>, ApiError> {
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
+    ensure_asset(&store, asset_id)?;
     let feed = store.get_asset_feed(asset_id)?;
     let press_releases = store.list_press_releases(asset_id, q.limit.unwrap_or(50).min(200))?;
     Ok(Json(AssetPressReleasesResponse {
@@ -69,14 +62,8 @@ pub(super) async fn sync_press_releases<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<PressReleaseSyncReport>, ApiError> {
     let _guard = state.try_begin_sync(asset_id, SYNC_KIND_PRESS_RELEASES)?;
-    let asset = {
-        let store = state.lock_store()?;
-        store
-            .get_asset(asset_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?
-    };
-
-    let report = sync_asset_press_releases(
+    let asset = state.with_store(|s| require_asset(s, asset_id))?;
+    sync_asset_press_releases(
         state.store_arc(),
         state.research_services(),
         state.notifier(),
@@ -84,12 +71,11 @@ pub(super) async fn sync_press_releases<P: MarketDataProvider>(
         true,
     )
     .await
+    .map(Json)
     .map_err(|e| match e {
         PressReleaseSyncError::Provider(msg) => ApiError::BadGateway(msg),
         PressReleaseSyncError::Storage(msg) => ApiError::Internal(msg),
-    })?;
-
-    Ok(Json(report))
+    })
 }
 
 #[derive(Deserialize)]
@@ -102,16 +88,13 @@ pub(super) async fn get_asset_feed<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<AssetFeed>, ApiError> {
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-    let feed = store.get_asset_feed(asset_id)?.unwrap_or(AssetFeed {
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(store.get_asset_feed(asset_id)?.unwrap_or(AssetFeed {
         asset_id,
         ir_rss_url: None,
         last_pr_synced_at: None,
         updated_at: Utc::now(),
-    });
-    Ok(Json(feed))
+    })))
 }
 
 pub(super) async fn put_asset_feed<P: MarketDataProvider>(
@@ -119,24 +102,15 @@ pub(super) async fn put_asset_feed<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     Json(req): Json<UpdateFeedRequest>,
 ) -> Result<Json<AssetFeed>, ApiError> {
-    let validated = match req.ir_rss_url.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => {
-            Some(validate_public_http_url(raw).map_err(ApiError::BadRequest)?)
-        }
-        _ => None,
-    };
-
+    let validated = opt_trimmed(req.ir_rss_url.as_deref())
+        .map(|raw| validate_public_http_url(&raw).map_err(ApiError::BadRequest))
+        .transpose()?;
     let store = state.lock_store()?;
-    if store.get_asset(asset_id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {asset_id} not found")));
-    }
-    let feed = store.upsert_asset_feed(asset_id, validated.as_deref())?;
-    Ok(Json(feed))
+    ensure_asset(&store, asset_id)?;
+    Ok(Json(
+        store.upsert_asset_feed(asset_id, validated.as_deref())?,
+    ))
 }
-
-// ---------------------------------------------------------------------------
-// Alerts Inbox, Check & Weekly Digest
-// ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Default)]
 pub(super) struct ListAlertsQuery {
@@ -165,20 +139,12 @@ pub(super) async fn list_alerts<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<ListAlertsQuery>,
 ) -> Result<Json<AlertsListResponse>, ApiError> {
-    let kind = q
-        .kind
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(AlertKind::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
-    let scope = q
-        .scope
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(AlertScope::from_str)
-        .transpose()
-        .map_err(ApiError::BadRequest)?;
+    let kind = opt_trimmed(q.kind.as_deref())
+        .map(|s| AlertKind::from_str(&s).map_err(ApiError::BadRequest))
+        .transpose()?;
+    let scope = opt_trimmed(q.scope.as_deref())
+        .map(|s| AlertScope::from_str(&s).map_err(ApiError::BadRequest))
+        .transpose()?;
 
     let store = state.lock_store()?;
     let unread_count = store.count_unread_alerts()?;
@@ -189,7 +155,6 @@ pub(super) async fn list_alerts<P: MarketDataProvider>(
         asset_id: q.asset_id,
         limit: q.limit,
     })?;
-
     let tickers: HashMap<AssetId, String> = store
         .list_assets()?
         .into_iter()
@@ -198,29 +163,16 @@ pub(super) async fn list_alerts<P: MarketDataProvider>(
     let funds: HashMap<_, String> = store
         .list_tracked_funds()?
         .into_iter()
-        .map(|f| {
-            let label = if f.short_name.trim().is_empty() {
-                f.name
-            } else {
-                f.short_name
-            };
-            (f.id, label)
-        })
+        .map(|f| (f.id, opt_trimmed(Some(&f.short_name)).unwrap_or(f.name)))
         .collect();
-
     let alerts = rows
         .into_iter()
-        .map(|alert| {
-            let ticker = alert.asset_id.and_then(|id| tickers.get(&id).cloned());
-            let fund_name = alert.fund_id.and_then(|id| funds.get(&id).cloned());
-            AlertRowResponse {
-                alert,
-                ticker,
-                fund_name,
-            }
+        .map(|alert| AlertRowResponse {
+            ticker: alert.asset_id.and_then(|id| tickers.get(&id).cloned()),
+            fund_name: alert.fund_id.and_then(|id| funds.get(&id).cloned()),
+            alert,
         })
         .collect();
-
     Ok(Json(AlertsListResponse {
         unread_count,
         alerts,
@@ -238,14 +190,12 @@ pub(super) async fn mark_alert_read<P: MarketDataProvider>(
     Path(id): Path<ResearchAlertId>,
 ) -> Result<Json<MarkReadResponse>, ApiError> {
     let store = state.lock_store()?;
-    let changed = store.mark_alert_read(id)?;
-    if !changed {
+    if !store.mark_alert_read(id)? {
         return Err(ApiError::NotFound(format!("alert {id} not found")));
     }
-    let unread_count = store.count_unread_alerts()?;
     Ok(Json(MarkReadResponse {
         marked: 1,
-        unread_count,
+        unread_count: store.count_unread_alerts()?,
     }))
 }
 
@@ -253,9 +203,8 @@ pub(super) async fn mark_all_alerts_read<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<MarkReadResponse>, ApiError> {
     let store = state.lock_store()?;
-    let marked = store.mark_all_alerts_read()?;
     Ok(Json(MarkReadResponse {
-        marked,
+        marked: store.mark_all_alerts_read()?,
         unread_count: 0,
     }))
 }
@@ -280,12 +229,11 @@ pub(super) async fn check_alerts<P: MarketDataProvider>(
         notify: false,
         sync_feeds: true,
     });
-
-    let report = run_alert_check(&state, req.notify, req.sync_feeds)
-        .await
-        .map_err(ApiError::Internal)?;
-
-    Ok(Json(report))
+    Ok(Json(
+        run_alert_check(&state, req.notify, req.sync_feeds)
+            .await
+            .map_err(ApiError::Internal)?,
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -294,39 +242,38 @@ pub(super) struct DigestQuery {
 }
 
 fn validate_digest_days(days: Option<i64>) -> Result<Option<i64>, ApiError> {
-    if let Some(d) = days
-        && !(1..=90).contains(&d)
-    {
+    if days.is_some_and(|d| !(1..=90).contains(&d)) {
         return Err(ApiError::BadRequest("days must be between 1 and 90".into()));
     }
     Ok(days)
+}
+
+async fn digest_inner<P: MarketDataProvider>(
+    state: AppState<P>,
+    q: DigestQuery,
+    notify: bool,
+) -> Result<Json<WeeklyDigestReport>, ApiError> {
+    let days = validate_digest_days(q.days)?;
+    Ok(Json(
+        run_weekly_digest(state.store_arc(), state.notifier(), days, notify, None)
+            .await
+            .map_err(ApiError::Internal)?,
+    ))
 }
 
 pub(super) async fn preview_weekly_digest<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<DigestQuery>,
 ) -> Result<Json<WeeklyDigestReport>, ApiError> {
-    let days = validate_digest_days(q.days)?;
-    let report = run_weekly_digest(state.store_arc(), state.notifier(), days, false, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(report))
+    digest_inner(state, q, false).await
 }
 
 pub(super) async fn send_weekly_digest<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Query(q): Query<DigestQuery>,
 ) -> Result<Json<WeeklyDigestReport>, ApiError> {
-    let days = validate_digest_days(q.days)?;
-    let report = run_weekly_digest(state.store_arc(), state.notifier(), days, true, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(report))
+    digest_inner(state, q, true).await
 }
-
-// ---------------------------------------------------------------------------
-// Alert Policies
-// ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 pub(super) struct AlertPoliciesResponse {
@@ -342,8 +289,9 @@ pub(super) async fn get_alert_policies<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<AlertPoliciesResponse>, ApiError> {
     let store = state.lock_store()?;
-    let policies = store.list_alert_policies()?;
-    Ok(Json(AlertPoliciesResponse { policies }))
+    Ok(Json(AlertPoliciesResponse {
+        policies: store.list_alert_policies()?,
+    }))
 }
 
 pub(super) async fn put_alert_policies<P: MarketDataProvider>(
@@ -352,13 +300,10 @@ pub(super) async fn put_alert_policies<P: MarketDataProvider>(
 ) -> Result<Json<AlertPoliciesResponse>, ApiError> {
     let store = state.lock_store()?;
     store.upsert_alert_policies(&req.policies)?;
-    let policies = store.list_alert_policies()?;
-    Ok(Json(AlertPoliciesResponse { policies }))
+    Ok(Json(AlertPoliciesResponse {
+        policies: store.list_alert_policies()?,
+    }))
 }
-
-// ---------------------------------------------------------------------------
-// Notification Channels
-// ---------------------------------------------------------------------------
 
 fn mask_channel(mut ch: NotificationChannel) -> NotificationChannel {
     ch.config_json = mask_channel_config(ch.kind, &ch.config_json);
@@ -369,12 +314,13 @@ pub(super) async fn list_notification_channels<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<Vec<NotificationChannel>>, ApiError> {
     let store = state.lock_store()?;
-    let channels = store
-        .list_notification_channels()?
-        .into_iter()
-        .map(mask_channel)
-        .collect();
-    Ok(Json(channels))
+    Ok(Json(
+        store
+            .list_notification_channels()?
+            .into_iter()
+            .map(mask_channel)
+            .collect(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -390,16 +336,12 @@ pub(super) async fn create_notification_channel<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<CreateChannelRequest>,
 ) -> Result<(StatusCode, Json<NotificationChannel>), ApiError> {
-    let name = req.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "channel name must not be empty".into(),
-        ));
-    }
+    let name = opt_trimmed(Some(&req.name))
+        .ok_or_else(|| ApiError::BadRequest("channel name must not be empty".into()))?;
     let validated =
         validate_channel_config(req.kind, &req.config_json).map_err(ApiError::BadRequest)?;
     let store = state.lock_store()?;
-    let ch = store.create_notification_channel(name, req.kind, &validated, req.enabled)?;
+    let ch = store.create_notification_channel(&name, req.kind, &validated, req.enabled)?;
     Ok((StatusCode::CREATED, Json(mask_channel(ch))))
 }
 
@@ -416,16 +358,16 @@ pub(super) async fn update_notification_channel<P: MarketDataProvider>(
     Json(req): Json<UpdateChannelRequest>,
 ) -> Result<Json<NotificationChannel>, ApiError> {
     let store = state.lock_store()?;
-    let existing = store
-        .get_notification_channel(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("notification channel {id} not found")))?;
-
-    let name = req.name.as_deref().map(str::trim).unwrap_or(&existing.name);
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "channel name must not be empty".into(),
-        ));
-    }
+    let existing = require_row(
+        store.get_notification_channel(id)?,
+        "notification channel",
+        id,
+    )?;
+    let name = match req.name.as_deref() {
+        Some(n) => opt_trimmed(Some(n))
+            .ok_or_else(|| ApiError::BadRequest("channel name must not be empty".into()))?,
+        None => existing.name.clone(),
+    };
     let config_json = match req.config_json {
         Some(incoming) => {
             merge_channel_config_secrets(existing.kind, &existing.config_json, &incoming)
@@ -434,11 +376,12 @@ pub(super) async fn update_notification_channel<P: MarketDataProvider>(
         None => existing.config_json.clone(),
     };
     let enabled = req.enabled.unwrap_or(existing.enabled);
-
-    let updated = store
-        .update_notification_channel(id, name, &config_json, enabled)?
-        .ok_or_else(|| ApiError::NotFound(format!("notification channel {id} not found")))?;
-    Ok(Json(mask_channel(updated)))
+    let updated = store.update_notification_channel(id, &name, &config_json, enabled)?;
+    Ok(Json(mask_channel(require_row(
+        updated,
+        "notification channel",
+        id,
+    )?)))
 }
 
 pub(super) async fn delete_notification_channel<P: MarketDataProvider>(
@@ -446,12 +389,11 @@ pub(super) async fn delete_notification_channel<P: MarketDataProvider>(
     Path(id): Path<NotificationChannelId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if !store.delete_notification_channel(id)? {
-        return Err(ApiError::NotFound(format!(
-            "notification channel {id} not found"
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    deleted_or_404(
+        store.delete_notification_channel(id)?,
+        "notification channel",
+        id,
+    )
 }
 
 #[derive(Serialize)]
@@ -464,13 +406,8 @@ pub(super) async fn test_notification_channel<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(id): Path<NotificationChannelId>,
 ) -> Result<Json<TestChannelResponse>, ApiError> {
-    let channel = {
-        let store = state.lock_store()?;
-        store
-            .get_notification_channel(id)?
-            .ok_or_else(|| ApiError::NotFound(format!("notification channel {id} not found")))?
-    };
-
+    let channel = state
+        .with_store(|s| require_row(s.get_notification_channel(id)?, "notification channel", id))?;
     match state.notifier().send_test(&channel).await {
         Ok(()) => {
             if let Ok(store) = state.lock_store() {
@@ -490,13 +427,19 @@ pub(super) async fn test_notification_channel<P: MarketDataProvider>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Asset Dossier Export (Markdown / JSON)
-// ---------------------------------------------------------------------------
-
 #[derive(Deserialize, Default)]
 pub(super) struct DossierQuery {
     format: Option<String>,
+}
+
+fn attachment_response(body: String, ctype: &'static str, filename: &str) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+    }
+    resp
 }
 
 pub(super) async fn export_asset_dossier<P: MarketDataProvider>(
@@ -504,13 +447,10 @@ pub(super) async fn export_asset_dossier<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
     Query(q): Query<DossierQuery>,
 ) -> Result<Response, ApiError> {
-    let dossier = {
-        let store = state.lock_store()?;
-        build_asset_dossier(&store, asset_id)?
-            .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?
-    };
-
-    let ticker_slug: String = dossier
+    let dossier = state.with_store(|store| {
+        require_row(build_asset_dossier(store, asset_id)?, "asset", asset_id)
+    })?;
+    let slug: String = dossier
         .asset
         .ticker()
         .as_str()
@@ -518,41 +458,25 @@ pub(super) async fn export_asset_dossier<P: MarketDataProvider>(
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let date_slug = dossier.generated_at.format("%Y-%m-%d");
-    let fmt = q
+    match q
         .format
         .as_deref()
         .unwrap_or("md")
         .trim()
-        .to_ascii_lowercase();
-
-    match fmt.as_str() {
-        "json" => {
-            let body = serde_json::to_string_pretty(&dossier)
-                .map_err(|e| ApiError::Internal(e.to_string()))?;
-            let disp = format!("attachment; filename=\"{ticker_slug}_dossier_{date_slug}.json\"");
-            let mut resp = (StatusCode::OK, body).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            if let Ok(val) = HeaderValue::from_str(&disp) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
-            }
-            Ok(resp)
-        }
-        "md" | "markdown" => {
-            let body = render_dossier_markdown(&dossier);
-            let disp = format!("attachment; filename=\"{ticker_slug}_dossier_{date_slug}.md\"");
-            let mut resp = (StatusCode::OK, body).into_response();
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/markdown; charset=utf-8"),
-            );
-            if let Ok(val) = HeaderValue::from_str(&disp) {
-                resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
-            }
-            Ok(resp)
-        }
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "json" => Ok(attachment_response(
+            serde_json::to_string_pretty(&dossier)
+                .map_err(|e| ApiError::Internal(e.to_string()))?,
+            "application/json; charset=utf-8",
+            &format!("{slug}_dossier_{date_slug}.json"),
+        )),
+        "md" | "markdown" => Ok(attachment_response(
+            render_dossier_markdown(&dossier),
+            "text/markdown; charset=utf-8",
+            &format!("{slug}_dossier_{date_slug}.md"),
+        )),
         other => Err(ApiError::BadRequest(format!(
             "unsupported dossier format '{other}': expected 'md' or 'json'"
         ))),

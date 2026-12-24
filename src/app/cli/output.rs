@@ -35,6 +35,13 @@ impl OutputOptions {
     }
 
     pub fn format_json<T: Serialize + ?Sized>(&self, value: &T) -> Result<String, CliError> {
+        let ser_raw = |v: &Value| {
+            Ok::<_, CliError>(if self.compact {
+                serde_json::to_string(v)?
+            } else {
+                serde_json::to_string_pretty(v)?
+            })
+        };
         if self.fields.is_empty() {
             return Ok(if self.compact {
                 serde_json::to_string(value)?
@@ -42,14 +49,10 @@ impl OutputOptions {
                 serde_json::to_string_pretty(value)?
             });
         }
-
-        let raw = serde_json::to_value(value)?;
-        let projected = project_json_fields(raw, &self.fields);
-        Ok(if self.compact {
-            serde_json::to_string(&projected)?
-        } else {
-            serde_json::to_string_pretty(&projected)?
-        })
+        ser_raw(&project_json_fields(
+            serde_json::to_value(value)?,
+            &self.fields,
+        ))
     }
 
     pub fn write_json<W: Write, T: Serialize + ?Sized>(

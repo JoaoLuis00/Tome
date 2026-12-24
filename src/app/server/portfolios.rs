@@ -8,7 +8,7 @@ use crate::domain::portfolio::Portfolio;
 use crate::ids::PortfolioId;
 use crate::market_data::MarketDataProvider;
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, opt_trimmed, require_portfolio};
 
 #[derive(Deserialize)]
 pub(super) struct CreatePortfolioRequest {
@@ -37,13 +37,8 @@ pub(super) async fn create_portfolio<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<CreatePortfolioRequest>,
 ) -> Result<(StatusCode, Json<Portfolio>), ApiError> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "portfolio name cannot be empty".into(),
-        ));
-    }
-
+    let name = opt_trimmed(Some(&req.name))
+        .ok_or_else(|| ApiError::BadRequest("portfolio name cannot be empty".into()))?;
     let store = state.lock_store()?;
     if store.find_portfolio_by_name(&name)?.is_some() {
         return Err(ApiError::Conflict(format!(
@@ -60,10 +55,7 @@ pub(super) async fn get_portfolio<P: MarketDataProvider>(
     Path(id): Path<PortfolioId>,
 ) -> Result<Json<Portfolio>, ApiError> {
     let store = state.lock_store()?;
-    let portfolio = store
-        .get_portfolio(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("portfolio {id} not found")))?;
-    Ok(Json(portfolio))
+    Ok(Json(require_portfolio(&store, id)?))
 }
 
 pub(super) async fn update_portfolio<P: MarketDataProvider>(
@@ -71,17 +63,10 @@ pub(super) async fn update_portfolio<P: MarketDataProvider>(
     Path(id): Path<PortfolioId>,
     Json(req): Json<RenamePortfolioRequest>,
 ) -> Result<Json<Portfolio>, ApiError> {
-    let name = req.name.trim().to_string();
-    if name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "portfolio name cannot be empty".into(),
-        ));
-    }
-
+    let name = opt_trimmed(Some(&req.name))
+        .ok_or_else(|| ApiError::BadRequest("portfolio name cannot be empty".into()))?;
     let store = state.lock_store()?;
-    let existing = store
-        .get_portfolio(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("portfolio {id} not found")))?;
+    let existing = require_portfolio(&store, id)?;
     if let Some(conflict) = store.find_portfolio_by_name(&name)?
         && conflict.id() != id
     {
@@ -99,9 +84,7 @@ pub(super) async fn delete_portfolio<P: MarketDataProvider>(
     Path(id): Path<PortfolioId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if store.get_portfolio(id)?.is_none() {
-        return Err(ApiError::NotFound(format!("portfolio {id} not found")));
-    }
+    require_portfolio(&store, id)?;
     store.delete_portfolio(id)?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,7 +1,4 @@
-//! Free Open Targets Platform GraphQL v4 provider
-//! (`https://api.platform.opentargets.org/api/v4/graphql`) for human genetic
-//! validation scores, druggability tractability, baseline tissue expression,
-//! pathways, and target safety liabilities.
+//! Free Open Targets Platform GraphQL v4 provider.
 
 use std::collections::HashMap;
 
@@ -10,7 +7,10 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use serde_json::{Value, json};
 
-use super::http::{DEFAULT_USER_AGENT, ThrottledClient, truncate_ellipsis as truncate};
+use super::http::{
+    DEFAULT_USER_AGENT, ThrottledClient, fetch_err, json_str, non_empty_str,
+    truncate_ellipsis as truncate,
+};
 use crate::domain::target_biology::{
     DepMapLineageDependency, OpenTargetsSearchHit, TargetBaselineExpression, TargetBiologyProfile,
     TargetDiseaseAssociation, TargetGeneticConstraint, TargetInteractionEdge, TargetKnownDrugRef,
@@ -24,210 +24,50 @@ const MAX_EXPRESSION_ROWS: usize = 16;
 const SEARCH_TARGETS_QUERY: &str = r#"
 query SearchTargets($queryString: String!, $size: Int!) {
   search(queryString: $queryString, entityNames: ["target"], page: { index: 0, size: $size }) {
-    hits {
-      id
-      entity
-      name
-      description
-    }
+    hits { id entity name description }
   }
 }
 "#;
 
-const TARGET_PROFILE_QUERY: &str = r#"
-query TargetProfile($ensemblId: String!) {
-  target(ensemblId: $ensemblId) {
-    id
-    approvedSymbol
-    approvedName
-    biotype
-    proteinIds {
-      id
-      source
-    }
+const PROFILE_EXTENDED_FIELDS: &str = r#"
+    depMapEssentiality { tissueName screens { geneEffect } }
+    interactions(page: { index: 0, size: 25 }) { rows { sourceDatabase score targetB { id approvedSymbol } } }
+    knownDrugs(size: 50) { rows { phase status drugType mechanismOfAction drug { id name } disease { name } } }
+"#;
+
+const PROFILE_BASE_FIELDS: &str = r#"
+    id approvedSymbol approvedName biotype
+    proteinIds { id source }
     functionDescriptions
-    subcellularLocations {
-      location
-      source
-    }
-    geneticConstraint {
-      constraintType
-      score
-      oe
-      oeUpper
-    }
-    depMapEssentiality {
-      tissueName
-      screens {
-        geneEffect
-      }
-    }
-    interactions(page: { index: 0, size: 25 }) {
-      rows {
-        sourceDatabase
-        score
-        targetB {
-          id
-          approvedSymbol
-        }
-      }
-    }
-    knownDrugs(size: 50) {
-      rows {
-        phase
-        status
-        drugType
-        mechanismOfAction
-        drug {
-          id
-          name
-        }
-        disease {
-          name
-        }
-      }
-    }
-    pathways {
-      pathwayId
-      pathway
-      topLevelTerm
-    }
-    tractability {
-      label
-      modality
-      value
-    }
-    safetyLiabilities {
-      event
-      eventId
-      datasource
-      url
-      literature
-      effects {
-        direction
-        dosing
-      }
-      biosamples {
-        tissueLabel
-      }
-    }
+    subcellularLocations { location source }
+    geneticConstraint { constraintType score oe oeUpper }
+    pathways { pathwayId pathway topLevelTerm }
+    tractability { label modality value }
+    safetyLiabilities { event eventId datasource url literature effects { direction dosing } biosamples { tissueLabel } }
     baselineExpression(page: { index: 0, size: 500 }) {
-      count
-      rows {
-        datatypeId
-        datasourceId
-        unit
-        median
-        max
-        specificity_score
-        tissueBiosampleFromSource
-        tissueBiosample {
-          biosampleId
-          biosampleName
-        }
-      }
+      count rows { datatypeId datasourceId unit median max specificity_score tissueBiosampleFromSource tissueBiosample { biosampleId biosampleName } }
     }
     associatedDiseases(page: { index: 0, size: 50 }) {
-      count
-      rows {
-        score
-        disease {
-          id
-          name
-        }
-        datatypeScores {
-          id
-          score
-        }
-      }
+      count rows { score disease { id name } datatypeScores { id score } }
     }
-  }
-}
 "#;
 
-/// Fallback query if an upstream Open Targets v4 release renames or deprecates
-/// one of the extended Phase 8B fields (e.g. `knownDrugs` / `depMapEssentiality`).
-const TARGET_PROFILE_QUERY_CORE: &str = r#"
-query TargetProfileCore($ensemblId: String!) {
-  target(ensemblId: $ensemblId) {
-    id
-    approvedSymbol
-    approvedName
-    biotype
-    proteinIds {
-      id
-      source
-    }
-    functionDescriptions
-    subcellularLocations {
-      location
-      source
-    }
-    geneticConstraint {
-      constraintType
-      score
-      oe
-      oeUpper
-    }
-    pathways {
-      pathwayId
-      pathway
-      topLevelTerm
-    }
-    tractability {
-      label
-      modality
-      value
-    }
-    safetyLiabilities {
-      event
-      eventId
-      datasource
-      url
-      literature
-      effects {
-        direction
-        dosing
-      }
-      biosamples {
-        tissueLabel
-      }
-    }
-    baselineExpression(page: { index: 0, size: 500 }) {
-      count
-      rows {
-        datatypeId
-        datasourceId
-        unit
-        median
-        max
-        specificity_score
-        tissueBiosampleFromSource
-        tissueBiosample {
-          biosampleId
-          biosampleName
-        }
-      }
-    }
-    associatedDiseases(page: { index: 0, size: 50 }) {
-      count
-      rows {
-        score
-        disease {
-          id
-          name
-        }
-        datatypeScores {
-          id
-          score
-        }
-      }
-    }
-  }
+fn target_profile_query(extended: bool) -> String {
+    let op = if extended {
+        "TargetProfile"
+    } else {
+        "TargetProfileCore"
+    };
+    let extra = if extended {
+        PROFILE_EXTENDED_FIELDS
+    } else {
+        ""
+    };
+    format!(
+        "query {op}($ensemblId: String!) {{ target(ensemblId: $ensemblId) {{ {PROFILE_BASE_FIELDS}{extra} }} }}"
+    )
 }
-"#;
 
-/// Rate-limited Open Targets GraphQL v4 client implementing [`TargetBiologyProvider`].
 pub struct OpenTargetsProvider {
     http: ThrottledClient,
     endpoint: String,
@@ -252,12 +92,13 @@ impl OpenTargetsProvider {
         query: &str,
         variables: Value,
     ) -> Result<Value, ResearchDataError> {
-        let payload = json!({
-            "query": query,
-            "variables": variables,
-        });
-        let body = self.http.post_json(&self.endpoint, &payload).await?;
-
+        let body = self
+            .http
+            .post_json(
+                &self.endpoint,
+                &json!({ "query": query, "variables": variables }),
+            )
+            .await?;
         if let Some(errors) = body.get("errors").and_then(Value::as_array)
             && !errors.is_empty()
             && body.get("data").is_none_or(Value::is_null)
@@ -272,12 +113,8 @@ impl OpenTargetsProvider {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(ResearchDataError::FetchFailed {
-                provider: "open_targets".into(),
-                reason: format!("GraphQL error: {msg}"),
-            });
+            return Err(fetch_err("open_targets", format!("GraphQL error: {msg}")));
         }
-
         Ok(body)
     }
 }
@@ -292,8 +129,7 @@ impl TargetBiologyProvider for OpenTargetsProvider {
         query: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<OpenTargetsSearchHit>, ResearchDataError>> {
-        let q = query.trim().to_string();
-        let size = limit.clamp(1, 25);
+        let (q, size) = (query.trim().to_string(), limit.clamp(1, 25));
         Box::pin(async move {
             if q.is_empty() {
                 return Ok(Vec::new());
@@ -315,20 +151,18 @@ impl TargetBiologyProvider for OpenTargetsProvider {
         let eid = ensembl_id.trim().to_ascii_uppercase();
         Box::pin(async move {
             if eid.is_empty() {
-                return Err(ResearchDataError::FetchFailed {
-                    provider: "open_targets".into(),
-                    reason: "Ensembl ID cannot be empty".into(),
-                });
+                return Err(fetch_err("open_targets", "Ensembl ID cannot be empty"));
             }
+            let vars = json!({ "ensemblId": eid });
             let body = match self
-                .post_graphql(TARGET_PROFILE_QUERY, json!({ "ensemblId": eid }))
+                .post_graphql(&target_profile_query(true), vars.clone())
                 .await
             {
                 Ok(b) => b,
                 Err(ResearchDataError::FetchFailed { reason, .. })
                     if reason.contains("GraphQL error") || reason.contains("HTTP 400") =>
                 {
-                    self.post_graphql(TARGET_PROFILE_QUERY_CORE, json!({ "ensemblId": eid }))
+                    self.post_graphql(&target_profile_query(false), vars)
                         .await?
                 }
                 Err(e) => return Err(e),
@@ -338,49 +172,32 @@ impl TargetBiologyProvider for OpenTargetsProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pure JSON Parsers (unit-tested offline)
-// ---------------------------------------------------------------------------
-
 pub(crate) fn parse_search_response(
     body: &Value,
 ) -> Result<Vec<OpenTargetsSearchHit>, ResearchDataError> {
     let Some(hits) = body.pointer("/data/search/hits").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
-
-    let mut out = Vec::new();
-    for hit in hits {
-        let entity = hit
-            .get("entity")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !entity.is_empty() && !entity.eq_ignore_ascii_case("target") {
-            continue;
-        }
-        let Some(id) = hit.get("id").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        let Some(name) = hit.get("name").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        if id.is_empty() || name.is_empty() {
-            continue;
-        }
-        let description = hit
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        out.push(OpenTargetsSearchHit {
-            ensembl_id: id.to_string(),
-            approved_symbol: name.to_ascii_uppercase(),
-            approved_name: description.clone().unwrap_or_else(|| name.to_string()),
-            description,
-        });
-    }
-    Ok(out)
+    Ok(hits
+        .iter()
+        .filter_map(|hit| {
+            let entity = hit
+                .get("entity")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !entity.is_empty() && !entity.eq_ignore_ascii_case("target") {
+                return None;
+            }
+            let (id, name) = (json_str(hit, "id")?, json_str(hit, "name")?);
+            let description = json_str(hit, "description");
+            Some(OpenTargetsSearchHit {
+                ensembl_id: id,
+                approved_symbol: name.to_ascii_uppercase(),
+                approved_name: description.clone().unwrap_or(name),
+                description,
+            })
+        })
+        .collect())
 }
 
 pub(crate) fn parse_target_profile_response(
@@ -388,55 +205,34 @@ pub(crate) fn parse_target_profile_response(
     requested_ensembl_id: &str,
     now: DateTime<Utc>,
 ) -> Result<TargetBiologyProfile, ResearchDataError> {
-    let target = body.pointer("/data/target");
-    let Some(obj) = target.and_then(Value::as_object) else {
+    let Some(obj) = body.pointer("/data/target").and_then(Value::as_object) else {
         return Err(ResearchDataError::NotFound {
             provider: "open_targets".into(),
             resource: requested_ensembl_id.to_string(),
         });
     };
+    let get = |k| obj.get(k);
+    let get_str = |k| get(k).and_then(Value::as_str);
 
-    let ensembl_id = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or(requested_ensembl_id)
-        .to_string();
-    let approved_symbol = obj
-        .get("approvedSymbol")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let approved_name = obj
-        .get("approvedName")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let biotype = obj
-        .get("biotype")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    // Prefer reviewed UniProt Swiss-Prot accession, fallback to TrEMBL
-    let mut uniprot_swiss: Option<String> = None;
-    let mut uniprot_trembl: Option<String> = None;
-    if let Some(pids) = obj.get("proteinIds").and_then(Value::as_array) {
-        for p in pids {
-            let src = p.get("source").and_then(Value::as_str).unwrap_or_default();
-            let pid = p.get("id").and_then(Value::as_str).unwrap_or_default();
-            if pid.is_empty() {
-                continue;
-            }
-            if src == "uniprot_swissprot" && uniprot_swiss.is_none() {
-                uniprot_swiss = Some(pid.to_string());
-            } else if src == "uniprot_trembl" && uniprot_trembl.is_none() {
-                uniprot_trembl = Some(pid.to_string());
-            }
+    let (mut uniprot_swiss, mut uniprot_trembl) = (None, None);
+    for p in get("proteinIds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let src = p.get("source").and_then(Value::as_str).unwrap_or_default();
+        let pid = p.get("id").and_then(Value::as_str).unwrap_or_default();
+        if pid.is_empty() {
+            continue;
+        }
+        if src == "uniprot_swissprot" && uniprot_swiss.is_none() {
+            uniprot_swiss = Some(pid.to_string());
+        } else if src == "uniprot_trembl" && uniprot_trembl.is_none() {
+            uniprot_trembl = Some(pid.to_string());
         }
     }
-    let uniprot_id = uniprot_swiss.or(uniprot_trembl);
 
-    let function_descriptions: Vec<String> = obj
-        .get("functionDescriptions")
+    let function_descriptions = get("functionDescriptions")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -448,22 +244,18 @@ pub(crate) fn parse_target_profile_response(
         })
         .unwrap_or_default();
 
-    let pathways: Vec<TargetPathwayRef> = obj
-        .get("pathways")
+    let pathways = get("pathways")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|p| {
-                    let pathway_id = p.get("pathwayId").and_then(Value::as_str)?.to_string();
-                    let pathway = p.get("pathway").and_then(Value::as_str)?.to_string();
-                    let top_level_term = p
-                        .get("topLevelTerm")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
                     Some(TargetPathwayRef {
-                        pathway_id,
-                        pathway,
-                        top_level_term,
+                        pathway_id: p.get("pathwayId").and_then(Value::as_str)?.to_string(),
+                        pathway: p.get("pathway").and_then(Value::as_str)?.to_string(),
+                        top_level_term: p
+                            .get("topLevelTerm")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                     })
                 })
                 .take(15)
@@ -471,35 +263,27 @@ pub(crate) fn parse_target_profile_response(
         })
         .unwrap_or_default();
 
-    let tractability: Vec<TargetTractabilityBucket> = obj
-        .get("tractability")
+    let tractability = get("tractability")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|b| {
-                    let modality = b.get("modality").and_then(Value::as_str)?.to_string();
-                    let label = b.get("label").and_then(Value::as_str)?.to_string();
-                    let value = b.get("value").and_then(Value::as_bool).unwrap_or(false);
                     Some(TargetTractabilityBucket {
-                        modality,
-                        label,
-                        value,
+                        modality: b.get("modality").and_then(Value::as_str)?.to_string(),
+                        label: b.get("label").and_then(Value::as_str)?.to_string(),
+                        value: b.get("value").and_then(Value::as_bool).unwrap_or(false),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
 
-    let safety_liabilities: Vec<TargetSafetyLiability> = obj
-        .get("safetyLiabilities")
+    let safety_liabilities = get("safetyLiabilities")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|s| {
-                    let event = s.get("event").and_then(Value::as_str)?.trim().to_string();
-                    if event.is_empty() {
-                        return None;
-                    }
+                    let event = json_str(s, "event")?;
                     let effects = s
                         .get("effects")
                         .and_then(Value::as_array)
@@ -518,15 +302,12 @@ pub(crate) fn parse_target_profile_response(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let mut tissues: Vec<String> = s
+                    let mut tissues: Vec<_> = s
                         .get("biosamples")
                         .and_then(Value::as_array)
                         .map(|ba| {
                             ba.iter()
-                                .filter_map(|b| b.get("tissueLabel").and_then(Value::as_str))
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                .map(str::to_string)
+                                .filter_map(|b| json_str(b, "tissueLabel"))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -553,10 +334,7 @@ pub(crate) fn parse_target_profile_response(
         })
         .unwrap_or_default();
 
-    // Baseline expression: prefer GTEx bulk RNA-seq (TPM), fallback to other datasources if GTEx absent;
-    // deduplicate per tissue keeping highest median, then take top MAX_EXPRESSION_ROWS.
-    let raw_exprs: Vec<TargetBaselineExpression> = obj
-        .get("baselineExpression")
+    let raw_exprs: Vec<TargetBaselineExpression> = get("baselineExpression")
         .and_then(|be| be.get("rows"))
         .and_then(Value::as_array)
         .map(|arr| {
@@ -564,141 +342,59 @@ pub(crate) fn parse_target_profile_response(
                 .filter_map(|r| {
                     let tissue_obj = r.get("tissueBiosample");
                     let tissue_name = tissue_obj
-                        .and_then(|t| t.get("biosampleName"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            r.get("tissueBiosampleFromSource")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })?
-                        .to_string();
-                    let tissue_id = tissue_obj
-                        .and_then(|t| t.get("biosampleId"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let datatype = r
-                        .get("datatypeId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let datasource = r
-                        .get("datasourceId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let unit = r
-                        .get("unit")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let median = json_to_decimal(r.get("median"));
-                    let max = json_to_decimal(r.get("max"));
-                    let specificity_score = json_to_decimal(r.get("specificity_score"));
+                        .and_then(|t| json_str(t, "biosampleName"))
+                        .or_else(|| json_str(r, "tissueBiosampleFromSource"))?;
                     Some(TargetBaselineExpression {
-                        tissue_id,
+                        tissue_id: tissue_obj
+                            .and_then(|t| t.get("biosampleId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         tissue_name,
-                        datatype,
-                        datasource,
-                        unit,
-                        median,
-                        max,
-                        specificity_score,
+                        datatype: r
+                            .get("datatypeId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        datasource: r
+                            .get("datasourceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        unit: r
+                            .get("unit")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        median: json_to_decimal(r.get("median")),
+                        max: json_to_decimal(r.get("max")),
+                        specificity_score: json_to_decimal(r.get("specificity_score")),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
+    let baseline_expressions = select_top_expressions(raw_exprs);
 
-    let has_gtex = raw_exprs
-        .iter()
-        .any(|e| e.datasource.eq_ignore_ascii_case("gtex"));
-    let filtered_exprs: Vec<TargetBaselineExpression> = if has_gtex {
-        raw_exprs
-            .into_iter()
-            .filter(|e| e.datasource.eq_ignore_ascii_case("gtex"))
-            .collect()
-    } else {
-        // Keep a single consistent (datasource, unit) group so incomparable units
-        // (e.g. proteomics PPB vs RNA-seq TPM/CPM) are never ranked together.
-        let mut counts: HashMap<(String, String), (u8, usize)> = HashMap::new();
-        for e in &raw_exprs {
-            let ds = e.datasource.to_ascii_lowercase();
-            let unit = e.unit.to_ascii_lowercase();
-            let unit_priority = match unit.as_str() {
-                "tpm" => 3,
-                "cpm" | "fpkm" | "rpkm" => 2,
-                _ if e.datatype.to_ascii_lowercase().contains("rna") => 1,
-                _ => 0,
-            };
-            let entry = counts.entry((ds, unit)).or_insert((unit_priority, 0));
-            entry.1 += 1;
-        }
-        let best_group = counts
-            .into_iter()
-            .max_by(|(k1, v1), (k2, v2)| v1.cmp(v2).then_with(|| k2.cmp(k1)))
-            .map(|(k, _)| k);
-        if let Some((best_ds, best_unit)) = best_group {
-            raw_exprs
-                .into_iter()
-                .filter(|e| {
-                    e.datasource.eq_ignore_ascii_case(&best_ds)
-                        && e.unit.eq_ignore_ascii_case(&best_unit)
-                })
-                .collect()
-        } else {
-            raw_exprs
-        }
-    };
-
-    let mut by_tissue: HashMap<String, TargetBaselineExpression> = HashMap::new();
-    for expr in filtered_exprs {
-        let key = expr.tissue_name.to_ascii_lowercase();
-        let replace = by_tissue
-            .get(&key)
-            .is_none_or(|prev| expr.median > prev.median);
-        if replace {
-            by_tissue.insert(key, expr);
-        }
-    }
-    let mut baseline_expressions: Vec<TargetBaselineExpression> = by_tissue.into_values().collect();
-    baseline_expressions.sort_by(|a, b| {
-        b.median
-            .cmp(&a.median)
-            .then_with(|| a.tissue_name.cmp(&b.tissue_name))
-    });
-    baseline_expressions.truncate(MAX_EXPRESSION_ROWS);
-
-    let associated_diseases: Vec<TargetDiseaseAssociation> = obj
-        .get("associatedDiseases")
+    let associated_diseases = get("associatedDiseases")
         .and_then(|ad| ad.get("rows"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|row| {
                     let disease = row.get("disease")?;
-                    let disease_id = disease.get("id").and_then(Value::as_str)?.to_string();
-                    let disease_name = disease.get("name").and_then(Value::as_str)?.to_string();
-                    let overall_score = json_to_decimal(row.get("score"))?;
-
-                    let mut dt_map: HashMap<&str, Decimal> = HashMap::new();
-                    if let Some(dts) = row.get("datatypeScores").and_then(Value::as_array) {
-                        for dt in dts {
-                            if let (Some(id), Some(sc)) = (
-                                dt.get("id").and_then(Value::as_str),
-                                json_to_decimal(dt.get("score")),
-                            ) {
-                                dt_map.insert(id, sc);
-                            }
-                        }
-                    }
-
+                    let dt_map: HashMap<&str, Decimal> = row
+                        .get("datatypeScores")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|dt| {
+                            Some((dt.get("id")?.as_str()?, json_to_decimal(dt.get("score"))?))
+                        })
+                        .collect();
                     Some(TargetDiseaseAssociation {
-                        disease_id,
-                        disease_name,
-                        overall_score,
+                        disease_id: disease.get("id")?.as_str()?.to_string(),
+                        disease_name: disease.get("name")?.as_str()?.to_string(),
+                        overall_score: json_to_decimal(row.get("score"))?,
                         genetic_association: dt_map.get("genetic_association").copied(),
                         somatic_mutation: dt_map.get("somatic_mutation").copied(),
                         known_drug: dt_map.get("known_drug").copied(),
@@ -711,203 +407,114 @@ pub(crate) fn parse_target_profile_response(
         })
         .unwrap_or_default();
 
-    let subcellular_locations: Vec<String> = {
-        let mut locs: Vec<String> = obj
-            .get("subcellularLocations")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.get("location")
-                            .and_then(Value::as_str)
-                            .or_else(|| item.as_str())
-                    })
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        locs.sort();
-        locs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        locs.truncate(12);
-        locs
-    };
+    let mut subcellular_locations: Vec<_> = get("subcellularLocations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| json_str(i, "location").or_else(|| non_empty_str(Some(i))))
+                .collect()
+        })
+        .unwrap_or_default();
+    subcellular_locations.sort();
+    subcellular_locations.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    subcellular_locations.truncate(12);
 
-    let genetic_constraint: Option<TargetGeneticConstraint> = obj
-        .get("geneticConstraint")
+    let genetic_constraint = get("geneticConstraint")
         .and_then(Value::as_array)
         .and_then(|arr| {
-            let lof = arr.iter().find(|entry| {
-                entry
-                    .get("constraintType")
+            let lof = arr.iter().find(|e| {
+                e.get("constraintType")
                     .and_then(Value::as_str)
                     .is_some_and(|ct| ct.eq_ignore_ascii_case("lof"))
             })?;
-            let pli = json_to_decimal(lof.get("score"));
-            let oe_lof = json_to_decimal(lof.get("oe"));
-            let loeuf = json_to_decimal(lof.get("oeUpper"));
-            if pli.is_none() && oe_lof.is_none() && loeuf.is_none() {
-                None
-            } else {
-                Some(TargetGeneticConstraint { pli, loeuf, oe_lof })
-            }
+            let (pli, oe_lof, loeuf) = (
+                json_to_decimal(lof.get("score")),
+                json_to_decimal(lof.get("oe")),
+                json_to_decimal(lof.get("oeUpper")),
+            );
+            (pli.is_some() || oe_lof.is_some() || loeuf.is_some())
+                .then_some(TargetGeneticConstraint { pli, loeuf, oe_lof })
         });
 
-    let depmap_essentiality: Vec<DepMapLineageDependency> = obj
-        .get("depMapEssentiality")
+    let mut depmap_essentiality: Vec<_> = get("depMapEssentiality")
         .and_then(Value::as_array)
         .map(|arr| {
-            let mut rows: Vec<DepMapLineageDependency> = arr
-                .iter()
+            arr.iter()
                 .filter_map(|entry| {
-                    let lineage = entry
-                        .get("tissueName")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?
-                        .to_string();
+                    let lineage = json_str(entry, "tissueName")?;
                     let screens = entry.get("screens").and_then(Value::as_array);
-                    let mut effects: Vec<Decimal> = screens
-                        .map(|sarr| {
-                            sarr.iter()
-                                .filter_map(|s| json_to_decimal(s.get("geneEffect")))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let total = screens.map(|s| s.len() as u32);
-                    let dep_count = if !effects.is_empty() {
-                        Some(
-                            effects
-                                .iter()
-                                .filter(|&&e| e <= Decimal::new(-5, 1))
-                                .count() as u32,
-                        )
-                    } else {
-                        None
-                    };
+                    let mut effects: Vec<_> = screens
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| json_to_decimal(s.get("geneEffect")))
+                        .collect();
+                    let dep_count = (!effects.is_empty()).then(|| {
+                        effects
+                            .iter()
+                            .filter(|&&e| e <= Decimal::new(-5, 1))
+                            .count() as u32
+                    });
                     effects.sort();
-                    let gene_effect = if effects.is_empty() {
-                        None
-                    } else {
-                        // Use median across lineage cell lines (resistant to single-line outliers)
-                        Some(effects[effects.len() / 2])
-                    };
                     Some(DepMapLineageDependency {
                         lineage,
-                        gene_effect,
+                        gene_effect: (!effects.is_empty()).then(|| effects[effects.len() / 2]),
                         dependent_cell_lines: dep_count,
-                        total_cell_lines: total,
+                        total_cell_lines: screens.map(|s| s.len() as u32),
                     })
                 })
-                .collect();
-            rows.sort_by_key(|a| a.gene_effect);
-            rows.truncate(16);
-            rows
+                .collect()
         })
         .unwrap_or_default();
+    depmap_essentiality.sort_by_key(|a| a.gene_effect);
+    depmap_essentiality.truncate(16);
 
-    let interactions: Vec<TargetInteractionEdge> = obj
-        .get("interactions")
+    let interactions = get("interactions")
         .and_then(|v| v.get("rows"))
         .and_then(Value::as_array)
         .map(|arr| {
-            let mut out = Vec::new();
-            for row in arr {
-                let Some(tb) = row.get("targetB") else {
-                    continue;
-                };
-                let Some(target_b_ensembl_id) = tb
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let target_b_symbol = tb
-                    .get("approvedSymbol")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(target_b_ensembl_id)
-                    .to_ascii_uppercase();
-                let source_database = row
-                    .get("sourceDatabase")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let score = json_to_decimal(row.get("score"));
-                out.push(TargetInteractionEdge {
-                    target_b_ensembl_id: target_b_ensembl_id.to_string(),
-                    target_b_symbol,
-                    source_database,
-                    score,
-                    interaction_type: None,
-                });
-            }
-            out.truncate(25);
-            out
+            arr.iter()
+                .filter_map(|row| {
+                    let tb = row.get("targetB")?;
+                    let target_b_ensembl_id = json_str(tb, "id")?;
+                    let target_b_symbol = json_str(tb, "approvedSymbol")
+                        .unwrap_or_else(|| target_b_ensembl_id.clone())
+                        .to_ascii_uppercase();
+                    Some(TargetInteractionEdge {
+                        target_b_ensembl_id,
+                        target_b_symbol,
+                        source_database: row
+                            .get("sourceDatabase")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        score: json_to_decimal(row.get("score")),
+                        interaction_type: None,
+                    })
+                })
+                .take(25)
+                .collect()
         })
         .unwrap_or_default();
 
-    let known_drugs: Vec<TargetKnownDrugRef> = obj
-        .get("knownDrugs")
+    let known_drugs = get("knownDrugs")
         .and_then(|v| v.get("rows"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|row| {
                     let drug = row.get("drug")?;
-                    let drug_id = drug
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?
-                        .to_string();
-                    let drug_name = drug
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&drug_id)
-                        .to_string();
-                    let phase = row
-                        .get("phase")
-                        .and_then(|p| p.as_u64().or_else(|| p.as_f64().map(|f| f as u64)))
-                        .and_then(|p| u8::try_from(p).ok());
-                    let status = row
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let drug_type = row
-                        .get("drugType")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let mechanism_of_action = row
-                        .get("mechanismOfAction")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let disease_name = row
-                        .pointer("/disease/name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                    let drug_id = json_str(drug, "id")?;
                     Some(TargetKnownDrugRef {
+                        drug_name: json_str(drug, "name").unwrap_or_else(|| drug_id.clone()),
                         drug_id,
-                        drug_name,
-                        drug_type,
-                        phase,
-                        status,
-                        disease_name,
-                        mechanism_of_action,
+                        drug_type: json_str(row, "drugType"),
+                        phase: row
+                            .get("phase")
+                            .and_then(|p| p.as_u64().or_else(|| p.as_f64().map(|f| f as u64)))
+                            .and_then(|p| u8::try_from(p).ok()),
+                        status: json_str(row, "status"),
+                        disease_name: non_empty_str(row.pointer("/disease/name")),
+                        mechanism_of_action: json_str(row, "mechanismOfAction"),
                     })
                 })
                 .take(50)
@@ -916,11 +523,13 @@ pub(crate) fn parse_target_profile_response(
         .unwrap_or_default();
 
     Ok(TargetBiologyProfile {
-        ensembl_id,
-        approved_symbol,
-        approved_name,
-        biotype,
-        uniprot_id,
+        ensembl_id: get_str("id").unwrap_or(requested_ensembl_id).to_string(),
+        approved_symbol: get_str("approvedSymbol")
+            .unwrap_or_default()
+            .to_ascii_uppercase(),
+        approved_name: get_str("approvedName").unwrap_or_default().to_string(),
+        biotype: get_str("biotype").map(str::to_string),
+        uniprot_id: uniprot_swiss.or(uniprot_trembl),
         function_descriptions,
         pathways,
         associated_diseases,
@@ -936,12 +545,71 @@ pub(crate) fn parse_target_profile_response(
     })
 }
 
+fn select_top_expressions(
+    raw_exprs: Vec<TargetBaselineExpression>,
+) -> Vec<TargetBaselineExpression> {
+    let filtered: Vec<_> = if raw_exprs
+        .iter()
+        .any(|e| e.datasource.eq_ignore_ascii_case("gtex"))
+    {
+        raw_exprs
+            .into_iter()
+            .filter(|e| e.datasource.eq_ignore_ascii_case("gtex"))
+            .collect()
+    } else {
+        let mut counts: HashMap<(String, String), (u8, usize)> = HashMap::new();
+        for e in &raw_exprs {
+            let unit = e.unit.to_ascii_lowercase();
+            let pri = match unit.as_str() {
+                "tpm" => 3,
+                "cpm" | "fpkm" | "rpkm" => 2,
+                _ if e.datatype.to_ascii_lowercase().contains("rna") => 1,
+                _ => 0,
+            };
+            counts
+                .entry((e.datasource.to_ascii_lowercase(), unit))
+                .or_insert((pri, 0))
+                .1 += 1;
+        }
+        match counts
+            .into_iter()
+            .max_by(|(k1, v1), (k2, v2)| v1.cmp(v2).then_with(|| k2.cmp(k1)))
+            .map(|(k, _)| k)
+        {
+            Some((ds, unit)) => raw_exprs
+                .into_iter()
+                .filter(|e| {
+                    e.datasource.eq_ignore_ascii_case(&ds) && e.unit.eq_ignore_ascii_case(&unit)
+                })
+                .collect(),
+            None => raw_exprs,
+        }
+    };
+    let mut by_tissue: HashMap<String, TargetBaselineExpression> = HashMap::new();
+    for expr in filtered {
+        let key = expr.tissue_name.to_ascii_lowercase();
+        if by_tissue
+            .get(&key)
+            .is_none_or(|prev| expr.median > prev.median)
+        {
+            by_tissue.insert(key, expr);
+        }
+    }
+    let mut out: Vec<_> = by_tissue.into_values().collect();
+    out.sort_by(|a, b| {
+        b.median
+            .cmp(&a.median)
+            .then_with(|| a.tissue_name.cmp(&b.tissue_name))
+    });
+    out.truncate(MAX_EXPRESSION_ROWS);
+    out
+}
+
 fn json_to_decimal(val: Option<&Value>) -> Option<Decimal> {
     let f = val?.as_f64()?;
-    if !f.is_finite() {
-        return None;
-    }
-    Decimal::from_f64(f).map(|d| d.round_dp(4))
+    f.is_finite()
+        .then(|| Decimal::from_f64(f).map(|d| d.round_dp(4)))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -953,28 +621,20 @@ mod tests {
     #[test]
     fn parses_open_targets_search_and_profile_offline() {
         let search_json = json!({
-            "data": {
-                "search": {
-                    "hits": [
-                        {
-                            "id": "ENSG00000133703",
-                            "entity": "target",
-                            "name": "KRAS",
-                            "description": "KRas proto-oncogene, GTPase"
-                        },
-                        {
-                            "id": "EFO_0003060",
-                            "entity": "disease",
-                            "name": "NSCLC"
-                        }
-                    ]
-                }
-            }
+            "data": { "search": { "hits": [
+                { "id": "ENSG00000133703", "entity": "target", "name": "KRAS", "description": "KRas proto-oncogene, GTPase" },
+                { "id": "EFO_0003060", "entity": "disease", "name": "NSCLC" }
+            ] } }
         });
         let hits = parse_search_response(&search_json).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].ensembl_id, "ENSG00000133703");
-        assert_eq!(hits[0].approved_symbol, "KRAS");
+        assert_eq!(
+            (
+                hits.len(),
+                hits[0].ensembl_id.as_str(),
+                hits[0].approved_symbol.as_str()
+            ),
+            (1, "ENSG00000133703", "KRAS")
+        );
 
         let profile_json = json!({
             "data": {
@@ -983,76 +643,49 @@ mod tests {
                     "approvedSymbol": "KRAS",
                     "approvedName": "KRAS proto-oncogene, GTPase",
                     "biotype": "protein_coding",
-                    "proteinIds": [
-                        {"id": "A0A8I5KQ21", "source": "uniprot_trembl"},
-                        {"id": "P01116", "source": "uniprot_swissprot"}
-                    ],
+                    "proteinIds": [{ "id": "A0A8I5KQ21", "source": "uniprot_trembl" }, { "id": "P01116", "source": "uniprot_swissprot" }],
                     "functionDescriptions": ["Ras GTPase involved in MAPK signaling."],
-                    "pathways": [
-                        {"pathwayId": "R-HSA-5673001", "pathway": "RAF/MAP kinase cascade", "topLevelTerm": "Signal Transduction"}
-                    ],
-                    "tractability": [
-                        {"modality": "SM", "label": "Approved Drug", "value": true},
-                        {"modality": "AB", "label": "Approved Drug", "value": false}
-                    ],
-                    "safetyLiabilities": [
-                        {
-                            "event": "hepatotoxicity",
-                            "eventId": "EFO_0001",
-                            "datasource": "ToxCast",
-                            "effects": [{"direction": "Inhibition", "dosing": "Chronic"}],
-                            "biosamples": [{"tissueLabel": "liver"}]
-                        }
-                    ],
+                    "pathways": [{ "pathwayId": "R-HSA-5673001", "pathway": "RAF/MAP kinase cascade", "topLevelTerm": "Signal Transduction" }],
+                    "tractability": [{ "modality": "SM", "label": "Approved Drug", "value": true }, { "modality": "AB", "label": "Approved Drug", "value": false }],
+                    "safetyLiabilities": [{
+                        "event": "hepatotoxicity",
+                        "eventId": "EFO_0001",
+                        "datasource": "ToxCast",
+                        "effects": [{ "direction": "Inhibition", "dosing": "Chronic" }],
+                        "biosamples": [{ "tissueLabel": "liver" }]
+                    }],
                     "baselineExpression": {
                         "count": 2,
                         "rows": [
-                            {
-                                "datatypeId": "bulk rna-seq",
-                                "datasourceId": "gtex",
-                                "unit": "TPM",
-                                "median": 12.3456,
-                                "max": 20.0,
-                                "specificity_score": 0.1,
-                                "tissueBiosample": {"biosampleId": "UBERON_1", "biosampleName": "lung"}
-                            },
-                            {
-                                "datatypeId": "mass-spectrometry proteomics",
-                                "datasourceId": "PRIDE",
-                                "unit": "PPB",
-                                "median": 55000.0,
-                                "tissueBiosampleFromSource": "Pituitary"
-                            }
+                            { "datatypeId": "bulk rna-seq", "datasourceId": "gtex", "unit": "TPM", "median": 12.3456, "max": 20.0, "specificity_score": 0.1, "tissueBiosample": { "biosampleId": "UBERON_1", "biosampleName": "lung" } },
+                            { "datatypeId": "mass-spectrometry proteomics", "datasourceId": "PRIDE", "unit": "PPB", "median": 55000.0, "tissueBiosampleFromSource": "Pituitary" }
                         ]
                     },
                     "associatedDiseases": {
                         "count": 1,
-                        "rows": [
-                            {
-                                "score": 0.85,
-                                "disease": {"id": "EFO_0003060", "name": "non-small cell lung carcinoma"},
-                                "datatypeScores": [
-                                    {"id": "somatic_mutation", "score": 0.91},
-                                    {"id": "known_drug", "score": 0.88}
-                                ]
-                            }
-                        ]
+                        "rows": [{ "score": 0.85, "disease": { "id": "EFO_0003060", "name": "non-small cell lung carcinoma" }, "datatypeScores": [{ "id": "somatic_mutation", "score": 0.91 }, { "id": "known_drug", "score": 0.88 }] }]
                     }
                 }
             }
         });
-
-        let profile =
+        let p =
             parse_target_profile_response(&profile_json, "ENSG00000133703", Utc::now()).unwrap();
-        assert_eq!(profile.uniprot_id.as_deref(), Some("P01116"));
-        assert_eq!(profile.baseline_expressions.len(), 1);
-        assert_eq!(profile.baseline_expressions[0].tissue_name, "lung");
-        assert_eq!(profile.baseline_expressions[0].median, Some(dec!(12.3456)));
+        assert_eq!(p.uniprot_id.as_deref(), Some("P01116"));
         assert_eq!(
-            profile.associated_diseases[0].somatic_mutation,
-            Some(dec!(0.91))
+            (
+                p.baseline_expressions.len(),
+                p.baseline_expressions[0].tissue_name.as_str(),
+                p.baseline_expressions[0].median
+            ),
+            (1, "lung", Some(dec!(12.3456)))
         );
-        assert_eq!(profile.safety_liabilities[0].tissues, vec!["liver"]);
+        assert_eq!(
+            (
+                p.associated_diseases[0].somatic_mutation,
+                &p.safety_liabilities[0].tissues
+            ),
+            (Some(dec!(0.91)), &vec!["liver".into()])
+        );
     }
 
     #[test]
@@ -1064,77 +697,63 @@ mod tests {
                     "approvedSymbol": "WRN",
                     "approvedName": "WRN RecQ like helicase",
                     "biotype": "protein_coding",
-                    "subcellularLocations": [
-                        {"location": "Nucleoplasm", "source": "HPA_main"},
-                        {"location": "Nucleolus", "source": "HPA_main"}
-                    ],
-                    "geneticConstraint": [
-                        {"constraintType": "syn", "score": 0.1, "oe": 1.0, "oeUpper": 1.1},
-                        {"constraintType": "lof", "score": 0.992, "oe": 0.14, "oeUpper": 0.24}
-                    ],
-                    "depMapEssentiality": [
-                        {
-                            "tissueName": "Bowel",
-                            "screens": [
-                                {"geneEffect": -1.10},
-                                {"geneEffect": -0.82},
-                                {"geneEffect": -0.20}
-                            ]
-                        }
-                    ],
-                    "interactions": {
-                        "rows": [
-                            {
-                                "sourceDatabase": "signor",
-                                "score": 0.85,
-                                "targetB": {"id": "ENSG00000141510", "approvedSymbol": "TP53"}
-                            }
-                        ]
-                    },
-                    "knownDrugs": {
-                        "rows": [
-                            {
-                                "phase": 2,
-                                "status": "Recruiting",
-                                "drugType": "Small molecule",
-                                "mechanismOfAction": "WRN inhibitor",
-                                "drug": {"id": "CHEMBL123", "name": "HRO761"},
-                                "disease": {"name": "colorectal cancer"}
-                            }
-                        ]
-                    },
-                    "associatedDiseases": {"count": 0, "rows": []}
+                    "subcellularLocations": [{ "location": "Nucleoplasm", "source": "HPA_main" }, { "location": "Nucleolus", "source": "HPA_main" }],
+                    "geneticConstraint": [{ "constraintType": "syn", "score": 0.1, "oe": 1.0, "oeUpper": 1.1 }, { "constraintType": "lof", "score": 0.992, "oe": 0.14, "oeUpper": 0.24 }],
+                    "depMapEssentiality": [{ "tissueName": "Bowel", "screens": [{ "geneEffect": -1.10 }, { "geneEffect": -0.82 }, { "geneEffect": -0.20 }] }],
+                    "interactions": { "rows": [{ "sourceDatabase": "signor", "score": 0.85, "targetB": { "id": "ENSG00000141510", "approvedSymbol": "TP53" } }] },
+                    "knownDrugs": { "rows": [{ "phase": 2, "status": "Recruiting", "drugType": "Small molecule", "mechanismOfAction": "WRN inhibitor", "drug": { "id": "CHEMBL123", "name": "HRO761" }, "disease": { "name": "colorectal cancer" } }] },
+                    "associatedDiseases": { "count": 0, "rows": [] }
                 }
             }
         });
-
         let prof = parse_target_profile_response(&payload, "ENSG00000165392", Utc::now()).unwrap();
         assert_eq!(prof.subcellular_locations, vec!["Nucleolus", "Nucleoplasm"]);
         let gc = prof.genetic_constraint.expect("genetic constraint parsed");
-        assert_eq!(gc.loeuf, Some(dec!(0.24)));
-        assert_eq!(gc.pli, Some(dec!(0.992)));
-        assert_eq!(prof.depmap_essentiality.len(), 1);
-        assert_eq!(prof.depmap_essentiality[0].gene_effect, Some(dec!(-0.82)));
-        assert_eq!(prof.depmap_essentiality[0].dependent_cell_lines, Some(2));
-        assert_eq!(prof.interactions.len(), 1);
-        assert_eq!(prof.interactions[0].target_b_symbol, "TP53");
-        assert_eq!(prof.known_drugs.len(), 1);
-        assert_eq!(prof.known_drugs[0].drug_name, "HRO761");
+        assert_eq!((gc.loeuf, gc.pli), (Some(dec!(0.24)), Some(dec!(0.992))));
+        assert_eq!(
+            (
+                prof.depmap_essentiality.len(),
+                prof.depmap_essentiality[0].gene_effect,
+                prof.depmap_essentiality[0].dependent_cell_lines
+            ),
+            (1, Some(dec!(-0.82)), Some(2))
+        );
+        assert_eq!(
+            (
+                prof.interactions.len(),
+                prof.interactions[0].target_b_symbol.as_str()
+            ),
+            (1, "TP53")
+        );
+        assert_eq!(
+            (
+                prof.known_drugs.len(),
+                prof.known_drugs[0].drug_name.as_str()
+            ),
+            (1, "HRO761")
+        );
     }
 
     #[tokio::test]
     #[ignore = "live network test against api.platform.opentargets.org"]
     async fn live_open_targets_kras_lookup() {
         let provider = OpenTargetsProvider::new();
-        let hits = provider.search_targets("KRAS", 5).await.unwrap();
-        assert!(hits.iter().any(|h| h.approved_symbol == "KRAS"));
-        let profile = provider
+        assert!(
+            provider
+                .search_targets("KRAS", 5)
+                .await
+                .unwrap()
+                .iter()
+                .any(|h| h.approved_symbol == "KRAS")
+        );
+        let prof = provider
             .fetch_target_profile("ENSG00000133703")
             .await
             .unwrap();
-        assert_eq!(profile.approved_symbol, "KRAS");
-        assert_eq!(profile.uniprot_id.as_deref(), Some("P01116"));
-        assert!(!profile.associated_diseases.is_empty());
-        assert!(!profile.tractability.is_empty());
+        assert_eq!(
+            (prof.approved_symbol.as_str(), prof.uniprot_id.as_deref()),
+            ("KRAS", Some("P01116"))
+        );
+        assert!(!prof.associated_diseases.is_empty() && !prof.tractability.is_empty());
     }
 }

@@ -73,9 +73,34 @@ impl SyntheticMarketDataProvider {
         q
     }
 
+    fn make_candle(
+        ts: i64,
+        step: usize,
+        is_last: bool,
+        seed_base: (u32, Decimal),
+        prev_close: &mut Decimal,
+        wick: (Decimal, Decimal),
+        vol: u64,
+    ) -> Candle {
+        let close = if is_last {
+            seed_base.1
+        } else {
+            (seed_base.1 * Self::wave_factor(step, seed_base.0)).round_dp(2)
+        };
+        let open = *prev_close;
+        *prev_close = close;
+        Candle {
+            timestamp: ts,
+            open,
+            high: open.max(close) + wick.0,
+            low: (open.min(close) - wick.1).max(dec!(0.01)),
+            close,
+            volume: vol,
+        }
+    }
+
     fn build_candles(symbol: &str, range: ChartRange, now: DateTime<Utc>) -> Vec<Candle> {
-        let seed = Self::symbol_seed(symbol);
-        let base = Self::base_price(symbol);
+        let (seed, base) = (Self::symbol_seed(symbol), Self::base_price(symbol));
 
         if range.is_intraday() {
             let (count, step_secs): (usize, i64) = match range {
@@ -85,29 +110,20 @@ impl SyntheticMarketDataProvider {
             };
             let end_ts = (now.timestamp() / step_secs) * step_secs;
             let start_ts = end_ts - step_secs * (count as i64 - 1);
-            let mut prev_close = (base * dec!(0.97)).round_dp(2);
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let ts = start_ts + step_secs * (i as i64);
-                let close = if i + 1 == count {
-                    base
-                } else {
-                    (base * Self::wave_factor(i, seed)).round_dp(2)
-                };
-                let open = prev_close;
-                let high = open.max(close) + dec!(0.45);
-                let low = (open.min(close) - dec!(0.40)).max(dec!(0.01));
-                out.push(Candle {
-                    timestamp: ts,
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume: 45_000 + ((seed as u64 + i as u64 * 1_733) % 80_000),
-                });
-                prev_close = close;
-            }
-            return out;
+            let mut prev = (base * dec!(0.97)).round_dp(2);
+            return (0..count)
+                .map(|i| {
+                    Self::make_candle(
+                        start_ts + step_secs * (i as i64),
+                        i,
+                        i + 1 == count,
+                        (seed, base),
+                        &mut prev,
+                        (dec!(0.45), dec!(0.40)),
+                        45_000 + ((seed as u64 + i as u64 * 1_733) % 80_000),
+                    )
+                })
+                .collect();
         }
 
         let target_days: usize = match range {
@@ -118,7 +134,6 @@ impl SyntheticMarketDataProvider {
             ChartRange::All => 240,
             ChartRange::Day1 | ChartRange::Week1 => 22,
         };
-
         let mut dates = Vec::with_capacity(target_days);
         let mut cursor = now.date_naive();
         while dates.len() < target_days {
@@ -129,33 +144,27 @@ impl SyntheticMarketDataProvider {
         }
         dates.reverse();
 
-        let mut prev_close = (base * dec!(0.92)).round_dp(2);
-        let mut out = Vec::with_capacity(dates.len());
-        for (i, day) in dates.iter().enumerate() {
-            let ts = Utc
-                .with_ymd_and_hms(day.year(), day.month(), day.day(), 16, 0, 0)
-                .single()
-                .map(|dt| dt.timestamp())
-                .unwrap_or_else(|| now.timestamp());
-            let close = if i + 1 == dates.len() {
-                base
-            } else {
-                (base * Self::wave_factor(i, seed)).round_dp(2)
-            };
-            let open = prev_close;
-            let high = open.max(close) + dec!(1.15);
-            let low = (open.min(close) - dec!(1.05)).max(dec!(0.01));
-            out.push(Candle {
-                timestamp: ts,
-                open,
-                high,
-                low,
-                close,
-                volume: 650_000 + ((seed as u64 + i as u64 * 12_347) % 900_000),
-            });
-            prev_close = close;
-        }
-        out
+        let mut prev = (base * dec!(0.92)).round_dp(2);
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, day)| {
+                let ts = Utc
+                    .with_ymd_and_hms(day.year(), day.month(), day.day(), 16, 0, 0)
+                    .single()
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or_else(|| now.timestamp());
+                Self::make_candle(
+                    ts,
+                    i,
+                    i + 1 == dates.len(),
+                    (seed, base),
+                    &mut prev,
+                    (dec!(1.15), dec!(1.05)),
+                    650_000 + ((seed as u64 + i as u64 * 12_347) % 900_000),
+                )
+            })
+            .collect()
     }
 }
 

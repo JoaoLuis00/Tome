@@ -1,154 +1,148 @@
-//! Phase 9C Feature #10 deterministic engine:
-//! 1. Event-Driven Shockwave Hunter (`scan_readout_shockwave`)
-//! 2. Big Pharma Shelf-Arbitrage Provenance Auditor (`evaluate_shelf_arbitrage`)
-//!
-//! 100% pure deterministic Rust — zero I/O, zero LLM, `Decimal` arithmetic only.
+//! Event-Driven Shockwave Hunter and Big Pharma Shelf-Arbitrage Provenance Auditor.
 
 use std::collections::BTreeSet;
 
-use rust_decimal::Decimal;
-use rust_decimal::dec;
+use rust_decimal::{Decimal, dec};
 
-use crate::domain::research::ProgramStage;
+use crate::domain::research::ProgramStage::*;
 use crate::domain::shockwave_arbitrage::{
-    NonScientificDriver, ProvenanceEvidence, ProvenanceSignalSource, ReadoutOutcome,
+    NonScientificDriver::{self, *},
+    ProvenanceEvidence,
+    ProvenanceSignalSource::*,
+    ReadoutOutcome::*,
     ShelfArbitrageReport, ShelfProvenanceInput, ShelvingReason, ShockwaveEventInput,
-    ShockwavePeerAssessment, ShockwavePeerClassification, ShockwavePeerInput, ShockwaveScanReport,
-    TargetPathwayOverlap,
+    ShockwavePeerAssessment,
+    ShockwavePeerClassification::*,
+    ShockwavePeerInput, ShockwaveScanReport,
+    TargetPathwayOverlap::*,
 };
+use crate::engine::math::{clamp_score, has_pipe, pick};
 
-// ---------------------------------------------------------------------------
-// Seeded Big Pharma Registry
-// ---------------------------------------------------------------------------
+const BIG_PHARMA: &[(&str, &str, &str)] = &[
+    (
+        "Pfizer",
+        "pfizer|wyeth|seagen|hospira|arena pharmaceuticals",
+        "PF-|PF |CP-",
+    ),
+    ("Roche", "roche|hoffmann-la roche|genentech|chugai", "RO|RG"),
+    (
+        "Novartis",
+        "novartis|sandoz|ciba-geigy",
+        "NVP-|NVP |LJM|LOU|CFZ",
+    ),
+    (
+        "BMS",
+        "bristol-myers squibb|bristol myers squibb|bms|celgene|mirati",
+        "BMS-|BMS |CC-",
+    ),
+    (
+        "Merck",
+        "merck & co|merck sharp & dohme|merck sharp and dohme|msd|schering-plough|merck",
+        "MK-|MK |SCH-",
+    ),
+    (
+        "AstraZeneca",
+        "astrazeneca|astra zeneca|medimmune|alexion",
+        "AZD|MEDI",
+    ),
+    ("Sanofi", "sanofi|sanofi-aventis|genzyme", "SAR|GZ"),
+    (
+        "GSK",
+        "glaxosmithkline|glaxo smith kline|gsk|glaxo wellcome|smithkline beecham",
+        "GSK|GW|SB-",
+    ),
+    ("Eli Lilly", "eli lilly|lilly|loxo oncology", "LY"),
+    (
+        "AbbVie",
+        "abbvie|abbott laboratories|allergan|pharmacyclics",
+        "ABBV-|ABBV |ABT-",
+    ),
+    (
+        "J&J / Janssen",
+        "johnson & johnson|johnson and johnson|janssen|j&j|actelion|centocor",
+        "JNJ-|JNJ ",
+    ),
+    (
+        "Amgen",
+        "amgen|horizon therapeutics|immunex",
+        "AMG|AMG-|AMG ",
+    ),
+    (
+        "Takeda",
+        "takeda|shire|millennium pharmaceuticals",
+        "TAK-|TAK |MLN",
+    ),
+    ("Biogen", "biogen|biogen idec", "BIIB"),
+    ("Gilead", "gilead|kite pharma|immunomedics", "GS-|GS "),
+    (
+        "Boehringer Ingelheim",
+        "boehringer ingelheim|boehringer",
+        "BI-|BI ",
+    ),
+    ("Bayer", "bayer|bayer healthcare|bayer ag", "BAY-|BAY "),
+];
 
-struct BigPharmaEntry {
-    canonical: &'static str,
-    sponsor_aliases: &'static [&'static str],
-    code_prefixes: &'static [&'static str],
-}
-
-macro_rules! pharma_registry {
-    ($(($canonical:expr, $aliases:expr, $prefixes:expr));* $(;)?) => {
-        &[$(BigPharmaEntry { canonical: $canonical, sponsor_aliases: $aliases, code_prefixes: $prefixes }),*]
-    };
-}
-
-const BIG_PHARMA_REGISTRY: &[BigPharmaEntry] = pharma_registry! {
-    ("Pfizer", &["pfizer", "wyeth", "seagen", "hospira", "arena pharmaceuticals"], &["PF-", "PF ", "CP-"]);
-    ("Roche", &["roche", "hoffmann-la roche", "genentech", "chugai"], &["RO", "RG"]);
-    ("Novartis", &["novartis", "sandoz", "ciba-geigy"], &["NVP-", "NVP ", "LJM", "LOU", "CFZ"]);
-    ("BMS", &["bristol-myers squibb", "bristol myers squibb", "bms", "celgene", "mirati"], &["BMS-", "BMS ", "CC-"]);
-    ("Merck", &["merck & co", "merck sharp & dohme", "merck sharp and dohme", "msd", "schering-plough", "merck"], &["MK-", "MK ", "SCH-"]);
-    ("AstraZeneca", &["astrazeneca", "astra zeneca", "medimmune", "alexion"], &["AZD", "MEDI"]);
-    ("Sanofi", &["sanofi", "sanofi-aventis", "genzyme"], &["SAR", "GZ"]);
-    ("GSK", &["glaxosmithkline", "glaxo smith kline", "gsk", "glaxo wellcome", "smithkline beecham"], &["GSK", "GW", "SB-"]);
-    ("Eli Lilly", &["eli lilly", "lilly", "loxo oncology"], &["LY"]);
-    ("AbbVie", &["abbvie", "abbott laboratories", "allergan", "pharmacyclics"], &["ABBV-", "ABBV ", "ABT-"]);
-    ("J&J / Janssen", &["johnson & johnson", "johnson and johnson", "janssen", "j&j", "actelion", "centocor"], &["JNJ-", "JNJ "]);
-    ("Amgen", &["amgen", "horizon therapeutics", "immunex"], &["AMG", "AMG-", "AMG "]);
-    ("Takeda", &["takeda", "shire", "millennium pharmaceuticals"], &["TAK-", "TAK ", "MLN"]);
-    ("Biogen", &["biogen", "biogen idec"], &["BIIB"]);
-    ("Gilead", &["gilead", "kite pharma", "immunomedics"], &["GS-", "GS "]);
-    ("Boehringer Ingelheim", &["boehringer ingelheim", "boehringer"], &["BI-", "BI "]);
-    ("Bayer", &["bayer", "bayer healthcare", "bayer ag"], &["BAY-", "BAY "]);
-};
-
-/// Match a sponsor/company/assignor name against the seeded Big Pharma registry.
-/// Uses token-boundary checks to avoid false substring matches (e.g. "bms" in "limbs").
 pub fn match_big_pharma_sponsor(name: &str) -> Option<&'static str> {
-    let normalized = name.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-
-    for entry in BIG_PHARMA_REGISTRY {
-        for alias in entry.sponsor_aliases {
-            if contains_phrase_boundary(&normalized, alias) {
-                return Some(entry.canonical);
-            }
-        }
-    }
-    None
+    let norm = name.trim().to_ascii_lowercase();
+    (!norm.is_empty())
+        .then(|| {
+            BIG_PHARMA
+                .iter()
+                .find(|(_, als, _)| als.split('|').any(|a| contains_phrase_boundary(&norm, a)))
+                .map(|e| e.0)
+        })
+        .flatten()
 }
 
-/// Match an internal compound code / synonym (e.g. `PF-06821497`, `AZD5363`, `LY3502970`)
-/// against seeded Big Pharma compound code prefixes.
-///
-/// Requires the prefix to be immediately followed by an optional hyphen/space and
-/// at least two ASCII digits so regular English words never trigger false positives.
 pub fn match_big_pharma_code_prefix(synonym: &str) -> Option<&'static str> {
-    let upper = synonym.trim().to_ascii_uppercase();
-    if upper.len() < 4 {
+    let up = synonym.trim().to_ascii_uppercase();
+    if up.len() < 4 {
         return None;
     }
-
-    for entry in BIG_PHARMA_REGISTRY {
-        for prefix in entry.code_prefixes {
-            if let Some(rest) = upper.strip_prefix(prefix) {
-                let rest = rest.trim_start_matches(['-', ' ']);
-                let leading_digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-                if leading_digits >= 2 {
-                    return Some(entry.canonical);
-                }
-                // Also handle alphanumeric codes like NVP-BKM120 or NVP-BEZ235
-                if (prefix == &"NVP-" || prefix == &"NVP ")
-                    && rest.len() >= 5
-                    && rest.bytes().filter(|b| b.is_ascii_digit()).count() >= 3
-                {
-                    return Some(entry.canonical);
-                }
-            }
-        }
-    }
-    None
+    BIG_PHARMA
+        .iter()
+        .find(|(_, _, pfs)| {
+            pfs.split('|').any(|p| {
+                up.strip_prefix(p).is_some_and(|r| {
+                    let r = r.trim_start_matches(['-', ' ']);
+                    r.bytes().take_while(u8::is_ascii_digit).count() >= 2
+                        || ((p == "NVP-" || p == "NVP ")
+                            && r.len() >= 5
+                            && r.bytes().filter(u8::is_ascii_digit).count() >= 3)
+                })
+            })
+        })
+        .map(|e| e.0)
 }
 
-fn contains_phrase_boundary(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
+fn contains_phrase_boundary(hay: &str, ndl: &str) -> bool {
+    if ndl.is_empty() {
         return false;
     }
     let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let abs_start = start + pos;
-        let abs_end = abs_start + needle.len();
-        let left_ok = abs_start == 0
-            || !haystack[..abs_start]
+    while let Some(pos) = hay[start..].find(ndl) {
+        let (s, e) = (start + pos, start + pos + ndl.len());
+        let ok_l = s == 0
+            || !hay[..s]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
-        let right_ok = abs_end == haystack.len()
-            || !haystack[abs_end..]
+        let ok_r = e == hay.len()
+            || !hay[e..]
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric());
-        if left_ok && right_ok {
+        if ok_l && ok_r {
             return true;
         }
-        let step = haystack[abs_start..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
-        start = abs_start + step;
+        start = s + hay[s..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
 
-use crate::engine::math::clamp_score;
-
-// ---------------------------------------------------------------------------
-// Part A: Event-Driven Shockwave Hunter
-// ---------------------------------------------------------------------------
-
-/// Scan peer programs following a catalyst clinical readout event to identify
-/// sympathy-crash mispricings, validation tailwinds, or mechanistic read-through risk.
 pub fn scan_readout_shockwave(input: &ShockwaveEventInput) -> ShockwaveScanReport {
-    let mut assessments: Vec<ShockwavePeerAssessment> = input
-        .peers
-        .iter()
-        .map(|peer| assess_peer(input, peer))
-        .collect();
-
-    assessments.sort_by(|a, b| {
+    let mut ass: Vec<_> = input.peers.iter().map(|p| assess_peer(input, p)).collect();
+    ass.sort_by(|a, b| {
         b.shockwave_alpha_score
             .cmp(&a.shockwave_alpha_score)
             .then_with(|| {
@@ -157,32 +151,16 @@ pub fn scan_readout_shockwave(input: &ShockwaveEventInput) -> ShockwaveScanRepor
             })
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
-
-    let mut sympathy_crash_count = 0;
-    let mut validation_tailwind_count = 0;
-    let mut read_through_risk_count = 0;
-    let mut neutral_peer_count = 0;
-
-    for a in &assessments {
-        match a.classification {
-            ShockwavePeerClassification::SympathyCrashOpportunity => sympathy_crash_count += 1,
-            ShockwavePeerClassification::ValidationTailwind => validation_tailwind_count += 1,
-            ShockwavePeerClassification::ReadThroughRisk => read_through_risk_count += 1,
-            ShockwavePeerClassification::NeutralPeer => neutral_peer_count += 1,
-        }
-    }
-
-    let top_alpha_opportunity = assessments
+    let cnt = |c| ass.iter().filter(|a| a.classification == c).count();
+    let top = ass
         .iter()
         .find(|a| {
             matches!(
                 a.classification,
-                ShockwavePeerClassification::SympathyCrashOpportunity
-                    | ShockwavePeerClassification::ValidationTailwind
+                SympathyCrashOpportunity | ValidationTailwind
             )
         })
         .map(|a| a.ticker.clone());
-
     ShockwaveScanReport {
         event_ticker: input.event_ticker.clone(),
         event_program: input.event_program.clone(),
@@ -190,698 +168,403 @@ pub fn scan_readout_shockwave(input: &ShockwaveEventInput) -> ShockwaveScanRepor
         pathway: input.pathway.clone(),
         indication: input.indication.clone(),
         outcome: input.outcome,
-        sympathy_crash_count,
-        validation_tailwind_count,
-        read_through_risk_count,
-        neutral_peer_count,
-        top_alpha_opportunity,
-        assessments,
+        sympathy_crash_count: cnt(SympathyCrashOpportunity),
+        validation_tailwind_count: cnt(ValidationTailwind),
+        read_through_risk_count: cnt(ReadThroughRisk),
+        neutral_peer_count: cnt(NeutralPeer),
+        top_alpha_opportunity: top,
+        assessments: ass,
     }
 }
 
-fn assess_peer(event: &ShockwaveEventInput, peer: &ShockwavePeerInput) -> ShockwavePeerAssessment {
-    let mut rationale = Vec::new();
-    let selectivity_mismatch_score = compute_selectivity_mismatch(event, peer, &mut rationale);
+fn assess_peer(ev: &ShockwaveEventInput, peer: &ShockwavePeerInput) -> ShockwavePeerAssessment {
+    let mut rat = Vec::new();
+    let mm = compute_selectivity_mismatch(ev, peer, &mut rat);
+    let (sold, md, pkd) = (
+        peer.stock_drawdown_pct <= dec!(-5),
+        peer.modality != ev.event_modality,
+        peer.delivery_pk != ev.event_delivery_pk,
+    );
+    let (dd, ep, tgt, pth) = (
+        peer.stock_drawdown_pct,
+        &ev.event_program,
+        &ev.target,
+        &ev.pathway,
+    );
+    let (ptk, pnm, pl, pm) = (
+        &peer.ticker,
+        &peer.program_name,
+        peer.delivery_pk.label(),
+        peer.modality.label(),
+    );
 
-    let sold_off = peer.stock_drawdown_pct <= dec!(-5);
-    let modality_differs = peer.modality != event.event_modality;
-    let pk_differs = peer.delivery_pk != event.event_delivery_pk;
-
-    let classification = match event.outcome {
-        ReadoutOutcome::PositiveEfficacy => match peer.target_overlap {
-            TargetPathwayOverlap::ExactTarget | TargetPathwayOverlap::SameTargetDistinctBinding => {
-                rationale.push(format!(
-                    "Positive readout on {} de-risks target biology for {} ({}).",
-                    event.target, peer.program_name, peer.ticker
-                ));
-                ShockwavePeerClassification::ValidationTailwind
-            }
-            TargetPathwayOverlap::SamePathwayUpstreamDownstream => {
-                rationale.push(format!(
-                    "Positive readout validates the {} pathway; peer targets an adjacent pathway node.",
-                    event.pathway
-                ));
-                ShockwavePeerClassification::ValidationTailwind
-            }
-            TargetPathwayOverlap::RelatedIndicationDistinctTarget => {
-                rationale.push(
-                    "Distinct molecular target in same indication; limited direct mechanistic read-through."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::NeutralPeer
-            }
+    let (cls, msg) = match ev.outcome {
+        PositiveEfficacy => match peer.target_overlap {
+            ExactTarget | SameTargetDistinctBinding => (ValidationTailwind, format!("Positive readout on {tgt} de-risks target biology for {pnm} ({ptk}).")),
+            SamePathwayUpstreamDownstream => (ValidationTailwind, format!("Positive readout validates the {pth} pathway; peer targets an adjacent pathway node.")),
+            RelatedIndicationDistinctTarget => (NeutralPeer, "Distinct molecular target in same indication; limited direct mechanistic read-through.".into()),
         },
-
-        ReadoutOutcome::OffTargetSafetyBlowup => {
-            if selectivity_mismatch_score >= dec!(40) && sold_off {
-                rationale.push(format!(
-                    "Sympathy selloff ({:.1}%) despite strong selectivity/modality insulation (mismatch score {:.1}/100) from {}'s off-target toxicity.",
-                    peer.stock_drawdown_pct, selectivity_mismatch_score, event.event_program
-                ));
-                ShockwavePeerClassification::SympathyCrashOpportunity
-            } else if selectivity_mismatch_score < dec!(25)
-                && peer.target_overlap == TargetPathwayOverlap::ExactTarget
-                && !modality_differs
-            {
-                rationale.push(
-                    "Shares exact target, modality, and low selectivity differentiation — elevated off-target class read-through risk."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::ReadThroughRisk
-            } else {
-                rationale.push(
-                    "No actionable sympathy dislocation or direct off-target class liability."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::NeutralPeer
-            }
+        OffTargetSafetyBlowup => if mm >= dec!(40) && sold {
+            (SympathyCrashOpportunity, format!("Sympathy selloff ({dd:.1}%) despite strong selectivity/modality insulation (mismatch score {mm:.1}/100) from {ep}'s off-target toxicity."))
+        } else if mm < dec!(25) && peer.target_overlap == ExactTarget && !md {
+            (ReadThroughRisk, "Shares exact target, modality, and low selectivity differentiation — elevated off-target class read-through risk.".into())
+        } else { (NeutralPeer, "No actionable sympathy dislocation or direct off-target class liability.".into()) },
+        PkFormulationFailure => if (pkd || md || mm >= dec!(35)) && sold {
+            (SympathyCrashOpportunity, format!("Sympathy selloff ({dd:.1}%) despite distinct delivery/PK or modality profile ({pl}, {pm}) insulating against {ep}'s PK/formulation failure."))
+        } else if !pkd && !md && peer.target_overlap == ExactTarget {
+            (ReadThroughRisk, "Shares exact target, modality, and delivery/PK profile with failed readout — direct PK read-through risk.".into())
+        } else { (NeutralPeer, "PK/formulation failure does not create an actionable dislocation for this peer.".into()) },
+        OnTargetSafetyBlowup => {
+            let ti = pkd && peer.delivery_pk.is_tissue_restricted();
+            if peer.target_overlap == ExactTarget && !pkd {
+                (ReadThroughRisk, format!("Exact target ({tgt}) and identical systemic delivery/PK ({pl}) — directly exposed to on-target mechanism toxicity."))
+            } else if peer.target_overlap == SameTargetDistinctBinding && !pkd && mm < dec!(45) {
+                (ReadThroughRisk, "Same target with shared delivery/PK exposes peer to on-target safety read-through.".into())
+            } else if sold && (matches!(peer.target_overlap, RelatedIndicationDistinctTarget | SamePathwayUpstreamDownstream) || ti || (pkd && mm >= dec!(45))) {
+                (SympathyCrashOpportunity, format!("Blanket indication selloff ({dd:.1}%) hit peer despite pathway/tissue-restriction insulation from on-target toxicity."))
+            } else { (NeutralPeer, "Partial insulation from on-target safety blowup without a sympathy crash dislocation.".into()) }
         }
-
-        ReadoutOutcome::PkFormulationFailure => {
-            if (pk_differs || modality_differs || selectivity_mismatch_score >= dec!(35))
-                && sold_off
-            {
-                rationale.push(format!(
-                    "Sympathy selloff ({:.1}%) despite distinct delivery/PK or modality profile ({}, {}) insulating against {}'s PK/formulation failure.",
-                    peer.stock_drawdown_pct,
-                    peer.delivery_pk.label(),
-                    peer.modality.label(),
-                    event.event_program
-                ));
-                ShockwavePeerClassification::SympathyCrashOpportunity
-            } else if !pk_differs
-                && !modality_differs
-                && peer.target_overlap == TargetPathwayOverlap::ExactTarget
-            {
-                rationale.push(
-                    "Shares exact target, modality, and delivery/PK profile with failed readout — direct PK read-through risk."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::ReadThroughRisk
-            } else {
-                rationale.push(
-                    "PK/formulation failure does not create an actionable dislocation for this peer."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::NeutralPeer
-            }
-        }
-
-        ReadoutOutcome::OnTargetSafetyBlowup => {
-            let tissue_insulated = pk_differs && peer.delivery_pk.is_tissue_restricted();
-            if peer.target_overlap == TargetPathwayOverlap::ExactTarget && !pk_differs {
-                rationale.push(format!(
-                    "Exact target ({}) and identical systemic delivery/PK ({}) — directly exposed to on-target mechanism toxicity.",
-                    event.target,
-                    peer.delivery_pk.label()
-                ));
-                ShockwavePeerClassification::ReadThroughRisk
-            } else if peer.target_overlap == TargetPathwayOverlap::SameTargetDistinctBinding
-                && !pk_differs
-                && selectivity_mismatch_score < dec!(45)
-            {
-                rationale.push(
-                    "Same target with shared delivery/PK exposes peer to on-target safety read-through."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::ReadThroughRisk
-            } else if (matches!(
-                peer.target_overlap,
-                TargetPathwayOverlap::RelatedIndicationDistinctTarget
-                    | TargetPathwayOverlap::SamePathwayUpstreamDownstream
-            ) || tissue_insulated
-                || (pk_differs && selectivity_mismatch_score >= dec!(45)))
-                && sold_off
-            {
-                rationale.push(format!(
-                    "Blanket indication selloff ({:.1}%) hit peer despite pathway/tissue-restriction insulation from on-target toxicity.",
-                    peer.stock_drawdown_pct
-                ));
-                ShockwavePeerClassification::SympathyCrashOpportunity
-            } else {
-                rationale.push(
-                    "Partial insulation from on-target safety blowup without a sympathy crash dislocation."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::NeutralPeer
-            }
-        }
-
-        ReadoutOutcome::EfficacyFailure => {
-            if peer.target_overlap == TargetPathwayOverlap::ExactTarget
-                && ((!modality_differs && !pk_differs) || selectivity_mismatch_score < dec!(35))
-            {
-                rationale.push(format!(
-                    "Exact target ({}) efficacy miss with insufficient modality/PK differentiation — high biological read-through risk.",
-                    event.target
-                ));
-                ShockwavePeerClassification::ReadThroughRisk
-            } else if selectivity_mismatch_score >= dec!(45) && sold_off {
-                rationale.push(format!(
-                    "Sympathy selloff ({:.1}%) despite strong mechanistic/delivery differentiation (mismatch score {:.1}/100) from failed efficacy readout.",
-                    peer.stock_drawdown_pct, selectivity_mismatch_score
-                ));
-                ShockwavePeerClassification::SympathyCrashOpportunity
-            } else {
-                rationale.push(
-                    "Efficacy failure read-through is muted; no sympathy-crash dislocation detected."
-                        .to_string(),
-                );
-                ShockwavePeerClassification::NeutralPeer
-            }
-        }
+        EfficacyFailure => if peer.target_overlap == ExactTarget && ((!md && !pkd) || mm < dec!(35)) {
+            (ReadThroughRisk, format!("Exact target ({tgt}) efficacy miss with insufficient modality/PK differentiation — high biological read-through risk."))
+        } else if mm >= dec!(45) && sold {
+            (SympathyCrashOpportunity, format!("Sympathy selloff ({dd:.1}%) despite strong mechanistic/delivery differentiation (mismatch score {mm:.1}/100) from failed efficacy readout."))
+        } else { (NeutralPeer, "Efficacy failure read-through is muted; no sympathy-crash dislocation detected.".into()) },
     };
+    rat.push(msg);
 
-    let shockwave_alpha_score =
-        compute_shockwave_alpha_score(classification, peer, selectivity_mismatch_score);
-
+    let alpha = match cls {
+        SympathyCrashOpportunity => {
+            clamp_score(mm * dec!(0.55) + (-dd).clamp(Decimal::ZERO, dec!(40)) * dec!(1.125))
+        }
+        ValidationTailwind => {
+            let base = match peer.target_overlap {
+                ExactTarget | SameTargetDistinctBinding => dec!(45),
+                SamePathwayUpstreamDownstream => dec!(32),
+                RelatedIndicationDistinctTarget => dec!(15),
+            };
+            let mkt = if dd <= dec!(5) {
+                dec!(10)
+            } else {
+                pick(dd >= dec!(25), dec!(-10), Decimal::ZERO)
+            };
+            clamp_score(base + mm * dec!(0.45) + mkt)
+        }
+        ReadThroughRisk => Decimal::ZERO,
+        NeutralPeer => clamp_score((mm * dec!(0.20)).min(dec!(25))),
+    };
     ShockwavePeerAssessment {
         ticker: peer.ticker.clone(),
         company_name: peer.company_name.clone(),
         program_name: peer.program_name.clone(),
-        classification,
-        stock_drawdown_pct: peer.stock_drawdown_pct,
-        selectivity_mismatch_score,
-        shockwave_alpha_score,
-        mechanistic_rationale: rationale,
+        classification: cls,
+        stock_drawdown_pct: dd,
+        selectivity_mismatch_score: mm,
+        shockwave_alpha_score: alpha,
+        mechanistic_rationale: rat,
     }
 }
 
 fn compute_selectivity_mismatch(
-    event: &ShockwaveEventInput,
+    ev: &ShockwaveEventInput,
     peer: &ShockwavePeerInput,
-    rationale: &mut Vec<String>,
+    rat: &mut Vec<String>,
 ) -> Decimal {
-    let mut score = Decimal::ZERO;
-
-    // 1. Quantitative selectivity fold advantage (up to 45 pts)
-    match (peer.selectivity_ratio, event.event_selectivity_ratio) {
-        (Some(peer_sel), Some(event_sel)) if event_sel > Decimal::ZERO => {
-            let fold_advantage = peer_sel / event_sel;
-            let pts = if fold_advantage >= dec!(20) {
+    let mut sc = Decimal::ZERO;
+    match (peer.selectivity_ratio, ev.event_selectivity_ratio) {
+        (Some(ps), Some(es)) if es > Decimal::ZERO => {
+            let fold = ps / es;
+            let pts = if fold >= dec!(20) {
                 dec!(45)
-            } else if fold_advantage >= dec!(10) {
+            } else if fold >= dec!(10) {
                 dec!(35)
-            } else if fold_advantage >= dec!(5) {
+            } else if fold >= dec!(5) {
                 dec!(25)
-            } else if fold_advantage >= dec!(2) {
-                dec!(12)
             } else {
-                Decimal::ZERO
+                pick(fold >= dec!(2), dec!(12), Decimal::ZERO)
             };
             if pts > Decimal::ZERO {
-                rationale.push(format!(
-                    "Selectivity advantage: {:.1}x vs readout drug's {:.1}x ({:.1}-fold cleaner selectivity profile).",
-                    peer_sel, event_sel, fold_advantage
-                ));
+                rat.push(format!("Selectivity advantage: {ps:.1}x vs readout drug's {es:.1}x ({fold:.1}-fold cleaner selectivity profile)."));
             }
-            score += pts;
+            sc += pts;
         }
-        (Some(peer_sel), None) => {
-            let pts = if peer_sel >= dec!(100) {
+        (Some(ps), None) => {
+            let pts = if ps >= dec!(100) {
                 dec!(40)
-            } else if peer_sel >= dec!(30) {
+            } else if ps >= dec!(30) {
                 dec!(30)
-            } else if peer_sel >= dec!(10) {
-                dec!(18)
             } else {
-                Decimal::ZERO
+                pick(ps >= dec!(10), dec!(18), Decimal::ZERO)
             };
             if pts > Decimal::ZERO {
-                rationale.push(format!(
-                    "High absolute selectivity ratio ({:.1}x) reduces off-target liability.",
-                    peer_sel
+                rat.push(format!(
+                    "High absolute selectivity ratio ({ps:.1}x) reduces off-target liability."
                 ));
             }
-            score += pts;
+            sc += pts;
         }
         _ => {}
     }
-
-    // 2. Modality differentiation (25 pts)
-    if peer.modality != event.event_modality {
-        score += dec!(25);
-        rationale.push(format!(
-            "Distinct modality: {} vs readout drug's {}.",
-            peer.modality.label(),
-            event.event_modality.label()
+    if peer.modality != ev.event_modality {
+        let (pm, em) = (peer.modality.label(), ev.event_modality.label());
+        sc += dec!(25);
+        rat.push(format!("Distinct modality: {pm} vs readout drug's {em}."));
+    }
+    if peer.delivery_pk != ev.event_delivery_pk {
+        let (pl, el) = (peer.delivery_pk.label(), ev.event_delivery_pk.label());
+        sc += pick(peer.delivery_pk.is_tissue_restricted(), dec!(25), dec!(20));
+        rat.push(format!(
+            "Distinct delivery/PK profile: {pl} vs readout drug's {el}."
         ));
     }
-
-    // 3. Delivery / PK profile differentiation (20 pts, +5 if tissue-restricted)
-    if peer.delivery_pk != event.event_delivery_pk {
-        let pk_pts = if peer.delivery_pk.is_tissue_restricted() {
-            dec!(25)
-        } else {
-            dec!(20)
-        };
-        score += pk_pts;
-        rationale.push(format!(
-            "Distinct delivery/PK profile: {} vs readout drug's {}.",
-            peer.delivery_pk.label(),
-            event.event_delivery_pk.label()
-        ));
-    }
-
-    // 4. Target / binding-site overlap differentiation (up to 25 pts)
+    let (pt, et, ei, ep) = (&peer.target, &ev.target, &ev.indication, &ev.pathway);
     match peer.target_overlap {
-        TargetPathwayOverlap::RelatedIndicationDistinctTarget => {
-            score += dec!(25);
-            rationale.push(format!(
-                "Distinct molecular target ({} vs {}) within {}.",
-                peer.target, event.target, event.indication
+        RelatedIndicationDistinctTarget => {
+            sc += dec!(25);
+            rat.push(format!(
+                "Distinct molecular target ({pt} vs {et}) within {ei}."
             ));
         }
-        TargetPathwayOverlap::SamePathwayUpstreamDownstream => {
-            score += dec!(15);
-            rationale.push(format!(
-                "Different node ({}) along the {} pathway.",
-                peer.target, event.pathway
+        SamePathwayUpstreamDownstream => {
+            sc += dec!(15);
+            rat.push(format!("Different node ({pt}) along the {ep} pathway."));
+        }
+        SameTargetDistinctBinding => {
+            sc += dec!(10);
+            rat.push(format!(
+                "Same target ({pt}) with distinct binding mode / isoform selectivity."
             ));
         }
-        TargetPathwayOverlap::SameTargetDistinctBinding => {
-            score += dec!(10);
-            rationale.push(format!(
-                "Same target ({}) with distinct binding mode / isoform selectivity.",
-                peer.target
-            ));
-        }
-        TargetPathwayOverlap::ExactTarget => {}
+        ExactTarget => {}
     }
-
-    clamp_score(score)
+    clamp_score(sc)
 }
 
-fn compute_shockwave_alpha_score(
-    classification: ShockwavePeerClassification,
-    peer: &ShockwavePeerInput,
-    selectivity_mismatch_score: Decimal,
-) -> Decimal {
-    match classification {
-        ShockwavePeerClassification::SympathyCrashOpportunity => {
-            // 55% weight on mechanistic insulation + up to 45 pts from drawdown dislocation (saturates at -40%)
-            let insulation_component = selectivity_mismatch_score * dec!(0.55);
-            let drawdown_magnitude = (-peer.stock_drawdown_pct).max(Decimal::ZERO).min(dec!(40));
-            let dislocation_component = drawdown_magnitude * dec!(1.125);
-            clamp_score(insulation_component + dislocation_component)
-        }
-        ShockwavePeerClassification::ValidationTailwind => {
-            let overlap_base = match peer.target_overlap {
-                TargetPathwayOverlap::ExactTarget
-                | TargetPathwayOverlap::SameTargetDistinctBinding => dec!(45),
-                TargetPathwayOverlap::SamePathwayUpstreamDownstream => dec!(32),
-                TargetPathwayOverlap::RelatedIndicationDistinctTarget => dec!(15),
-            };
-            let diff_bonus = selectivity_mismatch_score * dec!(0.45);
-            // Reward peers where the market has not yet priced in the validation tailwind
-            let market_adj = if peer.stock_drawdown_pct <= dec!(5) {
-                dec!(10)
-            } else if peer.stock_drawdown_pct >= dec!(25) {
-                dec!(-10)
-            } else {
-                Decimal::ZERO
-            };
-            clamp_score(overlap_base + diff_bonus + market_adj)
-        }
-        ShockwavePeerClassification::ReadThroughRisk => Decimal::ZERO,
-        ShockwavePeerClassification::NeutralPeer => {
-            clamp_score((selectivity_mismatch_score * dec!(0.20)).min(dec!(25)))
+pub fn evaluate_shelf_arbitrage(inp: &ShelfProvenanceInput) -> ShelfArbitrageReport {
+    let (mut evs, mut anc, mut srcs) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    let mut rec = |src, ms: &str, can: &str, id: &str, det: String| {
+        anc.insert(can.to_string());
+        srcs.insert(src);
+        evs.push(ProvenanceEvidence {
+            source: src,
+            matched_sponsor: ms.into(),
+            canonical_big_pharma: can.into(),
+            identifier: id.into(),
+            detail: det,
+        });
+    };
+
+    for syn in &inp.synonyms {
+        if let Some(c) = match_big_pharma_code_prefix(syn) {
+            rec(
+                PubChemSynonym,
+                syn,
+                c,
+                syn,
+                format!("PubChem synonym '{syn}' matches {c} internal compound code."),
+            );
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Part B: Big Pharma Shelf-Arbitrage Provenance Auditor
-// ---------------------------------------------------------------------------
-
-/// Audit ancestral Big Pharma provenance, classify shelving reason, and compute
-/// a deterministic 0–100 `shelf_arbitrage_score`.
-pub fn evaluate_shelf_arbitrage(input: &ShelfProvenanceInput) -> ShelfArbitrageReport {
-    let mut matched_evidence = Vec::new();
-    let mut ancestral_set = BTreeSet::new();
-    let mut signal_sources = BTreeSet::new();
-
-    {
-        let mut record = |source: ProvenanceSignalSource,
-                          matched_sponsor: &str,
-                          canonical: &str,
-                          identifier: &str,
-                          detail: String,
-                          insert_ancestral: bool| {
-            if insert_ancestral {
-                ancestral_set.insert(canonical.to_string());
-            }
-            signal_sources.insert(source);
-            matched_evidence.push(ProvenanceEvidence {
-                source,
-                matched_sponsor: matched_sponsor.to_string(),
-                canonical_big_pharma: canonical.to_string(),
-                identifier: identifier.to_string(),
-                detail,
-            });
-        };
-
-        // 1. PubChem synonyms matching Big Pharma internal compound code prefixes
-        for syn in &input.synonyms {
-            if let Some(canonical) = match_big_pharma_code_prefix(syn) {
-                record(
-                    ProvenanceSignalSource::PubChemSynonym,
-                    syn,
-                    canonical,
-                    syn,
-                    format!("PubChem synonym '{syn}' matches {canonical} internal compound code."),
-                    true,
+    for tr in &inp.prior_trials {
+        let (nid, ph, ls) = (&tr.nct_id, tr.max_phase.as_str(), &tr.lead_sponsor);
+        if let Some(c) = match_big_pharma_sponsor(ls) {
+            rec(
+                ClinicalTrialsPriorSponsor,
+                ls,
+                c,
+                nid,
+                format!("Historical trial {nid} ({ph}) led by {ls} ({c})."),
+            );
+        }
+        for col in &tr.collaborators {
+            if let Some(c) = match_big_pharma_sponsor(col) {
+                rec(
+                    ClinicalTrialsPriorSponsor,
+                    col,
+                    c,
+                    nid,
+                    format!("Historical trial {nid} listed {col} ({c}) as collaborator."),
                 );
             }
         }
-
-        // 2. Historical ClinicalTrials.gov records (lead sponsor, collaborators, otherNames)
-        for trial in &input.prior_trials {
-            if let Some(canonical) = match_big_pharma_sponsor(&trial.lead_sponsor) {
-                record(
-                    ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
-                    &trial.lead_sponsor,
-                    canonical,
-                    &trial.nct_id,
-                    format!(
-                        "Historical trial {} ({}) led by {} ({}).",
-                        trial.nct_id,
-                        trial.max_phase.as_str(),
-                        trial.lead_sponsor,
-                        canonical
-                    ),
-                    true,
-                );
-            }
-            for collab in &trial.collaborators {
-                if let Some(canonical) = match_big_pharma_sponsor(collab) {
-                    record(
-                        ProvenanceSignalSource::ClinicalTrialsPriorSponsor,
-                        collab,
-                        canonical,
-                        &trial.nct_id,
-                        format!(
-                            "Historical trial {} listed {} ({}) as collaborator.",
-                            trial.nct_id, collab, canonical
-                        ),
-                        true,
-                    );
-                }
-            }
-            for other_name in &trial.other_names {
-                if let Some(canonical) = match_big_pharma_code_prefix(other_name) {
-                    record(
-                        ProvenanceSignalSource::ClinicalTrialsOtherName,
-                        other_name,
-                        canonical,
-                        &trial.nct_id,
-                        format!(
-                            "CT.gov otherName '{other_name}' in {} traces to {canonical}.",
-                            trial.nct_id
-                        ),
-                        true,
-                    );
-                }
-            }
-        }
-
-        // 3. USPTO Patent Assignment transfer chain
-        for hop in &input.patent_transfers {
-            if let Some(canonical) = match_big_pharma_sponsor(&hop.assignor) {
-                record(
-                    ProvenanceSignalSource::UsptoPatentAssignment,
-                    &hop.assignor,
-                    canonical,
-                    &hop.patent_or_application_id,
-                    format!(
-                        "USPTO assignment on {} transferred from {} ({}) to {}.",
-                        hop.patent_or_application_id, hop.assignor, canonical, hop.assignee
-                    ),
-                    true,
+        for on in &tr.other_names {
+            if let Some(c) = match_big_pharma_code_prefix(on) {
+                rec(
+                    ClinicalTrialsOtherName,
+                    on,
+                    c,
+                    nid,
+                    format!("CT.gov otherName '{on}' in {nid} traces to {c}."),
                 );
             }
         }
     }
-
-    // 4. PubChem InChIKey chemical identity anchor when Big Pharma lineage is present
-    if let Some(inchikey) = input
+    for hop in &inp.patent_transfers {
+        let (pid, asr, ase) = (&hop.patent_or_application_id, &hop.assignor, &hop.assignee);
+        if let Some(c) = match_big_pharma_sponsor(asr) {
+            rec(
+                UsptoPatentAssignment,
+                asr,
+                c,
+                pid,
+                format!("USPTO assignment on {pid} transferred from {asr} ({c}) to {ase}."),
+            );
+        }
+    }
+    let fp = anc.iter().next().cloned();
+    if let Some(ik) = inp
         .inchikey
         .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty())
-        && let Some(first_pharma) = ancestral_set.iter().next().cloned()
+        && let Some(fp) = fp
     {
-        signal_sources.insert(ProvenanceSignalSource::PubChemInchiKey);
-        matched_evidence.push(ProvenanceEvidence {
-            source: ProvenanceSignalSource::PubChemInchiKey,
-            matched_sponsor: first_pharma.clone(),
-            canonical_big_pharma: first_pharma,
-            identifier: inchikey.to_string(),
+        srcs.insert(PubChemInchiKey);
+        evs.push(ProvenanceEvidence {
+            source: PubChemInchiKey,
+            matched_sponsor: fp.clone(),
+            canonical_big_pharma: fp,
+            identifier: ik.into(),
             detail: format!(
-                "InChIKey {inchikey} anchors chemical identity across ancestral Big Pharma records."
+                "InChIKey {ik} anchors chemical identity across ancestral Big Pharma records."
             ),
         });
     }
 
-    let big_pharma_origin_detected = !ancestral_set.is_empty();
-    let ancestral_big_pharma: Vec<String> = ancestral_set.into_iter().collect();
-
-    // 5. Classify shelving reason from notes + CT.gov whyStopped fields
-    let mut text_corpus: Vec<String> = input.shelving_notes.clone();
-    for trial in &input.prior_trials {
-        if let Some(why) = &trial.why_stopped
-            && !why.trim().is_empty()
-        {
-            text_corpus.push(why.clone());
-        }
-    }
-    let (shelving_reason, non_scientific_drivers) = classify_shelving_reason(&text_corpus);
-
-    // 6. Infer highest de-risked clinical phase at shelving
-    let highest_derisked_phase = input.highest_derisked_phase_at_shelving.unwrap_or_else(|| {
-        input
-            .prior_trials
+    let bp_det = !anc.is_empty();
+    let anc_bp: Vec<_> = anc.into_iter().collect();
+    let corpus: Vec<_> = inp
+        .shelving_notes
+        .iter()
+        .cloned()
+        .chain(inp.prior_trials.iter().filter_map(|t| {
+            t.why_stopped
+                .as_ref()
+                .filter(|w| !w.trim().is_empty())
+                .cloned()
+        }))
+        .collect();
+    let (reason, drivers) = classify_shelving_reason(&corpus);
+    let max_ph = inp.highest_derisked_phase_at_shelving.unwrap_or_else(|| {
+        inp.prior_trials
             .iter()
             .map(|t| t.max_phase)
             .max_by_key(|p| p.rank())
-            .unwrap_or(input.current_stage)
+            .unwrap_or(inp.current_stage)
     });
 
-    // 7. Compute deterministic 0–100 shelf_arbitrage_score + rationale
-    let mut rationale = Vec::new();
-    let shelf_arbitrage_score = if shelving_reason == ShelvingReason::ScientificFailure {
-        rationale.push(
-            "Shelved due to scientific failure (efficacy miss or unmanageable safety/toxicity) — severely penalized as a shelf-arbitrage candidate."
-                .to_string(),
-        );
-        if big_pharma_origin_detected {
-            dec!(10)
-        } else {
-            dec!(5)
-        }
+    let mut rat = Vec::new();
+    let score = if reason == ShelvingReason::ScientificFailure {
+        rat.push("Shelved due to scientific failure (efficacy miss or unmanageable safety/toxicity) — severely penalized as a shelf-arbitrage candidate.".into());
+        pick(bp_det, dec!(10), dec!(5))
     } else {
-        let mut score = Decimal::ZERO;
-
-        if big_pharma_origin_detected {
-            score += dec!(25);
-            let extra_sources = signal_sources.len().saturating_sub(1).min(3) as i64;
-            score += Decimal::from(extra_sources * 5);
-            rationale.push(format!(
-                "Confirmed ancestral Big Pharma origin ({}) corroborated by {} provenance channel(s).",
-                ancestral_big_pharma.join(", "),
-                signal_sources.len()
-            ));
+        let mut sc = Decimal::ZERO;
+        if bp_det {
+            sc += dec!(25) + Decimal::from((srcs.len().saturating_sub(1).min(3) * 5) as i64);
+            let (ab, sl) = (anc_bp.join(", "), srcs.len());
+            rat.push(format!("Confirmed ancestral Big Pharma origin ({ab}) corroborated by {sl} provenance channel(s)."));
         } else {
-            rationale.push(
-                "No ancestral Big Pharma provenance detected across PubChem, CT.gov, or USPTO records."
-                    .to_string(),
-            );
+            rat.push("No ancestral Big Pharma provenance detected across PubChem, CT.gov, or USPTO records.".into());
         }
-
-        match shelving_reason {
+        match reason {
             ShelvingReason::NonScientificShelving => {
-                score += dec!(30);
-                let driver_labels: Vec<&str> =
-                    non_scientific_drivers.iter().map(|d| d.as_str()).collect();
-                rationale.push(format!(
-                    "Non-scientific shelving confirmed ({}) — biological thesis remains intact.",
-                    driver_labels.join(", ")
+                sc += dec!(30);
+                let ds = drivers
+                    .iter()
+                    .map(|d| d.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                rat.push(format!(
+                    "Non-scientific shelving confirmed ({ds}) — biological thesis remains intact."
                 ));
             }
             ShelvingReason::Unknown => {
-                score += dec!(10);
-                rationale.push(
-                    "Shelving reason is undisclosed/unknown — verify historical Phase 1/2 readouts before underwriting."
-                        .to_string(),
-                );
+                sc += dec!(10);
+                rat.push("Shelving reason is undisclosed/unknown — verify historical Phase 1/2 readouts before underwriting.".into());
             }
             ShelvingReason::ScientificFailure => unreachable!(),
         }
-
-        let phase_pts = match highest_derisked_phase {
-            ProgramStage::Phase2
-            | ProgramStage::Phase2_3
-            | ProgramStage::Phase3
-            | ProgramStage::Filed
-            | ProgramStage::Approved => dec!(20),
-            ProgramStage::Phase1_2 => dec!(17),
-            ProgramStage::Phase1 => dec!(10),
-            ProgramStage::Preclinical | ProgramStage::Discontinued => dec!(3),
+        let ph_pts = match max_ph {
+            Phase2 | Phase2_3 | Phase3 | Filed | Approved => dec!(20),
+            Phase1_2 => dec!(17),
+            Phase1 => dec!(10),
+            _ => dec!(3),
         };
-        score += phase_pts;
-        rationale.push(format!(
-            "Highest de-risked stage at shelving: {} (+{} pts).",
-            highest_derisked_phase.as_str(),
-            phase_pts
+        sc += ph_pts;
+        let ps = max_ph.as_str();
+        rat.push(format!(
+            "Highest de-risked stage at shelving: {ps} (+{ph_pts} pts)."
         ));
-
-        if input.is_focused_biotech_acquirer {
-            score += dec!(10);
-            rationale.push(format!(
-                "Acquired/in-licensed by focused biotech sponsor ({}) with dedicated capital and execution focus.",
-                input.current_sponsor
-            ));
+        if inp.is_focused_biotech_acquirer {
+            sc += dec!(10);
+            let cs = &inp.current_sponsor;
+            rat.push(format!("Acquired/in-licensed by focused biotech sponsor ({cs}) with dedicated capital and execution focus."));
         }
-
-        clamp_score(score)
+        clamp_score(sc)
     };
 
     ShelfArbitrageReport {
-        current_ticker: input.current_ticker.clone(),
-        current_sponsor: input.current_sponsor.clone(),
-        program_name: input.program_name.clone(),
-        big_pharma_origin_detected,
-        ancestral_big_pharma,
-        matched_evidence,
-        shelving_reason,
-        non_scientific_drivers,
-        highest_derisked_phase,
-        shelf_arbitrage_score,
-        rationale,
+        current_ticker: inp.current_ticker.clone(),
+        current_sponsor: inp.current_sponsor.clone(),
+        program_name: inp.program_name.clone(),
+        big_pharma_origin_detected: bp_det,
+        ancestral_big_pharma: anc_bp,
+        matched_evidence: evs,
+        shelving_reason: reason,
+        non_scientific_drivers: drivers,
+        highest_derisked_phase: max_ph,
+        shelf_arbitrage_score: score,
+        rationale: rat,
     }
 }
 
 fn classify_shelving_reason(corpus: &[String]) -> (ShelvingReason, Vec<NonScientificDriver>) {
-    let mut scientific_failure_hit = false;
-    let mut drivers = BTreeSet::new();
-
-    const SCIENTIFIC_KEYWORDS: &[&str] = &[
-        "futility",
-        "failed to meet primary",
-        "did not meet primary",
-        "missed primary",
-        "lack of efficacy",
-        "insufficient efficacy",
-        "efficacy miss",
-        "efficacy failure",
-        "on-target toxicity",
-        "unmanageable toxicity",
-        "dose-limiting toxicity",
-        "safety signal",
-        "hepatotoxicity",
-        "cardiotoxicity",
-        "clinical hold",
-        "unfavorable benefit-risk",
-        "unfavorable risk-benefit",
+    const SCI: &str = "futility|failed to meet primary|did not meet primary|missed primary|lack of efficacy|insufficient efficacy|efficacy miss|efficacy failure|on-target toxicity|unmanageable toxicity|dose-limiting toxicity|safety signal|hepatotoxicity|cardiotoxicity|clinical hold|unfavorable benefit-risk|unfavorable risk-benefit";
+    const NEG: &str = "not due to safety|not related to safety|not due to efficacy|not related to efficacy|no safety or efficacy|not for safety or efficacy|not based on safety";
+    const DRV: &[(&str, NonScientificDriver)] = &[
+        (
+            "merger|acquisition|m&a|portfolio overlap|pipeline overlap|post-merger",
+            MergerPortfolioOverlap,
+        ),
+        (
+            "therapeutic area exit|ta exit|exited neuroscience|exited oncology|exited immunology|exited cardiovascular|divested franchise|discontinued franchise",
+            TherapeuticAreaExit,
+        ),
+        (
+            "ftc|antitrust|divestiture|consent decree|competition authority",
+            FtcDivestiture,
+        ),
+        (
+            "commercial|market size|peak sales|patent life|patent expiry|loss of exclusivity|blockbuster threshold",
+            CommercialSizingOrPatentLife,
+        ),
+        (
+            "strategic reprioritization|portfolio prioritization|pipeline reprioritization|business decision|strategic reasons|resource allocation",
+            StrategicReprioritization,
+        ),
     ];
-
-    const NEGATION_PHRASES: &[&str] = &[
-        "not due to safety",
-        "not related to safety",
-        "not due to efficacy",
-        "not related to efficacy",
-        "no safety or efficacy",
-        "not for safety or efficacy",
-        "not based on safety",
-    ];
-
-    for raw in corpus {
-        let lower = raw.to_ascii_lowercase();
-        if lower.trim().is_empty() {
-            continue;
+    let (mut sci, mut drvs) = (false, BTreeSet::new());
+    for lo in corpus
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.trim().is_empty())
+    {
+        if has_pipe(&lo, NEG) {
+            drvs.insert(StrategicReprioritization);
+        } else if has_pipe(&lo, SCI) {
+            sci = true;
         }
-
-        let safety_efficacy_negated = NEGATION_PHRASES.iter().any(|p| lower.contains(p));
-        if safety_efficacy_negated {
-            drivers.insert(NonScientificDriver::StrategicReprioritization);
-        }
-
-        if !safety_efficacy_negated && crate::engine::math::has_any(&lower, SCIENTIFIC_KEYWORDS) {
-            scientific_failure_hit = true;
-        }
-
-        const DRIVER_RULES: &[(&[&str], NonScientificDriver)] = &[
-            (
-                &[
-                    "merger",
-                    "acquisition",
-                    "m&a",
-                    "portfolio overlap",
-                    "pipeline overlap",
-                    "post-merger",
-                ],
-                NonScientificDriver::MergerPortfolioOverlap,
-            ),
-            (
-                &[
-                    "therapeutic area exit",
-                    "ta exit",
-                    "exited neuroscience",
-                    "exited oncology",
-                    "exited immunology",
-                    "exited cardiovascular",
-                    "divested franchise",
-                    "discontinued franchise",
-                ],
-                NonScientificDriver::TherapeuticAreaExit,
-            ),
-            (
-                &[
-                    "ftc",
-                    "antitrust",
-                    "divestiture",
-                    "consent decree",
-                    "competition authority",
-                ],
-                NonScientificDriver::FtcDivestiture,
-            ),
-            (
-                &[
-                    "commercial",
-                    "market size",
-                    "peak sales",
-                    "patent life",
-                    "patent expiry",
-                    "loss of exclusivity",
-                    "blockbuster threshold",
-                ],
-                NonScientificDriver::CommercialSizingOrPatentLife,
-            ),
-            (
-                &[
-                    "strategic reprioritization",
-                    "portfolio prioritization",
-                    "pipeline reprioritization",
-                    "business decision",
-                    "strategic reasons",
-                    "resource allocation",
-                ],
-                NonScientificDriver::StrategicReprioritization,
-            ),
-        ];
-        for (kws, driver) in DRIVER_RULES {
-            if crate::engine::math::has_any(&lower, kws) {
-                drivers.insert(*driver);
+        for &(p, d) in DRV {
+            if has_pipe(&lo, p) {
+                drvs.insert(d);
             }
         }
     }
-
-    if scientific_failure_hit {
+    if sci {
         (ShelvingReason::ScientificFailure, Vec::new())
-    } else if !drivers.is_empty() {
+    } else if !drvs.is_empty() {
         (
             ShelvingReason::NonScientificShelving,
-            drivers.into_iter().collect(),
+            drvs.into_iter().collect(),
         )
     } else {
         (ShelvingReason::Unknown, Vec::new())
@@ -891,31 +574,32 @@ fn classify_shelving_reason(corpus: &[String]) -> (ShelvingReason, Vec<NonScient
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::research::DrugModality;
+    use crate::domain::research::DrugModality::{self, *};
     use crate::domain::shockwave_arbitrage::{
-        DeliveryPkProfile, PatentTransferHop, PriorClinicalTrialRecord,
+        DeliveryPkProfile::{self, *},
+        PatentTransferHop, PriorClinicalTrialRecord,
     };
 
     #[allow(clippy::too_many_arguments)]
     fn ev(
-        ticker: &str,
-        target: &str,
-        pathway: &str,
-        indication: &str,
-        outcome: ReadoutOutcome,
-        event_modality: DrugModality,
-        event_delivery_pk: DeliveryPkProfile,
+        tk: &str,
+        tg: &str,
+        pw: &str,
+        ind: &str,
+        oc: crate::domain::shockwave_arbitrage::ReadoutOutcome,
+        m: DrugModality,
+        pk: DeliveryPkProfile,
         peers: Vec<ShockwavePeerInput>,
     ) -> ShockwaveEventInput {
         ShockwaveEventInput {
-            event_ticker: ticker.into(),
-            event_program: format!("{ticker}-1"),
-            target: target.into(),
-            pathway: pathway.into(),
-            indication: indication.into(),
-            outcome,
-            event_modality,
-            event_delivery_pk,
+            event_ticker: tk.into(),
+            event_program: format!("{tk}-1"),
+            target: tg.into(),
+            pathway: pw.into(),
+            indication: ind.into(),
+            outcome: oc,
+            event_modality: m,
+            event_delivery_pk: pk,
             event_selectivity_ratio: None,
             failure_mechanism_notes: None,
             peers,
@@ -924,41 +608,41 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn peer(
-        ticker: &str,
-        target: &str,
-        pathway: &str,
-        indication: &str,
-        modality: DrugModality,
-        delivery_pk: DeliveryPkProfile,
-        target_overlap: TargetPathwayOverlap,
-        stock_drawdown_pct: Decimal,
+        tk: &str,
+        tg: &str,
+        pw: &str,
+        ind: &str,
+        m: DrugModality,
+        pk: DeliveryPkProfile,
+        ov: crate::domain::shockwave_arbitrage::TargetPathwayOverlap,
+        dd: Decimal,
     ) -> ShockwavePeerInput {
         ShockwavePeerInput {
-            ticker: ticker.into(),
-            company_name: ticker.into(),
-            program_name: format!("{ticker}-1"),
-            target: target.into(),
-            pathway: pathway.into(),
-            indication: indication.into(),
-            modality,
-            delivery_pk,
-            target_overlap,
-            stock_drawdown_pct,
+            ticker: tk.into(),
+            company_name: tk.into(),
+            program_name: format!("{tk}-1"),
+            target: tg.into(),
+            pathway: pw.into(),
+            indication: ind.into(),
+            modality: m,
+            delivery_pk: pk,
+            target_overlap: ov,
+            stock_drawdown_pct: dd,
             selectivity_ratio: None,
             differentiation_notes: Vec::new(),
         }
     }
 
-    fn shelf(ticker: &str, syn: &str) -> ShelfProvenanceInput {
+    fn shelf(tk: &str, syn: &str) -> ShelfProvenanceInput {
         ShelfProvenanceInput {
-            current_ticker: ticker.into(),
+            current_ticker: tk.into(),
             current_sponsor: "NewCo Therapeutics".into(),
-            program_name: format!("{ticker}-1"),
+            program_name: format!("{tk}-1"),
             inchikey: None,
             synonyms: vec![syn.into()],
             prior_trials: Vec::new(),
             patent_transfers: Vec::new(),
-            current_stage: ProgramStage::Phase2,
+            current_stage: Phase2,
             highest_derisked_phase_at_shelving: None,
             shelving_notes: Vec::new(),
             is_focused_biotech_acquirer: true,
@@ -966,13 +650,13 @@ mod tests {
         }
     }
 
-    fn prior_trial(nct: &str, sponsor: &str, name: &str, why: &str) -> PriorClinicalTrialRecord {
+    fn ptr(nct: &str, sp: &str, nm: &str, why: &str) -> PriorClinicalTrialRecord {
         PriorClinicalTrialRecord {
             nct_id: nct.into(),
-            lead_sponsor: sponsor.into(),
+            lead_sponsor: sp.into(),
             collaborators: Vec::new(),
-            other_names: vec![name.into()],
-            max_phase: ProgramStage::Phase2,
+            other_names: vec![nm.into()],
+            max_phase: Phase2,
             overall_status: "TERMINATED".into(),
             why_stopped: Some(why.into()),
         }
@@ -980,101 +664,177 @@ mod tests {
 
     #[test]
     fn off_target_safety_blowup_flags_sympathy_crash_and_read_through_risk() {
-        #[rustfmt::skip]
-        let input = ShockwaveEventInput {
+        let p1 = ShockwavePeerInput {
+            selectivity_ratio: Some(dec!(120)),
+            differentiation_notes: vec!["Allosteric JH2 binder >100x selective".into()],
+            ..peer(
+                "CLEAN",
+                "TYK2",
+                "JAK-STAT",
+                "Plaque Psoriasis",
+                SmallMolecule,
+                OralSystemic,
+                SameTargetDistinctBinding,
+                dec!(-24.0),
+            )
+        };
+        let p2 = ShockwavePeerInput {
+            selectivity_ratio: Some(dec!(4)),
+            ..peer(
+                "METOO",
+                "TYK2",
+                "JAK-STAT",
+                "Plaque Psoriasis",
+                SmallMolecule,
+                OralSystemic,
+                ExactTarget,
+                dec!(-18.0),
+            )
+        };
+        let inp = ShockwaveEventInput {
             event_selectivity_ratio: Some(dec!(3)),
             failure_mechanism_notes: Some("JAK1/2 off-target hematologic toxicity".into()),
-            ..ev("BLOW", "TYK2", "JAK-STAT", "Plaque Psoriasis", ReadoutOutcome::OffTargetSafetyBlowup, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
-                ShockwavePeerInput { selectivity_ratio: Some(dec!(120)), differentiation_notes: vec!["Allosteric JH2 binder >100x selective".into()], ..peer("CLEAN", "TYK2", "JAK-STAT", "Plaque Psoriasis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::SameTargetDistinctBinding, dec!(-24.0)) },
-                ShockwavePeerInput { selectivity_ratio: Some(dec!(4)), ..peer("METOO", "TYK2", "JAK-STAT", "Plaque Psoriasis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-18.0)) },
-            ])
+            ..ev(
+                "BLOW",
+                "TYK2",
+                "JAK-STAT",
+                "Plaque Psoriasis",
+                OffTargetSafetyBlowup,
+                SmallMolecule,
+                OralSystemic,
+                vec![p1, p2],
+            )
         };
-        let report = scan_readout_shockwave(&input);
-        assert_eq!(report.sympathy_crash_count, 1);
-        assert_eq!(report.read_through_risk_count, 1);
-        assert_eq!(report.top_alpha_opportunity.as_deref(), Some("CLEAN"));
-
-        let clean = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "CLEAN")
-            .unwrap();
-        assert_eq!(
-            clean.classification,
-            ShockwavePeerClassification::SympathyCrashOpportunity
+        let r = scan_readout_shockwave(&inp);
+        let (clean, metoo) = (
+            r.assessments.iter().find(|a| a.ticker == "CLEAN").unwrap(),
+            r.assessments.iter().find(|a| a.ticker == "METOO").unwrap(),
         );
-        assert!(clean.selectivity_mismatch_score >= dec!(50));
-        assert!(clean.shockwave_alpha_score >= dec!(55));
-        assert!(!clean.mechanistic_rationale.is_empty());
-
-        let metoo = report
-            .assessments
-            .iter()
-            .find(|a| a.ticker == "METOO")
-            .unwrap();
-        assert_eq!(
-            metoo.classification,
-            ShockwavePeerClassification::ReadThroughRisk
+        assert!(
+            r.sympathy_crash_count == 1
+                && r.read_through_risk_count == 1
+                && r.top_alpha_opportunity.as_deref() == Some("CLEAN")
         );
-        assert_eq!(metoo.shockwave_alpha_score, Decimal::ZERO);
+        assert!(
+            clean.classification == SympathyCrashOpportunity
+                && clean.selectivity_mismatch_score >= dec!(50)
+                && clean.shockwave_alpha_score >= dec!(55)
+                && !clean.mechanistic_rationale.is_empty()
+        );
+        assert!(
+            metoo.classification == ReadThroughRisk && metoo.shockwave_alpha_score == Decimal::ZERO
+        );
     }
 
     #[test]
     fn positive_efficacy_creates_validation_tailwind_for_differentiated_peer() {
-        #[rustfmt::skip]
-        let input = ev("LEAD", "TL1A", "TNFSF15-DR3", "Ulcerative Colitis", ReadoutOutcome::PositiveEfficacy, DrugModality::Antibody, DeliveryPkProfile::IvSystemic, vec![
-            ShockwavePeerInput { differentiation_notes: vec!["Q8W subcutaneous half-life extended".into()], ..peer("SUBQ", "TL1A", "TNFSF15-DR3", "Ulcerative Colitis", DrugModality::Antibody, DeliveryPkProfile::SubcutaneousDepot, TargetPathwayOverlap::SameTargetDistinctBinding, dec!(2.5)) },
-            peer("UNREL", "S1PR1", "Sphingosine", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::RelatedIndicationDistinctTarget, dec!(1.0)),
-        ]);
-        let report = scan_readout_shockwave(&input);
-        assert_eq!(report.validation_tailwind_count, 1);
-        assert_eq!(report.neutral_peer_count, 1);
-        assert_eq!(report.top_alpha_opportunity.as_deref(), Some("SUBQ"));
-        assert_eq!(report.assessments[0].ticker, "SUBQ");
-        assert_eq!(
-            report.assessments[0].classification,
-            ShockwavePeerClassification::ValidationTailwind
+        let p1 = ShockwavePeerInput {
+            differentiation_notes: vec!["Q8W subcutaneous half-life extended".into()],
+            ..peer(
+                "SUBQ",
+                "TL1A",
+                "TNFSF15-DR3",
+                "Ulcerative Colitis",
+                Antibody,
+                SubcutaneousDepot,
+                SameTargetDistinctBinding,
+                dec!(2.5),
+            )
+        };
+        let p2 = peer(
+            "UNREL",
+            "S1PR1",
+            "Sphingosine",
+            "Ulcerative Colitis",
+            SmallMolecule,
+            OralSystemic,
+            RelatedIndicationDistinctTarget,
+            dec!(1.0),
         );
-        assert!(report.assessments[0].shockwave_alpha_score >= dec!(65));
+        let r = scan_readout_shockwave(&ev(
+            "LEAD",
+            "TL1A",
+            "TNFSF15-DR3",
+            "Ulcerative Colitis",
+            PositiveEfficacy,
+            Antibody,
+            IvSystemic,
+            vec![p1, p2],
+        ));
+        assert!(
+            r.validation_tailwind_count == 1
+                && r.neutral_peer_count == 1
+                && r.top_alpha_opportunity.as_deref() == Some("SUBQ")
+        );
+        assert!(
+            r.assessments[0].ticker == "SUBQ"
+                && r.assessments[0].classification == ValidationTailwind
+                && r.assessments[0].shockwave_alpha_score >= dec!(65)
+        );
     }
 
     #[test]
     fn on_target_safety_blowup_penalizes_systemic_exact_peer_but_spares_gut_restricted() {
-        #[rustfmt::skip]
-        let input = ShockwaveEventInput {
-            failure_mechanism_notes: Some("On-target systemic MACE / thrombosis".into()),
-            ..ev("SYST", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", ReadoutOutcome::OnTargetSafetyBlowup, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
-                ShockwavePeerInput { differentiation_notes: vec!["<1% systemic bioavailability".into()], ..peer("GUTX", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralGutRestricted, TargetPathwayOverlap::ExactTarget, dec!(-19.5)) },
-                peer("SYST2", "Pan-JAK", "JAK-STAT", "Ulcerative Colitis", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-20.0)),
-            ])
+        let p1 = ShockwavePeerInput {
+            differentiation_notes: vec!["<1% systemic bioavailability".into()],
+            ..peer(
+                "GUTX",
+                "Pan-JAK",
+                "JAK-STAT",
+                "Ulcerative Colitis",
+                SmallMolecule,
+                OralGutRestricted,
+                ExactTarget,
+                dec!(-19.5),
+            )
         };
-        let report = scan_readout_shockwave(&input);
-        assert_eq!(
-            report
-                .assessments
+        let p2 = peer(
+            "SYST2",
+            "Pan-JAK",
+            "JAK-STAT",
+            "Ulcerative Colitis",
+            SmallMolecule,
+            OralSystemic,
+            ExactTarget,
+            dec!(-20.0),
+        );
+        let r = scan_readout_shockwave(&ShockwaveEventInput {
+            failure_mechanism_notes: Some("On-target systemic MACE / thrombosis".into()),
+            ..ev(
+                "SYST",
+                "Pan-JAK",
+                "JAK-STAT",
+                "Ulcerative Colitis",
+                OnTargetSafetyBlowup,
+                SmallMolecule,
+                OralSystemic,
+                vec![p1, p2],
+            )
+        });
+        assert!(
+            r.assessments
                 .iter()
                 .find(|a| a.ticker == "GUTX")
                 .unwrap()
-                .classification,
-            ShockwavePeerClassification::SympathyCrashOpportunity
+                .classification
+                == SympathyCrashOpportunity
         );
-        assert_eq!(
-            report
-                .assessments
+        assert!(
+            r.assessments
                 .iter()
                 .find(|a| a.ticker == "SYST2")
                 .unwrap()
-                .classification,
-            ShockwavePeerClassification::ReadThroughRisk
+                .classification
+                == ReadThroughRisk
         );
     }
 
     #[test]
     fn shelf_arbitrage_rewards_non_scientific_phase2_big_pharma_origin() {
-        let input = ShelfProvenanceInput {
+        let r = evaluate_shelf_arbitrage(&ShelfProvenanceInput {
             inchikey: Some("XLYOFNOQVPJJNP-UHFFFAOYSA-N".into()),
             synonyms: vec!["NWT-401".into(), "PF-06821497".into()],
-            prior_trials: vec![prior_trial(
+            prior_trials: vec![ptr(
                 "NCT03460977",
                 "Pfizer",
                 "PF-06821497",
@@ -1090,122 +850,138 @@ mod tests {
             shelving_notes: vec!["FTC divestiture / portfolio overlap post-merger".into()],
             upfront_deal_value_usd_m: Some(dec!(15)),
             ..shelf("NEWT", "NWT-401")
-        };
-        let report = evaluate_shelf_arbitrage(&input);
-        assert!(report.big_pharma_origin_detected);
-        assert_eq!(report.ancestral_big_pharma, vec!["Pfizer".to_string()]);
-        assert_eq!(
-            report.shelving_reason,
-            ShelvingReason::NonScientificShelving
+        });
+        assert!(
+            r.big_pharma_origin_detected
+                && r.ancestral_big_pharma == ["Pfizer"]
+                && r.shelving_reason == ShelvingReason::NonScientificShelving
         );
         assert!(
-            report
-                .non_scientific_drivers
-                .contains(&NonScientificDriver::MergerPortfolioOverlap)
+            r.non_scientific_drivers.contains(&MergerPortfolioOverlap)
+                && r.non_scientific_drivers.contains(&FtcDivestiture)
+                && r.highest_derisked_phase == Phase2
+                && r.shelf_arbitrage_score >= dec!(90)
+                && r.matched_evidence.len() >= 4
         );
-        assert!(
-            report
-                .non_scientific_drivers
-                .contains(&NonScientificDriver::FtcDivestiture)
-        );
-        assert_eq!(report.highest_derisked_phase, ProgramStage::Phase2);
-        assert!(report.shelf_arbitrage_score >= dec!(90));
-        assert!(report.matched_evidence.len() >= 4);
     }
 
     #[test]
     fn shelf_arbitrage_penalizes_scientific_failure_even_with_big_pharma_origin() {
-        let input = ShelfProvenanceInput {
-            prior_trials: vec![prior_trial(
+        let r = evaluate_shelf_arbitrage(&ShelfProvenanceInput {
+            prior_trials: vec![ptr(
                 "NCT04000001",
                 "AstraZeneca",
                 "AZD9999",
                 "Terminated for futility; failed to meet primary endpoint.",
             )],
-            highest_derisked_phase_at_shelving: Some(ProgramStage::Phase2),
+            highest_derisked_phase_at_shelving: Some(Phase2),
             ..shelf("ZOMB", "AZD9999")
-        };
-        let report = evaluate_shelf_arbitrage(&input);
-        assert!(report.big_pharma_origin_detected);
-        assert_eq!(report.ancestral_big_pharma, vec!["AstraZeneca".to_string()]);
-        assert_eq!(report.shelving_reason, ShelvingReason::ScientificFailure);
-        assert!(report.shelf_arbitrage_score <= dec!(15));
+        });
+        assert!(
+            r.big_pharma_origin_detected
+                && r.ancestral_big_pharma == ["AstraZeneca"]
+                && r.shelving_reason == ShelvingReason::ScientificFailure
+                && r.shelf_arbitrage_score <= dec!(15)
+        );
     }
 
     #[test]
     fn big_pharma_code_matcher_avoids_false_positives_on_regular_words() {
-        assert_eq!(match_big_pharma_code_prefix("PF-06821497"), Some("Pfizer"));
-        assert_eq!(match_big_pharma_code_prefix("LY3502970"), Some("Eli Lilly"));
-        assert_eq!(match_big_pharma_code_prefix("RO7198457"), Some("Roche"));
-        assert_eq!(match_big_pharma_code_prefix("NVP-BKM120"), Some("Novartis"));
-        assert_eq!(
-            match_big_pharma_code_prefix("BI 765423"),
-            Some("Boehringer Ingelheim")
-        );
-        assert_eq!(match_big_pharma_code_prefix("BAY 2927088"), Some("Bayer"));
-        assert_eq!(match_big_pharma_code_prefix("Lysine"), None);
-        assert_eq!(match_big_pharma_code_prefix("Rosuvastatin"), None);
-        assert_eq!(match_big_pharma_sponsor("Limbs Bio"), None);
-        assert_eq!(
-            match_big_pharma_sponsor("Bristol-Myers Squibb"),
-            Some("BMS")
-        );
-        assert_eq!(
-            match_big_pharma_sponsor("Janssen Research & Development"),
-            Some("J&J / Janssen")
+        for (c, exp) in [
+            ("PF-06821497", Some("Pfizer")),
+            ("LY3502970", Some("Eli Lilly")),
+            ("RO7198457", Some("Roche")),
+            ("NVP-BKM120", Some("Novartis")),
+            ("BI 765423", Some("Boehringer Ingelheim")),
+            ("BAY 2927088", Some("Bayer")),
+            ("Lysine", None),
+            ("Rosuvastatin", None),
+        ] {
+            assert_eq!(match_big_pharma_code_prefix(c), exp);
+        }
+        assert!(
+            match_big_pharma_sponsor("Limbs Bio").is_none()
+                && match_big_pharma_sponsor("Bristol-Myers Squibb") == Some("BMS")
+                && match_big_pharma_sponsor("Janssen Research & Development")
+                    == Some("J&J / Janssen")
         );
     }
 
     #[test]
     fn pk_formulation_failure_flags_distinct_delivery_sympathy_crash_and_same_pk_risk() {
-        #[rustfmt::skip]
-        let input = ShockwaveEventInput {
-            failure_mechanism_notes: Some("Insufficient CSF trough exposure".into()),
-            ..ev("POORPK", "LRRK2", "Autophagy", "Parkinson's Disease", ReadoutOutcome::PkFormulationFailure, DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, vec![
-                ShockwavePeerInput { differentiation_notes: vec!["Kp,uu > 0.8".into()], ..peer("BRAIN", "LRRK2", "Autophagy", "Parkinson's Disease", DrugModality::SmallMolecule, DeliveryPkProfile::OralCnsPenetrant, TargetPathwayOverlap::ExactTarget, dec!(-16.0)) },
-                peer("SAMEPK", "LRRK2", "Autophagy", "Parkinson's Disease", DrugModality::SmallMolecule, DeliveryPkProfile::OralSystemic, TargetPathwayOverlap::ExactTarget, dec!(-14.0)),
-            ])
+        let p1 = ShockwavePeerInput {
+            differentiation_notes: vec!["Kp,uu > 0.8".into()],
+            ..peer(
+                "BRAIN",
+                "LRRK2",
+                "Autophagy",
+                "Parkinson's Disease",
+                SmallMolecule,
+                OralCnsPenetrant,
+                ExactTarget,
+                dec!(-16.0),
+            )
         };
-        let report = scan_readout_shockwave(&input);
-        assert_eq!(
-            report
-                .assessments
+        let p2 = peer(
+            "SAMEPK",
+            "LRRK2",
+            "Autophagy",
+            "Parkinson's Disease",
+            SmallMolecule,
+            OralSystemic,
+            ExactTarget,
+            dec!(-14.0),
+        );
+        let r = scan_readout_shockwave(&ShockwaveEventInput {
+            failure_mechanism_notes: Some("Insufficient CSF trough exposure".into()),
+            ..ev(
+                "POORPK",
+                "LRRK2",
+                "Autophagy",
+                "Parkinson's Disease",
+                PkFormulationFailure,
+                SmallMolecule,
+                OralSystemic,
+                vec![p1, p2],
+            )
+        });
+        assert!(
+            r.assessments
                 .iter()
                 .find(|a| a.ticker == "BRAIN")
                 .unwrap()
-                .classification,
-            ShockwavePeerClassification::SympathyCrashOpportunity
+                .classification
+                == SympathyCrashOpportunity
         );
-        assert_eq!(
-            report
-                .assessments
+        assert!(
+            r.assessments
                 .iter()
                 .find(|a| a.ticker == "SAMEPK")
                 .unwrap()
-                .classification,
-            ShockwavePeerClassification::ReadThroughRisk
+                .classification
+                == ReadThroughRisk
         );
     }
 
     #[test]
     fn efficacy_failure_flags_exact_target_risk_and_spares_distinct_target_sympathy_crash() {
-        let input = ev(
+        let r = scan_readout_shockwave(&ev(
             "MISS",
             "TIGIT",
             "Checkpoint",
             "NSCLC",
-            ReadoutOutcome::EfficacyFailure,
-            DrugModality::Antibody,
-            DeliveryPkProfile::IvSystemic,
+            EfficacyFailure,
+            Antibody,
+            IvSystemic,
             vec![
                 peer(
                     "CLONE",
                     "TIGIT",
                     "Checkpoint",
                     "NSCLC",
-                    DrugModality::Antibody,
-                    DeliveryPkProfile::IvSystemic,
-                    TargetPathwayOverlap::ExactTarget,
+                    Antibody,
+                    IvSystemic,
+                    ExactTarget,
                     dec!(-30.0),
                 ),
                 peer(
@@ -1213,52 +989,64 @@ mod tests {
                     "TROP2",
                     "Cytotoxic",
                     "NSCLC",
-                    DrugModality::Adc,
-                    DeliveryPkProfile::TargetedAdcConjugate,
-                    TargetPathwayOverlap::RelatedIndicationDistinctTarget,
+                    Adc,
+                    TargetedAdcConjugate,
+                    RelatedIndicationDistinctTarget,
                     dec!(-12.0),
                 ),
             ],
+        ));
+        assert!(
+            r.read_through_risk_count == 1
+                && r.sympathy_crash_count == 1
+                && r.top_alpha_opportunity.as_deref() == Some("DIFF")
         );
-        let report = scan_readout_shockwave(&input);
-        assert_eq!(report.read_through_risk_count, 1);
-        assert_eq!(report.sympathy_crash_count, 1);
-        assert_eq!(report.top_alpha_opportunity.as_deref(), Some("DIFF"));
     }
 
     #[test]
     fn all_seventeen_seeded_big_pharma_sponsors_match_and_unknown_shelving_scores_moderately() {
-        #[rustfmt::skip]
-        let samples = [
-            ("Pfizer Inc.", "Pfizer"), ("F. Hoffmann-La Roche", "Roche"), ("Novartis Pharmaceuticals", "Novartis"),
-            ("Bristol-Myers Squibb", "BMS"), ("Merck Sharp & Dohme", "Merck"), ("AstraZeneca AB", "AstraZeneca"),
-            ("Sanofi-Aventis", "Sanofi"), ("GlaxoSmithKline", "GSK"), ("Eli Lilly and Company", "Eli Lilly"),
-            ("AbbVie Inc.", "AbbVie"), ("Janssen Biotech", "J&J / Janssen"), ("Amgen Inc.", "Amgen"),
-            ("Takeda Pharmaceutical", "Takeda"), ("Biogen Idec", "Biogen"), ("Gilead Sciences", "Gilead"),
-            ("Boehringer Ingelheim", "Boehringer Ingelheim"), ("Bayer AG", "Bayer"),
-        ];
-        for (raw, expected) in samples {
-            assert_eq!(
-                match_big_pharma_sponsor(raw),
-                Some(expected),
-                "failed on {raw}"
-            );
+        for (raw, exp) in [
+            ("Pfizer Inc.", "Pfizer"),
+            ("F. Hoffmann-La Roche", "Roche"),
+            ("Novartis Pharmaceuticals", "Novartis"),
+            ("Bristol-Myers Squibb", "BMS"),
+            ("Merck Sharp & Dohme", "Merck"),
+            ("AstraZeneca AB", "AstraZeneca"),
+            ("Sanofi-Aventis", "Sanofi"),
+            ("GlaxoSmithKline", "GSK"),
+            ("Eli Lilly and Company", "Eli Lilly"),
+            ("AbbVie Inc.", "AbbVie"),
+            ("Janssen Biotech", "J&J / Janssen"),
+            ("Amgen Inc.", "Amgen"),
+            ("Takeda Pharmaceutical", "Takeda"),
+            ("Biogen Idec", "Biogen"),
+            ("Gilead Sciences", "Gilead"),
+            ("Boehringer Ingelheim", "Boehringer Ingelheim"),
+            ("Bayer AG", "Bayer"),
+        ] {
+            assert_eq!(match_big_pharma_sponsor(raw), Some(exp), "failed on {raw}");
         }
-        let report = evaluate_shelf_arbitrage(&ShelfProvenanceInput {
-            current_stage: ProgramStage::Phase1_2,
-            highest_derisked_phase_at_shelving: Some(ProgramStage::Phase1_2),
+        let r = evaluate_shelf_arbitrage(&ShelfProvenanceInput {
+            current_stage: Phase1_2,
+            highest_derisked_phase_at_shelving: Some(Phase1_2),
             ..shelf("UNKN", "GSK2857916")
         });
-        assert!(report.big_pharma_origin_detected);
-        assert_eq!(report.shelving_reason, ShelvingReason::Unknown);
-        assert!(report.shelf_arbitrage_score > dec!(40) && report.shelf_arbitrage_score < dec!(80));
+        assert!(
+            r.big_pharma_origin_detected
+                && r.shelving_reason == ShelvingReason::Unknown
+                && r.shelf_arbitrage_score > dec!(40)
+                && r.shelf_arbitrage_score < dec!(80)
+        );
     }
 
     #[test]
     fn contains_phrase_boundary_handles_empty_and_utf8() {
-        assert!(!contains_phrase_boundary("pfizer inc", ""));
-        assert!(!contains_phrase_boundary("aébc", "é"));
-        assert!(contains_phrase_boundary("αβ café γδ", "café"));
-        assert!(!contains_phrase_boundary("αβcaféx", "café"));
+        assert!(
+            !contains_phrase_boundary("pfizer inc", "") && !contains_phrase_boundary("aébc", "é")
+        );
+        assert!(
+            contains_phrase_boundary("αβ café γδ", "café")
+                && !contains_phrase_boundary("αβcaféx", "café")
+        );
     }
 }

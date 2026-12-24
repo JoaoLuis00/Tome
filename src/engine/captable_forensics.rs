@@ -1,654 +1,651 @@
-//! Phase 9C Feature #9: Apex Specialist Cap-Table Cornering Engine.
-//!
-//! 100% pure deterministic Rust, zero I/O, zero LLM. All share counts, ownership
-//! percentages, prices, and scores use `rust_decimal::Decimal`.
-
 use std::collections::BTreeSet;
 
-use rust_decimal::Decimal;
-use rust_decimal::dec;
+use rust_decimal::{Decimal, dec};
 
 use crate::domain::captable_forensics::{
-    ApexSpecialistFund, ApexTier, CapTableCorneringReport, CapTableForensicsInput,
-    CicRetention8kInput, CorneringAlert, CorneringAlertKind, CorneringAlertSeverity,
-    CorneringScoreComponents, CorneringTier, ExecutiveRole, FinancingEventInput, FinancingQuality,
+    ApexSpecialistFund,
+    ApexTier::*,
+    CapTableCorneringReport, CapTableForensicsInput, CorneringAlert,
+    CorneringAlertKind::{self, *},
+    CorneringAlertSeverity::*,
+    CorneringScoreComponents,
+    CorneringTier::*,
+    ExecutiveRole, FinancingEventInput,
+    FinancingQuality::{self, *},
     FinancingQualityAssessment, SpecialistHoldingInput, TrueEconomicOwnership,
 };
+use crate::engine::math::{checked_pct_dp, pick};
 
 const HUNDRED: Decimal = dec!(100);
 const ZERO: Decimal = Decimal::ZERO;
 
-/// Returns the curated registry of 20 premier biotech specialist funds with
-/// 10-digit zero-padded SEC CIKs, tier classifications, and scoring weights.
+/// Returns the curated registry of 20 premier biotech specialist funds.
 pub fn seeded_apex_specialists() -> Vec<ApexSpecialistFund> {
-    use ApexTier::{Tier1Apex as T1, Tier2Specialist as T2};
-    #[rustfmt::skip]
-    const ROWS: &[(&str, &str, &str, ApexTier, &[&str])] = &[
-        ("0001263508", "Baker Bros. Advisors LP", "Baker Bros", T1, &["baker bros", "baker brothers", "667, l.p."]),
-        ("0001346824", "RA Capital Management, L.P.", "RA Capital", T1, &["ra capital", "ra capital healthcare"]),
-        ("0001055951", "OrbiMed Advisors LLC", "OrbiMed", T1, &["orbimed"]),
-        ("0001224962", "Perceptive Advisors LLC", "Perceptive", T1, &["perceptive advisors", "perceptive life sciences"]),
-        ("0001587114", "EcoR1 Capital, LLC", "EcoR1", T1, &["ecor1"]),
-        ("0001568820", "Venrock Healthcare Capital Partners", "Venrock Healthcare", T1, &["venrock healthcare", "vhcp management"]),
-        ("0001633313", "Avoro Capital Advisors LLC", "Avoro", T1, &["avoro", "venbio select"]),
-        ("0001493215", "RTW Investments, LP", "RTW", T1, &["rtw investments", "rtw master fund"]),
-        ("0001437352", "Boxer Capital, LLC", "Boxer Capital", T1, &["boxer capital", "boxer asset management"]),
-        ("0001583977", "Cormorant Asset Management, LP", "Cormorant", T1, &["cormorant"]),
-        ("0001715061", "Fairmount Funds Management LLC", "Fairmount", T1, &["fairmount funds", "fairmount healthcare"]),
-        ("0001425738", "Redmile Group, LLC", "Redmile", T1, &["redmile"]),
-        ("0001843230", "Deep Track Capital, LP", "Deep Track", T2, &["deep track"]),
-        ("0001164833", "Tang Capital Management, LLC", "Tang Capital", T2, &["tang capital"]),
-        ("0001857463", "Paradigm BioCapital Advisors LP", "Paradigm BioCapital", T2, &["paradigm biocapital"]),
-        ("0001855497", "TCG Crossover Management, LLC", "TCG Crossover", T2, &["tcg crossover", "tcg x"]),
-        ("0001569349", "Foresite Capital Management, LLC", "Foresite", T2, &["foresite capital"]),
-        ("0001744019", "Samsara BioCapital, LLC", "Samsara", T2, &["samsara biocapital", "samsara"]),
-        ("0001701470", "Bain Capital Life Sciences Investors, LLC", "Bain Capital Life Sciences", T2, &["bain capital life sciences", "bcls"]),
-        ("0001056807", "BVF Inc.", "BVF", T2, &["bvf partners", "biotechnology value fund"]),
+    const ROWS: &[(
+        &str,
+        &str,
+        &str,
+        crate::domain::captable_forensics::ApexTier,
+        &str,
+    )] = &[
+        (
+            "0001263508",
+            "Baker Bros. Advisors LP",
+            "Baker Bros",
+            Tier1Apex,
+            "baker bros|baker brothers|667, l.p.",
+        ),
+        (
+            "0001346824",
+            "RA Capital Management, L.P.",
+            "RA Capital",
+            Tier1Apex,
+            "ra capital|ra capital healthcare",
+        ),
+        (
+            "0001055951",
+            "OrbiMed Advisors LLC",
+            "OrbiMed",
+            Tier1Apex,
+            "orbimed",
+        ),
+        (
+            "0001224962",
+            "Perceptive Advisors LLC",
+            "Perceptive",
+            Tier1Apex,
+            "perceptive advisors|perceptive life sciences",
+        ),
+        (
+            "0001587114",
+            "EcoR1 Capital, LLC",
+            "EcoR1",
+            Tier1Apex,
+            "ecor1",
+        ),
+        (
+            "0001568820",
+            "Venrock Healthcare Capital Partners",
+            "Venrock Healthcare",
+            Tier1Apex,
+            "venrock healthcare|vhcp management",
+        ),
+        (
+            "0001633313",
+            "Avoro Capital Advisors LLC",
+            "Avoro",
+            Tier1Apex,
+            "avoro|venbio select",
+        ),
+        (
+            "0001493215",
+            "RTW Investments, LP",
+            "RTW",
+            Tier1Apex,
+            "rtw investments|rtw master fund",
+        ),
+        (
+            "0001437352",
+            "Boxer Capital, LLC",
+            "Boxer Capital",
+            Tier1Apex,
+            "boxer capital|boxer asset management",
+        ),
+        (
+            "0001583977",
+            "Cormorant Asset Management, LP",
+            "Cormorant",
+            Tier1Apex,
+            "cormorant",
+        ),
+        (
+            "0001715061",
+            "Fairmount Funds Management LLC",
+            "Fairmount",
+            Tier1Apex,
+            "fairmount funds|fairmount healthcare",
+        ),
+        (
+            "0001425738",
+            "Redmile Group, LLC",
+            "Redmile",
+            Tier1Apex,
+            "redmile",
+        ),
+        (
+            "0001843230",
+            "Deep Track Capital, LP",
+            "Deep Track",
+            Tier2Specialist,
+            "deep track",
+        ),
+        (
+            "0001164833",
+            "Tang Capital Management, LLC",
+            "Tang Capital",
+            Tier2Specialist,
+            "tang capital",
+        ),
+        (
+            "0001857463",
+            "Paradigm BioCapital Advisors LP",
+            "Paradigm BioCapital",
+            Tier2Specialist,
+            "paradigm biocapital",
+        ),
+        (
+            "0001855497",
+            "TCG Crossover Management, LLC",
+            "TCG Crossover",
+            Tier2Specialist,
+            "tcg crossover|tcg x",
+        ),
+        (
+            "0001569349",
+            "Foresite Capital Management, LLC",
+            "Foresite",
+            Tier2Specialist,
+            "foresite capital",
+        ),
+        (
+            "0001744019",
+            "Samsara BioCapital, LLC",
+            "Samsara",
+            Tier2Specialist,
+            "samsara biocapital|samsara",
+        ),
+        (
+            "0001701470",
+            "Bain Capital Life Sciences Investors, LLC",
+            "Bain Capital Life Sciences",
+            Tier2Specialist,
+            "bain capital life sciences|bcls",
+        ),
+        (
+            "0001056807",
+            "BVF Inc.",
+            "BVF",
+            Tier2Specialist,
+            "bvf partners|biotechnology value fund",
+        ),
     ];
-
     ROWS.iter()
-        .map(
-            |(cik, name, short_name, tier, aliases)| ApexSpecialistFund {
-                cik: (*cik).into(),
-                name: (*name).into(),
-                short_name: (*short_name).into(),
-                tier: *tier,
-                weight: tier.default_weight(),
-                aliases: aliases.iter().map(|a| (*a).into()).collect(),
-            },
-        )
+        .map(|(cik, nm, sh, t, al)| ApexSpecialistFund {
+            cik: (*cik).into(),
+            name: (*nm).into(),
+            short_name: (*sh).into(),
+            tier: *t,
+            weight: t.default_weight(),
+            aliases: al.split('|').map(Into::into).collect(),
+        })
         .collect()
 }
 
-fn normalize_cik_digits(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+fn norm_cik(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let stripped = trimmed.trim_start_matches('0');
-    let digits = if stripped.is_empty() { "0" } else { stripped };
-    if digits.len() > 10 {
-        return None;
-    }
-    Some(format!("{digits:0>10}"))
+    let s = t.trim_start_matches('0');
+    let d = pick(s.is_empty(), "0", s);
+    (d.len() <= 10).then(|| format!("{d:0>10}"))
 }
 
-/// Matches a fund against the curated Apex Specialist registry by SEC CIK
-/// (exact 10-digit normalized match) or by case-insensitive name/alias match.
+/// Matches a fund against the Apex Specialist registry by CIK or case-insensitive name/alias.
 pub fn match_apex_specialist(cik: Option<&str>, name: &str) -> Option<ApexSpecialistFund> {
-    let registry = seeded_apex_specialists();
-
-    if let Some(raw_cik) = cik
-        && let Some(norm_cik) = normalize_cik_digits(raw_cik)
-        && let Some(found) = registry.iter().find(|f| f.cik == norm_cik)
+    let reg = seeded_apex_specialists();
+    if let Some(f) = cik
+        .and_then(norm_cik)
+        .or_else(|| norm_cik(name))
+        .and_then(|c| reg.iter().find(|f| f.cik == c))
+        .cloned()
     {
-        return Some(found.clone());
+        return Some(f);
     }
-
-    // Also allow callers to pass a raw CIK string in the `name` field (e.g. `participating_funds`).
-    if let Some(norm_cik) = normalize_cik_digits(name)
-        && let Some(found) = registry.iter().find(|f| f.cik == norm_cik)
-    {
-        return Some(found.clone());
-    }
-
-    let needle = name.trim().to_ascii_lowercase();
-    if needle.is_empty() {
+    let ndl = name.trim().to_ascii_lowercase();
+    if ndl.is_empty() {
         return None;
     }
-
-    for fund in registry {
-        let short_lower = fund.short_name.to_ascii_lowercase();
-        let full_lower = fund.name.to_ascii_lowercase();
-        if needle == short_lower
-            || needle == full_lower
-            || needle.contains(&short_lower)
-            || fund.aliases.iter().any(|a| needle.contains(a.as_str()))
-        {
-            return Some(fund);
-        }
-    }
-
-    None
+    reg.into_iter().find(|f| {
+        let (sl, fl) = (
+            f.short_name.to_ascii_lowercase(),
+            f.name.to_ascii_lowercase(),
+        );
+        ndl == sl
+            || ndl == fl
+            || ndl.contains(&sl)
+            || f.aliases.iter().any(|a| ndl.contains(a.as_str()))
+    })
 }
 
-fn checked_pct(numerator: Decimal, denominator: Decimal) -> Decimal {
-    if denominator <= ZERO || numerator <= ZERO {
-        return ZERO;
+fn checked_pct(num: Decimal, den: Decimal) -> Decimal {
+    if num <= ZERO || den <= ZERO {
+        ZERO
+    } else {
+        checked_pct_dp(num, den, 2).unwrap_or(ZERO)
     }
-    numerator
-        .checked_div(denominator)
-        .and_then(|r| r.checked_mul(HUNDRED))
-        .map(|p| p.round_dp(2))
-        .unwrap_or(ZERO)
 }
 
-/// Computes true economic ownership for a single holder, unpacking 4.99% / 9.99% / 19.99%
-/// beneficial ownership blocker caps on pre-funded warrants and convertible preferred shares.
-///
-/// Uses `basic_shares_outstanding + holder_pre_funded + holder_convertible_preferred` as the
-/// pro-forma denominator for this standalone calculation.
+/// Computes true economic ownership for a single holder, unpacking blocker caps.
 pub fn compute_true_economic_ownership(
     holding: &SpecialistHoldingInput,
-    basic_shares_outstanding: Decimal,
+    basic_shares: Decimal,
 ) -> TrueEconomicOwnership {
-    let holder_issuable = holding.pre_funded_warrant_shares.max(ZERO)
+    let h_iss = holding.pre_funded_warrant_shares.max(ZERO)
         + holding.convertible_preferred_shares.max(ZERO);
-    compute_true_economic_ownership_with_total_overhang(
-        holding,
-        basic_shares_outstanding,
-        holder_issuable,
-    )
+    compute_true_economic_ownership_with_total_overhang(holding, basic_shares, h_iss)
 }
 
-/// Computes true economic ownership using a shared cap-table-wide issuable overhang denominator
-/// (`basic_shares_outstanding + total_issuable_overhang_shares`), ensuring ownership percentages
-/// across multiple simultaneous holders remain additive and never exceed 100%.
+/// Computes true economic ownership using a shared cap-table-wide issuable overhang denominator.
 pub fn compute_true_economic_ownership_with_total_overhang(
-    holding: &SpecialistHoldingInput,
-    basic_shares_outstanding: Decimal,
-    total_issuable_overhang_shares: Decimal,
+    h: &SpecialistHoldingInput,
+    basic_shares: Decimal,
+    total_issuable_overhang: Decimal,
 ) -> TrueEconomicOwnership {
-    let matched = match_apex_specialist(holding.cik.as_deref(), &holding.fund_name);
+    let m = match_apex_specialist(h.cik.as_deref(), &h.fund_name);
+    let (com, pfw, conv, std_w) = (
+        h.common_shares.max(ZERO),
+        h.pre_funded_warrant_shares.max(ZERO),
+        h.convertible_preferred_shares.max(ZERO),
+        h.standard_warrant_shares.max(ZERO),
+    );
+    let (tot_econ, h_iss, basic) = (com + pfw + conv, pfw + conv, basic_shares.max(ZERO));
+    let true_pct = checked_pct(tot_econ, basic + total_issuable_overhang.max(h_iss));
+    let bcap = h.blocker_cap.map(|b| b.pct());
 
-    let common = holding.common_shares.max(ZERO);
-    let pre_funded = holding.pre_funded_warrant_shares.max(ZERO);
-    let convertible = holding.convertible_preferred_shares.max(ZERO);
-    let standard_warrants = holding.standard_warrant_shares.max(ZERO);
-
-    let total_economic_shares = common + pre_funded + convertible;
-    let fully_diluted_economic_shares = total_economic_shares + standard_warrants;
-
-    let basic = basic_shares_outstanding.max(ZERO);
-    let holder_issuable = pre_funded + convertible;
-    let effective_overhang = total_issuable_overhang_shares.max(holder_issuable);
-    let pro_forma_denominator = basic + effective_overhang;
-
-    let true_economic_ownership_pct = checked_pct(total_economic_shares, pro_forma_denominator);
-
-    let blocker_cap_pct = holding.blocker_cap.map(|b| b.pct());
-
-    let reported_beneficial_pct = if let Some(explicit) = holding.reported_beneficial_pct {
-        explicit.max(ZERO).round_dp(2)
-    } else if let Some(cap) = blocker_cap_pct {
-        // Under a beneficial ownership blocker, common shares already owned count fully,
-        // while pre-funded warrants & convertibles are exercisable only up to `cap`.
-        let common_pct = checked_pct(common, basic);
-        let uncapped_single_holder_pct =
-            checked_pct(total_economic_shares, basic + holder_issuable);
-        if common_pct >= cap {
-            common_pct
+    let rep_pct = if let Some(exp) = h.reported_beneficial_pct {
+        exp.max(ZERO).round_dp(2)
+    } else if let Some(cap) = bcap {
+        let cp = checked_pct(com, basic);
+        if cp >= cap {
+            cp
         } else {
-            uncapped_single_holder_pct.min(cap).round_dp(2)
+            checked_pct(tot_econ, basic + h_iss).min(cap).round_dp(2)
         }
     } else {
-        true_economic_ownership_pct
+        true_pct
     };
-
-    let hidden_economic_overhang_pct = (true_economic_ownership_pct - reported_beneficial_pct)
-        .max(ZERO)
-        .round_dp(2);
-
-    let blocker_cap_detected = (blocker_cap_pct.is_some() || holder_issuable > ZERO)
-        && hidden_economic_overhang_pct > ZERO;
+    let hidden = (true_pct - rep_pct).max(ZERO).round_dp(2);
 
     TrueEconomicOwnership {
-        fund_name: holding.fund_name.clone(),
-        matched_apex_fund: matched.as_ref().map(|f| f.short_name.clone()),
-        apex_tier: matched.as_ref().map(|f| f.tier),
-        apex_weight: matched.as_ref().map(|f| f.weight).unwrap_or(ZERO),
-        common_shares: common,
-        pre_funded_warrant_shares: pre_funded,
-        convertible_preferred_shares: convertible,
-        standard_warrant_shares: standard_warrants,
-        total_economic_shares,
-        fully_diluted_economic_shares,
-        blocker_cap_pct,
-        reported_beneficial_pct,
-        true_economic_ownership_pct,
-        hidden_economic_overhang_pct,
-        blocker_cap_detected,
+        fund_name: h.fund_name.clone(),
+        matched_apex_fund: m.as_ref().map(|f| f.short_name.clone()),
+        apex_tier: m.as_ref().map(|f| f.tier),
+        apex_weight: m.as_ref().map_or(ZERO, |f| f.weight),
+        common_shares: com,
+        pre_funded_warrant_shares: pfw,
+        convertible_preferred_shares: conv,
+        standard_warrant_shares: std_w,
+        total_economic_shares: tot_econ,
+        fully_diluted_economic_shares: tot_econ + std_w,
+        blocker_cap_pct: bcap,
+        reported_beneficial_pct: rep_pct,
+        true_economic_ownership_pct: true_pct,
+        hidden_economic_overhang_pct: hidden,
+        blocker_cap_detected: (bcap.is_some() || h_iss > ZERO) && hidden > ZERO,
     }
 }
 
-/// Classifies an equity financing into `ApexZeroWarrantPremiumPipe`, `CleanFollowOn`,
-/// `NeutralOffering`, or `ToxicWarrantOverhang` based on pricing vs. prior close,
-/// kicker warrant coverage, and Apex specialist participation.
-pub fn evaluate_financing_quality(event: &FinancingEventInput) -> FinancingQualityAssessment {
-    let discount_or_premium_pct = if event.prior_close_price > ZERO {
-        ((event.offering_price - event.prior_close_price) / event.prior_close_price * HUNDRED)
-            .round_dp(2)
+/// Classifies an equity financing into quality tiers with score delta and rationale.
+pub fn evaluate_financing_quality(ev: &FinancingEventInput) -> FinancingQualityAssessment {
+    let dp = if ev.prior_close_price > ZERO {
+        ((ev.offering_price - ev.prior_close_price) / ev.prior_close_price * HUNDRED).round_dp(2)
     } else {
         ZERO
     };
-
-    let warrant_cov = if event.pre_funded_warrant_only && event.warrant_coverage_pct <= ZERO {
+    let wc = if ev.pre_funded_warrant_only && ev.warrant_coverage_pct <= ZERO {
         ZERO
     } else {
-        event.warrant_coverage_pct.max(ZERO).round_dp(2)
+        ev.warrant_coverage_pct.max(ZERO).round_dp(2)
     };
-
-    let mut seen_apex = BTreeSet::new();
-    let mut apex_participants = Vec::new();
-    for raw in &event.participating_funds {
-        if let Some(fund) = match_apex_specialist(None, raw)
-            && seen_apex.insert(fund.cik.clone())
+    let (mut seen, mut apex_p) = (BTreeSet::new(), Vec::new());
+    for raw in &ev.participating_funds {
+        if let Some(f) = match_apex_specialist(None, raw)
+            && seen.insert(f.cik)
         {
-            apex_participants.push(fund.short_name);
+            apex_p.push(f.short_name);
         }
     }
-    let apex_participant_count = apex_participants.len();
-
-    let (quality, score_delta, rationale) = if warrant_cov >= dec!(50)
-        || (warrant_cov > ZERO && discount_or_premium_pct <= dec!(-15))
-        || discount_or_premium_pct <= dec!(-25)
-    {
+    let cnt = apex_p.len();
+    let (q, dl, rat) = if wc >= dec!(50) || (wc > ZERO && dp <= dec!(-15)) || dp <= dec!(-25) {
         (
             FinancingQuality::ToxicWarrantOverhang,
             dec!(-20),
             format!(
-                "Toxic/dilutive financing: {discount_or_premium_pct}% vs prior close with {warrant_cov}% kicker warrant coverage"
+                "Toxic/dilutive financing: {dp}% vs prior close with {wc}% kicker warrant coverage"
             ),
         )
-    } else if warrant_cov == ZERO && discount_or_premium_pct >= ZERO && apex_participant_count >= 1
-    {
+    } else if wc == ZERO && dp >= ZERO && cnt >= 1 {
+        let ap = apex_p.join(", ");
         (
             FinancingQuality::ApexZeroWarrantPremiumPipe,
             dec!(15),
             format!(
-                "Zero-warrant at-market/premium PIPE ({discount_or_premium_pct}% vs prior close) backed by {apex_participant_count} Apex specialist(s): {}",
-                apex_participants.join(", ")
+                "Zero-warrant at-market/premium PIPE ({dp}% vs prior close) backed by {cnt} Apex specialist(s): {ap}"
             ),
         )
-    } else if warrant_cov == ZERO && discount_or_premium_pct > dec!(-15) {
+    } else if wc == ZERO && dp > dec!(-15) {
         (
-            FinancingQuality::CleanFollowOn,
+            CleanFollowOn,
             dec!(6),
-            format!(
-                "Clean zero-warrant institutional offering ({discount_or_premium_pct}% vs prior close)"
-            ),
+            format!("Clean zero-warrant institutional offering ({dp}% vs prior close)"),
         )
     } else {
         (
-            FinancingQuality::NeutralOffering,
+            NeutralOffering,
             ZERO,
-            format!(
-                "Neutral offering ({discount_or_premium_pct}% vs prior close, {warrant_cov}% warrant coverage)"
-            ),
+            format!("Neutral offering ({dp}% vs prior close, {wc}% warrant coverage)"),
         )
     };
 
     FinancingQualityAssessment {
-        filing_date: event.filing_date,
-        form_type: event.form_type.clone(),
-        quality,
-        discount_or_premium_pct,
-        warrant_coverage_pct: warrant_cov,
-        apex_participants,
-        apex_participant_count,
-        score_delta,
-        rationale,
+        filing_date: ev.filing_date,
+        form_type: ev.form_type.clone(),
+        quality: q,
+        discount_or_premium_pct: dp,
+        warrant_coverage_pct: wc,
+        apex_participants: apex_p,
+        apex_participant_count: cnt,
+        score_delta: dl,
+        rationale: rat,
     }
 }
 
-/// Evaluates full cap-table cornering across specialist holdings (with blocker warrant
-/// unpacking), financing quality, non-10b5-1 executive Form 4 buys, and CIC/retention 8-K
-/// signals. Returns a deterministic 0–100 `cornering_score`, `CorneringTier`, and structured alerts.
-pub fn evaluate_captable_cornering(input: &CapTableForensicsInput) -> CapTableCorneringReport {
-    let total_issuable_overhang: Decimal = input
+/// Evaluates full cap-table cornering across specialist holdings, financings, Form 4s, and CIC 8-Ks.
+pub fn evaluate_captable_cornering(inp: &CapTableForensicsInput) -> CapTableCorneringReport {
+    let tot_iss: Decimal = inp
         .holdings
         .iter()
         .map(|h| h.pre_funded_warrant_shares.max(ZERO) + h.convertible_preferred_shares.max(ZERO))
         .sum();
-
-    let ownership_breakdown: Vec<TrueEconomicOwnership> = input
+    let brk: Vec<_> = inp
         .holdings
         .iter()
         .map(|h| {
             compute_true_economic_ownership_with_total_overhang(
                 h,
-                input.basic_shares_outstanding,
-                total_issuable_overhang,
+                inp.basic_shares_outstanding,
+                tot_iss,
             )
         })
         .collect();
 
-    // Aggregate unique Apex specialists so duplicate filings for the same fund don't double-count.
-    let mut seen_apex_names = BTreeSet::new();
-    let mut apex_fund_count: usize = 0;
-    let mut tier1_apex_count: usize = 0;
-    let mut weighted_apex_sum = ZERO;
-    let mut total_reported_apex_pct = ZERO;
-    let mut total_true_economic_apex_pct = ZERO;
-    let mut total_hidden_overhang_pct = ZERO;
-
-    for row in &ownership_breakdown {
-        if let Some(ref apex_short) = row.matched_apex_fund
-            && row.total_economic_shares > ZERO
+    let (mut seen, mut acnt, mut t1c) = (BTreeSet::new(), 0usize, 0usize);
+    let (mut w_sum, mut rep_p, mut true_p, mut hid_p) = (ZERO, ZERO, ZERO, ZERO);
+    for r in &brk {
+        if let Some(ref sh) = r.matched_apex_fund
+            && r.total_economic_shares > ZERO
         {
-            total_reported_apex_pct += row.reported_beneficial_pct;
-            total_true_economic_apex_pct += row.true_economic_ownership_pct;
-            total_hidden_overhang_pct += row.hidden_economic_overhang_pct;
-
-            if seen_apex_names.insert(apex_short.clone()) {
-                apex_fund_count += 1;
-                weighted_apex_sum += row.apex_weight;
-                if row.apex_tier == Some(ApexTier::Tier1Apex) {
-                    tier1_apex_count += 1;
-                }
+            (rep_p, true_p, hid_p) = (
+                rep_p + r.reported_beneficial_pct,
+                true_p + r.true_economic_ownership_pct,
+                hid_p + r.hidden_economic_overhang_pct,
+            );
+            if seen.insert(sh.clone()) {
+                acnt += 1;
+                w_sum += r.apex_weight;
+                t1c += usize::from(r.apex_tier == Some(Tier1Apex));
             }
         }
     }
-
-    total_reported_apex_pct = total_reported_apex_pct.min(HUNDRED).round_dp(2);
-    total_true_economic_apex_pct = total_true_economic_apex_pct.min(HUNDRED).round_dp(2);
-    total_hidden_overhang_pct = total_hidden_overhang_pct.round_dp(2);
+    (rep_p, true_p, hid_p) = (
+        rep_p.min(HUNDRED).round_dp(2),
+        true_p.min(HUNDRED).round_dp(2),
+        hid_p.round_dp(2),
+    );
 
     let mut alerts = Vec::new();
+    let mut push = |k, sv, ti: String, dt: String| {
+        alerts.push(CorneringAlert {
+            kind: k,
+            severity: sv,
+            title: ti,
+            detail: dt,
+        })
+    };
 
-    // 1. Multi-Apex Clustering Score (0..35)
-    let cluster_bonus = if tier1_apex_count >= 3 {
+    let c_bon = if t1c >= 3 {
         dec!(8)
-    } else if apex_fund_count >= 3 {
-        dec!(4)
+    } else {
+        pick(acnt >= 3, dec!(4), ZERO)
+    };
+    let clus_sc = (w_sum * dec!(9) + c_bon).min(dec!(35)).round_dp(2);
+    if t1c >= 3 || (acnt >= 3 && true_p >= dec!(25)) {
+        push(
+            MultiApexCluster,
+            High,
+            format!("Multi-Apex Cluster: {acnt} specialists ({t1c} Tier-1)"),
+            format!(
+                "{acnt} Apex biotech specialists hold {true_p}% true economic ownership (reported: {rep_p}%)."
+            ),
+        );
+    }
+
+    let float_sc = true_p.min(dec!(30)).round_dp(2);
+    let blk_bon = if hid_p > ZERO {
+        (hid_p / dec!(2)).min(dec!(10)).round_dp(2)
     } else {
         ZERO
     };
-    let cluster_score = (weighted_apex_sum * dec!(9) + cluster_bonus)
-        .min(dec!(35))
-        .round_dp(2);
-
-    if tier1_apex_count >= 3 || (apex_fund_count >= 3 && total_true_economic_apex_pct >= dec!(25)) {
-        alerts.push(CorneringAlert {
-            kind: CorneringAlertKind::MultiApexCluster,
-            severity: CorneringAlertSeverity::High,
-            title: format!(
-                "Multi-Apex Cluster: {apex_fund_count} specialists ({tier1_apex_count} Tier-1)"
+    if hid_p >= dec!(5) {
+        push(
+            HiddenBlockerOverhang,
+            pick(hid_p >= dec!(10), High, Medium),
+            format!("Hidden Blocker Overhang: +{hid_p}%"),
+            format!(
+                "Pre-funded warrants / convertibles behind beneficial ownership blockers conceal {hid_p}% additional Apex economic ownership."
             ),
-            detail: format!(
-                "{apex_fund_count} Apex biotech specialists hold {total_true_economic_apex_pct}% true economic ownership (reported: {total_reported_apex_pct}%)."
-            ),
-        });
+        );
     }
 
-    // 2. True Economic Float Cornered Score (0..30)
-    let economic_float_score = total_true_economic_apex_pct.min(dec!(30)).round_dp(2);
-
-    // 3. Hidden Blocker Overhang Bonus (0..10)
-    let blocker_overhang_bonus = if total_hidden_overhang_pct > ZERO {
-        (total_hidden_overhang_pct / dec!(2))
-            .min(dec!(10))
-            .round_dp(2)
-    } else {
-        ZERO
-    };
-
-    if total_hidden_overhang_pct >= dec!(5) {
-        alerts.push(CorneringAlert {
-            kind: CorneringAlertKind::HiddenBlockerOverhang,
-            severity: if total_hidden_overhang_pct >= dec!(10) {
-                CorneringAlertSeverity::High
-            } else {
-                CorneringAlertSeverity::Medium
-            },
-            title: format!("Hidden Blocker Overhang: +{total_hidden_overhang_pct}%"),
-            detail: format!(
-                "Pre-funded warrants / convertibles behind beneficial ownership blockers conceal {total_hidden_overhang_pct}% additional Apex economic ownership."
-            ),
-        });
-    }
-
-    // 4. Financing Quality Delta (-25..+15)
-    let financing_assessments: Vec<FinancingQualityAssessment> = input
+    let fin_ass: Vec<_> = inp
         .financings
         .iter()
         .map(evaluate_financing_quality)
         .collect();
-
-    let raw_financing_delta: Decimal = financing_assessments.iter().map(|f| f.score_delta).sum();
-    let financing_score_delta = raw_financing_delta.clamp(dec!(-25), dec!(15)).round_dp(2);
-
-    for assessment in &financing_assessments {
-        match assessment.quality {
-            FinancingQuality::ApexZeroWarrantPremiumPipe => {
-                alerts.push(CorneringAlert {
-                    kind: CorneringAlertKind::ApexZeroWarrantPremiumPipe,
-                    severity: CorneringAlertSeverity::High,
-                    title: format!(
-                        "Apex Zero-Warrant Premium PIPE ({})",
-                        assessment.filing_date
-                    ),
-                    detail: assessment.rationale.clone(),
-                });
-            }
-            FinancingQuality::ToxicWarrantOverhang => {
-                alerts.push(CorneringAlert {
-                    kind: CorneringAlertKind::ToxicWarrantOverhang,
-                    severity: CorneringAlertSeverity::High,
-                    title: format!("Toxic Warrant Overhang ({})", assessment.filing_date),
-                    detail: assessment.rationale.clone(),
-                });
-            }
+    let fin_dl = fin_ass
+        .iter()
+        .map(|f| f.score_delta)
+        .sum::<Decimal>()
+        .clamp(dec!(-25), dec!(15))
+        .round_dp(2);
+    for a in &fin_ass {
+        let fd = a.filing_date;
+        match a.quality {
+            FinancingQuality::ApexZeroWarrantPremiumPipe => push(
+                CorneringAlertKind::ApexZeroWarrantPremiumPipe,
+                High,
+                format!("Apex Zero-Warrant Premium PIPE ({fd})"),
+                a.rationale.clone(),
+            ),
+            FinancingQuality::ToxicWarrantOverhang => push(
+                CorneringAlertKind::ToxicWarrantOverhang,
+                High,
+                format!("Toxic Warrant Overhang ({fd})"),
+                a.rationale.clone(),
+            ),
             _ => {}
         }
     }
 
-    // 5. Non-10b5-1 Executive Open-Market Form 4 Buy Bonus (0..15)
-    let mut qualifying_executive_buys = Vec::new();
-    let mut raw_exec_bonus = ZERO;
-    for buy in &input.insider_buys {
-        let effective_val = if buy.total_value_usd > ZERO {
-            buy.total_value_usd
+    let (mut ebuys, mut r_ex) = (Vec::new(), ZERO);
+    for b in &inp.insider_buys {
+        let val = if b.total_value_usd > ZERO {
+            b.total_value_usd
         } else {
-            (buy.shares_purchased.max(ZERO) * buy.price_per_share.max(ZERO)).round_dp(2)
+            (b.shares_purchased.max(ZERO) * b.price_per_share.max(ZERO)).round_dp(2)
         };
-        if !buy.is_open_market_purchase || buy.is_10b5_1_plan || effective_val <= ZERO {
+        if !b.is_open_market_purchase || b.is_10b5_1_plan || val <= ZERO {
             continue;
         }
-        let mut normalized = buy.clone();
-        normalized.total_value_usd = effective_val;
-        qualifying_executive_buys.push(normalized);
-
-        let pts = match buy.role {
+        ebuys.push(crate::domain::captable_forensics::InsiderBuyInput {
+            total_value_usd: val,
+            ..b.clone()
+        });
+        r_ex += match b.role {
             ExecutiveRole::Cmo | ExecutiveRole::Cso => dec!(8),
             ExecutiveRole::Ceo => dec!(6),
-            ExecutiveRole::Cfo | ExecutiveRole::BoardDirector | ExecutiveRole::OtherOfficer => {
-                dec!(3)
-            }
+            _ => dec!(3),
         };
-        raw_exec_bonus += pts;
     }
-    let executive_buy_bonus = raw_exec_bonus.min(dec!(15)).round_dp(2);
-
-    if !qualifying_executive_buys.is_empty() {
-        let high_signal = qualifying_executive_buys
-            .iter()
-            .any(|b| b.role.is_scientific_or_chief_exec());
-        let total_buy_usd: Decimal = qualifying_executive_buys
-            .iter()
-            .map(|b| b.total_value_usd)
-            .sum();
-        alerts.push(CorneringAlert {
-            kind: CorneringAlertKind::Non10b51ExecutiveOpenMarketBuy,
-            severity: if high_signal {
-                CorneringAlertSeverity::High
-            } else {
-                CorneringAlertSeverity::Medium
-            },
-            title: format!(
-                "{} Non-10b5-1 Executive Open-Market Buy(s)",
-                qualifying_executive_buys.len()
+    let ex_bon = r_ex.min(dec!(15)).round_dp(2);
+    if !ebuys.is_empty() {
+        let (sv, tot_u, el) = (
+            pick(
+                ebuys.iter().any(|b| b.role.is_scientific_or_chief_exec()),
+                High,
+                Medium,
             ),
-            detail: format!(
-                "Discretionary open-market Form 4 purchases totaling ${total_buy_usd} outside Rule 10b5-1 plans."
+            ebuys.iter().map(|b| b.total_value_usd).sum::<Decimal>(),
+            ebuys.len(),
+        );
+        push(
+            Non10b51ExecutiveOpenMarketBuy,
+            sv,
+            format!("{el} Non-10b5-1 Executive Open-Market Buy(s)"),
+            format!(
+                "Discretionary open-market Form 4 purchases totaling ${tot_u} outside Rule 10b5-1 plans."
             ),
-        });
+        );
     }
 
-    // 6. Change-in-Control (CIC) / Executive Retention 8-K Bonus (0..10)
-    let qualifying_cic_events: Vec<CicRetention8kInput> = input
+    let cic_evs: Vec<_> = inp
         .cic_8k_events
         .iter()
         .filter(|e| e.has_item_502 && e.is_cic_or_retention_agreement)
         .cloned()
         .collect();
-
-    let cic_8k_bonus = if qualifying_cic_events.is_empty() {
+    let cic_ac = cic_evs.iter().any(|e| e.accelerated_vesting_on_cic);
+    let cic_bon = if cic_evs.is_empty() {
         ZERO
     } else {
-        let any_accelerated = qualifying_cic_events
-            .iter()
-            .any(|e| e.accelerated_vesting_on_cic);
-        if any_accelerated { dec!(10) } else { dec!(6) }
+        pick(cic_ac, dec!(10), dec!(6))
+    };
+    if !cic_evs.is_empty() {
+        let det = pick(
+            cic_ac,
+            "Executive retention / Change-in-Control agreement with accelerated vesting detected in 8-K Item 5.02.",
+            "Executive retention / Change-in-Control agreement detected in 8-K Item 5.02.",
+        );
+        push(
+            CicRetention8kSignal,
+            pick(cic_ac, High, Medium),
+            format!(
+                "8-K Item 5.02 CIC / Retention Signal ({} filing(s))",
+                cic_evs.len()
+            ),
+            det.into(),
+        );
+    }
+
+    let score = (clus_sc + float_sc + blk_bon + fin_dl + ex_bon + cic_bon)
+        .clamp(ZERO, HUNDRED)
+        .round_dp(2);
+    let tier = if score >= dec!(75) {
+        ApexCornered
+    } else if score >= dec!(55) {
+        HighConvictionCluster
+    } else if score >= dec!(35) {
+        EmergingSpecialistInterest
+    } else {
+        pick(score >= dec!(15), Neutral, DilutiveOverhang)
     };
 
-    if !qualifying_cic_events.is_empty() {
-        let any_accelerated = qualifying_cic_events
-            .iter()
-            .any(|e| e.accelerated_vesting_on_cic);
-        alerts.push(CorneringAlert {
-            kind: CorneringAlertKind::CicRetention8kSignal,
-            severity: if any_accelerated {
-                CorneringAlertSeverity::High
-            } else {
-                CorneringAlertSeverity::Medium
-            },
-            title: format!(
-                "8-K Item 5.02 CIC / Retention Signal ({} filing(s))",
-                qualifying_cic_events.len()
-            ),
-            detail: if any_accelerated {
-                "Executive retention / Change-in-Control agreement with accelerated vesting detected in 8-K Item 5.02.".into()
-            } else {
-                "Executive retention / Change-in-Control agreement detected in 8-K Item 5.02.".into()
-            },
-        });
-    }
-
-    let raw_total = cluster_score
-        + economic_float_score
-        + blocker_overhang_bonus
-        + financing_score_delta
-        + executive_buy_bonus
-        + cic_8k_bonus;
-    let cornering_score = raw_total.clamp(ZERO, HUNDRED).round_dp(2);
-
-    let tier = classify_cornering_tier(cornering_score);
-
     CapTableCorneringReport {
-        ticker: input.ticker.clone(),
-        cornering_score,
+        ticker: inp.ticker.clone(),
+        cornering_score: score,
         tier,
-        apex_fund_count,
-        tier1_apex_count,
-        total_reported_apex_pct,
-        total_true_economic_apex_pct,
-        total_hidden_overhang_pct,
-        ownership_breakdown,
-        financing_assessments,
-        qualifying_executive_buys,
-        qualifying_cic_events,
+        apex_fund_count: acnt,
+        tier1_apex_count: t1c,
+        total_reported_apex_pct: rep_p,
+        total_true_economic_apex_pct: true_p,
+        total_hidden_overhang_pct: hid_p,
+        ownership_breakdown: brk,
+        financing_assessments: fin_ass,
+        qualifying_executive_buys: ebuys,
+        qualifying_cic_events: cic_evs,
         alerts,
         score_components: CorneringScoreComponents {
-            cluster_score,
-            economic_float_score,
-            blocker_overhang_bonus,
-            financing_score_delta,
-            executive_buy_bonus,
-            cic_8k_bonus,
+            cluster_score: clus_sc,
+            economic_float_score: float_sc,
+            blocker_overhang_bonus: blk_bon,
+            financing_score_delta: fin_dl,
+            executive_buy_bonus: ex_bon,
+            cic_8k_bonus: cic_bon,
         },
-    }
-}
-
-fn classify_cornering_tier(score: Decimal) -> CorneringTier {
-    if score >= dec!(75) {
-        CorneringTier::ApexCornered
-    } else if score >= dec!(55) {
-        CorneringTier::HighConvictionCluster
-    } else if score >= dec!(35) {
-        CorneringTier::EmergingSpecialistInterest
-    } else if score >= dec!(15) {
-        CorneringTier::Neutral
-    } else {
-        CorneringTier::DilutiveOverhang
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::domain::captable_forensics::{
+        BlockerCap, CicRetention8kInput, CorneringAlertKind as CK, InsiderBuyInput,
+    };
+    use crate::engine::test_fixtures::ymd as d;
     use std::collections::HashSet;
 
-    use rust_decimal::dec;
-
-    use super::*;
-    use crate::domain::captable_forensics::{BlockerCap, InsiderBuyInput};
-    use crate::engine::test_fixtures::ymd as d;
-
-    fn holding(
-        fund_name: &str,
+    fn hold(
+        nm: &str,
         cik: Option<&str>,
         form: &str,
-        common: Decimal,
-        pre_funded: Decimal,
+        com: Decimal,
+        pf: Decimal,
         cap: Option<BlockerCap>,
-        reported_pct: Option<Decimal>,
+        rep: Option<Decimal>,
     ) -> SpecialistHoldingInput {
         SpecialistHoldingInput {
-            fund_name: fund_name.into(),
+            fund_name: nm.into(),
             cik: cik.map(Into::into),
             reported_form: form.into(),
             filing_date: Some(d(2026, 2, 14)),
-            common_shares: common,
-            pre_funded_warrant_shares: pre_funded,
-            convertible_preferred_shares: Decimal::ZERO,
-            standard_warrant_shares: Decimal::ZERO,
+            common_shares: com,
+            pre_funded_warrant_shares: pf,
+            convertible_preferred_shares: ZERO,
+            standard_warrant_shares: ZERO,
             blocker_cap: cap,
-            reported_beneficial_pct: reported_pct,
+            reported_beneficial_pct: rep,
         }
     }
 
     fn fin(
         day: u32,
         form: &str,
-        price: Decimal,
-        prior: Decimal,
-        proceeds: Option<Decimal>,
-        warrant_pct: Decimal,
-        pre_funded_only: bool,
+        px: Decimal,
+        pri: Decimal,
+        pr: Option<Decimal>,
+        wp: Decimal,
+        pfo: bool,
     ) -> FinancingEventInput {
         FinancingEventInput {
             filing_date: d(2026, 3, day),
             form_type: form.into(),
-            offering_price: price,
-            prior_close_price: prior,
-            gross_proceeds_usd: proceeds,
-            warrant_coverage_pct: warrant_pct,
-            pre_funded_warrant_only: pre_funded_only,
+            offering_price: px,
+            prior_close_price: pri,
+            gross_proceeds_usd: pr,
+            warrant_coverage_pct: wp,
+            pre_funded_warrant_only: pfo,
             participating_funds: Vec::new(),
             accession_number: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn buy(
         day: u32,
-        name: &str,
+        nm: &str,
         role: ExecutiveRole,
-        shares: Decimal,
-        price: Decimal,
-        total: Decimal,
-        is_10b5_1: bool,
-        open_mkt: bool,
+        (sh, px, tot): (Decimal, Decimal, Decimal),
+        (p10, om): (bool, bool),
     ) -> InsiderBuyInput {
         InsiderBuyInput {
             filing_date: d(2026, 3, day),
-            insider_name: name.into(),
+            insider_name: nm.into(),
             role,
-            shares_purchased: shares,
-            price_per_share: price,
-            total_value_usd: total,
-            is_10b5_1_plan: is_10b5_1,
-            is_open_market_purchase: open_mkt,
+            shares_purchased: sh,
+            price_per_share: px,
+            total_value_usd: tot,
+            is_10b5_1_plan: p10,
+            is_open_market_purchase: om,
             accession_number: None,
         }
     }
@@ -656,19 +653,19 @@ mod tests {
     fn cic(
         day: u32,
         acc: &str,
-        has_item_502: bool,
-        accel: bool,
-        covered: Vec<ExecutiveRole>,
-        summary: &str,
+        i502: bool,
+        acc_v: bool,
+        roles: Vec<ExecutiveRole>,
+        sum: &str,
     ) -> CicRetention8kInput {
         CicRetention8kInput {
             filing_date: d(2026, 3, day),
             accession_number: acc.into(),
-            has_item_502,
+            has_item_502: i502,
             is_cic_or_retention_agreement: true,
-            accelerated_vesting_on_cic: accel,
-            covered_roles: covered,
-            summary: summary.into(),
+            accelerated_vesting_on_cic: acc_v,
+            covered_roles: roles,
+            summary: sum.into(),
         }
     }
 
@@ -678,41 +675,38 @@ mod tests {
         assert_eq!(funds.len(), 20);
         let mut ciks = HashSet::new();
         for f in &funds {
-            assert_eq!(
-                f.cik.len(),
-                10,
-                "CIK must be 10-digit zero-padded: {}",
-                f.cik
+            assert!(
+                f.cik.len() == 10
+                    && f.cik.chars().all(|c| c.is_ascii_digit())
+                    && ciks.insert(f.cik.clone())
+                    && f.weight > ZERO
             );
-            assert!(f.cik.chars().all(|c| c.is_ascii_digit()));
-            assert!(ciks.insert(f.cik.clone()), "duplicate CIK {}", f.cik);
-            assert!(f.weight > Decimal::ZERO);
         }
-        let baker = match_apex_specialist(Some("1263508"), "Unknown Entity").unwrap();
-        assert_eq!(
-            (baker.short_name.as_str(), baker.tier),
-            ("Baker Bros", ApexTier::Tier1Apex)
+        let (baker, bvf) = (
+            match_apex_specialist(Some("1263508"), "Unknown Entity").unwrap(),
+            match_apex_specialist(None, "Biotechnology Value Fund, L.P.").unwrap(),
         );
-        assert_eq!(
-            match_apex_specialist(None, "venBio Select Advisor LLC")
-                .unwrap()
-                .short_name,
-            "Avoro"
+        assert!(
+            baker.short_name == "Baker Bros"
+                && baker.tier == Tier1Apex
+                && match_apex_specialist(None, "venBio Select Advisor LLC")
+                    .unwrap()
+                    .short_name
+                    == "Avoro"
         );
-        let bvf = match_apex_specialist(None, "Biotechnology Value Fund, L.P.").unwrap();
-        assert_eq!(
-            (bvf.short_name.as_str(), bvf.tier),
-            ("BVF", ApexTier::Tier2Specialist)
+        assert!(
+            bvf.short_name == "BVF"
+                && bvf.tier == Tier2Specialist
+                && match_apex_specialist(None, "Generic Index Fund LLC").is_none()
         );
-        assert!(match_apex_specialist(None, "Generic Index Fund LLC").is_none());
     }
 
     #[test]
     fn blocker_warrant_math_unpacks_999_and_499_caps() {
-        let baker_holding = SpecialistHoldingInput {
+        let baker = SpecialistHoldingInput {
             convertible_preferred_shares: dec!(5_000_000),
             standard_warrant_shares: dec!(1_000_000),
-            ..holding(
+            ..hold(
                 "Baker Bros. Advisors LP",
                 Some("0001263508"),
                 "SC 13G/A",
@@ -722,34 +716,42 @@ mod tests {
                 Some(dec!(9.99)),
             )
         };
-        let res = compute_true_economic_ownership(&baker_holding, dec!(50_000_000));
-        assert_eq!(res.matched_apex_fund.as_deref(), Some("Baker Bros"));
-        assert_eq!(res.total_economic_shares, dec!(20_000_000));
-        assert_eq!(res.fully_diluted_economic_shares, dec!(21_000_000));
-        assert_eq!(res.true_economic_ownership_pct, dec!(30.77));
-        assert_eq!(res.reported_beneficial_pct, dec!(9.99));
-        assert_eq!(res.hidden_economic_overhang_pct, dec!(20.78));
-        assert!(res.blocker_cap_detected);
-
-        let ra_holding = holding(
-            "RA Capital Management, L.P.",
-            None,
-            "SC 13G",
-            dec!(2_000_000),
-            dec!(8_000_000),
-            Some(BlockerCap::Cap499),
-            None,
+        let res = compute_true_economic_ownership(&baker, dec!(50_000_000));
+        assert!(
+            res.matched_apex_fund.as_deref() == Some("Baker Bros")
+                && res.total_economic_shares == dec!(20_000_000)
+                && res.fully_diluted_economic_shares == dec!(21_000_000)
         );
-        let ra_res = compute_true_economic_ownership(&ra_holding, dec!(50_000_000));
-        assert_eq!(ra_res.reported_beneficial_pct, dec!(4.99));
-        assert_eq!(ra_res.true_economic_ownership_pct, dec!(17.24));
-        assert_eq!(ra_res.hidden_economic_overhang_pct, dec!(12.25));
-        assert!(ra_res.blocker_cap_detected);
+        assert!(
+            res.true_economic_ownership_pct == dec!(30.77)
+                && res.reported_beneficial_pct == dec!(9.99)
+                && res.hidden_economic_overhang_pct == dec!(20.78)
+                && res.blocker_cap_detected
+        );
+
+        let ra = compute_true_economic_ownership(
+            &hold(
+                "RA Capital Management, L.P.",
+                None,
+                "SC 13G",
+                dec!(2_000_000),
+                dec!(8_000_000),
+                Some(BlockerCap::Cap499),
+                None,
+            ),
+            dec!(50_000_000),
+        );
+        assert!(
+            ra.reported_beneficial_pct == dec!(4.99)
+                && ra.true_economic_ownership_pct == dec!(17.24)
+                && ra.hidden_economic_overhang_pct == dec!(12.25)
+                && ra.blocker_cap_detected
+        );
     }
 
     #[test]
     fn financing_quality_classifies_all_four_regimes() {
-        let pipe = FinancingEventInput {
+        let pipe = evaluate_financing_quality(&FinancingEventInput {
             participating_funds: vec!["RA Capital".into(), "Baker Bros".into()],
             ..fin(
                 10,
@@ -757,30 +759,31 @@ mod tests {
                 dec!(14.50),
                 dec!(13.00),
                 Some(dec!(150_000_000)),
-                Decimal::ZERO,
+                ZERO,
                 true,
             )
-        };
-        let a_pipe = evaluate_financing_quality(&pipe);
-        assert_eq!(a_pipe.quality, FinancingQuality::ApexZeroWarrantPremiumPipe);
-        assert_eq!(a_pipe.discount_or_premium_pct, dec!(11.54));
-        assert_eq!(a_pipe.apex_participant_count, 2);
-        assert_eq!(a_pipe.score_delta, dec!(15));
-
-        let a_clean = evaluate_financing_quality(&fin(
+        });
+        assert!(
+            pipe.quality == FinancingQuality::ApexZeroWarrantPremiumPipe
+                && pipe.discount_or_premium_pct == dec!(11.54)
+                && pipe.apex_participant_count == 2
+                && pipe.score_delta == dec!(15)
+        );
+        let clean = evaluate_financing_quality(&fin(
             12,
             "424B5",
             dec!(18.50),
             dec!(20.00),
             Some(dec!(200_000_000)),
-            Decimal::ZERO,
+            ZERO,
             false,
         ));
-        assert_eq!(a_clean.quality, FinancingQuality::CleanFollowOn);
-        assert_eq!(a_clean.discount_or_premium_pct, dec!(-7.50));
-        assert_eq!(a_clean.score_delta, dec!(6));
-
-        let a_neutral = evaluate_financing_quality(&fin(
+        assert!(
+            clean.quality == CleanFollowOn
+                && clean.discount_or_premium_pct == dec!(-7.50)
+                && clean.score_delta == dec!(6)
+        );
+        let neut = evaluate_financing_quality(&fin(
             15,
             "424B5",
             dec!(9.50),
@@ -789,10 +792,8 @@ mod tests {
             dec!(25),
             false,
         ));
-        assert_eq!(a_neutral.quality, FinancingQuality::NeutralOffering);
-        assert_eq!(a_neutral.score_delta, Decimal::ZERO);
-
-        let a_toxic = evaluate_financing_quality(&fin(
+        assert!(neut.quality == NeutralOffering && neut.score_delta == ZERO);
+        let tox = evaluate_financing_quality(&fin(
             20,
             "424B5",
             dec!(4.00),
@@ -801,62 +802,118 @@ mod tests {
             dec!(100),
             false,
         ));
-        assert_eq!(a_toxic.quality, FinancingQuality::ToxicWarrantOverhang);
-        assert_eq!(a_toxic.score_delta, dec!(-20));
+        assert!(
+            tox.quality == FinancingQuality::ToxicWarrantOverhang && tox.score_delta == dec!(-20)
+        );
     }
 
     #[test]
     fn multi_apex_cornering_with_cmo_buy_and_cic_8k_hits_apex_cornered() {
-        #[rustfmt::skip]
         let input = CapTableForensicsInput {
             ticker: "BIOX".into(),
             basic_shares_outstanding: dec!(40_000_000),
             holdings: vec![
-                holding("Baker Bros. Advisors LP", Some("0001263508"), "SC 13G/A", dec!(3_900_000), dec!(4_100_000), Some(BlockerCap::Cap999), Some(dec!(9.99))),
-                holding("RA Capital Management, L.P.", Some("0001346824"), "SC 13G", dec!(3_500_000), dec!(3_500_000), Some(BlockerCap::Cap999), Some(dec!(9.99))),
-                holding("EcoR1 Capital, LLC", Some("0001587114"), "SC 13G", dec!(2_000_000), dec!(2_400_000), Some(BlockerCap::Cap499), Some(dec!(4.99))),
+                hold(
+                    "Baker Bros. Advisors LP",
+                    Some("0001263508"),
+                    "SC 13G/A",
+                    dec!(3_900_000),
+                    dec!(4_100_000),
+                    Some(BlockerCap::Cap999),
+                    Some(dec!(9.99)),
+                ),
+                hold(
+                    "RA Capital Management, L.P.",
+                    Some("0001346824"),
+                    "SC 13G",
+                    dec!(3_500_000),
+                    dec!(3_500_000),
+                    Some(BlockerCap::Cap999),
+                    Some(dec!(9.99)),
+                ),
+                hold(
+                    "EcoR1 Capital, LLC",
+                    Some("0001587114"),
+                    "SC 13G",
+                    dec!(2_000_000),
+                    dec!(2_400_000),
+                    Some(BlockerCap::Cap499),
+                    Some(dec!(4.99)),
+                ),
             ],
             financings: vec![FinancingEventInput {
                 filing_date: d(2026, 1, 20),
                 participating_funds: vec!["Baker Bros".into(), "EcoR1".into()],
                 accession_number: Some("0001193125-26-012345".into()),
-                ..fin(20, "8-K", dec!(22.00), dec!(20.00), Some(dec!(180_000_000)), Decimal::ZERO, true)
+                ..fin(
+                    20,
+                    "8-K",
+                    dec!(22.00),
+                    dec!(20.00),
+                    Some(dec!(180_000_000)),
+                    ZERO,
+                    true,
+                )
             }],
             insider_buys: vec![
-                InsiderBuyInput { accession_number: Some("0001209191-26-000111".into()), ..buy(2, "Dr. Elena Vance", ExecutiveRole::Cmo, dec!(15_000), dec!(21.00), Decimal::ZERO, false, true) },
-                buy(3, "John Smith", ExecutiveRole::Ceo, dec!(5_000), dec!(21.50), dec!(107_500), true, true),
+                InsiderBuyInput {
+                    accession_number: Some("0001209191-26-000111".into()),
+                    ..buy(
+                        2,
+                        "Dr. Elena Vance",
+                        ExecutiveRole::Cmo,
+                        (dec!(15_000), dec!(21.00), ZERO),
+                        (false, true),
+                    )
+                },
+                buy(
+                    3,
+                    "John Smith",
+                    ExecutiveRole::Ceo,
+                    (dec!(5_000), dec!(21.50), dec!(107_500)),
+                    (true, true),
+                ),
             ],
-            cic_8k_events: vec![cic(18, "0001193125-26-099999", true, true, vec![ExecutiveRole::Ceo, ExecutiveRole::Cmo], "Amended executive CIC retention agreements with 100% single/double-trigger acceleration.")],
+            cic_8k_events: vec![cic(
+                18,
+                "0001193125-26-099999",
+                true,
+                true,
+                vec![ExecutiveRole::Ceo, ExecutiveRole::Cmo],
+                "Amended executive CIC retention agreements.",
+            )],
         };
-
-        let report = evaluate_captable_cornering(&input);
-        assert_eq!(report.apex_fund_count, 3);
-        assert_eq!(report.tier1_apex_count, 3);
-        assert_eq!(report.total_true_economic_apex_pct, dec!(38.80));
-        assert_eq!(report.total_reported_apex_pct, dec!(24.97));
-        assert_eq!(report.total_hidden_overhang_pct, dec!(13.83));
-        assert_eq!(report.qualifying_executive_buys.len(), 1);
-        assert_eq!(
-            report.qualifying_executive_buys[0].total_value_usd,
-            dec!(315_000.00)
+        let r = evaluate_captable_cornering(&input);
+        let c = &r.score_components;
+        assert!(
+            r.apex_fund_count == 3
+                && r.tier1_apex_count == 3
+                && r.total_true_economic_apex_pct == dec!(38.80)
+                && r.total_reported_apex_pct == dec!(24.97)
+                && r.total_hidden_overhang_pct == dec!(13.83)
         );
-        assert_eq!(report.qualifying_cic_events.len(), 1);
-        assert_eq!(report.score_components.cluster_score, dec!(35));
-        assert_eq!(report.score_components.economic_float_score, dec!(30));
-        assert_eq!(report.score_components.blocker_overhang_bonus, dec!(6.92));
-        assert_eq!(report.score_components.financing_score_delta, dec!(15));
-        assert_eq!(report.score_components.executive_buy_bonus, dec!(8));
-        assert_eq!(report.score_components.cic_8k_bonus, dec!(10));
-        assert_eq!(report.cornering_score, dec!(100));
-        assert_eq!(report.tier, CorneringTier::ApexCornered);
-        for kind in [
-            CorneringAlertKind::MultiApexCluster,
-            CorneringAlertKind::HiddenBlockerOverhang,
-            CorneringAlertKind::ApexZeroWarrantPremiumPipe,
-            CorneringAlertKind::Non10b51ExecutiveOpenMarketBuy,
-            CorneringAlertKind::CicRetention8kSignal,
+        assert!(
+            r.qualifying_executive_buys.len() == 1
+                && r.qualifying_executive_buys[0].total_value_usd == dec!(315_000.00)
+                && r.qualifying_cic_events.len() == 1
+        );
+        assert!(
+            c.cluster_score == dec!(35)
+                && c.economic_float_score == dec!(30)
+                && c.blocker_overhang_bonus == dec!(6.92)
+                && c.financing_score_delta == dec!(15)
+                && c.executive_buy_bonus == dec!(8)
+                && c.cic_8k_bonus == dec!(10)
+        );
+        assert!(r.cornering_score == dec!(100) && r.tier == ApexCornered);
+        for k in [
+            MultiApexCluster,
+            HiddenBlockerOverhang,
+            CK::ApexZeroWarrantPremiumPipe,
+            Non10b51ExecutiveOpenMarketBuy,
+            CicRetention8kSignal,
         ] {
-            assert!(report.alerts.iter().any(|a| a.kind == kind));
+            assert!(r.alerts.iter().any(|a| a.kind == k));
         }
     }
 
@@ -881,50 +938,95 @@ mod tests {
             insider_buys: vec![],
             cic_8k_events: vec![],
         };
-        let report = evaluate_captable_cornering(&input);
-        assert_eq!(report.cornering_score, Decimal::ZERO);
-        assert_eq!(report.tier, CorneringTier::DilutiveOverhang);
-        assert_eq!(report.score_components.financing_score_delta, dec!(-20));
+        let r = evaluate_captable_cornering(&input);
         assert!(
-            report
-                .alerts
-                .iter()
-                .any(|a| a.kind == CorneringAlertKind::ToxicWarrantOverhang)
+            r.cornering_score == ZERO
+                && r.tier == DilutiveOverhang
+                && r.score_components.financing_score_delta == dec!(-20)
         );
+        assert!(r.alerts.iter().any(|a| a.kind == CK::ToxicWarrantOverhang));
     }
 
     #[test]
     fn duplicate_apex_fund_entities_do_not_double_count_cluster_and_edge_cases() {
-        #[rustfmt::skip]
         let input = CapTableForensicsInput {
             ticker: "EDGE".into(),
             basic_shares_outstanding: dec!(100_000_000),
             holdings: vec![
-                holding("Baker Bros. Advisors LP", Some("0001263508"), "SC 13G", dec!(5_000_000), Decimal::ZERO, None, Some(dec!(5.00))),
-                holding("667, L.P.", None, "SC 13G", dec!(3_000_000), Decimal::ZERO, None, Some(dec!(3.00))),
+                hold(
+                    "Baker Bros. Advisors LP",
+                    Some("0001263508"),
+                    "SC 13G",
+                    dec!(5_000_000),
+                    ZERO,
+                    None,
+                    Some(dec!(5.00)),
+                ),
+                hold(
+                    "667, L.P.",
+                    None,
+                    "SC 13G",
+                    dec!(3_000_000),
+                    ZERO,
+                    None,
+                    Some(dec!(3.00)),
+                ),
             ],
             financings: vec![],
             insider_buys: vec![
-                buy(1, "Dr. CSO", ExecutiveRole::Cso, dec!(50_000), dec!(10.00), dec!(500_000), false, false),
-                buy(2, "Dr. CSO", ExecutiveRole::Cso, dec!(5_000), dec!(10.00), dec!(50_000), false, true),
-                buy(3, "Dr. CMO", ExecutiveRole::Cmo, dec!(5_000), dec!(10.00), dec!(50_000), false, true),
+                buy(
+                    1,
+                    "Dr. CSO",
+                    ExecutiveRole::Cso,
+                    (dec!(50_000), dec!(10.00), dec!(500_000)),
+                    (false, false),
+                ),
+                buy(
+                    2,
+                    "Dr. CSO",
+                    ExecutiveRole::Cso,
+                    (dec!(5_000), dec!(10.00), dec!(50_000)),
+                    (false, true),
+                ),
+                buy(
+                    3,
+                    "Dr. CMO",
+                    ExecutiveRole::Cmo,
+                    (dec!(5_000), dec!(10.00), dec!(50_000)),
+                    (false, true),
+                ),
             ],
             cic_8k_events: vec![
-                cic(4, "0001193125-26-000010", false, true, vec![ExecutiveRole::Ceo], "Non-5.02"),
-                cic(5, "0001193125-26-000011", true, false, vec![ExecutiveRole::Ceo], "Retention bonus"),
+                cic(
+                    4,
+                    "0001193125-26-000010",
+                    false,
+                    true,
+                    vec![ExecutiveRole::Ceo],
+                    "Non-5.02",
+                ),
+                cic(
+                    5,
+                    "0001193125-26-000011",
+                    true,
+                    false,
+                    vec![ExecutiveRole::Ceo],
+                    "Retention bonus",
+                ),
             ],
         };
-        let report = evaluate_captable_cornering(&input);
-        assert_eq!(report.apex_fund_count, 1);
-        assert_eq!(report.tier1_apex_count, 1);
-        assert_eq!(report.total_true_economic_apex_pct, dec!(8.00));
-        assert_eq!(report.qualifying_executive_buys.len(), 2);
-        assert_eq!(report.score_components.executive_buy_bonus, dec!(15));
-        assert_eq!(report.score_components.cic_8k_bonus, dec!(6));
+        let r = evaluate_captable_cornering(&input);
+        assert!(
+            r.apex_fund_count == 1
+                && r.tier1_apex_count == 1
+                && r.total_true_economic_apex_pct == dec!(8.00)
+                && r.qualifying_executive_buys.len() == 2
+                && r.score_components.executive_buy_bonus == dec!(15)
+                && r.score_components.cic_8k_bonus == dec!(6)
+        );
         assert_eq!(
-            compute_true_economic_ownership(&input.holdings[0], Decimal::ZERO)
-                .true_economic_ownership_pct,
-            Decimal::ZERO
+            compute_true_economic_ownership(&input.holdings[0], ZERO).true_economic_ownership_pct,
+            ZERO
         );
     }
 }

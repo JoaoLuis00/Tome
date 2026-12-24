@@ -8,7 +8,7 @@ use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::ids::AssetId;
 use crate::market_data::{AssetMetadata, MarketDataProvider, SearchResult};
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, opt_trimmed, require_asset};
 
 #[derive(Deserialize)]
 pub(super) struct SearchAssetsQuery {
@@ -69,91 +69,66 @@ pub(super) async fn lookup_asset<P: MarketDataProvider>(
             "query parameter `symbol` cannot be empty".into(),
         ));
     }
-    let meta = state.provider.lookup_asset(&query.symbol).await?;
-    Ok(Json(meta))
+    Ok(Json(state.provider.lookup_asset(&query.symbol).await?))
 }
 
 pub(super) async fn create_asset<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Json(req): Json<CreateAssetRequest>,
 ) -> Result<(StatusCode, Json<Asset>), ApiError> {
-    let symbol = req.symbol.trim();
-    if symbol.is_empty() {
-        return Err(ApiError::BadRequest("symbol cannot be empty".into()));
-    }
-
-    let asset = if req.no_lookup {
-        let mut missing = Vec::new();
-        if req.name.is_none() {
-            missing.push("name");
-        }
-        if req.exchange.is_none() {
-            missing.push("exchange");
-        }
-        if req.currency.is_none() {
-            missing.push("currency");
-        }
-        if req.asset_type.is_none() {
-            missing.push("asset_type");
-        }
+    let symbol = opt_trimmed(Some(&req.symbol))
+        .ok_or_else(|| ApiError::BadRequest("symbol cannot be empty".into()))?;
+    let mut a = if req.no_lookup {
+        let missing: Vec<_> = [
+            req.name.is_none().then_some("name"),
+            req.exchange.is_none().then_some("exchange"),
+            req.currency.is_none().then_some("currency"),
+            req.asset_type.is_none().then_some("asset_type"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if !missing.is_empty() {
             return Err(ApiError::BadRequest(format!(
                 "missing required fields when no_lookup is true: {}",
                 missing.join(", ")
             )));
         }
-
-        let mut a = Asset::new(
-            Ticker::new(symbol),
+        Asset::new(
+            Ticker::new(&symbol),
             req.name.unwrap(),
             req.exchange.unwrap(),
             req.currency.unwrap(),
             req.asset_type.unwrap(),
-        );
-        if let Some(ys) = req.yahoo_symbol {
-            a = a.with_yahoo_symbol(ys);
-        }
-        if let Some(isin) = req.isin {
-            a = a.with_isin(isin);
-        }
-        a
+        )
     } else {
-        let mut meta = state.provider.lookup_asset(symbol).await?;
-        if let Some(name) = req.name {
-            meta.name = name;
-        }
-        if let Some(exchange) = req.exchange {
-            meta.exchange = exchange;
-        }
-        if let Some(currency) = req.currency {
-            meta.currency = currency;
-        }
-        if let Some(asset_type) = req.asset_type {
-            meta.asset_type = asset_type;
-        }
-        let mut a = meta.into_asset();
-        if let Some(ys) = req.yahoo_symbol {
-            a = a.with_yahoo_symbol(ys);
-        }
-        if let Some(isin) = req.isin {
-            a = a.with_isin(isin);
-        }
-        a
+        let mut meta = state.provider.lookup_asset(&symbol).await?;
+        meta.name = req.name.unwrap_or(meta.name);
+        meta.exchange = req.exchange.unwrap_or(meta.exchange);
+        meta.currency = req.currency.unwrap_or(meta.currency);
+        meta.asset_type = req.asset_type.unwrap_or(meta.asset_type);
+        meta.into_asset()
     };
+    if let Some(ys) = req.yahoo_symbol {
+        a = a.with_yahoo_symbol(ys);
+    }
+    if let Some(isin) = req.isin {
+        a = a.with_isin(isin);
+    }
 
     let store = state.lock_store()?;
     if store
-        .find_asset_by_ticker_exchange(asset.ticker().as_str(), asset.exchange())?
+        .find_asset_by_ticker_exchange(a.ticker().as_str(), a.exchange())?
         .is_some()
     {
         return Err(ApiError::Conflict(format!(
             "asset {} ({}) already exists",
-            asset.ticker(),
-            asset.exchange()
+            a.ticker(),
+            a.exchange()
         )));
     }
-    store.upsert_asset(&asset)?;
-    Ok((StatusCode::CREATED, Json(asset)))
+    store.upsert_asset(&a)?;
+    Ok((StatusCode::CREATED, Json(a)))
 }
 
 pub(super) async fn get_asset<P: MarketDataProvider>(
@@ -161,10 +136,7 @@ pub(super) async fn get_asset<P: MarketDataProvider>(
     Path(id): Path<AssetId>,
 ) -> Result<Json<Asset>, ApiError> {
     let store = state.lock_store()?;
-    let asset = store
-        .get_asset(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {id} not found")))?;
-    Ok(Json(asset))
+    Ok(Json(require_asset(&store, id)?))
 }
 
 pub(super) async fn delete_asset<P: MarketDataProvider>(
@@ -172,12 +144,10 @@ pub(super) async fn delete_asset<P: MarketDataProvider>(
     Path(id): Path<AssetId>,
 ) -> Result<StatusCode, ApiError> {
     let store = state.lock_store()?;
-    if store.get_asset(id)?.is_none() {
-        return Err(ApiError::NotFound(format!("asset {id} not found")));
-    }
+    require_asset(&store, id)?;
     store.delete_asset(id).map_err(|err| match &err {
-        StorageError::Sqlite(rusqlite::Error::SqliteFailure(sqlite_err, _))
-            if sqlite_err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        StorageError::Sqlite(rusqlite::Error::SqliteFailure(se, _))
+            if se.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             ApiError::Conflict(format!(
                 "asset {id} cannot be deleted while referenced by transactions"

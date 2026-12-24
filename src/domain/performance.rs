@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::asset::Currency;
 
-/// Supported time windows for historical portfolio performance analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PerformanceRange {
@@ -46,7 +45,6 @@ impl PerformanceRange {
         }
     }
 
-    /// Resolves the effective window start date clamped to `[first_tx_date, end_date]`.
     pub fn start_date(self, first_tx_date: NaiveDate, end_date: NaiveDate) -> NaiveDate {
         let raw = match self {
             Self::Month1 => end_date - Duration::days(30),
@@ -60,7 +58,6 @@ impl PerformanceRange {
     }
 }
 
-/// Single daily valuation point along a portfolio's equity curve in `base_currency`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerformancePoint {
     pub date: NaiveDate,
@@ -80,7 +77,6 @@ pub struct PerformancePoint {
     pub twr_pct: Decimal,
 }
 
-/// Replayed historical performance series and return metrics for a portfolio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortfolioPerformance {
     pub base_currency: Currency,

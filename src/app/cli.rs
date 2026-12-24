@@ -16,6 +16,7 @@ mod research;
 mod tests;
 mod watchlist;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,10 @@ pub use args::{
 
 use format::{format_money, format_qty, short_id};
 
+const KEY_SEC_USER_AGENT: &str = "sec_user_agent";
+const ENV_SEC_USER_AGENT: &str = "TOME_SEC_USER_AGENT";
+const KEY_OPENFIGI_API_KEY: &str = "openfigi_api_key";
+const ENV_OPENFIGI_API_KEY: &str = "TOME_OPENFIGI_API_KEY";
 const DEFAULT_PORTFOLIO_NAME: &str = "Default";
 
 #[derive(Debug, Error)]
@@ -96,35 +101,25 @@ pub enum CliError {
     Io(#[from] std::io::Error),
 }
 
-impl From<StorageError> for CliError {
-    fn from(err: StorageError) -> Self {
-        CliError::Core(err.into())
-    }
+macro_rules! impl_core_from {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl From<$t> for CliError {
+                fn from(err: $t) -> Self {
+                    CliError::Core(err.into())
+                }
+            }
+        )*
+    };
 }
 
-impl From<TransactionError> for CliError {
-    fn from(err: TransactionError) -> Self {
-        CliError::Core(err.into())
-    }
-}
-
-impl From<AssetError> for CliError {
-    fn from(err: AssetError) -> Self {
-        CliError::Core(err.into())
-    }
-}
-
-impl From<EngineError> for CliError {
-    fn from(err: EngineError) -> Self {
-        CliError::Core(err.into())
-    }
-}
-
-impl From<MarketDataError> for CliError {
-    fn from(err: MarketDataError) -> Self {
-        CliError::Core(err.into())
-    }
-}
+impl_core_from!(
+    StorageError,
+    TransactionError,
+    AssetError,
+    EngineError,
+    MarketDataError,
+);
 
 /// Runs the CLI against the SQLite file specified by `--db` and Yahoo Finance.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
@@ -160,27 +155,37 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     {
         let addr = SocketAddr::new(host, port);
         println!("Tome API listening on http://{addr}");
-        if mock_providers {
-            let state = AppState::new(
-                store,
-                SyntheticMarketDataProvider,
-                Duration::minutes(ttl_mins),
-            );
-            server::serve_with_poller(addr, state, false).await?;
-        } else {
-            let provider = YahooFinanceProvider::new()?;
-            let research_services = ResearchServices::live();
-            let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
-                .with_research_services(research_services);
-            server::serve(addr, state).await?;
-        }
-        return Ok(());
+        return serve_with_mode(store, addr, ttl_mins, !mock_providers, !mock_providers).await;
     }
 
     let provider = YahooFinanceProvider::new()?;
     let research_services = ResearchServices::live();
     let mut stdout = std::io::stdout().lock();
     execute_with_research(cli, &store, &provider, &research_services, &mut stdout).await
+}
+
+async fn serve_with_mode(
+    store: Store,
+    addr: SocketAddr,
+    ttl_mins: i64,
+    live_providers: bool,
+    enable_poller: bool,
+) -> Result<(), CliError> {
+    let ttl = Duration::minutes(ttl_mins);
+    if live_providers {
+        let provider = YahooFinanceProvider::new()?;
+        let state =
+            AppState::new(store, provider, ttl).with_research_services(ResearchServices::live());
+        if enable_poller {
+            server::serve(addr, state).await?;
+        } else {
+            server::serve_with_poller(addr, state, false).await?;
+        }
+    } else {
+        let state = AppState::new(store, SyntheticMarketDataProvider, ttl);
+        server::serve_with_poller(addr, state, false).await?;
+    }
+    Ok(())
 }
 
 async fn run_demo(
@@ -212,27 +217,22 @@ async fn run_demo(
 
     println!("Tome Demo Mode listening on http://{addr}");
     match (&persist, &seeded) {
-        (None, Some(s)) => {
-            println!(
-                "  Storage:   in-memory (ephemeral; {} untouched)",
-                default_db.display()
-            );
+        (Some(p), None) => println!(
+            "  Storage:   {} (resumed existing demo DB; pass --reset to re-seed)",
+            p.display()
+        ),
+        (_, Some(s)) => {
+            if let Some(p) = &persist {
+                println!("  Storage:   {} (newly seeded)", p.display());
+            } else {
+                println!(
+                    "  Storage:   in-memory (ephemeral; {} untouched)",
+                    default_db.display()
+                );
+            }
             println!(
                 "  Seeded:    {} assets, {} transactions, {} programs, {} trial, {} readout, {} catalysts",
                 s.assets, s.transactions, s.programs, s.trials, s.readouts, s.catalysts
-            );
-        }
-        (Some(p), Some(s)) => {
-            println!("  Storage:   {} (newly seeded)", p.display());
-            println!(
-                "  Seeded:    {} assets, {} transactions, {} programs, {} trial, {} readout, {} catalysts",
-                s.assets, s.transactions, s.programs, s.trials, s.readouts, s.catalysts
-            );
-        }
-        (Some(p), None) => {
-            println!(
-                "  Storage:   {} (resumed existing demo DB; pass --reset to re-seed)",
-                p.display()
             );
         }
         (None, None) => {}
@@ -240,22 +240,11 @@ async fn run_demo(
 
     if live_providers {
         println!("  Providers: live Yahoo Finance & research APIs");
-        let provider = YahooFinanceProvider::new()?;
-        let research_services = ResearchServices::live();
-        let state = AppState::new(store, provider, Duration::minutes(ttl_mins))
-            .with_research_services(research_services);
-        server::serve_with_poller(addr, state, false).await?;
     } else {
         println!("  Providers: synthetic offline market data (no network calls)");
         prime_demo_market_cache(&store).await?;
-        let state = AppState::new(
-            store,
-            SyntheticMarketDataProvider,
-            Duration::minutes(ttl_mins),
-        );
-        server::serve_with_poller(addr, state, false).await?;
     }
-    Ok(())
+    serve_with_mode(store, addr, ttl_mins, live_providers, false).await
 }
 
 /// Core CLI dispatcher with injected store, market data provider, and output
@@ -619,6 +608,59 @@ fn validate_and_store_tx(store: &Store, tx: &Transaction) -> Result<(), CliError
     build_holdings(&existing)?;
     store.upsert_transaction(tx)?;
     Ok(())
+}
+
+pub(crate) fn dedupe_tickers(raw: Vec<String>) -> Result<Vec<String>, CliError> {
+    let mut seen = HashSet::new();
+    let unique: Vec<String> = raw
+        .into_iter()
+        .map(|t| t.trim().to_ascii_uppercase())
+        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+        .collect();
+    if unique.is_empty() {
+        return Err(CliError::InvalidInput(
+            "provide at least one ticker symbol".into(),
+        ));
+    }
+    Ok(unique)
+}
+
+pub(crate) fn truncate_opt<T>(items: &mut Vec<T>, limit: Option<usize>) {
+    if let Some(lim) = limit
+        && lim > 0
+        && items.len() > lim
+    {
+        items.truncate(lim);
+    }
+}
+
+pub(crate) fn resolve_env_or_setting(
+    store: &Store,
+    env_key: &str,
+    db_key: &str,
+) -> Result<Option<String>, CliError> {
+    if let Ok(val) = std::env::var(env_key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(store
+        .get_setting(db_key)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+pub(crate) fn resolve_sec_user_agent_cli(store: &Store) -> Result<String, CliError> {
+    resolve_env_or_setting(store, ENV_SEC_USER_AGENT, KEY_SEC_USER_AGENT)?.ok_or_else(|| {
+        CliError::Research(ResearchDataError::NotConfigured(
+            "SEC User-Agent is not configured. Set TOME_SEC_USER_AGENT or configure it in the web UI Settings.".into(),
+        ))
+    })
+}
+
+pub(crate) fn resolve_openfigi_key_cli(store: &Store) -> Result<Option<String>, CliError> {
+    resolve_env_or_setting(store, ENV_OPENFIGI_API_KEY, KEY_OPENFIGI_API_KEY)
 }
 
 fn resolve_transaction_id(

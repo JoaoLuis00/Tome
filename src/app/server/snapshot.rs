@@ -12,7 +12,7 @@ use crate::domain::portfolio::Portfolio;
 use crate::domain::position::{Position, PositionValuation};
 use crate::engine::portfolio_engine::{build_holdings, generate_snapshot};
 use crate::errors::{EngineError, MarketDataError};
-use crate::ids::{AssetId, PortfolioId};
+use crate::ids::PortfolioId;
 use crate::market_data::{FxRates, MarketData, MarketDataProvider, QuoteSummary};
 
 use super::{ApiError, AppState, require_portfolio};
@@ -45,15 +45,13 @@ pub(super) async fn get_holdings<P: MarketDataProvider>(
     let store = state.lock_store()?;
     let portfolio = require_portfolio(&store, portfolio_id)?;
     let txs = store.list_transactions(Some(portfolio_id), None)?;
-    let holdings = build_holdings(&txs)?;
-
-    let assets: HashMap<AssetId, Asset> = store
+    let assets: HashMap<_, _> = store
         .list_assets()?
         .into_iter()
         .map(|a| (a.id(), a))
         .collect();
 
-    let mut positions: Vec<HoldingEntry> = holdings
+    let mut positions: Vec<HoldingEntry> = build_holdings(&txs)?
         .into_iter()
         .filter(|(_, pos)| query.include_closed || pos.is_open())
         .map(|(id, pos)| {
@@ -69,14 +67,12 @@ pub(super) async fn get_holdings<P: MarketDataProvider>(
             })
         })
         .collect::<Result<_, _>>()?;
-
     positions.sort_by(|a, b| {
         a.asset
             .ticker()
             .cmp(b.asset.ticker())
             .then_with(|| a.asset.exchange().cmp(b.asset.exchange()))
     });
-
     Ok(Json(HoldingsResponse {
         portfolio,
         positions,
@@ -145,7 +141,6 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
         .or_else(|| query.ttl_mins.map(Duration::minutes))
         .unwrap_or(state.default_cache_ttl);
 
-    // Phase 1 (lock held briefly): read portfolio, transactions, assets, and cached quotes/FX.
     let (
         portfolio,
         txs,
@@ -155,21 +150,18 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
         price_misses,
         mut fx_rates,
         fx_misses,
-    ) = {
-        let store = state.lock_store()?;
-        let portfolio = require_portfolio(&store, portfolio_id)?;
+    ) = state.with_store(|store| {
+        let portfolio = require_portfolio(store, portfolio_id)?;
         let txs = store.list_transactions(Some(portfolio_id), None)?;
         let holdings = build_holdings(&txs)?;
-
-        let assets: HashMap<AssetId, Asset> = store
+        let assets: HashMap<_, _> = store
             .list_assets()?
             .into_iter()
             .map(|a| (a.id(), a))
             .collect();
-
         let open_assets: Vec<Asset> = holdings
             .iter()
-            .filter(|(_, pos)| pos.is_open())
+            .filter(|(_, p)| p.is_open())
             .map(|(id, _)| {
                 assets
                     .get(id)
@@ -178,35 +170,31 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
             })
             .collect::<Result<_, _>>()?;
 
-        let base_currency = portfolio.base_currency();
-        let mut needed_fx: HashSet<(Currency, Currency)> = HashSet::new();
-        for asset in &open_assets {
-            if asset.currency() != base_currency {
-                needed_fx.insert((asset.currency(), base_currency));
+        let base_ccy = portfolio.base_currency();
+        let mut needed_fx = HashSet::new();
+        for a in &open_assets {
+            if a.currency() != base_ccy {
+                needed_fx.insert((a.currency(), base_ccy));
             }
         }
         for tx in &txs {
             if tx.fx_rate().is_none()
-                && let Some(asset) = assets.get(&tx.asset_id())
-                && asset.currency() != base_currency
+                && let Some(a) = assets.get(&tx.asset_id())
+                && a.currency() != base_ccy
             {
-                needed_fx.insert((asset.currency(), base_currency));
+                needed_fx.insert((a.currency(), base_ccy));
             }
         }
 
         let now = Utc::now();
-        let mut market_data = HashMap::new();
-        let mut quote_summaries = HashMap::new();
-        let mut price_misses = Vec::new();
+        let (mut market_data, mut quote_summaries, mut price_misses) =
+            (HashMap::new(), HashMap::new(), Vec::new());
         for asset in open_assets {
-            if let Some(cached) = store.get_cached_quote(asset.market_symbol())?
-                && (query.offline || now - cached.as_of <= ttl)
+            if let Some(c) = store.get_cached_quote(asset.market_symbol())?
+                && (query.offline || now - c.as_of <= ttl)
             {
-                market_data.insert(
-                    asset.id(),
-                    MarketData::new(asset.id(), cached.price, cached.as_of),
-                );
-                quote_summaries.insert(asset.id(), cached);
+                market_data.insert(asset.id(), MarketData::new(asset.id(), c.price, c.as_of));
+                quote_summaries.insert(asset.id(), c);
                 continue;
             }
             if query.offline {
@@ -215,14 +203,13 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
             price_misses.push(asset);
         }
 
-        let mut fx_rates = FxRates::new();
-        let mut fx_misses = Vec::new();
+        let (mut fx_rates, mut fx_misses) = (FxRates::new(), Vec::new());
         for (from, to) in needed_fx {
-            let symbol = FxRates::yahoo_symbol(from, to);
-            if let Some(cached) = store.get_cached_price(&symbol)?
-                && (query.offline || now - cached.as_of <= ttl)
+            let sym = FxRates::yahoo_symbol(from, to);
+            if let Some(c) = store.get_cached_price(&sym)?
+                && (query.offline || now - c.as_of <= ttl)
             {
-                fx_rates.insert(from, to, cached.price);
+                fx_rates.insert(from, to, c.price);
                 continue;
             }
             if query.offline {
@@ -230,8 +217,7 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
             }
             fx_misses.push((from, to));
         }
-
-        (
+        Ok((
             portfolio,
             txs,
             assets,
@@ -240,31 +226,26 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
             price_misses,
             fx_rates,
             fx_misses,
-        )
-    };
+        ))
+    })?;
 
-    // Phase 2 (no lock held): fetch any cache misses concurrently from the provider.
     let provider = &state.provider;
-    let fetched_quotes: Vec<(Asset, QuoteSummary)> = if !price_misses.is_empty() {
-        let futures = price_misses.iter().map(|asset| async move {
-            let summary = provider.quote_summary(asset).await?;
-            Ok::<_, MarketDataError>((asset.clone(), summary))
-        });
-        let results = join_all(futures).await;
-        results
-            .into_iter()
-            .collect::<Result<Vec<_>, MarketDataError>>()?
+    let fetched_quotes = if !price_misses.is_empty() {
+        join_all(price_misses.iter().map(|a| async move {
+            Ok::<_, MarketDataError>((a.clone(), provider.quote_summary(a).await?))
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
     };
-
     let fetched_fx = if !fx_misses.is_empty() {
-        state.provider.fx_rates(&fx_misses).await?
+        provider.fx_rates(&fx_misses).await?
     } else {
         FxRates::new()
     };
 
-    // Phase 3 (lock held briefly): persist fetched quotes/FX into SQLite cache.
     if !fetched_quotes.is_empty() || !fx_misses.is_empty() {
         let store = state.lock_store()?;
         for (asset, summary) in fetched_quotes {
@@ -278,8 +259,7 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
         let fetched_at = Utc::now();
         for (from, to) in &fx_misses {
             if let Some(rate) = fetched_fx.rate(*from, *to) {
-                let symbol = FxRates::yahoo_symbol(*from, *to);
-                store.upsert_cached_price(&symbol, rate, fetched_at)?;
+                store.upsert_cached_price(&FxRates::yahoo_symbol(*from, *to), rate, fetched_at)?;
                 fx_rates.insert(*from, *to, rate);
             }
         }
@@ -292,7 +272,6 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
         &market_data,
         &fx_rates,
     )?;
-
     let total_mv = snapshot.total_market_value();
     let mut positions: Vec<SnapshotPositionEntry> = snapshot
         .positions()
@@ -320,7 +299,6 @@ pub(super) async fn get_snapshot<P: MarketDataProvider>(
             })
         })
         .collect::<Result<_, _>>()?;
-
     positions.sort_by(|a, b| {
         a.asset
             .ticker()

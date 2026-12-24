@@ -132,6 +132,7 @@ pub(crate) use ticker_resolution::{NameTickerLookup, ensure_sec_company_director
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -140,7 +141,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Duration;
-use serde::Serialize;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -976,10 +978,98 @@ fn embedded_file_response(path: &str, mime: &'static str, bytes: &'static [u8]) 
 
 // ---- Shared Helpers ----
 
+pub(super) fn require_row<T>(
+    opt: Option<T>,
+    what: &str,
+    id: impl std::fmt::Display,
+) -> Result<T, ApiError> {
+    opt.ok_or_else(|| ApiError::NotFound(format!("{what} {id} not found")))
+}
+
+pub(super) fn require_asset(store: &Store, id: AssetId) -> Result<Asset, ApiError> {
+    require_row(store.get_asset(id)?, "asset", id)
+}
+
+pub(super) fn ensure_asset(store: &Store, id: AssetId) -> Result<(), ApiError> {
+    require_asset(store, id).map(|_| ())
+}
+
+pub(super) fn deleted_or_404(
+    deleted: bool,
+    what: &str,
+    id: impl std::fmt::Display,
+) -> Result<StatusCode, ApiError> {
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("{what} {id} not found")))
+    }
+}
+
+pub(super) fn opt_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(super) fn validate_optional_http_url(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(trimmed) = opt_trimmed(raw) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(ApiError::BadRequest(
+            "url must start with http:// or https://".into(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+pub(super) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+pub(super) fn deserialize_opt_decimal<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Decimal::from_str(trimmed)
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        Some(serde_json::Value::Number(n)) => Decimal::from_str(&n.to_string())
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected decimal string or number, got {other}"
+        ))),
+    }
+}
+
+pub(super) fn deserialize_req_decimal<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_opt_decimal(deserializer)?
+        .ok_or_else(|| serde::de::Error::custom("missing required decimal value"))
+}
+
 fn require_portfolio(store: &Store, id: PortfolioId) -> Result<Portfolio, ApiError> {
-    store
-        .get_portfolio(id)?
-        .ok_or_else(|| ApiError::NotFound(format!("portfolio {id} not found")))
+    require_row(store.get_portfolio(id)?, "portfolio", id)
 }
 
 fn ensure_portfolio_exists(store: &Store, id: PortfolioId) -> Result<(), ApiError> {

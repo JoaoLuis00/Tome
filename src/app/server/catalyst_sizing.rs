@@ -1,6 +1,3 @@
-//! Phase 8A REST handlers: Reverse-Implied MoA Valuation, Financing Traps,
-//! Binary Catalyst Payoff/Sizing, and Binary Risk Settings (Feature #3).
-
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -25,12 +22,9 @@ use crate::market_data::MarketDataProvider;
 
 use super::clinical_evidence::assemble_asset_program_evidence;
 use super::pipeline::load_cached_usd_fx_rates;
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, require_asset};
 
-pub(super) fn routes<P>() -> Router<AppState<P>>
-where
-    P: MarketDataProvider + Send + Sync + 'static,
-{
+pub(super) fn routes<P: MarketDataProvider + Send + Sync + 'static>() -> Router<AppState<P>> {
     Router::new()
         .route(
             "/api/assets/{id}/catalyst-risk",
@@ -52,19 +46,13 @@ pub(crate) struct AssetCatalystRiskResponse {
     pub smart_money_filing_age_days: Option<i64>,
 }
 
-/// Pure SQLite-cached assembly shared by the REST endpoint and CLI `tome research risk`.
 pub(crate) fn build_asset_catalyst_risk(
     store: &Store,
     asset_id: AssetId,
     today: NaiveDate,
 ) -> Result<AssetCatalystRiskResponse, ApiError> {
-    let asset = store
-        .get_asset(asset_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("asset {asset_id} not found")))?;
-
-    let db_settings = store.list_settings()?;
-    let settings = parse_binary_risk_settings(&db_settings);
-
+    let asset = require_asset(store, asset_id)?;
+    let settings = parse_binary_risk_settings(&store.list_settings()?);
     let programs = store.list_drug_programs(asset_id)?;
     let evidence = assemble_asset_program_evidence(store, asset_id, &programs)?;
     let financials = store.get_biotech_financials(asset_id)?;
@@ -79,21 +67,19 @@ pub(crate) fn build_asset_catalyst_risk(
     let filings = store.list_sec_filings(asset_id, None, Some(100))?;
     let revisions = store.list_trial_revisions_for_asset(asset_id)?;
     let fx = load_cached_usd_fx_rates(store)?;
-
     let quote = store.get_cached_quote(asset.market_symbol())?;
-    let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
-    let mcap_raw = fundamentals
-        .as_ref()
+    let mcap_raw = store
+        .get_cached_fundamentals(asset.market_symbol())?
         .and_then(|f| f.market_cap)
         .map(Decimal::from);
-    let (effective_mcap, _) =
+    let (eff_mcap, _) =
         resolve_pro_forma_market_cap(mcap_raw, quote.as_ref().map(|q| q.price), runway.as_ref());
-    let mcap_usd = effective_mcap.and_then(|m| {
+    let mcap_usd = eff_mcap.and_then(|m| {
         fx.rate(asset.currency(), Currency::Usd)
             .map(|r| (m * r).round_dp(2))
     });
     let ev_usd = compute_enterprise_value_usd(
-        effective_mcap,
+        eff_mcap,
         asset.currency(),
         runway.as_ref().and_then(|r| r.total_cash),
         runway.as_ref().and_then(|r| r.total_debt),
@@ -103,7 +89,6 @@ pub(crate) fn build_asset_catalyst_risk(
             .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
         &fx,
     );
-
     let implied_valuation = solve_implied_moa_valuation(
         ev_usd,
         runway.as_ref(),
@@ -114,8 +99,7 @@ pub(crate) fn build_asset_catalyst_risk(
         today,
         &settings,
     );
-
-    let catalyst_payoffs: Vec<CatalystPayoffProfile> = catalysts
+    let catalyst_payoffs: Vec<_> = catalysts
         .iter()
         .filter(|c| c.outcome == CatalystOutcome::Upcoming)
         .map(|cat| {
@@ -133,24 +117,21 @@ pub(crate) fn build_asset_catalyst_risk(
             )
         })
         .collect();
-
     let smart_money_filing_age_days = store
         .list_all_fund_13f_filings()?
         .into_iter()
         .map(|f| f.filing_date)
         .max()
         .map(|d| (today - d).num_days().max(0));
-
     let fund_counts = super::funds::compute_matrix_fund_counts(
         store,
-        &[(asset_id, asset.ticker().as_str().to_string())],
+        &[(asset_id, asset.ticker().as_str().into())],
     )?;
     let added_count = fund_counts.get(&asset_id).map_or(0, |(_, a)| *a);
     let top_flags = catalyst_payoffs
         .first()
         .map(|p| p.financing_flags.as_slice())
         .unwrap_or(&[]);
-
     let mispricing_signals = detect_mispricing_signals(
         ev_usd,
         &implied_valuation,
@@ -158,7 +139,6 @@ pub(crate) fn build_asset_catalyst_risk(
         added_count,
         smart_money_filing_age_days,
     );
-
     Ok(AssetCatalystRiskResponse {
         asset_id,
         settings,
@@ -173,18 +153,19 @@ async fn get_asset_catalyst_risk<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<AssetCatalystRiskResponse>, ApiError> {
-    let today = Utc::now().date_naive();
     let store = state.lock_store()?;
-    let resp = build_asset_catalyst_risk(&store, asset_id, today)?;
-    Ok(Json(resp))
+    Ok(Json(build_asset_catalyst_risk(
+        &store,
+        asset_id,
+        Utc::now().date_naive(),
+    )?))
 }
 
 async fn get_binary_risk_settings<P: MarketDataProvider>(
     State(state): State<AppState<P>>,
 ) -> Result<Json<BinaryRiskSettings>, ApiError> {
     let store = state.lock_store()?;
-    let db = store.list_settings()?;
-    Ok(Json(parse_binary_risk_settings(&db)))
+    Ok(Json(parse_binary_risk_settings(&store.list_settings()?)))
 }
 
 #[derive(Deserialize)]
@@ -213,7 +194,6 @@ async fn put_binary_risk_settings<P: MarketDataProvider>(
         current.max_binary_loss_pct = v.round_dp(2);
     }
     validate_binary_risk_settings(&current).map_err(ApiError::BadRequest)?;
-
     store.set_setting(
         SETTING_POST_MISS_CASH_HAIRCUT_PCT,
         &current.post_miss_cash_haircut_pct.to_string(),
@@ -226,6 +206,5 @@ async fn put_binary_risk_settings<P: MarketDataProvider>(
         SETTING_MAX_BINARY_LOSS_PCT,
         &current.max_binary_loss_pct.to_string(),
     )?;
-
     Ok(Json(current))
 }

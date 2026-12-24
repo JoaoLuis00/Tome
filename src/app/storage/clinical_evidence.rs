@@ -1,29 +1,14 @@
-//! Phase 7C SQLite persistence: `trial_readouts`,
-//! `program_translational_matrix`, and `fda_drug_labels`.
-
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
-use rust_decimal::Decimal;
+use rusqlite::params;
 
-use crate::app::storage::{StorageError, Store, invalid, parse_dt, parse_opt_date};
-use crate::domain::clinical_evidence::{
-    FdaDrugLabel, ReadoutAnalysisPopulation, ReadoutArmResult, ReadoutEndpointType, ReadoutSource,
-    TranslationalAssessment, TrialReadout,
+use crate::app::storage::{
+    StorageError, Store, col_bool, col_dt, col_json, col_opt_date, col_opt_dec, col_opt_parse,
+    col_opt_u8, col_parse, fmt_opt_date, to_json,
 };
+use crate::domain::clinical_evidence::{FdaDrugLabel, TranslationalAssessment, TrialReadout};
 use crate::ids::{AssetId, ClinicalTrialId, DrugProgramId, FdaLabelId, TrialReadoutId};
-
-fn parse_opt_decimal(s: Option<String>) -> Result<Option<Decimal>, StorageError> {
-    s.filter(|v| !v.trim().is_empty())
-        .map(|v| Decimal::from_str(&v).map_err(invalid))
-        .transpose()
-}
-
-fn parse_opt_u8(val: Option<i64>) -> Result<Option<u8>, StorageError> {
-    val.map(|n| u8::try_from(n).map_err(invalid)).transpose()
-}
 
 const SELECT_READOUT_COLS: &str = "id, trial_id, asset_id, program_id, title, readout_date, \
     source, source_url, is_interim, primary_endpoint_name, endpoint_type, analysis_population, \
@@ -31,69 +16,34 @@ const SELECT_READOUT_COLS: &str = "id, trial_id, asset_id, program_id, title, re
     alpha_threshold, multiplicity_adjusted, primary_endpoint_met, arms_json, raw_notes, \
     created_at, updated_at";
 
-fn parse_readout_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<TrialReadout, StorageError>> {
-    let id_str: String = row.get(0)?;
-    let trial_id_str: String = row.get(1)?;
-    let asset_id_str: String = row.get(2)?;
-    let program_id_str: Option<String> = row.get(3)?;
-    let title: String = row.get(4)?;
-    let readout_date_str: Option<String> = row.get(5)?;
-    let source_str: String = row.get(6)?;
-    let source_url: Option<String> = row.get(7)?;
-    let is_interim: i64 = row.get(8)?;
-    let primary_endpoint_name: String = row.get(9)?;
-    let endpoint_type_str: String = row.get(10)?;
-    let population_str: String = row.get(11)?;
-    let effect_size_label: String = row.get(12)?;
-    let hr_str: Option<String> = row.get(13)?;
-    let ci_lo_str: Option<String> = row.get(14)?;
-    let ci_hi_str: Option<String> = row.get(15)?;
-    let p_val_str: Option<String> = row.get(16)?;
-    let p_nominal: i64 = row.get(17)?;
-    let alpha_str: Option<String> = row.get(18)?;
-    let mult_adj: i64 = row.get(19)?;
-    let ep_met: Option<i64> = row.get(20)?;
-    let arms_json: String = row.get(21)?;
-    let raw_notes: String = row.get(22)?;
-    let created_str: String = row.get(23)?;
-    let updated_str: String = row.get(24)?;
-
-    Ok((|| {
-        let arms: Vec<ReadoutArmResult> = serde_json::from_str(&arms_json).map_err(invalid)?;
-        Ok(TrialReadout {
-            id: TrialReadoutId::from_str(&id_str).map_err(invalid)?,
-            trial_id: ClinicalTrialId::from_str(&trial_id_str).map_err(invalid)?,
-            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
-            program_id: program_id_str
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| DrugProgramId::from_str(&s).map_err(invalid))
-                .transpose()?,
-            title,
-            readout_date: parse_opt_date(readout_date_str)?,
-            source: ReadoutSource::from_str(&source_str).map_err(invalid)?,
-            source_url,
-            is_interim: is_interim != 0,
-            primary_endpoint_name,
-            endpoint_type: ReadoutEndpointType::from_str(&endpoint_type_str).map_err(invalid)?,
-            analysis_population: ReadoutAnalysisPopulation::from_str(&population_str)
-                .map_err(invalid)?,
-            effect_size_label,
-            hazard_ratio: parse_opt_decimal(hr_str)?,
-            ci_lower: parse_opt_decimal(ci_lo_str)?,
-            ci_upper: parse_opt_decimal(ci_hi_str)?,
-            p_value: parse_opt_decimal(p_val_str)?,
-            p_value_is_nominal: p_nominal != 0,
-            alpha_threshold: parse_opt_decimal(alpha_str)?,
-            multiplicity_adjusted: mult_adj != 0,
-            primary_endpoint_met: ep_met.map(|v| v != 0),
-            arms,
-            raw_notes,
-            created_at: parse_dt(&created_str)?,
-            updated_at: parse_dt(&updated_str)?,
-        })
-    })())
+fn parse_readout_row(r: &rusqlite::Row<'_>) -> Result<TrialReadout, StorageError> {
+    Ok(TrialReadout {
+        id: col_parse(r, 0)?,
+        trial_id: col_parse(r, 1)?,
+        asset_id: col_parse(r, 2)?,
+        program_id: col_opt_parse(r, 3)?,
+        title: r.get(4)?,
+        readout_date: col_opt_date(r, 5)?,
+        source: col_parse(r, 6)?,
+        source_url: r.get(7)?,
+        is_interim: col_bool(r, 8)?,
+        primary_endpoint_name: r.get(9)?,
+        endpoint_type: col_parse(r, 10)?,
+        analysis_population: col_parse(r, 11)?,
+        effect_size_label: r.get(12)?,
+        hazard_ratio: col_opt_dec(r, 13)?,
+        ci_lower: col_opt_dec(r, 14)?,
+        ci_upper: col_opt_dec(r, 15)?,
+        p_value: col_opt_dec(r, 16)?,
+        p_value_is_nominal: col_bool(r, 17)?,
+        alpha_threshold: col_opt_dec(r, 18)?,
+        multiplicity_adjusted: col_bool(r, 19)?,
+        primary_endpoint_met: r.get::<_, Option<i64>>(20)?.map(|v| v != 0),
+        arms: col_json(r, 21)?,
+        raw_notes: r.get(22)?,
+        created_at: col_dt(r, 23)?,
+        updated_at: col_dt(r, 24)?,
+    })
 }
 
 const SELECT_TRANSLATIONAL_COLS: &str = "program_id, asset_id, \
@@ -103,40 +53,22 @@ const SELECT_TRANSLATIONAL_COLS: &str = "program_id, asset_id, \
     human_genetics_score, human_genetics_notes, \
     safety_margin_score, safety_margin_notes, updated_at";
 
-fn parse_translational_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<TranslationalAssessment, StorageError>> {
-    let program_id_str: String = row.get(0)?;
-    let asset_id_str: String = row.get(1)?;
-    let species_score: Option<i64> = row.get(2)?;
-    let species_notes: String = row.get(3)?;
-    let pk_pd_score: Option<i64> = row.get(4)?;
-    let pk_pd_notes: String = row.get(5)?;
-    let bio_score: Option<i64> = row.get(6)?;
-    let bio_notes: String = row.get(7)?;
-    let gen_score: Option<i64> = row.get(8)?;
-    let gen_notes: String = row.get(9)?;
-    let safety_score: Option<i64> = row.get(10)?;
-    let safety_notes: String = row.get(11)?;
-    let updated_str: String = row.get(12)?;
-
-    Ok((|| {
-        Ok(TranslationalAssessment {
-            program_id: DrugProgramId::from_str(&program_id_str).map_err(invalid)?,
-            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
-            species_homology_score: parse_opt_u8(species_score)?,
-            species_homology_notes: species_notes,
-            pk_pd_engagement_score: parse_opt_u8(pk_pd_score)?,
-            pk_pd_engagement_notes: pk_pd_notes,
-            biomarker_bridge_score: parse_opt_u8(bio_score)?,
-            biomarker_bridge_notes: bio_notes,
-            human_genetics_score: parse_opt_u8(gen_score)?,
-            human_genetics_notes: gen_notes,
-            safety_margin_score: parse_opt_u8(safety_score)?,
-            safety_margin_notes: safety_notes,
-            updated_at: parse_dt(&updated_str)?,
-        })
-    })())
+fn parse_translational_row(r: &rusqlite::Row<'_>) -> Result<TranslationalAssessment, StorageError> {
+    Ok(TranslationalAssessment {
+        program_id: col_parse(r, 0)?,
+        asset_id: col_parse(r, 1)?,
+        species_homology_score: col_opt_u8(r, 2)?,
+        species_homology_notes: r.get(3)?,
+        pk_pd_engagement_score: col_opt_u8(r, 4)?,
+        pk_pd_engagement_notes: r.get(5)?,
+        biomarker_bridge_score: col_opt_u8(r, 6)?,
+        biomarker_bridge_notes: r.get(7)?,
+        human_genetics_score: col_opt_u8(r, 8)?,
+        human_genetics_notes: r.get(9)?,
+        safety_margin_score: col_opt_u8(r, 10)?,
+        safety_margin_notes: r.get(11)?,
+        updated_at: col_dt(r, 12)?,
+    })
 }
 
 const SELECT_FDA_LABEL_COLS: &str = "id, program_id, asset_id, set_id, brand_name, generic_name, \
@@ -145,81 +77,48 @@ const SELECT_FDA_LABEL_COLS: &str = "id, program_id, asset_id, set_id, brand_nam
     clinical_pharmacology, clinical_studies, dosage_and_administration, \
     effective_time, is_soc_benchmark, notes, fetched_at, created_at, updated_at";
 
-fn parse_fda_label_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<FdaDrugLabel, StorageError>> {
-    let id_str: String = row.get(0)?;
-    let program_id_str: String = row.get(1)?;
-    let asset_id_str: String = row.get(2)?;
-    let set_id: String = row.get(3)?;
-    let brand_name: String = row.get(4)?;
-    let generic_name: String = row.get(5)?;
-    let manufacturer: Option<String> = row.get(6)?;
-    let application_number: Option<String> = row.get(7)?;
-    let pharm_class_json: String = row.get(8)?;
-    let route_json: String = row.get(9)?;
-    let indications_and_usage: Option<String> = row.get(10)?;
-    let boxed_warning: Option<String> = row.get(11)?;
-    let has_boxed_warning: i64 = row.get(12)?;
-    let warnings_and_cautions: Option<String> = row.get(13)?;
-    let adverse_reactions_summary: Option<String> = row.get(14)?;
-    let clinical_pharmacology: Option<String> = row.get(15)?;
-    let clinical_studies: Option<String> = row.get(16)?;
-    let dosage_and_administration: Option<String> = row.get(17)?;
-    let effective_time: Option<String> = row.get(18)?;
-    let is_soc_benchmark: i64 = row.get(19)?;
-    let notes: String = row.get(20)?;
-    let fetched_str: String = row.get(21)?;
-    let created_str: String = row.get(22)?;
-    let updated_str: String = row.get(23)?;
-
-    Ok((|| {
-        let pharm_class: Vec<String> = serde_json::from_str(&pharm_class_json).map_err(invalid)?;
-        let route: Vec<String> = serde_json::from_str(&route_json).map_err(invalid)?;
-        Ok(FdaDrugLabel {
-            id: FdaLabelId::from_str(&id_str).map_err(invalid)?,
-            program_id: DrugProgramId::from_str(&program_id_str).map_err(invalid)?,
-            asset_id: AssetId::from_str(&asset_id_str).map_err(invalid)?,
-            set_id,
-            brand_name,
-            generic_name,
-            manufacturer,
-            application_number,
-            pharm_class,
-            route,
-            indications_and_usage,
-            boxed_warning,
-            has_boxed_warning: has_boxed_warning != 0,
-            warnings_and_cautions,
-            adverse_reactions_summary,
-            clinical_pharmacology,
-            clinical_studies,
-            dosage_and_administration,
-            effective_time,
-            is_soc_benchmark: is_soc_benchmark != 0,
-            notes,
-            fetched_at: parse_dt(&fetched_str)?,
-            created_at: parse_dt(&created_str)?,
-            updated_at: parse_dt(&updated_str)?,
-        })
-    })())
+fn parse_fda_label_row(r: &rusqlite::Row<'_>) -> Result<FdaDrugLabel, StorageError> {
+    Ok(FdaDrugLabel {
+        id: col_parse(r, 0)?,
+        program_id: col_parse(r, 1)?,
+        asset_id: col_parse(r, 2)?,
+        set_id: r.get(3)?,
+        brand_name: r.get(4)?,
+        generic_name: r.get(5)?,
+        manufacturer: r.get(6)?,
+        application_number: r.get(7)?,
+        pharm_class: col_json(r, 8)?,
+        route: col_json(r, 9)?,
+        indications_and_usage: r.get(10)?,
+        boxed_warning: r.get(11)?,
+        has_boxed_warning: col_bool(r, 12)?,
+        warnings_and_cautions: r.get(13)?,
+        adverse_reactions_summary: r.get(14)?,
+        clinical_pharmacology: r.get(15)?,
+        clinical_studies: r.get(16)?,
+        dosage_and_administration: r.get(17)?,
+        effective_time: r.get(18)?,
+        is_soc_benchmark: col_bool(r, 19)?,
+        notes: r.get(20)?,
+        fetched_at: col_dt(r, 21)?,
+        created_at: col_dt(r, 22)?,
+        updated_at: col_dt(r, 23)?,
+    })
 }
 
-impl Store {
-    // ── Trial Readouts ──────────────────────────────────────────────────────
+const READOUT_ORDER: &str =
+    "COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC";
+const FDA_ORDER: &str = "is_soc_benchmark DESC, has_boxed_warning DESC, brand_name ASC";
 
+impl Store {
     pub fn list_trial_readouts(
         &self,
         trial_id: ClinicalTrialId,
     ) -> Result<Vec<TrialReadout>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
-             WHERE trial_id = ?1 \
-             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
+            "SELECT {SELECT_READOUT_COLS} FROM trial_readouts WHERE trial_id = ?1 ORDER BY {READOUT_ORDER}"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![trial_id.to_string()], parse_readout_row)?;
-        rows.map(|r| r?).collect()
+        self.query_all(&sql, params![trial_id.to_string()], parse_readout_row)
     }
 
     pub fn list_asset_readouts(
@@ -227,68 +126,51 @@ impl Store {
         asset_id: AssetId,
     ) -> Result<Vec<TrialReadout>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
-             WHERE asset_id = ?1 \
-             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
+            "SELECT {SELECT_READOUT_COLS} FROM trial_readouts WHERE asset_id = ?1 ORDER BY {READOUT_ORDER}"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![asset_id.to_string()], parse_readout_row)?;
-        rows.map(|r| r?).collect()
+        self.query_all(&sql, params![asset_id.to_string()], parse_readout_row)
     }
 
     pub fn count_trial_readouts_by_asset(
         &self,
         asset_id: AssetId,
     ) -> Result<HashMap<ClinicalTrialId, usize>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        let rows = self.query_all(
             "SELECT trial_id, COUNT(*) FROM trial_readouts WHERE asset_id = ?1 GROUP BY trial_id",
+            params![asset_id.to_string()],
+            |r| {
+                Ok((
+                    col_parse::<ClinicalTrialId>(r, 0)?,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                ))
+            },
         )?;
-        let rows = stmt.query_map(params![asset_id.to_string()], |row| {
-            let tid_s: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok((tid_s, count))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (tid_s, count) = row?;
-            let tid = ClinicalTrialId::from_str(&tid_s).map_err(invalid)?;
-            out.insert(tid, count.max(0) as usize);
-        }
-        Ok(out)
+        Ok(rows.into_iter().collect())
     }
 
     pub fn list_all_readouts_grouped(
         &self,
     ) -> Result<HashMap<AssetId, Vec<TrialReadout>>, StorageError> {
-        let sql = format!(
-            "SELECT {SELECT_READOUT_COLS} FROM trial_readouts \
-             ORDER BY COALESCE(readout_date, substr(created_at, 1, 10)) DESC, created_at DESC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], parse_readout_row)?;
-        let mut grouped: HashMap<AssetId, Vec<TrialReadout>> = HashMap::new();
-        for row in rows {
-            let r = row??;
-            grouped.entry(r.asset_id).or_default().push(r);
-        }
-        Ok(grouped)
+        let sql =
+            format!("SELECT {SELECT_READOUT_COLS} FROM trial_readouts ORDER BY {READOUT_ORDER}");
+        self.query_grouped(&sql, [], parse_readout_row, |r| r.asset_id)
     }
 
     pub fn get_trial_readout(
         &self,
         id: TrialReadoutId,
     ) -> Result<Option<TrialReadout>, StorageError> {
-        let sql = format!("SELECT {SELECT_READOUT_COLS} FROM trial_readouts WHERE id = ?1");
-        self.conn
-            .query_row(&sql, params![id.to_string()], parse_readout_row)
-            .optional()?
-            .transpose()
+        self.query_opt(
+            &format!("SELECT {SELECT_READOUT_COLS} FROM trial_readouts WHERE id = ?1"),
+            params![id.to_string()],
+            parse_readout_row,
+        )
     }
 
     pub fn create_trial_readout(&self, r: &TrialReadout) -> Result<(), StorageError> {
         self.ensure_trial_belongs_to_asset(r.asset_id, Some(r.trial_id))?;
         self.ensure_program_belongs_to_asset(r.asset_id, r.program_id)?;
-        let arms_json = serde_json::to_string(&r.arms).map_err(invalid)?;
+        let arms_json = to_json(&r.arms)?;
         self.conn.execute(
             "INSERT INTO trial_readouts (
                 id, trial_id, asset_id, program_id, title, readout_date, source, source_url,
@@ -296,39 +178,15 @@ impl Store {
                 effect_size_label, hazard_ratio, ci_lower, ci_upper, p_value, p_value_is_nominal,
                 alpha_threshold, multiplicity_adjusted, primary_endpoint_met, arms_json,
                 raw_notes, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25
-            )",
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
             params![
-                r.id.to_string(),
-                r.trial_id.to_string(),
-                r.asset_id.to_string(),
-                r.program_id.map(|id| id.to_string()),
-                r.title,
-                r.readout_date.map(|d| d.format("%Y-%m-%d").to_string()),
-                r.source.as_str(),
-                r.source_url,
-                if r.is_interim { 1i64 } else { 0i64 },
-                r.primary_endpoint_name,
-                r.endpoint_type.as_str(),
-                r.analysis_population.as_str(),
-                r.effect_size_label,
-                r.hazard_ratio.map(|d| d.to_string()),
-                r.ci_lower.map(|d| d.to_string()),
-                r.ci_upper.map(|d| d.to_string()),
-                r.p_value.map(|d| d.to_string()),
-                if r.p_value_is_nominal { 1i64 } else { 0i64 },
-                r.alpha_threshold.map(|d| d.to_string()),
-                if r.multiplicity_adjusted { 1i64 } else { 0i64 },
-                r.primary_endpoint_met.map(|b| if b { 1i64 } else { 0i64 }),
-                arms_json,
-                r.raw_notes,
-                r.created_at.to_rfc3339(),
-                r.updated_at.to_rfc3339(),
+                r.id.to_string(), r.trial_id.to_string(), r.asset_id.to_string(), r.program_id.map(|id| id.to_string()),
+                r.title, fmt_opt_date(r.readout_date), r.source.as_str(), r.source_url, i64::from(r.is_interim),
+                r.primary_endpoint_name, r.endpoint_type.as_str(), r.analysis_population.as_str(), r.effect_size_label,
+                r.hazard_ratio.map(|d| d.to_string()), r.ci_lower.map(|d| d.to_string()), r.ci_upper.map(|d| d.to_string()),
+                r.p_value.map(|d| d.to_string()), i64::from(r.p_value_is_nominal), r.alpha_threshold.map(|d| d.to_string()),
+                i64::from(r.multiplicity_adjusted), r.primary_endpoint_met.map(i64::from), arms_json, r.raw_notes,
+                r.created_at.to_rfc3339(), r.updated_at.to_rfc3339(),
             ],
         )?;
         Ok(())
@@ -337,8 +195,8 @@ impl Store {
     pub fn update_trial_readout(&self, r: &TrialReadout) -> Result<bool, StorageError> {
         self.ensure_trial_belongs_to_asset(r.asset_id, Some(r.trial_id))?;
         self.ensure_program_belongs_to_asset(r.asset_id, r.program_id)?;
-        let arms_json = serde_json::to_string(&r.arms).map_err(invalid)?;
-        let changed = self.conn.execute(
+        let arms_json = to_json(&r.arms)?;
+        Ok(self.conn.execute(
             "UPDATE trial_readouts
              SET program_id = ?2, title = ?3, readout_date = ?4, source = ?5, source_url = ?6,
                  is_interim = ?7, primary_endpoint_name = ?8, endpoint_type = ?9,
@@ -351,10 +209,10 @@ impl Store {
                 r.id.to_string(),
                 r.program_id.map(|id| id.to_string()),
                 r.title,
-                r.readout_date.map(|d| d.format("%Y-%m-%d").to_string()),
+                fmt_opt_date(r.readout_date),
                 r.source.as_str(),
                 r.source_url,
-                if r.is_interim { 1i64 } else { 0i64 },
+                i64::from(r.is_interim),
                 r.primary_endpoint_name,
                 r.endpoint_type.as_str(),
                 r.analysis_population.as_str(),
@@ -363,44 +221,33 @@ impl Store {
                 r.ci_lower.map(|d| d.to_string()),
                 r.ci_upper.map(|d| d.to_string()),
                 r.p_value.map(|d| d.to_string()),
-                if r.p_value_is_nominal { 1i64 } else { 0i64 },
+                i64::from(r.p_value_is_nominal),
                 r.alpha_threshold.map(|d| d.to_string()),
-                if r.multiplicity_adjusted { 1i64 } else { 0i64 },
-                r.primary_endpoint_met.map(|b| if b { 1i64 } else { 0i64 }),
+                i64::from(r.multiplicity_adjusted),
+                r.primary_endpoint_met.map(i64::from),
                 arms_json,
                 r.raw_notes,
                 r.updated_at.to_rfc3339(),
             ],
-        )?;
-        Ok(changed > 0)
+        )? > 0)
     }
 
     pub fn delete_trial_readout(&self, id: TrialReadoutId) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM trial_readouts WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        Ok(changed > 0)
+        self.delete_by_key("trial_readouts", "id", &id.to_string())
     }
-
-    // ── Translational Fidelity Matrix ──────────────────────────────────────
 
     pub fn get_translational_assessment(
         &self,
         program_id: DrugProgramId,
     ) -> Result<Option<TranslationalAssessment>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_TRANSLATIONAL_COLS} FROM program_translational_matrix \
-             WHERE program_id = ?1"
+            "SELECT {SELECT_TRANSLATIONAL_COLS} FROM program_translational_matrix WHERE program_id = ?1"
         );
-        self.conn
-            .query_row(
-                &sql,
-                params![program_id.to_string()],
-                parse_translational_row,
-            )
-            .optional()?
-            .transpose()
+        self.query_opt(
+            &sql,
+            params![program_id.to_string()],
+            parse_translational_row,
+        )
     }
 
     pub fn list_asset_translational_assessments(
@@ -408,31 +255,24 @@ impl Store {
         asset_id: AssetId,
     ) -> Result<HashMap<DrugProgramId, TranslationalAssessment>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_TRANSLATIONAL_COLS} FROM program_translational_matrix \
-             WHERE asset_id = ?1"
+            "SELECT {SELECT_TRANSLATIONAL_COLS} FROM program_translational_matrix WHERE asset_id = ?1"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![asset_id.to_string()], parse_translational_row)?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let a = row??;
-            out.insert(a.program_id, a);
-        }
-        Ok(out)
+        Ok(self
+            .query_all(&sql, params![asset_id.to_string()], parse_translational_row)?
+            .into_iter()
+            .map(|a| (a.program_id, a))
+            .collect())
     }
 
     pub fn list_all_translational_assessments(
         &self,
     ) -> Result<HashMap<DrugProgramId, TranslationalAssessment>, StorageError> {
         let sql = format!("SELECT {SELECT_TRANSLATIONAL_COLS} FROM program_translational_matrix");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], parse_translational_row)?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let a = row??;
-            out.insert(a.program_id, a);
-        }
-        Ok(out)
+        Ok(self
+            .query_all(&sql, [], parse_translational_row)?
+            .into_iter()
+            .map(|a| (a.program_id, a))
+            .collect())
     }
 
     pub fn upsert_translational_assessment(
@@ -442,58 +282,37 @@ impl Store {
         self.ensure_program_belongs_to_asset(a.asset_id, Some(a.program_id))?;
         self.conn.execute(
             "INSERT INTO program_translational_matrix (
-                program_id, asset_id,
-                species_homology_score, species_homology_notes,
-                pk_pd_engagement_score, pk_pd_engagement_notes,
-                biomarker_bridge_score, biomarker_bridge_notes,
-                human_genetics_score, human_genetics_notes,
-                safety_margin_score, safety_margin_notes, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                program_id, asset_id, species_homology_score, species_homology_notes,
+                pk_pd_engagement_score, pk_pd_engagement_notes, biomarker_bridge_score, biomarker_bridge_notes,
+                human_genetics_score, human_genetics_notes, safety_margin_score, safety_margin_notes, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
             ON CONFLICT(program_id) DO UPDATE SET
-                species_homology_score = excluded.species_homology_score,
-                species_homology_notes = excluded.species_homology_notes,
-                pk_pd_engagement_score = excluded.pk_pd_engagement_score,
-                pk_pd_engagement_notes = excluded.pk_pd_engagement_notes,
-                biomarker_bridge_score = excluded.biomarker_bridge_score,
-                biomarker_bridge_notes = excluded.biomarker_bridge_notes,
-                human_genetics_score = excluded.human_genetics_score,
-                human_genetics_notes = excluded.human_genetics_notes,
-                safety_margin_score = excluded.safety_margin_score,
-                safety_margin_notes = excluded.safety_margin_notes,
+                species_homology_score = excluded.species_homology_score, species_homology_notes = excluded.species_homology_notes,
+                pk_pd_engagement_score = excluded.pk_pd_engagement_score, pk_pd_engagement_notes = excluded.pk_pd_engagement_notes,
+                biomarker_bridge_score = excluded.biomarker_bridge_score, biomarker_bridge_notes = excluded.biomarker_bridge_notes,
+                human_genetics_score = excluded.human_genetics_score, human_genetics_notes = excluded.human_genetics_notes,
+                safety_margin_score = excluded.safety_margin_score, safety_margin_notes = excluded.safety_margin_notes,
                 updated_at = excluded.updated_at",
             params![
-                a.program_id.to_string(),
-                a.asset_id.to_string(),
-                a.species_homology_score.map(i64::from),
-                a.species_homology_notes,
-                a.pk_pd_engagement_score.map(i64::from),
-                a.pk_pd_engagement_notes,
-                a.biomarker_bridge_score.map(i64::from),
-                a.biomarker_bridge_notes,
-                a.human_genetics_score.map(i64::from),
-                a.human_genetics_notes,
-                a.safety_margin_score.map(i64::from),
-                a.safety_margin_notes,
-                a.updated_at.to_rfc3339(),
+                a.program_id.to_string(), a.asset_id.to_string(),
+                a.species_homology_score.map(i64::from), a.species_homology_notes,
+                a.pk_pd_engagement_score.map(i64::from), a.pk_pd_engagement_notes,
+                a.biomarker_bridge_score.map(i64::from), a.biomarker_bridge_notes,
+                a.human_genetics_score.map(i64::from), a.human_genetics_notes,
+                a.safety_margin_score.map(i64::from), a.safety_margin_notes, a.updated_at.to_rfc3339(),
             ],
         )?;
         Ok(())
     }
-
-    // ── openFDA Class Safety & Approved SoC Labels ─────────────────────────
 
     pub fn list_program_fda_labels(
         &self,
         program_id: DrugProgramId,
     ) -> Result<Vec<FdaDrugLabel>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels \
-             WHERE program_id = ?1 \
-             ORDER BY is_soc_benchmark DESC, has_boxed_warning DESC, brand_name ASC"
+            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels WHERE program_id = ?1 ORDER BY {FDA_ORDER}"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![program_id.to_string()], parse_fda_label_row)?;
-        rows.map(|r| r?).collect()
+        self.query_all(&sql, params![program_id.to_string()], parse_fda_label_row)
     }
 
     pub fn list_asset_fda_labels(
@@ -501,73 +320,45 @@ impl Store {
         asset_id: AssetId,
     ) -> Result<Vec<FdaDrugLabel>, StorageError> {
         let sql = format!(
-            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels \
-             WHERE asset_id = ?1 \
-             ORDER BY is_soc_benchmark DESC, has_boxed_warning DESC, brand_name ASC"
+            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels WHERE asset_id = ?1 ORDER BY {FDA_ORDER}"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![asset_id.to_string()], parse_fda_label_row)?;
-        rows.map(|r| r?).collect()
+        self.query_all(&sql, params![asset_id.to_string()], parse_fda_label_row)
     }
 
     pub fn list_all_fda_labels_grouped(
         &self,
     ) -> Result<HashMap<DrugProgramId, Vec<FdaDrugLabel>>, StorageError> {
-        let sql = format!(
-            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels \
-             ORDER BY is_soc_benchmark DESC, has_boxed_warning DESC, brand_name ASC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], parse_fda_label_row)?;
-        let mut out: HashMap<DrugProgramId, Vec<FdaDrugLabel>> = HashMap::new();
-        for row in rows {
-            let l = row??;
-            out.entry(l.program_id).or_default().push(l);
-        }
-        Ok(out)
+        let sql =
+            format!("SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels ORDER BY {FDA_ORDER}");
+        self.query_grouped(&sql, [], parse_fda_label_row, |l| l.program_id)
     }
 
     pub fn get_fda_label(&self, id: FdaLabelId) -> Result<Option<FdaDrugLabel>, StorageError> {
-        let sql = format!("SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels WHERE id = ?1");
-        self.conn
-            .query_row(&sql, params![id.to_string()], parse_fda_label_row)
-            .optional()?
-            .transpose()
+        self.query_opt(
+            &format!("SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels WHERE id = ?1"),
+            params![id.to_string()],
+            parse_fda_label_row,
+        )
     }
 
-    /// Upsert by `(program_id, set_id)` and return the persisted row (preserving original `id` on conflict).
     pub fn upsert_fda_label(&self, l: &FdaDrugLabel) -> Result<FdaDrugLabel, StorageError> {
         self.ensure_program_belongs_to_asset(l.asset_id, Some(l.program_id))?;
         let set_id_norm = l.set_id.trim().to_ascii_lowercase();
-        let pharm_json = serde_json::to_string(&l.pharm_class).map_err(invalid)?;
-        let route_json = serde_json::to_string(&l.route).map_err(invalid)?;
+        let (pharm_json, route_json) = (to_json(&l.pharm_class)?, to_json(&l.route)?);
         self.conn.execute(
             "INSERT INTO fda_drug_labels (
                 id, program_id, asset_id, set_id, brand_name, generic_name, manufacturer,
                 application_number, pharm_class_json, route_json, indications_and_usage,
-                boxed_warning, has_boxed_warning, warnings_and_cautions,
-                adverse_reactions_summary, clinical_pharmacology, clinical_studies,
-                dosage_and_administration, effective_time, is_soc_benchmark, notes,
-                fetched_at, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14,
-                ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24
-            )
+                boxed_warning, has_boxed_warning, warnings_and_cautions, adverse_reactions_summary,
+                clinical_pharmacology, clinical_studies, dosage_and_administration,
+                effective_time, is_soc_benchmark, notes, fetched_at, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
             ON CONFLICT(program_id, set_id) DO UPDATE SET
-                brand_name = excluded.brand_name,
-                generic_name = excluded.generic_name,
-                manufacturer = excluded.manufacturer,
-                application_number = excluded.application_number,
-                pharm_class_json = excluded.pharm_class_json,
-                route_json = excluded.route_json,
-                indications_and_usage = excluded.indications_and_usage,
-                boxed_warning = excluded.boxed_warning,
-                has_boxed_warning = excluded.has_boxed_warning,
-                warnings_and_cautions = excluded.warnings_and_cautions,
+                brand_name = excluded.brand_name, generic_name = excluded.generic_name,
+                manufacturer = excluded.manufacturer, application_number = excluded.application_number,
+                pharm_class_json = excluded.pharm_class_json, route_json = excluded.route_json,
+                indications_and_usage = excluded.indications_and_usage, boxed_warning = excluded.boxed_warning,
+                has_boxed_warning = excluded.has_boxed_warning, warnings_and_cautions = excluded.warnings_and_cautions,
                 adverse_reactions_summary = excluded.adverse_reactions_summary,
                 clinical_pharmacology = COALESCE(excluded.clinical_pharmacology, fda_drug_labels.clinical_pharmacology),
                 clinical_studies = COALESCE(excluded.clinical_studies, fda_drug_labels.clinical_studies),
@@ -575,44 +366,25 @@ impl Store {
                 effective_time = excluded.effective_time,
                 is_soc_benchmark = CASE WHEN fda_drug_labels.is_soc_benchmark = 1 OR excluded.is_soc_benchmark = 1 THEN 1 ELSE 0 END,
                 notes = CASE WHEN excluded.notes = '' THEN fda_drug_labels.notes ELSE excluded.notes END,
-                fetched_at = excluded.fetched_at,
-                updated_at = excluded.updated_at",
+                fetched_at = excluded.fetched_at, updated_at = excluded.updated_at",
             params![
-                l.id.to_string(),
-                l.program_id.to_string(),
-                l.asset_id.to_string(),
-                set_id_norm,
-                l.brand_name,
-                l.generic_name,
-                l.manufacturer,
-                l.application_number,
-                pharm_json,
-                route_json,
-                l.indications_and_usage,
-                l.boxed_warning,
-                if l.has_boxed_warning { 1i64 } else { 0i64 },
-                l.warnings_and_cautions,
-                l.adverse_reactions_summary,
-                l.clinical_pharmacology,
-                l.clinical_studies,
-                l.dosage_and_administration,
-                l.effective_time,
-                if l.is_soc_benchmark { 1i64 } else { 0i64 },
-                l.notes,
-                l.fetched_at.to_rfc3339(),
-                l.created_at.to_rfc3339(),
-                l.updated_at.to_rfc3339(),
+                l.id.to_string(), l.program_id.to_string(), l.asset_id.to_string(), set_id_norm,
+                l.brand_name, l.generic_name, l.manufacturer, l.application_number, pharm_json, route_json,
+                l.indications_and_usage, l.boxed_warning, i64::from(l.has_boxed_warning),
+                l.warnings_and_cautions, l.adverse_reactions_summary, l.clinical_pharmacology,
+                l.clinical_studies, l.dosage_and_administration, l.effective_time, i64::from(l.is_soc_benchmark),
+                l.notes, l.fetched_at.to_rfc3339(), l.created_at.to_rfc3339(), l.updated_at.to_rfc3339(),
             ],
         )?;
         let sql = format!(
-            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels \
-             WHERE program_id = ?1 AND set_id = ?2"
+            "SELECT {SELECT_FDA_LABEL_COLS} FROM fda_drug_labels WHERE program_id = ?1 AND set_id = ?2"
         );
-        self.conn.query_row(
+        self.query_opt(
             &sql,
             params![l.program_id.to_string(), set_id_norm],
             parse_fda_label_row,
         )?
+        .ok_or_else(|| StorageError::InvalidData("missing upserted fda label".into()))
     }
 
     pub fn update_fda_label_meta(
@@ -622,41 +394,31 @@ impl Store {
         notes: &str,
         updated_at: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "UPDATE fda_drug_labels
-             SET is_soc_benchmark = ?2, notes = ?3, updated_at = ?4
-             WHERE id = ?1",
-            params![
-                id.to_string(),
-                if is_soc_benchmark { 1i64 } else { 0i64 },
-                notes,
-                updated_at.to_rfc3339(),
-            ],
-        )?;
-        Ok(changed > 0)
+        Ok(self.conn.execute(
+            "UPDATE fda_drug_labels SET is_soc_benchmark = ?2, notes = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id.to_string(), i64::from(is_soc_benchmark), notes, updated_at.to_rfc3339()],
+        )? > 0)
     }
 
     pub fn delete_fda_label(&self, id: FdaLabelId) -> Result<bool, StorageError> {
-        let changed = self.conn.execute(
-            "DELETE FROM fda_drug_labels WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        Ok(changed > 0)
+        self.delete_by_key("fda_drug_labels", "id", &id.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
-
     use super::*;
     use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
-    use crate::domain::clinical_evidence::TherapeuticArea;
+    use crate::domain::clinical_evidence::{
+        ReadoutAnalysisPopulation, ReadoutArmResult, ReadoutEndpointType, ReadoutSource,
+        TherapeuticArea,
+    };
     use crate::domain::research::{ClinicalTrial, DrugModality, DrugProgram, ProgramStage};
+    use chrono::NaiveDate;
     use rust_decimal::dec;
 
     fn setup_store() -> (Store, AssetId, DrugProgramId, ClinicalTrialId) {
-        let store = Store::open_in_memory().expect("in memory store");
+        let store = Store::open_in_memory().unwrap();
         let asset = Asset::new(
             Ticker::new("BTEC"),
             "Biotech Corp",
@@ -666,17 +428,16 @@ mod tests {
         );
         let asset_id = asset.id();
         store.upsert_asset(&asset).unwrap();
-
         let now = Utc::now();
-        let program_id = DrugProgramId::new();
+        let (program_id, trial_id) = (DrugProgramId::new(), ClinicalTrialId::new());
         store
             .create_drug_program(&DrugProgram {
                 id: program_id,
                 asset_id,
-                name: "BTEC-101".to_string(),
+                name: "BTEC-101".into(),
                 modality: DrugModality::SmallMolecule,
-                mechanism_of_action: "TYK2 inhibitor".to_string(),
-                indication: "Psoriasis".to_string(),
+                mechanism_of_action: "TYK2 inhibitor".into(),
+                indication: "Psoriasis".into(),
                 therapeutic_area: Some(TherapeuticArea::Immunology),
                 stage: ProgramStage::Phase2,
                 is_lead: true,
@@ -685,7 +446,7 @@ mod tests {
                 probability_of_success: Some(dec!(30)),
                 ownership_pct: Some(dec!(100)),
                 peak_sales_multiple: Some(dec!(3)),
-                source: "manual".to_string(),
+                source: "manual".into(),
                 external_id: None,
                 notes: String::new(),
                 position: 0,
@@ -693,19 +454,17 @@ mod tests {
                 updated_at: now,
             })
             .unwrap();
-
-        let trial_id = ClinicalTrialId::new();
         store
             .create_clinical_trial(&ClinicalTrial {
                 id: trial_id,
                 asset_id,
                 program_id: Some(program_id),
-                nct_id: "NCT05000001".to_string(),
-                brief_title: "Phase 2 Study".to_string(),
-                phase: "PHASE2".to_string(),
-                overall_status: "COMPLETED".to_string(),
-                conditions: vec!["Psoriasis".to_string()],
-                interventions: vec!["BTEC-101".to_string()],
+                nct_id: "NCT05000001".into(),
+                brief_title: "Phase 2 Study".into(),
+                phase: "PHASE2".into(),
+                overall_status: "COMPLETED".into(),
+                conditions: vec!["Psoriasis".into()],
+                interventions: vec!["BTEC-101".into()],
                 enrollment: Some(200),
                 primary_completion_date: None,
                 primary_completion_precision: None,
@@ -714,7 +473,7 @@ mod tests {
                 prev_primary_completion_date: None,
                 protocol: None,
                 endpoint_hardness_override: None,
-                source: "manual".to_string(),
+                source: "manual".into(),
                 external_id: None,
                 last_synced_at: None,
                 notes: String::new(),
@@ -722,7 +481,6 @@ mod tests {
                 updated_at: now,
             })
             .unwrap();
-
         (store, asset_id, program_id, trial_id)
     }
 
@@ -730,22 +488,20 @@ mod tests {
     fn readout_translational_and_fda_label_round_trip() {
         let (store, asset_id, program_id, trial_id) = setup_store();
         let now = Utc::now();
-
-        // 1. Readout round-trip
         let readout = TrialReadout {
             id: TrialReadoutId::new(),
             trial_id,
             asset_id,
             program_id: Some(program_id),
-            title: "Top-Line PASI75".to_string(),
+            title: "Top-Line PASI75".into(),
             readout_date: NaiveDate::from_ymd_opt(2026, 6, 15),
             source: ReadoutSource::PressRelease,
-            source_url: Some("https://example.com/pr".to_string()),
+            source_url: Some("https://example.com/pr".into()),
             is_interim: false,
-            primary_endpoint_name: "PASI75 at Week 16".to_string(),
+            primary_endpoint_name: "PASI75 at Week 16".into(),
             endpoint_type: ReadoutEndpointType::Binary,
             analysis_population: ReadoutAnalysisPopulation::Itt,
-            effect_size_label: "62% vs 18%".to_string(),
+            effect_size_label: "62% vs 18%".into(),
             hazard_ratio: None,
             ci_lower: Some(dec!(30.0)),
             ci_upper: Some(dec!(58.0)),
@@ -755,7 +511,7 @@ mod tests {
             multiplicity_adjusted: true,
             primary_endpoint_met: Some(true),
             arms: vec![ReadoutArmResult {
-                arm_name: "BTEC-101".to_string(),
+                arm_name: "BTEC-101".into(),
                 is_control: false,
                 enrolled_n: Some(100),
                 analyzed_n: Some(98),
@@ -764,73 +520,85 @@ mod tests {
                 response_rate_pct: Some(dec!(62.2)),
                 ..Default::default()
             }],
-            raw_notes: "Clean primary hit.".to_string(),
+            raw_notes: "Clean primary hit.".into(),
             created_at: now,
             updated_at: now,
         };
         store.create_trial_readout(&readout).unwrap();
         let fetched = store.list_trial_readouts(trial_id).unwrap();
-        assert_eq!(fetched.len(), 1);
-        assert_eq!(fetched[0].title, "Top-Line PASI75");
-        assert_eq!(fetched[0].arms.len(), 1);
+        assert_eq!(
+            (
+                fetched.len(),
+                fetched[0].title.as_str(),
+                fetched[0].arms.len()
+            ),
+            (1, "Top-Line PASI75", 1)
+        );
 
-        // 2. Translational matrix upsert
-        let tr = TranslationalAssessment {
-            program_id,
-            asset_id,
-            species_homology_score: Some(4),
-            species_homology_notes: "Humanized model".to_string(),
-            pk_pd_engagement_score: Some(5),
-            pk_pd_engagement_notes: ">90% IC90 coverage".to_string(),
-            biomarker_bridge_score: Some(4),
-            biomarker_bridge_notes: "pSTAT4 inhibition".to_string(),
-            human_genetics_score: Some(5),
-            human_genetics_notes: "TYK2 LoF protective".to_string(),
-            safety_margin_score: Some(4),
-            safety_margin_notes: "15x NOAEL".to_string(),
-            updated_at: now,
-        };
-        store.upsert_translational_assessment(&tr).unwrap();
-        let loaded_tr = store
-            .get_translational_assessment(program_id)
-            .unwrap()
+        store
+            .upsert_translational_assessment(&TranslationalAssessment {
+                program_id,
+                asset_id,
+                species_homology_score: Some(4),
+                species_homology_notes: "Humanized model".into(),
+                pk_pd_engagement_score: Some(5),
+                pk_pd_engagement_notes: ">90% IC90 coverage".into(),
+                biomarker_bridge_score: Some(4),
+                biomarker_bridge_notes: "pSTAT4 inhibition".into(),
+                human_genetics_score: Some(5),
+                human_genetics_notes: "TYK2 LoF protective".into(),
+                safety_margin_score: Some(4),
+                safety_margin_notes: "15x NOAEL".into(),
+                updated_at: now,
+            })
             .unwrap();
-        assert_eq!(loaded_tr.pk_pd_engagement_score, Some(5));
+        assert_eq!(
+            store
+                .get_translational_assessment(program_id)
+                .unwrap()
+                .unwrap()
+                .pk_pd_engagement_score,
+            Some(5)
+        );
 
-        // 3. FDA label upsert + conflict dedupe
         let label = FdaDrugLabel {
             id: FdaLabelId::new(),
             program_id,
             asset_id,
-            set_id: "fda-set-999".to_string(),
-            brand_name: "Sotyktu".to_string(),
-            generic_name: "deucravacitinib".to_string(),
-            manufacturer: Some("Bristol Myers Squibb".to_string()),
-            application_number: Some("NDA214958".to_string()),
-            pharm_class: vec!["Tyrosine Kinase 2 Inhibitor [EPC]".to_string()],
-            route: vec!["ORAL".to_string()],
-            indications_and_usage: Some("Plaque psoriasis".to_string()),
+            set_id: "fda-set-999".into(),
+            brand_name: "Sotyktu".into(),
+            generic_name: "deucravacitinib".into(),
+            manufacturer: Some("Bristol Myers Squibb".into()),
+            application_number: Some("NDA214958".into()),
+            pharm_class: vec!["Tyrosine Kinase 2 Inhibitor [EPC]".into()],
+            route: vec!["ORAL".into()],
+            indications_and_usage: Some("Plaque psoriasis".into()),
             boxed_warning: None,
             has_boxed_warning: false,
-            warnings_and_cautions: Some("Infections".to_string()),
-            adverse_reactions_summary: Some("URI".to_string()),
+            warnings_and_cautions: Some("Infections".into()),
+            adverse_reactions_summary: Some("URI".into()),
             clinical_pharmacology: None,
             clinical_studies: None,
             dosage_and_administration: None,
-            effective_time: Some("20240901".to_string()),
+            effective_time: Some("20240901".into()),
             is_soc_benchmark: true,
-            notes: "Approved TYK2 benchmark".to_string(),
+            notes: "Approved TYK2 benchmark".into(),
             fetched_at: now,
             created_at: now,
             updated_at: now,
         };
         let saved1 = store.upsert_fda_label(&label).unwrap();
-        let mut label2 = label.clone();
+        let mut label2 = label;
         label2.id = FdaLabelId::new();
         label2.notes = String::new();
         let saved2 = store.upsert_fda_label(&label2).unwrap();
-        assert_eq!(saved1.id, saved2.id);
-        assert_eq!(saved2.notes, "Approved TYK2 benchmark");
-        assert_eq!(store.list_program_fda_labels(program_id).unwrap().len(), 1);
+        assert_eq!(
+            (
+                saved1.id,
+                saved2.notes.as_str(),
+                store.list_program_fda_labels(program_id).unwrap().len()
+            ),
+            (saved2.id, "Approved TYK2 benchmark", 1)
+        );
     }
 }

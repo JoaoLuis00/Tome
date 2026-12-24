@@ -169,24 +169,24 @@ pub fn fda_label(asset_id: AssetId, program_id: DrugProgramId, brand: &str) -> F
         set_id: "set-1".into(),
         brand_name: brand.into(),
         generic_name: brand.to_ascii_lowercase(),
-        manufacturer: None,
-        application_number: None,
         pharm_class: Vec::new(),
         route: Vec::new(),
+        has_boxed_warning: false,
+        is_soc_benchmark: false,
+        notes: String::new(),
+        fetched_at: now,
+        created_at: now,
+        updated_at: now,
+        manufacturer: None,
+        application_number: None,
         indications_and_usage: None,
         boxed_warning: None,
-        has_boxed_warning: false,
         warnings_and_cautions: None,
         adverse_reactions_summary: None,
         clinical_pharmacology: None,
         clinical_studies: None,
         dosage_and_administration: None,
         effective_time: None,
-        is_soc_benchmark: false,
-        notes: String::new(),
-        fetched_at: now,
-        created_at: now,
-        updated_at: now,
     }
 }
 
@@ -195,6 +195,7 @@ pub fn target_profile(symbol: &str) -> TargetBiologyProfile {
         ensembl_id: format!("ENSG_{symbol}"),
         approved_symbol: symbol.into(),
         approved_name: format!("{symbol} protein"),
+        fetched_at: Utc::now(),
         biotype: None,
         uniprot_id: None,
         function_descriptions: Vec::new(),
@@ -208,7 +209,6 @@ pub fn target_profile(symbol: &str) -> TargetBiologyProfile {
         depmap_essentiality: Vec::new(),
         interactions: Vec::new(),
         known_drugs: Vec::new(),
-        fetched_at: Utc::now(),
     }
 }
 

@@ -7,12 +7,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 string_enum! {
-    /// Efficacy response assessment methodology.
     #[derive(Default)]
     pub enum AssessmentMethod {
-        /// Investigator-assessed (historically 5–12 pts higher ORR than BICR in oncology).
         Inv => "INV",
-        /// Blinded Independent Central Review (registrational gold standard).
         Bicr => "BICR",
         Mixed => "Mixed",
         #[default]
@@ -22,7 +19,6 @@ string_enum! {
 }
 
 string_enum! {
-    /// Study randomization / blinding design.
     #[derive(Default)]
     pub enum StudyDesignType {
         SingleArm => "Single-Arm",
@@ -45,7 +41,6 @@ impl StudyDesignType {
 }
 
 string_enum! {
-    /// Geographic enrollment mix of a clinical trial.
     #[derive(Default)]
     pub enum GeographyMix {
         Global => "Global",
@@ -58,7 +53,6 @@ string_enum! {
     no_display;
 }
 
-/// Therapeutic area weighting profile for the Cross-Trial Confounder Ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TherapeuticAreaWeighting {
@@ -68,25 +62,18 @@ pub enum TherapeuticAreaWeighting {
     CnsGeneral,
 }
 
-/// Structured Table-1 baseline & trial-design confounder vector for cross-trial comparison.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TrialBaselineVector {
-    /// Median prior lines of systemic therapy (lower generally favors efficacy in oncology/I&I).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub median_prior_lines: Option<Decimal>,
-    /// Share of enrolled patients with ECOG performance status 0 (%).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub ecog_0_pct: Option<Decimal>,
-    /// Share of enrolled patients with baseline liver metastases (%).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub liver_mets_pct: Option<Decimal>,
-    /// Share of enrolled patients with baseline brain/CNS metastases (%).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub brain_mets_pct: Option<Decimal>,
-    /// Share of enrolled patients who are biologic-naive (%) — primary confounder in I&I.
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub biologic_naive_pct: Option<Decimal>,
-    /// Baseline disease severity score (e.g., mean PASI, EASI, Mayo, UPDRS).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub baseline_severity_score: Option<Decimal>,
     #[serde(default)]
@@ -95,26 +82,20 @@ pub struct TrialBaselineVector {
     pub study_design: StudyDesignType,
     #[serde(default)]
     pub geography_mix: GeographyMix,
-    /// Optional biomarker selection cutoff (e.g. `"PD-L1 TPS >= 50%"`, `"All-comers"`).
     #[serde(default)]
     pub biomarker_cutoff: Option<String>,
 }
 
-/// A single competing drug candidate or Standard-of-Care comparator in a
-/// head-to-head competitive matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompetitiveProgramEntry {
     pub program_name: String,
     pub sponsor: String,
     pub trial_name: String,
     pub phase: String,
-    /// Marks the focus candidate being evaluated against comparators.
     pub is_candidate: bool,
     pub endpoint_name: String,
-    /// Headline efficacy metric (e.g., 55.0 for 55% PASI-90 or 48.0 for 48% ORR).
     #[serde(with = "rust_decimal::serde::str")]
     pub efficacy_value: Decimal,
-    /// Unit of `efficacy_value` (e.g., `"%"`, `"months"`).
     pub efficacy_unit: String,
     pub higher_is_better: bool,
     pub sample_size_n: i64,
@@ -122,10 +103,8 @@ pub struct CompetitiveProgramEntry {
     pub grade3_plus_ae_pct: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub ae_discontinuation_pct: Option<Decimal>,
-    /// Human-readable dosing schedule (e.g., `"PO QD"`, `"SC Q4W"`, `"IV Q3W"`).
     #[serde(default)]
     pub dosing_schedule: String,
-    /// Optional 0–100 dosing convenience score (derived from `dosing_schedule` if omitted).
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub dosing_convenience_score: Option<Decimal>,
     #[serde(default)]
@@ -134,19 +113,14 @@ pub struct CompetitiveProgramEntry {
     pub baseline: TrialBaselineVector,
 }
 
-/// Direction in which a baseline or trial-design confounder biases the headline comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfounderTilt {
-    /// Confounder makes the candidate look artificially stronger than the comparator.
     FavorsCandidate,
-    /// Balanced or clinically negligible difference.
     Neutral,
-    /// Confounder makes the comparator look stronger (candidate faced a harder population).
     FavorsComparator,
 }
 
-/// One row of the pairwise Confounder Ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfounderLedgerItem {
     pub dimension: String,
@@ -155,28 +129,23 @@ pub struct ConfounderLedgerItem {
     #[serde(with = "rust_decimal::serde::str")]
     pub weight: Decimal,
     pub tilt: ConfounderTilt,
-    /// Signed estimated bias in endpoint units (positive = inflates candidate's headline lead).
     #[serde(with = "rust_decimal::serde::str")]
     pub estimated_bias_pts: Decimal,
     pub rationale: String,
 }
 
-/// Transparent empirical translation haircut applied during cross-trial de-biasing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationHaircut {
     pub label: String,
-    /// Lower bound of haircut (signed: positive subtracts from candidate lead).
     #[serde(with = "rust_decimal::serde::str")]
     pub low_pts: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub mid_pts: Decimal,
-    /// Upper bound of haircut (signed: positive subtracts from candidate lead).
     #[serde(with = "rust_decimal::serde::str")]
     pub high_pts: Decimal,
     pub rationale: String,
 }
 
-/// Pairwise de-biased head-to-head comparison between the focus candidate and one comparator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebiasedComparisonResult {
     pub candidate_name: String,
@@ -187,19 +156,14 @@ pub struct DebiasedComparisonResult {
     pub candidate_headline_efficacy: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub comparator_headline_efficacy: Decimal,
-    /// Signed headline advantage for the candidate (`> 0` favors candidate).
     #[serde(with = "rust_decimal::serde::str")]
     pub headline_delta: Decimal,
-    /// Conservative de-biased advantage (after applying upper-bound haircuts).
     #[serde(with = "rust_decimal::serde::str")]
     pub debiased_delta_low: Decimal,
-    /// Central de-biased advantage (after applying mid-point haircuts).
     #[serde(with = "rust_decimal::serde::str")]
     pub debiased_delta_mid: Decimal,
-    /// Optimistic de-biased advantage (after applying lower-bound haircuts).
     #[serde(with = "rust_decimal::serde::str")]
     pub debiased_delta_high: Decimal,
-    /// 0–100 index measuring how heavily baseline/design confounders favor the candidate.
     #[serde(with = "rust_decimal::serde::str")]
     pub cherry_pick_index: Decimal,
     pub overall_tilt: ConfounderTilt,
@@ -211,7 +175,6 @@ pub struct DebiasedComparisonResult {
     pub verdict: String,
 }
 
-/// Flattened row for the multi-program head-to-head competitive matrix table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompetitiveMatrixRow {
     pub program_name: String,
@@ -237,7 +200,6 @@ pub struct CompetitiveMatrixRow {
     pub assessment_method: AssessmentMethod,
 }
 
-/// Full multi-program Head-to-Head Competitive Matrix & Cross-Trial De-Biaser report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompetitiveMatrixReport {
     pub therapeutic_area: TherapeuticAreaWeighting,
