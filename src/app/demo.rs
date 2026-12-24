@@ -1724,6 +1724,7 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
         form_type: "SC 13G".into(),
         filing_date: today - Duration::days(4),
         subject_company: "Structure Therapeutics Inc.".into(),
+        subject_cik: None,
         cusip: Some("86366E106".into()),
         ticker: Some("GPCR".into()),
         ownership_pct: Some(dec!(7.4)),
@@ -1942,8 +1943,7 @@ mod tests {
         let radar = crate::app::server::build_discovery_radar_from_store(
             &store,
             Utc::now().date_naive(),
-            None,
-            false,
+            crate::app::server::DiscoveryRadarQueryOptions::default(),
         )
         .unwrap();
         assert!(radar.counts.conviction_cluster >= 1);

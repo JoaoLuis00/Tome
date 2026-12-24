@@ -239,7 +239,7 @@ pub(crate) fn build_inflection_query_params(
     limit: usize,
 ) -> (CtGovQueryParams, CtGovQueryParams) {
     let page_size = limit.clamp(10, MAX_PAGE_SIZE);
-    let win_start = today + ChronoDuration::days(90);
+    let win_start = today;
     let win_end = today + ChronoDuration::days(365);
     let recent_start = today - ChronoDuration::days(180);
 
@@ -2507,7 +2507,7 @@ mod tests {
             .1
             .as_str();
         assert!(win_adv.contains("AREA[LeadSponsorClass]INDUSTRY"));
-        assert!(win_adv.contains("RANGE[2027-03-17,2027-12-17]"));
+        assert!(win_adv.contains("RANGE[2026-12-17,2027-12-17]"));
 
         let start_adv = start
             .iter()

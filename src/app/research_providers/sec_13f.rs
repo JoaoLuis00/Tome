@@ -445,6 +445,7 @@ impl Sec13fProvider {
         let now = Utc::now();
         for f in candidates {
             let mut subject_company = f.description.clone().unwrap_or_default();
+            let mut subject_cik = None;
             let mut cusip = None;
             let mut ownership_pct = None;
 
@@ -457,12 +458,17 @@ impl Sec13fProvider {
                 )
                 .await
             {
+                let xml_meta = extract_13dg_xml_issuer_fields(&raw);
                 let plain = strip_edgar_html_to_text(&raw, 40_000);
                 let parsed = parse_13dg_document_summary(&plain);
-                if let Some(name) = parsed.subject_company {
+                if let Some(name) = xml_meta.subject_company.or(parsed.subject_company) {
                     subject_company = name;
                 }
-                cusip = parsed.cusip;
+                subject_cik = xml_meta
+                    .subject_cik
+                    .or(parsed.subject_cik)
+                    .filter(|c| c != &cik10);
+                cusip = xml_meta.cusip.or(parsed.cusip);
                 ownership_pct = parsed.ownership_pct;
             }
 
@@ -477,6 +483,7 @@ impl Sec13fProvider {
                 form_type: f.form_type,
                 filing_date: f.filing_date,
                 subject_company,
+                subject_cik,
                 cusip,
                 ticker: None,
                 ownership_pct,
@@ -1493,8 +1500,50 @@ ITEM 4. OWNERSHIP
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Parsed13dgSummary {
     pub subject_company: Option<String>,
+    pub subject_cik: Option<String>,
     pub cusip: Option<String>,
     pub ownership_pct: Option<Decimal>,
+}
+
+/// Extract structured issuer fields (`<issuerCik>`, `<issuerName>`, `<issuerCusip>`)
+/// from modern SEC XML Schedule 13D/13G filings prior to HTML tag stripping.
+pub(crate) fn extract_13dg_xml_issuer_fields(raw: &str) -> Parsed13dgSummary {
+    let extract_tag = |tag: &str| -> Option<String> {
+        let lower = raw.to_ascii_lowercase();
+        let open = format!("<{}", tag.to_ascii_lowercase());
+        let start = lower.find(&open)?;
+        let after_open = &raw[start + open.len()..];
+        let gt = after_open.find('>')?;
+        let rest = &after_open[gt + 1..];
+        let close = format!("</{}>", tag.to_ascii_lowercase());
+        let end = rest.to_ascii_lowercase().find(&close)?;
+        let val = rest[..end].trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    };
+
+    let subject_cik = extract_tag("issuerCik")
+        .or_else(|| extract_tag("cik"))
+        .and_then(|v| {
+            let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() || digits.len() > 10 {
+                None
+            } else {
+                normalize_sec_cik(&digits).ok()
+            }
+        });
+    let subject_company = extract_tag("issuerName");
+    let cusip = extract_tag("issuerCusip").and_then(|v| normalize_cusip(&v).ok());
+
+    Parsed13dgSummary {
+        subject_company,
+        subject_cik,
+        cusip,
+        ownership_pct: None,
+    }
 }
 
 pub(crate) fn parse_13dg_document_summary(plain: &str) -> Parsed13dgSummary {
@@ -1505,11 +1554,38 @@ pub(crate) fn parse_13dg_document_summary(plain: &str) -> Parsed13dgSummary {
         .collect();
 
     let mut subject_company = None;
+    let mut subject_cik = None;
     let mut cusip = None;
     let mut ownership_pct = None;
+    let mut in_subject_section = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
+        if lower.contains("subject company") {
+            in_subject_section = true;
+        } else if lower.contains("filed by")
+            || lower.contains("reporting person")
+            || lower.contains("filing person")
+            || lower.starts_with("filer")
+            || lower.contains("filer cik")
+        {
+            in_subject_section = false;
+        }
+        if subject_cik.is_none()
+            && (in_subject_section
+                || lower.contains("issuer cik")
+                || lower.contains("subject company cik"))
+            && (lower.contains("central index key") || lower.contains("cik"))
+            && let Some((_, rhs)) = line.split_once(':')
+        {
+            let digits: String = rhs.chars().filter(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && digits.len() <= 10
+                && let Ok(cik10) = normalize_sec_cik(&digits)
+            {
+                subject_cik = Some(cik10);
+            }
+        }
         if subject_company.is_none()
             && (lower.contains("(name of issuer)") || lower == "name of issuer")
             && idx > 0
@@ -1520,7 +1596,9 @@ pub(crate) fn parse_13dg_document_summary(plain: &str) -> Parsed13dgSummary {
             }
         }
         if subject_company.is_none()
-            && (lower.starts_with("name of issuer:") || lower.starts_with("subject company:"))
+            && (lower.starts_with("name of issuer:")
+                || lower.starts_with("subject company:")
+                || (in_subject_section && lower.starts_with("company conformed name:")))
             && let Some((_, rhs)) = line.split_once(':')
         {
             let trimmed = rhs.trim();
@@ -1561,6 +1639,7 @@ pub(crate) fn parse_13dg_document_summary(plain: &str) -> Parsed13dgSummary {
 
     Parsed13dgSummary {
         subject_company,
+        subject_cik,
         cusip,
         ownership_pct,
     }

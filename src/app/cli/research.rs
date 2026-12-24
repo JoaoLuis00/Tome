@@ -13,11 +13,12 @@ use std::str::FromStr;
 
 use crate::app::poller::{ResolvedAlertSettings, build_asset_dossier, resolve_asset_scope};
 use crate::app::server::{
-    NameTickerLookup, ResearchServices, build_asset_catalyst_risk, build_asset_forensics,
-    build_asset_scorecard, build_discovery_radar_from_store, build_offline_calibration_scorecard,
-    build_offline_program_conviction_tree, build_offline_program_pk_pd,
-    build_offline_targets_radar, build_offline_trial_safety_forensics,
-    build_portfolio_moa_exposure, select_material_uncached_filings,
+    DiscoveryRadarQueryOptions, NameTickerLookup, ResearchServices, build_asset_catalyst_risk,
+    build_asset_forensics, build_asset_scorecard, build_discovery_radar_from_store,
+    build_offline_calibration_scorecard, build_offline_program_conviction_tree,
+    build_offline_program_pk_pd, build_offline_targets_radar, build_offline_trial_safety_forensics,
+    build_portfolio_moa_exposure, ensure_sec_company_directory_fresh, parse_discovery_window_days,
+    select_material_uncached_filings,
 };
 use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::alerts::NewResearchAlert;
@@ -1368,6 +1369,8 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
         }
         ResearchCommand::Discover {
             feed,
+            window,
+            public_only,
             sync,
             include_hidden,
             limit,
@@ -1378,6 +1381,8 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 store,
                 services,
                 &feed,
+                window.as_deref(),
+                public_only,
                 sync,
                 include_hidden,
                 limit,
@@ -1554,6 +1559,8 @@ async fn handle_research_discover<W: Write>(
     store: &Store,
     research: &ResearchServices,
     feed: &str,
+    window: Option<&str>,
+    public_only: bool,
     sync: bool,
     include_hidden: bool,
     limit: usize,
@@ -1570,6 +1577,12 @@ async fn handle_research_discover<W: Write>(
             Some(DiscoveryFeedKind::from_str(trimmed).map_err(CliError::InvalidInput)?)
         }
     };
+    let window_days = window
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(parse_discovery_window_days)
+        .transpose()
+        .map_err(CliError::InvalidInput)?;
 
     let today = Utc::now().date_naive();
 
@@ -1582,25 +1595,82 @@ async fn handle_research_discover<W: Write>(
             .collect();
 
         let now = Utc::now();
-        let lookup = NameTickerLookup::from_store(store)?;
-        if let Some(ua) = resolve_cli_sec_user_agent(store) {
+        let ua_opt = resolve_cli_sec_user_agent(store);
+        if let Some(ref ua) = ua_opt {
+            let dir_updated = store.sec_company_directory_updated_at()?;
+            match ensure_sec_company_directory_fresh(research.filings.as_ref(), dir_updated, ua)
+                .await
+            {
+                Ok(Some(rows)) => {
+                    if let Err(e) = store.replace_sec_company_directory(&rows, now) {
+                        eprintln!("warning: SEC company directory cache write failed: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: SEC company directory sync failed: {e}"),
+            }
+        }
+
+        let mut lookup = NameTickerLookup::from_store(store)?;
+        if let Some(ref ua) = ua_opt {
             let mut fetched_13dg = Vec::new();
             for fund in &specialist_funds {
                 let known = store.cached_discovery_13dg_accessions(fund.id)?;
                 match research
                     .institutional_holdings
-                    .fetch_fund_beneficial_ownership_filings(fund, since_13dg, &known, &ua)
+                    .fetch_fund_beneficial_ownership_filings(fund, since_13dg, &known, ua)
                     .await
                 {
                     Ok(mut rows) => {
                         for r in &mut rows {
                             if r.ticker.is_none() {
-                                r.ticker = lookup.resolve(r.cusip.as_deref(), &r.subject_company);
+                                r.ticker = lookup.resolve_full(
+                                    r.subject_cik.as_deref(),
+                                    r.cusip.as_deref(),
+                                    &r.subject_company,
+                                );
                             }
                         }
                         fetched_13dg.extend(rows);
                     }
                     Err(e) => eprintln!("warning: {} 13D/13G sync failed: {e}", fund.short_name),
+                }
+            }
+            let unmapped_cusips: Vec<String> = {
+                let mut set = HashSet::new();
+                for r in &fetched_13dg {
+                    if r.ticker.is_none()
+                        && let Some(ref c) = r.cusip
+                    {
+                        set.insert(c.to_ascii_uppercase());
+                    }
+                }
+                set.into_iter().collect()
+            };
+            if !unmapped_cusips.is_empty() {
+                let openfigi_key = store
+                    .get_setting("openfigi_api_key")
+                    .ok()
+                    .flatten()
+                    .or_else(|| std::env::var("TOME_OPENFIGI_API_KEY").ok())
+                    .filter(|s| !s.trim().is_empty());
+                if let Ok(mappings) = research
+                    .institutional_holdings
+                    .resolve_cusips(&unmapped_cusips, openfigi_key.as_deref())
+                    .await
+                    && !mappings.is_empty()
+                {
+                    let _ = store.upsert_cusip_mappings(&mappings, true);
+                    lookup = NameTickerLookup::from_store(store)?;
+                    for r in &mut fetched_13dg {
+                        if r.ticker.is_none() {
+                            r.ticker = lookup.resolve_full(
+                                r.subject_cik.as_deref(),
+                                r.cusip.as_deref(),
+                                &r.subject_company,
+                            );
+                        }
+                    }
                 }
             }
             if !fetched_13dg.is_empty() {
@@ -1627,10 +1697,37 @@ async fn handle_research_discover<W: Write>(
             }
             Err(e) => eprintln!("warning: ClinicalTrials.gov inflection sync failed: {e}"),
         }
+
+        match research
+            .press_releases
+            .fetch_upcoming_pdufa_events(today)
+            .await
+        {
+            Ok(mut events) => {
+                for ev in &mut events {
+                    if ev.ticker.is_none() {
+                        ev.ticker = lookup.resolve(None, &ev.company_name);
+                    }
+                }
+                if !events.is_empty() {
+                    store.upsert_discovery_pdufa_batch(&events)?;
+                }
+            }
+            Err(e) => eprintln!("warning: FDA PDUFA wire sync failed: {e}"),
+        }
     }
 
-    let mut resp = build_discovery_radar_from_store(store, today, feed_filter, include_hidden)
-        .map_err(|e| CliError::InvalidInput(e.to_string()))?;
+    let mut resp = build_discovery_radar_from_store(
+        store,
+        today,
+        DiscoveryRadarQueryOptions {
+            feed_filter,
+            window_days,
+            public_only,
+            include_hidden,
+        },
+    )
+    .map_err(|e| CliError::InvalidInput(e.to_string()))?;
     if limit > 0 && resp.candidates.len() > limit {
         resp.candidates.truncate(limit);
     }
@@ -1643,18 +1740,30 @@ async fn handle_research_discover<W: Write>(
                 "candidates": resp.candidates.iter().map(|c| json!({
                     "ticker": c.ticker,
                     "name": c.name,
-                    "signal_score": c.signal_score,
+                    "score": c.signal_score,
+                    "pcd": c.nearest_catalyst_date,
                     "feeds": c.feeds.iter().map(|f| f.label()).collect::<Vec<_>>(),
+                    "summary": c.headline,
                     "held": c.is_held,
                     "in_watchlist": c.in_watchlist,
                     "grade": c.scorecard.as_ref().map(|s| &s.overall_grade),
                     "ipo_status": c.ipo_status,
-                    "headline": c.headline,
                 })).collect::<Vec<_>>(),
             });
             output.write_json(out, &slim)?;
         } else {
-            output.write_json(out, &resp)?;
+            let mut val =
+                serde_json::to_value(&resp).map_err(|e| CliError::InvalidInput(e.to_string()))?;
+            if let Some(arr) = val.get_mut("candidates").and_then(|v| v.as_array_mut()) {
+                for (item, cand) in arr.iter_mut().zip(resp.candidates.iter()) {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("score".into(), json!(cand.signal_score));
+                        obj.insert("pcd".into(), json!(cand.nearest_catalyst_date));
+                        obj.insert("summary".into(), json!(cand.headline));
+                    }
+                }
+            }
+            output.write_json(out, &val)?;
         }
         return Ok(());
     }
@@ -1665,6 +1774,10 @@ async fn handle_research_discover<W: Write>(
             .iter()
             .map(|c| {
                 let sym = c.ticker.as_deref().unwrap_or("—").to_string();
+                let pcd_s = c
+                    .nearest_catalyst_date
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "—".to_string());
                 let feeds = c
                     .feeds
                     .iter()
@@ -1697,6 +1810,7 @@ async fn handle_research_discover<W: Write>(
                 vec![
                     sym,
                     c.signal_score.to_string(),
+                    pcd_s,
                     feeds,
                     state_str.to_string(),
                     sc_str,
@@ -1708,7 +1822,15 @@ async fn handle_research_discover<W: Write>(
             out,
             "{}",
             render_tsv(
-                &["TICKER", "SCORE", "FEEDS", "STATE", "SCORECARD", "SIGNAL"],
+                &[
+                    "TICKER",
+                    "SCORE",
+                    "PCD",
+                    "FEEDS",
+                    "STATE",
+                    "SCORECARD",
+                    "SIGNAL"
+                ],
                 &tsv_rows
             )
         )?;
@@ -1717,12 +1839,13 @@ async fn handle_research_discover<W: Write>(
 
     writeln!(
         out,
-        "Opportunity Discovery Radar ({}) — {} candidates (13F: {}, 13D/G: {}, Trials: {}, Disloc: {}, Hidden: {})",
+        "Opportunity Discovery Radar ({}) — {} candidates (13F: {}, 13D/G: {}, Trials: {}, PDUFA: {}, Disloc: {}, Hidden: {})",
         resp.as_of,
         resp.counts.total,
         resp.counts.conviction_cluster,
         resp.counts.schedule_13dg,
         resp.counts.trial_inflection,
+        resp.counts.fda_pdufa,
         resp.counts.specialist_dislocation,
         resp.counts.hidden_count,
     )?;

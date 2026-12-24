@@ -101,6 +101,7 @@ mod target_biology;
 pub(super) mod test_support;
 #[cfg(test)]
 mod tests;
+pub(crate) mod ticker_resolution;
 mod transactions;
 mod translational_modality;
 mod watchlist;
@@ -111,7 +112,9 @@ pub(crate) use causal_synthesis::{
     build_offline_program_pk_pd,
 };
 pub(crate) use clinical_evidence::assemble_asset_program_evidence;
-pub(crate) use discovery::{NameTickerLookup, build_discovery_radar_from_store};
+pub(crate) use discovery::{
+    DiscoveryRadarQueryOptions, build_discovery_radar_from_store, parse_discovery_window_days,
+};
 pub(crate) use filings::{
     extract_cik_info, resolve_sec_user_agent, select_material_uncached_filings,
     sync_asset_filings_inner,
@@ -124,6 +127,7 @@ pub(crate) use moa_radar::build_offline_targets_radar;
 pub(crate) use pipeline::load_cached_usd_fx_rates;
 pub(crate) use protocol_forensics::build_offline_trial_safety_forensics;
 pub(crate) use scorecard::build_asset_scorecard;
+pub(crate) use ticker_resolution::{NameTickerLookup, ensure_sec_company_directory_fresh};
 
 use std::collections::HashSet;
 use std::net::SocketAddr;

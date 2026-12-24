@@ -326,8 +326,9 @@ async fn research_scorecard_cli_prints_table_and_json() {
 async fn research_discover_lists_and_syncs_candidates() {
     use crate::app::cli::execute_with_research;
     use crate::app::server::ResearchServices;
-    use crate::domain::discovery::Discovery13dgFiling;
+    use crate::domain::discovery::{Discovery13dgFiling, DiscoveryPdufaEvent};
     use crate::domain::funds::{FundCategory, TrackedFund};
+    use crate::domain::research::ClinicalTrialSearchHit;
     use crate::ids::TrackedFundId;
     use crate::research_data::MockResearchProvider;
 
@@ -356,26 +357,95 @@ async fn research_discover_lists_and_syncs_candidates() {
     };
 
     let mock = std::sync::Arc::new(
-        MockResearchProvider::new().with_beneficial_ownership_filings(
-            "0001346824",
-            vec![Discovery13dgFiling {
-                accession_number: "0001346824-26-000888".into(),
-                fund_id: fund.id,
-                fund_short_name: fund.short_name.clone(),
-                form_type: "SC 13G".into(),
-                filing_date: today - chrono::Duration::days(3),
-                subject_company: "Structure Therapeutics Inc.".into(),
-                cusip: Some("86366E106".into()),
-                ticker: Some("GPCR".into()),
-                ownership_pct: Some(dec!(7.2)),
-                is_activist: false,
-                sec_url: "https://www.sec.gov/13g/gpcr".into(),
+        MockResearchProvider::new()
+            .with_company_directory(vec![
+                (
+                    "GPCR".into(),
+                    "0001888888".into(),
+                    "Structure Therapeutics Inc.".into(),
+                ),
+                (
+                    "VERA".into(),
+                    "0001831828".into(),
+                    "Vera Therapeutics, Inc.".into(),
+                ),
+                (
+                    "AGIO".into(),
+                    "0001439222".into(),
+                    "Agios Pharmaceuticals, Inc.".into(),
+                ),
+            ])
+            .with_beneficial_ownership_filings(
+                "0001346824",
+                vec![Discovery13dgFiling {
+                    accession_number: "0001346824-26-000888".into(),
+                    fund_id: fund.id,
+                    fund_short_name: fund.short_name.clone(),
+                    form_type: "SC 13G".into(),
+                    filing_date: today - chrono::Duration::days(3),
+                    subject_company: "Structure Therapeutics Inc.".into(),
+                    subject_cik: Some("0001888888".into()),
+                    cusip: Some("86366E106".into()),
+                    ticker: None,
+                    ownership_pct: Some(dec!(7.2)),
+                    is_activist: false,
+                    sec_url: "https://www.sec.gov/13g/gpcr".into(),
+                    fetched_at: now,
+                }],
+            )
+            .with_inflection_hits(vec![
+                ClinicalTrialSearchHit {
+                    nct_id: "NCT07100001".into(),
+                    brief_title: "ORIGIN-3 Imminent Readout".into(),
+                    sponsor: "Vera Therapeutics, Inc.".into(),
+                    phase: "PHASE3".into(),
+                    overall_status: "ACTIVE_NOT_RECRUITING".into(),
+                    conditions: vec!["IgA Nephropathy".into()],
+                    interventions: vec!["Atacicept".into()],
+                    enrollment: Some(380),
+                    primary_completion_date: Some(today + chrono::Duration::days(45)),
+                    primary_completion_precision: Some(
+                        crate::domain::research::DatePrecision::Exact,
+                    ),
+                    completion_date: None,
+                    protocol: None,
+                },
+                ClinicalTrialSearchHit {
+                    nct_id: "NCT07100002".into(),
+                    brief_title: "Private Biotech Phase 3".into(),
+                    sponsor: "Unlisted Stealth Biotech".into(),
+                    phase: "PHASE3".into(),
+                    overall_status: "ACTIVE_NOT_RECRUITING".into(),
+                    conditions: vec!["Oncology".into()],
+                    interventions: vec!["Drug X".into()],
+                    enrollment: Some(200),
+                    primary_completion_date: Some(today + chrono::Duration::days(50)),
+                    primary_completion_precision: Some(
+                        crate::domain::research::DatePrecision::Exact,
+                    ),
+                    completion_date: None,
+                    protocol: None,
+                },
+            ])
+            .with_pdufa_events(vec![DiscoveryPdufaEvent {
+                event_key: "pdufa:agios:imminent".into(),
+                company_name: "Agios Pharmaceuticals".into(),
+                ticker: None,
+                drug_name: Some("Mitapivat".into()),
+                application_type: Some("sNDA".into()),
+                pdufa_date: today + chrono::Duration::days(35),
+                headline: "Agios Announces PDUFA Goal Date".into(),
+                source: "GlobeNewswire".into(),
+                source_url: None,
+                published_at: now,
                 fetched_at: now,
-            }],
-        ),
+            }]),
     );
     let services = ResearchServices {
-        institutional_holdings: mock,
+        filings: mock.clone(),
+        institutional_holdings: mock.clone(),
+        clinical_trials: mock.clone(),
+        press_releases: mock,
         ..ResearchServices::default()
     };
 
@@ -392,7 +462,43 @@ async fn research_discover_lists_and_syncs_candidates() {
     let text_out = String::from_utf8(text_buf).unwrap();
     assert!(text_out.contains("Opportunity Discovery Radar"));
     assert!(text_out.contains("GPCR"));
+    assert!(text_out.contains("VERA"));
+    assert!(text_out.contains("AGIO"));
 
+    // Filtered trials feed with --window 90d --public-only and standardized --summary --json fields
+    let mut trial_json_buf = Vec::new();
+    execute_with_research(
+        Cli::try_parse_from([
+            "tome",
+            "research",
+            "discover",
+            "--feed",
+            "trials",
+            "--window",
+            "90d",
+            "--public-only",
+            "--summary",
+            "--json",
+        ])
+        .unwrap(),
+        &store,
+        &MockProvider::new(),
+        &services,
+        &mut trial_json_buf,
+    )
+    .await
+    .unwrap();
+    let trial_parsed: serde_json::Value = serde_json::from_slice(&trial_json_buf).unwrap();
+    let cands = trial_parsed["candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0]["ticker"], "VERA");
+    assert!(cands[0]["name"].is_string());
+    assert!(cands[0]["score"].is_i64());
+    assert!(cands[0]["pcd"].is_string());
+    assert!(cands[0]["feeds"].is_array());
+    assert!(cands[0]["summary"].is_string());
+
+    // Full --json also includes standardized ticker/name/score/pcd/feeds/summary fields
     let mut json_buf = Vec::new();
     execute_with_research(
         Cli::try_parse_from(["tome", "research", "discover", "--json"]).unwrap(),
@@ -404,6 +510,8 @@ async fn research_discover_lists_and_syncs_candidates() {
     .await
     .unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
-    assert_eq!(parsed["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["candidates"][0]["ticker"], "GPCR");
+    assert_eq!(parsed["candidates"].as_array().unwrap().len(), 4);
+    assert!(parsed["candidates"][0].get("score").is_some());
+    assert!(parsed["candidates"][0].get("pcd").is_some());
+    assert!(parsed["candidates"][0].get("summary").is_some());
 }

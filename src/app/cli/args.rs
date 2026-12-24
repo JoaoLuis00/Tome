@@ -580,12 +580,18 @@ pub enum ResearchCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Opportunity Discovery Radar across 13F clusters, real-time 13D/13G, trial inflections, and dislocations.
+    /// Opportunity Discovery Radar across 13F clusters, real-time 13D/13G, trial inflections, FDA PDUFAs, and dislocations.
     Discover {
-        /// Feed filter: all, 13f, 13dg, trials, or dislocations.
+        /// Feed filter: all, 13f, 13dg, trials, pdufa, or dislocations.
         #[arg(long, default_value = "all")]
         feed: String,
-        /// Sync live SEC Schedule 13D/13G filings (for tracked specialist funds) and ClinicalTrials.gov inflections first.
+        /// Catalyst / Primary Completion Date horizon (e.g. 90d, 180d, 3m, 1y).
+        #[arg(long)]
+        window: Option<String>,
+        /// Only show candidates resolved to a public stock ticker (exclude private/unmapped sponsors).
+        #[arg(long)]
+        public_only: bool,
+        /// Sync live SEC company directory, Schedule 13D/13G, ClinicalTrials.gov inflections, and wire PDUFAs first.
         #[arg(long)]
         sync: bool,
         /// Include dismissed/snoozed candidates.

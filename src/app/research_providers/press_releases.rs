@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::domain::alerts::{PressRelease, validate_http_url, validate_public_http_url};
 use crate::domain::asset::Asset;
+use crate::domain::discovery::DiscoveryPdufaEvent;
 use crate::ids::AssetId;
 use crate::research_data::{BoxFuture, PressReleaseProvider, ResearchDataError};
 
@@ -298,6 +299,66 @@ impl PressReleaseProvider for RssPressReleaseProvider {
             Ok(results)
         })
     }
+
+    fn fetch_upcoming_pdufa_events<'a>(
+        &'a self,
+        today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryPdufaEvent>, ResearchDataError>> {
+        Box::pin(async move {
+            let now = Utc::now();
+            let queries = [
+                format!(
+                    "(\"PDUFA\" (\"target action date\" OR \"goal date\" OR \"action date\")) {WIRE_SITE_FILTER} when:1y"
+                ),
+                format!(
+                    "(\"PDUFA\" (\"Priority Review\" OR \"NDA\" OR \"BLA\" OR \"sNDA\" OR \"sBLA\")) {WIRE_SITE_FILTER} when:180d"
+                ),
+            ];
+            let mut by_key: std::collections::HashMap<String, DiscoveryPdufaEvent> =
+                std::collections::HashMap::new();
+            let mut last_err: Option<ResearchDataError> = None;
+            let mut succeeded_any = false;
+
+            for q in queries {
+                let url = format!(
+                    "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+                    url_encode_query(&q)
+                );
+                match self.fetch_google_news_xml(&url).await {
+                    Ok(xml) => match parse_pdufa_wire_items(&xml, today, now) {
+                        Ok(events) => {
+                            succeeded_any = true;
+                            for ev in events {
+                                by_key.entry(ev.event_key.clone()).or_insert(ev);
+                            }
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            if !succeeded_any && let Some(err) = last_err {
+                return Err(err);
+            }
+
+            let mut out: Vec<DiscoveryPdufaEvent> = by_key.into_values().collect();
+            out.sort_by(|a, b| {
+                a.pdufa_date
+                    .cmp(&b.pdufa_date)
+                    .then_with(|| a.company_name.cmp(&b.company_name))
+            });
+            Ok(out)
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -391,6 +452,213 @@ pub fn parse_google_news_wire_items(
         keywords,
         fetched_at,
     )
+}
+
+/// Parse wire-filtered Google News RSS items for explicit upcoming FDA PDUFA
+/// target action dates (`pdufa_date >= today`).
+pub fn parse_pdufa_wire_items(
+    xml: &str,
+    today: NaiveDate,
+    fetched_at: DateTime<Utc>,
+) -> Result<Vec<DiscoveryPdufaEvent>, ResearchDataError> {
+    let raw_items = extract_raw_items(xml)?;
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    for item in raw_items {
+        let raw_title = collapse_whitespace(&item.title);
+        if raw_title.is_empty() {
+            continue;
+        }
+        let detected_wire = detect_wire_from_source(&item.source, item.source_url.as_deref());
+        let Some(source) = detected_wire else {
+            continue;
+        };
+        let title = strip_trailing_source_suffix(&raw_title, &item.source, Some(&source));
+        if title.is_empty() || is_lawsuit_solicitation_spam(&title) {
+            continue;
+        }
+        let Some(pdufa_date) = extract_upcoming_pdufa_date(&title, today) else {
+            continue;
+        };
+        let Some(company_name) = extract_pdufa_company_name(&title) else {
+            continue;
+        };
+        let app_type = detect_fda_application_type(&title);
+        let safe_link = item
+            .resolved_link()
+            .and_then(|raw| validate_http_url(raw).ok());
+        let published_at = parse_feed_timestamp(&item.published_raw)
+            .or_else(|| parse_feed_timestamp(&item.updated_raw))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let event_key = format!(
+            "pdufa:{}:{}",
+            normalize_title_key(&company_name),
+            pdufa_date
+        );
+        if !seen_keys.insert(event_key.clone()) {
+            continue;
+        }
+
+        out.push(DiscoveryPdufaEvent {
+            event_key,
+            company_name,
+            ticker: None,
+            drug_name: None,
+            application_type: app_type.map(str::to_string),
+            pdufa_date,
+            headline: title,
+            source,
+            source_url: safe_link,
+            published_at,
+            fetched_at,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Extract an explicit upcoming calendar date (`Month DD, YYYY`) tied to a PDUFA /
+/// target action date cue in a wire headline.
+pub fn extract_upcoming_pdufa_date(title: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let lower = title.to_ascii_lowercase();
+    let cue_pos = ["pdufa", "target action date", "action date", "goal date"]
+        .iter()
+        .filter_map(|cue| lower.find(cue))
+        .min()?;
+
+    let max_date = today + chrono::Duration::days(540);
+    // Collect token byte offsets alongside slices so we can prefer dates right after the PDUFA cue.
+    let mut token_spans: Vec<(usize, &str)> = Vec::new();
+    let mut byte_idx = 0;
+    for part in title.split_whitespace() {
+        if let Some(rel) = title[byte_idx..].find(part) {
+            let start = byte_idx + rel;
+            token_spans.push((start, part));
+            byte_idx = start + part.len();
+        }
+    }
+
+    let mut after_cue: Option<NaiveDate> = None;
+    let mut fallback: Option<NaiveDate> = None;
+
+    for i in 0..token_spans.len().saturating_sub(2) {
+        let (tok_pos, m_raw) = token_spans[i];
+        let month_tok = m_raw
+            .trim_matches(|c: char| !c.is_ascii_alphabetic())
+            .to_ascii_lowercase();
+        let Some(month) = parse_english_month(&month_tok) else {
+            continue;
+        };
+        let day_tok = token_spans[i + 1]
+            .1
+            .trim_matches(|c: char| !c.is_ascii_digit());
+        let year_tok = token_spans[i + 2]
+            .1
+            .trim_matches(|c: char| !c.is_ascii_digit());
+        let (Ok(day), Ok(year)) = (day_tok.parse::<u32>(), year_tok.parse::<i32>()) else {
+            continue;
+        };
+        if !(2020..=2040).contains(&year) {
+            continue;
+        }
+        if let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+            && d >= today
+            && d <= max_date
+        {
+            if tok_pos >= cue_pos {
+                if after_cue.is_none() {
+                    after_cue = Some(d);
+                }
+            } else {
+                fallback = Some(match fallback {
+                    Some(prev) => prev.min(d),
+                    None => d,
+                });
+            }
+        }
+    }
+    after_cue.or(fallback)
+}
+
+fn parse_english_month(tok: &str) -> Option<u32> {
+    match tok {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn detect_fda_application_type(title: &str) -> Option<&'static str> {
+    let l = title.to_ascii_lowercase();
+    if contains_word_bounded(&l, "sbla", false) || l.contains("supplemental biologics license") {
+        return Some("sBLA");
+    }
+    if contains_word_bounded(&l, "snda", false) || l.contains("supplemental new drug") {
+        return Some("sNDA");
+    }
+    if contains_word_bounded(&l, "bla", false) || l.contains("biologics license application") {
+        return Some("BLA");
+    }
+    if contains_word_bounded(&l, "nda", false) || l.contains("new drug application") {
+        return Some("NDA");
+    }
+    None
+}
+
+fn extract_pdufa_company_name(title: &str) -> Option<String> {
+    // Pattern 1: "<Company> Announces/Receives/Reports/Submits/Secures/Obtains..."
+    const ISSUER_VERBS: &[&str] = &[
+        " announces ",
+        " receives ",
+        " reports ",
+        " submits ",
+        " secures ",
+        " obtains ",
+        " granted ",
+        " provides ",
+        " confirms ",
+        " sets ",
+        " updates ",
+    ];
+    let lower = title.to_ascii_lowercase();
+    if let Some(pos) = ISSUER_VERBS.iter().filter_map(|v| lower.find(v)).min() {
+        let prefix = title[..pos]
+            .trim()
+            .trim_matches(|c: char| matches!(c, ':' | '-' | ' '));
+        if prefix.len() >= 3
+            && prefix.len() <= 72
+            && !prefix.to_ascii_lowercase().starts_with("fda")
+        {
+            return Some(prefix.to_string());
+        }
+    }
+
+    // Pattern 2: "FDA Grants Priority Review to <Company>'s sNDA..."
+    for marker in [" priority review to ", " review of ", " accepts "] {
+        if let Some(idx) = lower.find(marker) {
+            let after = title[idx + marker.len()..].trim();
+            if let Some((possessive, _)) = after.split_once("'s").or_else(|| after.split_once("’s"))
+            {
+                let candidate = possessive.trim();
+                if candidate.len() >= 3 && candidate.len() <= 64 {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn parse_feed_items_with_mode(
@@ -1814,6 +2082,74 @@ mod tests {
             "Structure Therapeutics Inc.",
             "GPCR"
         ));
+    }
+
+    #[test]
+    fn pdufa_wire_parser_extracts_future_dates_companies_and_application_types() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+            <item>
+                <guid>pdufa-1</guid>
+                <title>Agios Announces New PDUFA Goal Date of February 1, 2027, for Mitapivat Sickle Cell Disease sNDA - GlobeNewswire</title>
+                <link>https://news.google.com/rss/articles/p1</link>
+                <pubDate>Fri, 30 Oct 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.globenewswire.com">GlobeNewswire</source>
+            </item>
+            <item>
+                <guid>pdufa-2</guid>
+                <title>FDA Grants Priority Review to Insmed's sNDA for ARIKAYCE with PDUFA Target Action Date of January 28, 2027 - Business Wire</title>
+                <link>https://news.google.com/rss/articles/p2</link>
+                <pubDate>Mon, 21 Sep 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.businesswire.com">Business Wire</source>
+            </item>
+            <item>
+                <guid>pdufa-past</guid>
+                <title>Scholar Rock Announces FDA Review of BLA with PDUFA Date of September 30, 2026 - Business Wire</title>
+                <link>https://news.google.com/rss/articles/p3</link>
+                <pubDate>Fri, 07 Aug 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.businesswire.com">Business Wire</source>
+            </item>
+            <item>
+                <guid>pdufa-blog</guid>
+                <title>3 Biotech Stocks Ahead of February 1, 2027 PDUFA Date - Motley Fool</title>
+                <link>https://news.google.com/rss/articles/p4</link>
+                <pubDate>Fri, 30 Oct 2026 12:00:00 GMT</pubDate>
+                <source url="https://www.fool.com">Motley Fool</source>
+            </item>
+        </channel></rss>"#;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let events = parse_pdufa_wire_items(xml, today, Utc::now()).expect("valid RSS");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].company_name, "Agios");
+        assert_eq!(
+            events[0].pdufa_date,
+            NaiveDate::from_ymd_opt(2027, 2, 1).unwrap()
+        );
+        assert_eq!(events[0].application_type.as_deref(), Some("sNDA"));
+        assert_eq!(events[1].company_name, "Insmed");
+        assert_eq!(
+            events[1].pdufa_date,
+            NaiveDate::from_ymd_opt(2027, 1, 28).unwrap()
+        );
+        assert_eq!(events[1].application_type.as_deref(), Some("sNDA"));
+
+        // Non-PDUFA NDA presentation dates must not be misread as PDUFA dates,
+        // and when two future dates appear, prefer the date after the PDUFA cue.
+        assert_eq!(
+            extract_upcoming_pdufa_date(
+                "Acme to Present BLA Data at Conference on January 12, 2027",
+                today
+            ),
+            None
+        );
+        assert_eq!(
+            extract_upcoming_pdufa_date(
+                "Acme to Host Webcast on January 10, 2027 Ahead of PDUFA Target Action Date of March 28, 2027",
+                today
+            ),
+            NaiveDate::from_ymd_opt(2027, 3, 28)
+        );
     }
 
     #[tokio::test]
