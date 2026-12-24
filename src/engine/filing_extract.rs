@@ -8,7 +8,9 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use crate::domain::research::{ExtractedFilingSignals, FilingReadoutDraft, SecFilingDocument};
+use crate::engine::business_summary::extract_deal_economics_mentions;
 use crate::engine::math::clip_chars;
+use crate::engine::pro_forma::{FilingTextContext, extract_financing_signals};
 
 /// Strips SEC EDGAR HTML / inline XBRL into clean, readable plain text while
 /// preserving table row/column structure (`|` separators) and decoding entities.
@@ -823,9 +825,23 @@ fn is_sec_boilerplate_line(line: &str) -> bool {
 }
 
 /// Deterministically extracts NCT trial IDs, p-values, hazard ratios, endpoint
-/// outcomes, PDUFA/regulatory mentions, cash runway guidance, and clinical
-/// highlights from stripped SEC filing/exhibit plain text.
+/// outcomes, PDUFA/regulatory mentions, cash runway guidance, clinical
+/// highlights, financing/debt-draw events, pre-funded warrants, and deal
+/// economics from stripped SEC filing/exhibit plain text.
 pub fn extract_filing_signals(plain_text: &str) -> ExtractedFilingSignals {
+    extract_filing_signals_with_context(&FilingTextContext {
+        plain_text,
+        filing_date: None,
+        form_type: None,
+        accession_number: None,
+        doc_role: "primary",
+    })
+}
+
+/// Context-aware variant of [`extract_filing_signals`] that attaches filing date,
+/// form type, and accession metadata to extracted financing & share-structure signals.
+pub fn extract_filing_signals_with_context(ctx: &FilingTextContext<'_>) -> ExtractedFilingSignals {
+    let plain_text = ctx.plain_text;
     let nct_ids = extract_nct_ids(plain_text);
     let p_values = extract_p_values(plain_text);
     let hazard_ratios = extract_hazard_ratios(plain_text);
@@ -974,6 +990,9 @@ pub fn extract_filing_signals(plain_text: &str) -> ExtractedFilingSignals {
         }
     }
 
+    let (financing_events, share_structure) = extract_financing_signals(ctx);
+    let deal_economics_mentions = extract_deal_economics_mentions(plain_text);
+
     ExtractedFilingSignals {
         nct_ids,
         p_values,
@@ -984,6 +1003,9 @@ pub fn extract_filing_signals(plain_text: &str) -> ExtractedFilingSignals {
         pdufa_mentions,
         cash_guidance_mentions,
         clinical_highlights,
+        financing_events,
+        share_structure,
+        deal_economics_mentions,
     }
 }
 

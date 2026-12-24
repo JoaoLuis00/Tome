@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::app::notifier::Notifier;
 use crate::app::poller::{AlertCheckReport, ResolvedAlertSettings, WeeklyDigestReport};
 use crate::app::server::ResearchServices;
+use crate::app::server::compute_asset_runway_from_store;
 use crate::app::storage::{AlertFilter, CatalystFilter, Store};
 use crate::domain::alerts::{AlertDeliveryMode, AlertScope, NewResearchAlert, PressRelease};
 use crate::domain::asset::Asset;
@@ -19,7 +20,6 @@ use crate::engine::alerts::{
     evaluate_press_release_alerts, evaluate_price_spike_alert, evaluate_sec_filing_alerts,
     policy_map, render_digest_markdown,
 };
-use crate::engine::research::compute_runway;
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 
@@ -242,13 +242,17 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
                     asset, *scope, &filings, &policies, &eval_cfg, now,
                 ));
 
-                if let Some(fin) = store.get_biotech_financials(asset.id())? {
-                    let runway = compute_runway(&fin, today);
-                    if let Some(alert) =
-                        evaluate_low_runway_alert(asset, *scope, &runway, &policies, &eval_cfg, now)
-                    {
-                        candidates.push(alert);
-                    }
+                let fin = store.get_biotech_financials(asset.id())?;
+                if let Some(runway) = compute_asset_runway_from_store(
+                    store,
+                    asset.id(),
+                    &asset.currency().to_string(),
+                    fin.as_ref(),
+                    today,
+                )? && let Some(alert) =
+                    evaluate_low_runway_alert(asset, *scope, &runway, &policies, &eval_cfg, now)
+                {
+                    candidates.push(alert);
                 }
 
                 let quote_triple = quotes_by_asset.get(&asset.id()).copied().or_else(|| {
@@ -416,7 +420,16 @@ pub(super) async fn handle_alerts<P: MarketDataProvider, W: Write>(
             }
             let mut runways_by_asset: HashMap<AssetId, RunwaySummary> = HashMap::new();
             for fin in store.list_biotech_financials()? {
-                runways_by_asset.insert(fin.asset_id, compute_runway(&fin, today));
+                let fallback_ccy = fin.reporting_currency.clone();
+                if let Some(r) = compute_asset_runway_from_store(
+                    store,
+                    fin.asset_id,
+                    &fallback_ccy,
+                    Some(&fin),
+                    today,
+                )? {
+                    runways_by_asset.insert(fin.asset_id, r);
+                }
             }
             let mut ticker_map: HashMap<AssetId, String> = HashMap::new();
             for (a, _) in &scoped {

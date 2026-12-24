@@ -26,7 +26,9 @@ use crate::engine::moa_exposure::{
     compute_portfolio_moa_exposure, evaluate_trade_moa_impact, simulate_biological_shock,
 };
 use crate::engine::portfolio_engine::build_holdings;
-use crate::engine::research::{compute_pipeline_valuation_with_evidence, compute_runway};
+use crate::engine::research::{
+    compute_pipeline_valuation_with_evidence, resolve_pro_forma_market_cap,
+};
 use crate::ids::{AssetId, BiologicalTargetId, CatalystId, DrugProgramId, PortfolioId};
 use crate::market_data::{FxRates, MarketDataProvider};
 
@@ -275,14 +277,24 @@ fn load_portfolio_moa_context(
         let mv_usd = convert_to_usd(mv_native, asset.currency(), &fx).max(Decimal::ZERO);
         total_nav_usd += mv_usd;
 
-        let cash_to_mcap_ratio = fin_map.get(&asset_id).and_then(|fin| {
-            let nc = compute_runway(fin, today).net_cash?;
-            let nc_usd = convert_code_to_usd(nc, &fin.reporting_currency, &fx);
+        let cash_to_mcap_ratio = super::filings::compute_asset_runway_from_store(
+            store,
+            asset_id,
+            &asset.currency().to_string(),
+            fin_map.get(&asset_id),
+            today,
+        )
+        .ok()
+        .flatten()
+        .and_then(|runway| {
+            let nc = runway.net_cash?;
+            let nc_usd = convert_code_to_usd(nc, &runway.reporting_currency, &fx);
             let mcap = fundamentals_map
                 .get(&sym_key)
                 .and_then(|f| f.market_cap)
-                .map(Decimal::from)?;
-            let mcap_usd = convert_to_usd(mcap, asset.currency(), &fx);
+                .map(Decimal::from);
+            let (eff_mcap, _) = resolve_pro_forma_market_cap(mcap, Some(unit_price), Some(&runway));
+            let mcap_usd = convert_to_usd(eff_mcap?, asset.currency(), &fx);
             if mcap_usd > Decimal::ZERO {
                 Some((nc_usd / mcap_usd).clamp(Decimal::ZERO, Decimal::ONE))
             } else {
@@ -508,16 +520,30 @@ async fn post_trade_moa_check<P: MarketDataProvider>(
     let cand_id = candidate_asset.id();
     let progs = store.list_drug_programs(cand_id)?;
     let trials = store.list_clinical_trials(cand_id)?;
-    let cash_to_mcap_ratio = store.get_biotech_financials(cand_id)?.and_then(|fin| {
-        let nc = compute_runway(&fin, today).net_cash?;
-        let nc_usd = convert_code_to_usd(nc, &fin.reporting_currency, &ctx.fx);
+    let cand_fin = store.get_biotech_financials(cand_id)?;
+    let cash_to_mcap_ratio = super::filings::compute_asset_runway_from_store(
+        &store,
+        cand_id,
+        &candidate_asset.currency().to_string(),
+        cand_fin.as_ref(),
+        today,
+    )?
+    .and_then(|runway| {
+        let nc = runway.net_cash?;
+        let nc_usd = convert_code_to_usd(nc, &runway.reporting_currency, &ctx.fx);
         let mcap = store
             .get_cached_fundamentals(candidate_asset.market_symbol())
             .ok()
             .flatten()
             .and_then(|f| f.market_cap)
-            .map(Decimal::from)?;
-        let mcap_usd = convert_to_usd(mcap, candidate_asset.currency(), &ctx.fx);
+            .map(Decimal::from);
+        let spot = store
+            .get_cached_quote(candidate_asset.market_symbol())
+            .ok()
+            .flatten()
+            .map(|q| q.price);
+        let (eff_mcap, _) = resolve_pro_forma_market_cap(mcap, spot, Some(&runway));
+        let mcap_usd = convert_to_usd(eff_mcap?, candidate_asset.currency(), &ctx.fx);
         if mcap_usd > Decimal::ZERO {
             Some((nc_usd / mcap_usd).clamp(Decimal::ZERO, Decimal::ONE))
         } else {

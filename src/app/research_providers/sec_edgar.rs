@@ -23,6 +23,9 @@ use super::http::{DEFAULT_USER_AGENT, ThrottledClient};
 
 use crate::domain::asset::Asset;
 use crate::domain::research::{FilingCategory, SecFiling, SecFilingDocument, normalize_sec_cik};
+use crate::engine::business_summary::{
+    MAX_BUSINESS_EXCERPT_CHARS, extract_business_and_deals_excerpt,
+};
 use crate::engine::filing_extract::{build_document_excerpt, strip_edgar_html_to_text};
 use crate::ids::AssetId;
 use crate::research_data::{
@@ -37,10 +40,14 @@ const COMPANY_FACTS_URL_PREFIX: &str = "https://data.sec.gov/api/xbrl/companyfac
 const MAX_RECENT_FILINGS: usize = 250;
 const TICKER_MAP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_SUBMISSIONS_CACHE_ENTRIES: usize = 128;
-pub(crate) const MATERIAL_8K_TEXT_ITEMS: &[&str] = &["1.01", "2.02", "7.01", "8.01"];
+pub(crate) const MATERIAL_8K_TEXT_ITEMS: &[&str] =
+    &["1.01", "2.02", "2.03", "3.02", "7.01", "8.01"];
 pub(crate) const MAX_MATERIAL_DOCS_PER_SYNC: usize = 10;
 pub(crate) const MAX_FILING_TEXT_CHARS: usize = 120_000;
+const MAX_BUSINESS_RAW_TEXT_CHARS: usize = 600_000;
 const MAX_RAW_DOC_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_PROSPECTUS_RAW_DOC_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_BUSINESS_RAW_DOC_BYTES: u64 = 25 * 1024 * 1024;
 
 type TickerCikMap = HashMap<String, (String, String)>;
 
@@ -238,6 +245,17 @@ impl SecEdgarProvider {
         user_agent: &str,
         accept: &'static str,
     ) -> Result<String, ResearchDataError> {
+        self.fetch_text_with_limit(url, user_agent, accept, MAX_RAW_DOC_BYTES)
+            .await
+    }
+
+    pub(crate) async fn fetch_text_with_limit(
+        &self,
+        url: &str,
+        user_agent: &str,
+        accept: &'static str,
+        max_bytes: u64,
+    ) -> Result<String, ResearchDataError> {
         validate_sec_url(url)?;
         let ua = validate_user_agent(user_agent)?;
         self.http.throttle().await;
@@ -289,12 +307,12 @@ impl SecEdgarProvider {
         }
 
         if let Some(len) = resp.content_length()
-            && len > MAX_RAW_DOC_BYTES
+            && len > max_bytes
         {
             return Err(ResearchDataError::FetchFailed {
                 provider: "sec_edgar".into(),
                 reason: format!(
-                    "SEC EDGAR response exceeds maximum allowed size ({len} > {MAX_RAW_DOC_BYTES} bytes)"
+                    "SEC EDGAR response exceeds maximum allowed size ({len} > {max_bytes} bytes)"
                 ),
             });
         }
@@ -303,7 +321,7 @@ impl SecEdgarProvider {
             .content_length()
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(16 * 1024)
-            .min(MAX_RAW_DOC_BYTES as usize);
+            .min(max_bytes as usize);
         let mut buf = Vec::with_capacity(cap);
         while let Some(chunk) = resp
             .chunk()
@@ -313,11 +331,11 @@ impl SecEdgarProvider {
                 reason: format!("failed to read SEC EDGAR response body: {e}"),
             })?
         {
-            if buf.len().saturating_add(chunk.len()) > MAX_RAW_DOC_BYTES as usize {
+            if buf.len().saturating_add(chunk.len()) > max_bytes as usize {
                 return Err(ResearchDataError::FetchFailed {
                     provider: "sec_edgar".into(),
                     reason: format!(
-                        "SEC EDGAR response exceeds maximum allowed size ({MAX_RAW_DOC_BYTES} bytes)"
+                        "SEC EDGAR response exceeds maximum allowed size ({max_bytes} bytes)"
                     ),
                 });
             }
@@ -437,8 +455,13 @@ impl FilingsProvider for SecEdgarProvider {
                         .next()
                         .unwrap_or(primary_doc)
                         .to_string();
+                    let fallback_role = if is_business_summary_candidate(filing) {
+                        "business_summary"
+                    } else {
+                        "primary"
+                    };
                     targets.push(TargetFilingDoc {
-                        doc_role: "primary".to_string(),
+                        doc_role: fallback_role.to_string(),
                         doc_type: filing.form_type.clone(),
                         filename: clean_name.clone(),
                         description: filing.description.clone(),
@@ -447,21 +470,46 @@ impl FilingsProvider for SecEdgarProvider {
                 }
 
                 for target in targets {
+                    let form_up = filing.form_type.trim().to_ascii_uppercase();
+                    let form_base = form_up.strip_suffix("/A").unwrap_or(&form_up);
+                    let download_limit = if target.doc_role == "business_summary" {
+                        MAX_BUSINESS_RAW_DOC_BYTES
+                    } else if matches!(form_base, "424B5" | "424B4") {
+                        MAX_PROSPECTUS_RAW_DOC_BYTES
+                    } else {
+                        MAX_RAW_DOC_BYTES
+                    };
                     let Ok(raw_body) = self
-                        .fetch_text(&target.url, user_agent, "text/html, text/plain, */*")
+                        .fetch_text_with_limit(
+                            &target.url,
+                            user_agent,
+                            "text/html, text/plain, */*",
+                            download_limit,
+                        )
                         .await
                     else {
                         continue;
                     };
-                    let plain_text = if target.filename.to_ascii_lowercase().ends_with(".txt")
+                    let strip_limit = if target.doc_role == "business_summary" {
+                        MAX_BUSINESS_RAW_TEXT_CHARS
+                    } else {
+                        MAX_FILING_TEXT_CHARS
+                    };
+                    let stripped = if target.filename.to_ascii_lowercase().ends_with(".txt")
                         && !raw_body.trim_start().starts_with('<')
                     {
-                        strip_edgar_html_to_text(
-                            &raw_body.replace('\n', "<br>"),
-                            MAX_FILING_TEXT_CHARS,
+                        strip_edgar_html_to_text(&raw_body.replace('\n', "<br>"), strip_limit)
+                    } else {
+                        strip_edgar_html_to_text(&raw_body, strip_limit)
+                    };
+                    let plain_text = if target.doc_role == "business_summary" {
+                        extract_business_and_deals_excerpt(
+                            &stripped,
+                            &filing.form_type,
+                            MAX_BUSINESS_EXCERPT_CHARS,
                         )
                     } else {
-                        strip_edgar_html_to_text(&raw_body, MAX_FILING_TEXT_CHARS)
+                        stripped
                     };
                     if plain_text.trim().is_empty() {
                         continue;
@@ -539,13 +587,14 @@ pub(crate) struct TargetFilingDoc {
     pub url: String,
 }
 
-/// Returns `true` for Form 6-K / 6-K/A (foreign private issuers) and Form 8-K / 8-K/A
-/// filings containing material corporate/clinical disclosure items (`1.01`, `2.02`,
-/// `7.01`, `8.01`).
+/// Returns `true` for Form 6-K / 6-K/A (foreign private issuers), offering
+/// prospectus supplements (`424B5`, `424B4`), and Form 8-K / 8-K/A filings
+/// containing material corporate, financing, debt, or clinical disclosure items
+/// (`1.01`, `2.02`, `2.03`, `3.02`, `7.01`, `8.01`).
 pub(crate) fn is_material_text_candidate(filing: &SecFiling) -> bool {
     let norm = filing.form_type.trim().to_ascii_uppercase();
     let base = norm.strip_suffix("/A").unwrap_or(&norm);
-    if base == "6-K" {
+    if matches!(base, "6-K" | "424B5" | "424B4") {
         return true;
     }
     if base == "8-K" {
@@ -555,6 +604,15 @@ pub(crate) fn is_material_text_candidate(filing: &SecFiling) -> bool {
         });
     }
     false
+}
+
+/// Returns `true` for annual reports (`10-K`, `20-F`) and IPO/registration
+/// statements (`S-1`, `F-1`) from which we cache a compact Item 1 Business &
+/// Collaboration/License Agreements excerpt (`doc_role = "business_summary"`).
+pub(crate) fn is_business_summary_candidate(filing: &SecFiling) -> bool {
+    let norm = filing.form_type.trim().to_ascii_uppercase();
+    let base = norm.strip_suffix("/A").unwrap_or(&norm);
+    matches!(base, "10-K" | "20-F" | "S-1" | "F-1")
 }
 
 /// Unwraps SEC inline XBRL viewer links (`/ix?doc=/Archives/...`) to raw document URLs.
@@ -688,24 +746,39 @@ fn extract_first_href(cell_html: &str) -> Option<String> {
 }
 
 /// Selects readable HTML/TXT primary body + Exhibit 99.1 + Exhibit 99.2 targets
-/// from parsed SEC index entries, skipping PDFs, images, XMLs, and >5MB files.
+/// (or primary-only `business_summary` target for `10-K`/`20-F`/`S-1`/`F-1`)
+/// from parsed SEC index entries, skipping PDFs, images, XMLs, and oversized files.
 pub(crate) fn select_target_documents(
     entries: &[SecIndexDocEntry],
     filing: &SecFiling,
     base_url: &str,
 ) -> Vec<TargetFilingDoc> {
+    let is_business_doc = is_business_summary_candidate(filing);
+    let form_upper = filing.form_type.trim().to_ascii_uppercase();
+    let form_base = form_upper.strip_suffix("/A").unwrap_or(&form_upper);
+    let max_bytes = if is_business_doc {
+        MAX_BUSINESS_RAW_DOC_BYTES
+    } else if matches!(form_base, "424B5" | "424B4") {
+        MAX_PROSPECTUS_RAW_DOC_BYTES
+    } else {
+        MAX_RAW_DOC_BYTES
+    };
+
     let readable: Vec<&SecIndexDocEntry> = entries
         .iter()
         .filter(|e| {
             is_readable_doc_filename(&e.filename)
-                && e.size_bytes.is_none_or(|sz| sz <= MAX_RAW_DOC_BYTES)
+                && e.size_bytes.is_none_or(|sz| sz <= max_bytes)
                 && !e.doc_type.starts_with("COMPLETE SUBMISSION")
         })
         .collect();
 
     let mut targets: Vec<TargetFilingDoc> = Vec::new();
-    let form_upper = filing.form_type.trim().to_ascii_uppercase();
-    let form_base = form_upper.strip_suffix("/A").unwrap_or(&form_upper);
+    let primary_role = if is_business_doc {
+        "business_summary"
+    } else {
+        "primary"
+    };
     let primary_hint = filing
         .primary_document
         .as_deref()
@@ -716,7 +789,7 @@ pub(crate) fn select_target_documents(
         .iter()
         .find(|e| {
             let dt = e.doc_type.trim_end_matches("/A");
-            dt == form_base || dt == "8-K" || dt == "6-K"
+            dt == form_base || (!is_business_doc && (dt == "8-K" || dt == "6-K"))
         })
         .or_else(|| {
             readable.iter().find(|e| {
@@ -727,7 +800,7 @@ pub(crate) fn select_target_documents(
         })
     {
         targets.push(TargetFilingDoc {
-            doc_role: "primary".to_string(),
+            doc_role: primary_role.to_string(),
             doc_type: p.doc_type.clone(),
             filename: p.filename.clone(),
             description: p.description.clone().or_else(|| filing.description.clone()),
@@ -742,12 +815,18 @@ pub(crate) fn select_target_documents(
             .unwrap_or(primary_doc)
             .to_string();
         targets.push(TargetFilingDoc {
-            doc_role: "primary".to_string(),
+            doc_role: primary_role.to_string(),
             doc_type: filing.form_type.clone(),
             filename: fname.clone(),
             description: filing.description.clone(),
             url: format!("{}/{}", base_url.trim_end_matches('/'), fname),
         });
+    }
+
+    // For 10-K / 20-F / S-1 / F-1, only download & summarize the primary document
+    // (skip huge annual report exhibits).
+    if is_business_doc {
+        return targets;
     }
 
     let ex99_entries: Vec<&&SecIndexDocEntry> = readable
@@ -2329,11 +2408,62 @@ mod tests {
             "8-K",
             vec!["1.01"]
         )));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["2.03"]
+        )));
+        assert!(is_material_text_candidate(&base_filing(
+            "8-K",
+            vec!["3.02"]
+        )));
+        assert!(is_material_text_candidate(&base_filing("424B5", vec![])));
+        assert!(is_material_text_candidate(&base_filing("424B4", vec![])));
         assert!(!is_material_text_candidate(&base_filing(
             "8-K",
             vec!["5.07"]
         )));
         assert!(!is_material_text_candidate(&base_filing("10-Q", vec![])));
+
+        assert!(is_business_summary_candidate(&base_filing("10-K", vec![])));
+        assert!(is_business_summary_candidate(&base_filing(
+            "10-K/A",
+            vec![]
+        )));
+        assert!(is_business_summary_candidate(&base_filing("S-1", vec![])));
+        assert!(is_business_summary_candidate(&base_filing("20-F", vec![])));
+        assert!(is_business_summary_candidate(&base_filing("F-1", vec![])));
+        assert!(!is_business_summary_candidate(&base_filing("10-Q", vec![])));
+        assert!(!is_business_summary_candidate(&base_filing(
+            "8-K",
+            vec!["1.01"]
+        )));
+
+        // Verify 10-K selects only primary document as `business_summary` and skips EX-99 exhibits.
+        let ten_k = base_filing("10-K", vec![]);
+        let ten_k_entries = vec![
+            SecIndexDocEntry {
+                description: Some("10-K Annual Report".into()),
+                filename: "acme-10k.htm".into(),
+                url: "https://www.sec.gov/Archives/edgar/data/1/10/acme-10k.htm".into(),
+                doc_type: "10-K".into(),
+                size_bytes: Some(12_000_000), // >5MB, <=25MB allowed for 10-K
+            },
+            SecIndexDocEntry {
+                description: Some("Exhibit 99.1".into()),
+                filename: "ex99-1.htm".into(),
+                url: "https://www.sec.gov/Archives/edgar/data/1/10/ex99-1.htm".into(),
+                doc_type: "EX-99.1".into(),
+                size_bytes: Some(50_000),
+            },
+        ];
+        let ten_k_targets = select_target_documents(
+            &ten_k_entries,
+            &ten_k,
+            "https://www.sec.gov/Archives/edgar/data/1/10",
+        );
+        assert_eq!(ten_k_targets.len(), 1);
+        assert_eq!(ten_k_targets[0].doc_role, "business_summary");
+        assert_eq!(ten_k_targets[0].filename, "acme-10k.htm");
     }
 
     #[test]

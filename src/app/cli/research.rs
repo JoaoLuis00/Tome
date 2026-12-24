@@ -17,7 +17,8 @@ use crate::app::server::{
     build_asset_forensics, build_asset_scorecard, build_discovery_radar_from_store,
     build_offline_calibration_scorecard, build_offline_program_conviction_tree,
     build_offline_program_pk_pd, build_offline_targets_radar, build_offline_trial_safety_forensics,
-    build_portfolio_moa_exposure, ensure_sec_company_directory_fresh, parse_discovery_window_days,
+    build_portfolio_moa_exposure, compute_asset_runway_from_store,
+    ensure_sec_company_directory_fresh, parse_discovery_window_days,
     select_material_uncached_filings,
 };
 use crate::app::storage::{CatalystFilter, Store};
@@ -38,10 +39,10 @@ use crate::engine::discovery::trial_hit_to_inflection;
 use crate::engine::dossier::render_dossier_markdown;
 use crate::engine::filing_extract::{
     build_readout_draft, extract_filing_highlights, extract_filing_signals,
-    strip_filing_boilerplate,
+    extract_filing_signals_with_context, strip_filing_boilerplate,
 };
 use crate::engine::protocol_forensics::cross_examine_protocols;
-use crate::engine::research::compute_runway;
+use crate::engine::research::{FilingTextContext, compute_runway};
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
@@ -356,7 +357,14 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                     synced_at: now,
                 })?;
                 let fin = store.merge_xbrl_financials(asset.id(), &snap, now)?;
-                let summary = compute_runway(&fin, now.date_naive());
+                let summary = compute_asset_runway_from_store(
+                    store,
+                    asset.id(),
+                    &asset.currency().to_string(),
+                    Some(&fin),
+                    now.date_naive(),
+                )?
+                .unwrap_or_else(|| compute_runway(&fin, now.date_naive()));
                 if let Some(scope) = asset_scope
                     && let Some(cand) = evaluate_low_runway_alert(
                         &asset,
@@ -611,9 +619,13 @@ pub(super) async fn handle_research<P: MarketDataProvider, W: Write>(
                 .get_asset_external_id(asset.id(), PROVIDER_SEC_CIK)?
                 .map(|e| e.external_id);
             let financials = store.get_biotech_financials(asset.id())?;
-            let summary = financials
-                .as_ref()
-                .map(|f| compute_runway(f, Utc::now().date_naive()));
+            let summary = compute_asset_runway_from_store(
+                store,
+                asset.id(),
+                &asset.currency().to_string(),
+                financials.as_ref(),
+                Utc::now().date_naive(),
+            )?;
 
             if as_json {
                 if summary_mode {
@@ -2126,12 +2138,23 @@ fn handle_research_filings<W: Write>(
                 writeln!(out, "URL: {}", doc.sec_url)?;
             }
 
-            let sig = extract_filing_signals(&doc.plain_text);
+            let sig = extract_filing_signals_with_context(&FilingTextContext {
+                plain_text: &doc.plain_text,
+                filing_date: meta.and_then(|m| m.filing_date),
+                form_type: meta
+                    .and_then(|m| m.form_type.as_deref())
+                    .or(Some(doc.doc_type.as_str())),
+                accession_number: Some(doc.accession_number.as_str()),
+                doc_role: &doc.doc_role,
+            });
             let has_any_signal = !sig.nct_ids.is_empty()
                 || !sig.p_values.is_empty()
                 || !sig.hazard_ratios.is_empty()
                 || !sig.pdufa_mentions.is_empty()
-                || !sig.cash_guidance_mentions.is_empty();
+                || !sig.cash_guidance_mentions.is_empty()
+                || !sig.financing_events.is_empty()
+                || sig.share_structure.is_some()
+                || !sig.deal_economics_mentions.is_empty();
             if show_signals || has_any_signal {
                 write_filing_signals_summary(out, &sig)?;
             }
@@ -2257,6 +2280,19 @@ fn handle_research_filings<W: Write>(
         if let Some(hr) = sig.hazard_ratios.first() {
             tags.push(hr.clone());
         }
+        for ev in &sig.financing_events {
+            tags.push(format!("{} {}", ev.label, format_compact(ev.amount)));
+        }
+        if let Some(pfw) = sig
+            .share_structure
+            .as_ref()
+            .and_then(|s| s.pre_funded_warrant_shares)
+        {
+            tags.push(format!("PFW {}", format_compact(pfw)));
+        }
+        if !sig.deal_economics_mentions.is_empty() && doc.doc_role == "business_summary" {
+            tags.push(format!("{} deal terms", sig.deal_economics_mentions.len()));
+        }
         let prefix = if tags.is_empty() {
             String::new()
         } else {
@@ -2304,7 +2340,13 @@ fn to_cli_doc_json(
     let meta = meta_map.get(&(doc.accession_number.clone(), doc.doc_role.clone()));
     let filing_date = meta.and_then(|m| m.filing_date);
     let form_type = meta.and_then(|m| m.form_type.clone());
-    let signals = extract_filing_signals(&doc.plain_text);
+    let signals = extract_filing_signals_with_context(&FilingTextContext {
+        plain_text: &doc.plain_text,
+        filing_date,
+        form_type: form_type.as_deref().or(Some(doc.doc_type.as_str())),
+        accession_number: Some(doc.accession_number.as_str()),
+        doc_role: &doc.doc_role,
+    });
     let readout_draft = build_readout_draft(doc, filing_date, form_type.as_deref());
 
     if summary {
@@ -2371,6 +2413,32 @@ fn write_filing_signals_summary<W: Write>(
     for cm in &sig.cash_guidance_mentions {
         writeln!(out, "Signals — Cash      : {cm}")?;
     }
+    for ev in &sig.financing_events {
+        let net_tag = if ev.is_net_proceeds { "net" } else { "gross" };
+        let debt_tag = if ev.adds_debt { " (+debt)" } else { "" };
+        writeln!(
+            out,
+            "Signals — Financing : {} {} ({net_tag}){debt_tag}",
+            ev.label,
+            format_compact(ev.amount)
+        )?;
+    }
+    if let Some(sh) = &sig.share_structure
+        && let Some(pfw) = sh.pre_funded_warrant_shares
+    {
+        let common_s = sh
+            .reported_common_shares
+            .map(|c| format!(" vs {} common", format_compact(c)))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "Signals — Warrants  : {} pre-funded warrants{common_s}",
+            format_compact(pfw)
+        )?;
+    }
+    for dm in &sig.deal_economics_mentions {
+        writeln!(out, "Signals — Deals     : {dm}")?;
+    }
     Ok(())
 }
 
@@ -2394,19 +2462,57 @@ fn write_runway_lines<W: Write>(out: &mut W, summary: &RunwaySummary) -> Result<
     let ccy = &summary.reporting_currency;
     if let Some(cash) = summary.total_cash {
         let tag = if summary.cash_is_override {
-            " (pro-forma)"
+            " (pro-forma override)"
+        } else if summary.cash_is_pro_forma {
+            " (auto pro-forma)"
         } else {
             ""
         };
         writeln!(out, "  Total Cash  : {} {ccy}{tag}", format_compact(cash))?;
+        if summary.cash_is_pro_forma
+            && let (Some(rep), Some(delta)) = (summary.reported_cash, summary.pro_forma_cash_delta)
+        {
+            writeln!(
+                out,
+                "    Breakdown : {} reported + {} post-quarter financing",
+                format_compact(rep),
+                format_compact(delta)
+            )?;
+        }
     }
     if let Some(debt) = summary.total_debt {
         let tag = if summary.debt_is_override {
-            " (pro-forma)"
+            " (pro-forma override)"
+        } else if summary.debt_is_pro_forma {
+            " (auto pro-forma)"
         } else {
             ""
         };
         writeln!(out, "  Total Debt  : {} {ccy}{tag}", format_compact(debt))?;
+    }
+    for ev in &summary.post_quarter_financings {
+        let d = ev
+            .filing_date
+            .map(|dt| format!("{dt} · "))
+            .unwrap_or_default();
+        let kind = if ev.adds_debt { " +debt" } else { "" };
+        writeln!(
+            out,
+            "  Post-Qtr    : {d}{} ({}{kind})",
+            ev.label,
+            format_compact(ev.amount)
+        )?;
+    }
+    if let Some(pfw) = summary.pre_funded_warrant_shares {
+        let fd = summary
+            .fully_diluted_shares
+            .map(|v| format!(" → {} FD shares", format_compact(v)))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "  PF Warrants : {} pre-funded warrants{fd}",
+            format_compact(pfw)
+        )?;
     }
     match summary.status {
         RunwayStatus::CashFlowPositive => {

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { researchApi } from '../../lib/researchApi';
-  import { safeHttpUrl } from '../../lib/format';
+  import { fmtCompact, fmtCompactMoney, num, safeHttpUrl } from '../../lib/format';
   import type {
     FilingDocumentDetail,
     FilingDocumentsResponse,
@@ -70,6 +70,7 @@
   function roleLabel(doc: FilingDocumentDetail): string {
     if (doc.doc_role === 'ex99_1') return 'Exhibit 99.1';
     if (doc.doc_role === 'ex99_2') return 'Exhibit 99.2';
+    if (doc.doc_role === 'business_summary') return `${doc.doc_type} Business & Deals`;
     if (doc.doc_role === 'primary') return `${doc.doc_type} Body`;
     return doc.doc_type;
   }
@@ -324,7 +325,10 @@
         </div>
 
         {@const sig = activeDoc.signals}
-        {#if sig.nct_ids.length || sig.p_values.length || sig.hazard_ratios.length || sig.pdufa_mentions.length || sig.cash_guidance_mentions.length}
+        {@const finEvents = sig.financing_events ?? []}
+        {@const dealMentions = sig.deal_economics_mentions ?? []}
+        {@const shareStruct = sig.share_structure ?? null}
+        {#if sig.nct_ids.length || sig.p_values.length || sig.hazard_ratios.length || sig.pdufa_mentions.length || sig.cash_guidance_mentions.length || finEvents.length || shareStruct?.pre_funded_warrant_shares || dealMentions.length}
           <div class="fdoc-signals">
             <div class="fdoc-signal-pills">
               {#each sig.nct_ids as nct (nct)}
@@ -341,6 +345,16 @@
               {:else if sig.endpoint_met === false}
                 <span class="fdoc-sig-pill missed">Primary Endpoint Missed</span>
               {/if}
+              {#each finEvents as ev, idx (`${ev.kind}-${ev.amount}-${idx}`)}
+                <span class="fdoc-sig-pill met mono" title={ev.evidence}>
+                  {ev.label}: {fmtCompactMoney(ev.amount, 'USD')}{ev.adds_debt ? ' (+debt)' : ''}
+                </span>
+              {/each}
+              {#if shareStruct?.pre_funded_warrant_shares}
+                <span class="fdoc-sig-pill stat mono" title={shareStruct.evidence}>
+                  PFW: {fmtCompact(num(shareStruct.pre_funded_warrant_shares))} sh
+                </span>
+              {/if}
             </div>
             {#each sig.pdufa_mentions as pdufa (pdufa)}
               <div class="fdoc-signal-line">
@@ -350,6 +364,11 @@
             {#each sig.cash_guidance_mentions as cash (cash)}
               <div class="fdoc-signal-line">
                 <strong class="mono" style="color:var(--up)">CASH:</strong> {cash}
+              </div>
+            {/each}
+            {#each dealMentions as deal (deal)}
+              <div class="fdoc-signal-line">
+                <strong class="mono" style="color:var(--warn)">DEALS:</strong> {deal}
               </div>
             {/each}
           </div>

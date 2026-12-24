@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use clap::{CommandFactory, Parser};
 use rust_decimal::dec;
 
@@ -922,4 +922,199 @@ async fn recent_ipo_end_to_end_consensus_discovery_scorecard_and_brief() {
     // 4. Research Brief surfaces ipo_status in text & JSON
     let brief_txt = run_cli_text(&store, &provider, &["tome", "research", "brief", "ADRX"]).await;
     assert!(brief_txt.contains("Recent IPO"));
+}
+
+#[tokio::test]
+async fn pro_forma_cash_debt_prefunded_warrants_and_10k_business_summary_end_to_end() {
+    let store = Store::open_in_memory().unwrap();
+    let provider = MockProvider::default();
+
+    let asset = Asset::new(
+        Ticker::new("YARW"),
+        "Yarrow Therapeutics",
+        "NASDAQ",
+        Currency::Usd,
+        AssetType::Stock,
+    );
+    store.upsert_asset(&asset).unwrap();
+
+    // Basic market data: $10/sh * 11.5M basic common shares = $115M reported Yahoo Market Cap
+    let now = Utc::now();
+    let quote = QuoteSummary::from_price("YARW", dec!(10.00), now);
+    store
+        .upsert_cached_quote(asset.market_symbol(), &quote)
+        .unwrap();
+    let mut fundamentals = AssetFundamentals::empty("YARW", now);
+    fundamentals.market_cap = Some(115_000_000);
+    fundamentals.target_mean = Some(dec!(22.00));
+    store
+        .upsert_cached_fundamentals(asset.market_symbol(), &fundamentals)
+        .unwrap();
+
+    // Quarter-end XBRL financials: $100M cash, $10M debt, $25M/Q burn, 11.5M common shares as of 2026-09-30
+    let mut fin = BiotechFinancials::empty(asset.id(), "USD");
+    fin.cash_and_equivalents = Some(dec!(100_000_000));
+    fin.total_debt = Some(dec!(10_000_000));
+    fin.quarterly_operating_burn = Some(dec!(25_000_000));
+    fin.shares_outstanding = Some(dec!(11_500_000));
+    fin.period_end_date = Some(NaiveDate::from_ymd_opt(2026, 9, 30).unwrap());
+    store.upsert_biotech_financials(&fin).unwrap();
+
+    // Seed SEC filings:
+    //  (a) 10-K with Business & Collaboration/License Agreements + 23.7M Pre-Funded Warrants
+    //  (b) Post-quarter 8-K (Item 1.01) for $125M public offering
+    //  (c) Post-quarter 8-K (Item 2.03) for $65M Hercules Capital debt draw
+    let filings = vec![
+        SecFiling {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000010".into(),
+            form_type: "10-K".into(),
+            category: FilingCategory::Financial,
+            filing_date: NaiveDate::from_ymd_opt(2026, 3, 15).unwrap(),
+            report_date: Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap()),
+            primary_document: Some("yarw-10k.htm".into()),
+            description: Some("Annual Report".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/10/yarw-10k.htm".into(),
+            source: "sec_edgar".into(),
+            items: vec![],
+        },
+        SecFiling {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000020".into(),
+            form_type: "8-K".into(),
+            category: FilingCategory::Material,
+            filing_date: NaiveDate::from_ymd_opt(2026, 11, 10).unwrap(),
+            report_date: None,
+            primary_document: Some("yarw-8k-offering.htm".into()),
+            description: Some("Public Offering".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/20/yarw-8k.htm".into(),
+            source: "sec_edgar".into(),
+            items: vec!["1.01".into(), "8.01".into()],
+        },
+        SecFiling {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000030".into(),
+            form_type: "8-K".into(),
+            category: FilingCategory::Material,
+            filing_date: NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+            report_date: None,
+            primary_document: Some("yarw-8k-debt.htm".into()),
+            description: Some("Hercules Credit Facility".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/30/yarw-8k-debt.htm".into(),
+            source: "sec_edgar".into(),
+            items: vec!["2.03".into()],
+        },
+    ];
+    store.upsert_sec_filings_batch(&filings).unwrap();
+
+    // Verify select_material_uncached_filings picks BOTH post-quarter 8-Ks (incl. Item 2.03) AND the latest 10-K.
+    let selected = crate::app::server::select_material_uncached_filings(
+        &filings,
+        &HashSet::new(),
+        NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+    );
+    let selected_accs: std::collections::HashSet<&str> = selected
+        .iter()
+        .map(|f| f.accession_number.as_str())
+        .collect();
+    assert!(selected_accs.contains("0001-26-000010"));
+    assert!(selected_accs.contains("0001-26-000020"));
+    assert!(selected_accs.contains("0001-26-000030"));
+
+    // Cache the extracted documents in SQLite.
+    let docs = vec![
+        SecFilingDocument {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000010".into(),
+            doc_role: "business_summary".into(),
+            doc_type: "10-K".into(),
+            filename: "yarw-10k.htm".into(),
+            description: Some("10-K Business & Deals Summary".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/10/yarw-10k.htm".into(),
+            plain_text: "=== ITEM 1: BUSINESS & PIPELINE OVERVIEW (10-K) ===\nYarrow Therapeutics develops precision therapies.\n=== COLLABORATION, LICENSE & DEAL ECONOMICS ===\nUnder our license agreement with PharmaCo, we received a $30M upfront payment and tiered double-digit royalties on net sales.\n=== SHARE STRUCTURE & PRE-FUNDED WARRANTS ===\nAs of year end, there were 11.5 million shares of common stock outstanding and pre-funded warrants to purchase up to 23.7 million shares of common stock at $0.0001 per share.".into(),
+            char_count: 420,
+            excerpt: "Yarrow Therapeutics develops precision therapies.".into(),
+            fetched_at: Utc::now(),
+        },
+        SecFilingDocument {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000020".into(),
+            doc_role: "ex99_1".into(),
+            doc_type: "EX-99.1".into(),
+            filename: "ex99-1.htm".into(),
+            description: Some("Offering Press Release".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/20/ex99-1.htm".into(),
+            plain_text: "Yarrow Therapeutics closed its underwritten public offering for net proceeds of approximately $125.0 million.".into(),
+            char_count: 109,
+            excerpt: "Yarrow closed its underwritten public offering for $125M.".into(),
+            fetched_at: Utc::now(),
+        },
+        SecFilingDocument {
+            asset_id: asset.id(),
+            accession_number: "0001-26-000030".into(),
+            doc_role: "primary".into(),
+            doc_type: "8-K".into(),
+            filename: "yarw-8k-debt.htm".into(),
+            description: Some("Hercules Term Loan".into()),
+            sec_url: "https://www.sec.gov/Archives/edgar/data/1/30/yarw-8k-debt.htm".into(),
+            plain_text: "The company entered into a Loan and Security Agreement with Hercules Capital for a term loan facility of up to $150 million, with $65.0 million funded at closing.".into(),
+            char_count: 162,
+            excerpt: "Hercules Capital term loan facility with $65M funded at closing.".into(),
+            fetched_at: Utc::now(),
+        },
+    ];
+    store.upsert_sec_filing_documents_batch(&docs).unwrap();
+
+    // 1. Runway JSON reflects Pro-Forma Cash ($100M + $125M + $65M = $290M), Pro-Forma Debt ($10M + $65M = $75M),
+    //    Net Cash ($215M), Pre-Funded Warrants (23.7M), and Fully Diluted Shares (35.2M).
+    let runway = run_cli_json(&store, &["tome", "research", "runway", "YARW", "--json"]).await;
+    assert_eq!(runway["summary"]["cash_is_pro_forma"], true);
+    assert_eq!(runway["summary"]["debt_is_pro_forma"], true);
+    assert_eq!(runway["summary"]["total_cash"], "290000000");
+    assert_eq!(runway["summary"]["total_debt"], "75000000");
+    assert_eq!(runway["summary"]["net_cash"], "215000000");
+    assert_eq!(runway["summary"]["pre_funded_warrant_shares"], "23700000");
+    assert_eq!(runway["summary"]["fully_diluted_shares"], "35200000");
+    assert_eq!(
+        runway["summary"]["post_quarter_financings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 2. Research Brief JSON reflects Pro-Forma Market Cap ($10 * 35.2M = $352M) and Pro-Forma EV ($352M - $290M + $75M = $137M)!
+    let brief = run_cli_json(&store, &["tome", "research", "brief", "YARW", "--json"]).await;
+    assert_eq!(brief["market"]["market_cap_is_pro_forma"], true);
+    assert_eq!(brief["market"]["pro_forma_market_cap"], "352000000.00");
+    assert_eq!(brief["market"]["est_ev_usd"], "137000000.00");
+    assert_eq!(brief["runway"]["cash_is_pro_forma"], true);
+    assert_eq!(brief["runway"]["pre_funded_warrant_shares"], "23700000");
+
+    // 3. Research Brief human text surfaces Pro-Forma events and Pre-Funded Warrants cleanly.
+    let brief_txt = run_cli_text(&store, &provider, &["tome", "research", "brief", "YARW"]).await;
+    assert!(brief_txt.contains("Pro-Forma:"));
+    assert!(brief_txt.contains("Hercules Capital Draw"));
+    assert!(brief_txt.contains("Warrants :"));
+    assert!(brief_txt.contains("pre-funded warrants"));
+
+    // 4. `tome research filings YARW --accession 0001-26-000010 --signals` surfaces deal economics & PFWs.
+    let filings_txt = run_cli_text(
+        &store,
+        &provider,
+        &[
+            "tome",
+            "research",
+            "filings",
+            "YARW",
+            "--accession",
+            "0001-26-000010",
+            "--signals",
+            "--summary",
+        ],
+    )
+    .await;
+    assert!(filings_txt.contains("Signals — Deals"));
+    assert!(filings_txt.contains("tiered double-digit royalties"));
+    assert!(filings_txt.contains("Signals — Warrants"));
 }

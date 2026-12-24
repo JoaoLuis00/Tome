@@ -34,7 +34,9 @@
   let loading = $state(true);
 
   const ALERT_8K_ITEMS = new Set(['1.02', '2.05', '3.01', '5.02']);
-  const MATERIAL_TEXT_8K_ITEMS = new Set(['1.01', '2.02', '7.01', '8.01']);
+  const MATERIAL_TEXT_8K_ITEMS = new Set(['1.01', '2.02', '2.03', '3.02', '7.01', '8.01']);
+  const BUSINESS_SUMMARY_FORMS = new Set(['10-K', '20-F', 'S-1', 'F-1']);
+  const PROSPECTUS_TEXT_FORMS = new Set(['424B5', '424B4']);
   let syncError = $state<string | null>(null);
   let syncingFilings = $state(false);
   let syncingRunway = $state(false);
@@ -101,7 +103,9 @@
 
   function isMaterialTextCandidate(f: SecFiling): boolean {
     const form = f.form_type.trim().toUpperCase().replace(/\/A$/, '');
-    if (form === '6-K') return true;
+    if (form === '6-K' || PROSPECTUS_TEXT_FORMS.has(form) || BUSINESS_SUMMARY_FORMS.has(form)) {
+      return true;
+    }
     if (form === '8-K') {
       return Boolean(f.items?.some((it) => MATERIAL_TEXT_8K_ITEMS.has(it.trim())));
     }
@@ -111,6 +115,7 @@
   function docRoleLabel(m: SecFilingDocumentMeta): string {
     if (m.doc_role === 'ex99_1') return 'EX-99.1';
     if (m.doc_role === 'ex99_2') return 'EX-99.2';
+    if (m.doc_role === 'business_summary') return `${m.doc_type} Business & Deals`;
     if (m.doc_role === 'primary') return `${m.doc_type} Text`;
     return m.doc_type;
   }
@@ -119,6 +124,7 @@
     const picked =
       docs.find((d) => d.doc_role === 'ex99_1') ??
       docs.find((d) => d.doc_role === 'ex99_2') ??
+      docs.find((d) => d.doc_role === 'business_summary') ??
       docs[0];
     return picked?.excerpt || null;
   }
@@ -568,13 +574,20 @@
           <span class="micro-label" style="font-size:10.5px">Total Cash</span>
           {#if summary.cash_is_override}
             <span class="pf-tag mono">PRO-FORMA</span>
+          {:else if summary.cash_is_pro_forma}
+            <span class="pf-tag mono" title="Includes post-quarter SEC financing / debt draw">AUTO PF</span>
           {/if}
         </div>
         <div class="runway-kpi-val mono">
           {fmtCompactMoney(summary.total_cash, ccy)}
         </div>
         <div class="runway-kpi-sub">
-          {#if summary.cash_is_override && (financials?.cash_and_equivalents || financials?.marketable_securities)}
+          {#if summary.cash_is_pro_forma && summary.pro_forma_cash_delta}
+            {#if summary.reported_cash}
+              XBRL {fmtCompactMoney(summary.reported_cash, ccy)} +
+            {/if}
+            {fmtCompactMoney(summary.pro_forma_cash_delta, ccy)} post-Qtr
+          {:else if summary.cash_is_override && (financials?.cash_and_equivalents || financials?.marketable_securities)}
             XBRL: {fmtCompactMoney(financials.cash_and_equivalents, ccy)}
             {#if financials.marketable_securities}
               + {fmtCompactMoney(financials.marketable_securities, ccy)} mkt
@@ -589,7 +602,7 @@
           {/if}
           {#if summary.total_debt}
             · Debt: <span class="mono">{fmtCompactMoney(summary.total_debt, ccy)}</span>
-            {#if summary.debt_is_override}
+            {#if summary.debt_is_override || summary.debt_is_pro_forma}
               <span class="pf-tag mono" style="margin-left:3px">PF</span>
             {/if}
             {#if summary.net_cash}
@@ -701,7 +714,12 @@
           </span>
         </div>
         <div class="runway-kpi-sub">
-          {#if summary.rd_expense_ttm}
+          {#if summary.pre_funded_warrant_shares}
+            +{fmtCompact(num(summary.pre_funded_warrant_shares))} PFW
+            {#if summary.fully_diluted_shares}
+              → <span class="mono">{fmtCompact(num(summary.fully_diluted_shares))} FD</span>
+            {/if}
+          {:else if summary.rd_expense_ttm}
             R&amp;D TTM: <span class="mono">{fmtCompactMoney(summary.rd_expense_ttm, ccy)}</span>
           {:else}
             Sync XBRL for share &amp; R&amp;D history
@@ -709,6 +727,32 @@
         </div>
       </div>
     </div>
+
+    {#if (summary.post_quarter_financings?.length ?? 0) > 0 || summary.pre_funded_warrant_shares}
+      <div class="runway-notes-bar">
+        {#each summary.post_quarter_financings ?? [] as ev, idx (`${ev.kind}-${ev.amount}-${idx}`)}
+          <div class="runway-note-chip" title={ev.evidence}>
+            <span class="micro-label" style="font-size:10.5px">
+              {ev.filing_date ? `${ev.filing_date} · ` : ''}{ev.label}
+            </span>
+            <span class="mono">
+              +{fmtCompactMoney(ev.amount, 'USD')}{ev.is_net_proceeds ? ' net' : ' gross'}{ev.adds_debt ? ' (+debt)' : ''}
+            </span>
+          </div>
+        {/each}
+        {#if summary.pre_funded_warrant_shares}
+          <div class="runway-note-chip" title={summary.share_structure_note ?? undefined}>
+            <span class="micro-label" style="font-size:10.5px">Pre-Funded Warrants</span>
+            <span class="mono">
+              {fmtCompact(num(summary.pre_funded_warrant_shares))} PFW
+              {#if summary.fully_diluted_shares}
+                · {fmtCompact(num(summary.fully_diluted_shares))} FD sh (Mkt Cap / EV adjusted)
+              {/if}
+            </span>
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if financials?.stated_runway_note || financials?.shelf_atm_notes}
       <div class="runway-notes-bar">

@@ -20,6 +20,11 @@ use crate::domain::research::{
 use crate::ids::DrugProgramId;
 use crate::market_data::FxRates;
 
+pub use crate::engine::pro_forma::{
+    FilingTextContext, ProFormaAdjustments, compute_pro_forma_adjustments,
+    compute_runway_with_pro_forma, resolve_pro_forma_market_cap,
+};
+
 const MONTHS_PER_QUARTER: Decimal = dec!(3);
 const AVG_DAYS_PER_MONTH: Decimal = dec!(30.4375);
 const CRITICAL_RUNWAY_MONTHS: Decimal = dec!(12);
@@ -202,6 +207,7 @@ pub fn compute_runway(fin: &BiotechFinancials, today: NaiveDate) -> RunwaySummar
         rd_expense_ttm: fin.rd_expense_ttm,
         shares_outstanding: fin.shares_outstanding,
         period_end_date: fin.period_end_date,
+        ..RunwaySummary::default()
     }
 }
 

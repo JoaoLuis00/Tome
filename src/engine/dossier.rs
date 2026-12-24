@@ -913,6 +913,7 @@ mod tests {
                 period_end_date: Some(d),
                 rd_expense_ttm: None,
                 shares_outstanding: None,
+                ..RunwaySummary::default()
             }),
             catalysts: vec![Catalyst {
                 impact: CatalystImpact::High,

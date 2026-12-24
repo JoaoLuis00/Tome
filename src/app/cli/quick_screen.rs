@@ -11,8 +11,9 @@ use serde_json::json;
 
 use crate::app::poller::ResolvedAlertSettings;
 use crate::app::server::{
-    ResearchServices, build_asset_forensics, build_asset_scorecard, load_cached_usd_fx_rates,
-    load_latest_fund_quarters, select_material_uncached_filings,
+    ResearchServices, build_asset_forensics, build_asset_scorecard,
+    compute_asset_runway_from_store, load_cached_usd_fx_rates, load_latest_fund_quarters,
+    select_material_uncached_filings,
 };
 use crate::app::storage::Store;
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
@@ -23,7 +24,7 @@ use crate::domain::research::{
 };
 use crate::domain::scorecard::ScorecardRuleResult;
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
-use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
+use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
 use crate::engine::trial_analysis::{
     apply_trial_hit, clean_sponsor_query, is_active_phase1_to_3_trial,
     select_discovered_active_trials,
@@ -251,14 +252,25 @@ struct QuickScreenSummaryRow {
     fifty_two_week_high: Option<Decimal>,
     market_cap: Option<u64>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pro_forma_market_cap: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     analyst_target_mean: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     cash: Option<Decimal>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cash_is_pro_forma: bool,
     cash_currency: Option<String>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     total_debt: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     est_ev_usd: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre_funded_warrant_shares: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fully_diluted_shares: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     runway_months: Option<Decimal>,
     runway_tier: Option<RunwayTier>,
@@ -620,16 +632,31 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
         let quote = store.get_cached_quote(asset.market_symbol())?;
         let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
         let financials = store.get_biotech_financials(asset.id())?;
-        let runway = financials.as_ref().map(|f| compute_runway(f, today));
+        let runway = compute_asset_runway_from_store(
+            store,
+            asset.id(),
+            &asset.currency().to_string(),
+            financials.as_ref(),
+            today,
+        )?;
+        let reported_mcap = fundamentals
+            .as_ref()
+            .and_then(|f| f.market_cap)
+            .map(Decimal::from);
+        let (effective_mcap, mcap_is_pf) = resolve_pro_forma_market_cap(
+            reported_mcap,
+            quote.as_ref().map(|q| q.price),
+            runway.as_ref(),
+        );
         let est_ev_usd = compute_enterprise_value_usd(
-            fundamentals
-                .as_ref()
-                .and_then(|f| f.market_cap)
-                .map(Decimal::from),
+            effective_mcap,
             asset.currency(),
             runway.as_ref().and_then(|r| r.total_cash),
             runway.as_ref().and_then(|r| r.total_debt),
-            financials.as_ref().map(|f| f.reporting_currency.as_str()),
+            runway
+                .as_ref()
+                .map(|r| r.reporting_currency.as_str())
+                .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
             &fx,
         );
 
@@ -774,11 +801,18 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
             fifty_two_week_low: quote.as_ref().and_then(|q| q.fifty_two_week_low),
             fifty_two_week_high: quote.as_ref().and_then(|q| q.fifty_two_week_high),
             market_cap: fundamentals.as_ref().and_then(|f| f.market_cap),
+            pro_forma_market_cap: mcap_is_pf.then_some(effective_mcap).flatten(),
             analyst_target_mean: fundamentals.as_ref().and_then(|f| f.target_mean),
             cash: runway.as_ref().and_then(|r| r.total_cash),
-            cash_currency: financials.as_ref().map(|f| f.reporting_currency.clone()),
+            cash_is_pro_forma: runway.as_ref().is_some_and(|r| r.cash_is_pro_forma),
+            cash_currency: runway
+                .as_ref()
+                .map(|r| r.reporting_currency.clone())
+                .or_else(|| financials.as_ref().map(|f| f.reporting_currency.clone())),
             total_debt: runway.as_ref().and_then(|r| r.total_debt),
             est_ev_usd,
+            pre_funded_warrant_shares: runway.as_ref().and_then(|r| r.pre_funded_warrant_shares),
+            fully_diluted_shares: runway.as_ref().and_then(|r| r.fully_diluted_shares),
             runway_months: runway.as_ref().and_then(|r| r.runway_months),
             runway_tier: runway.as_ref().map(|r| r.tier),
             runway_status: runway.as_ref().map(|r| r.status),
@@ -802,10 +836,13 @@ pub(super) async fn handle_quick_screen<P: MarketDataProvider, W: Write>(
         .iter()
         .map(|r| {
             let price_s = r.price.map(format_money).unwrap_or_else(|| "—".to_string());
-            let mcap_s = r
-                .market_cap
-                .map(|m| format_compact(Decimal::from(m)))
-                .unwrap_or_else(|| "—".to_string());
+            let mcap_s = if let Some(pf) = r.pro_forma_market_cap {
+                format!("{}*", format_compact(pf))
+            } else {
+                r.market_cap
+                    .map(|m| format_compact(Decimal::from(m)))
+                    .unwrap_or_else(|| "—".to_string())
+            };
             let cash_s = r
                 .cash
                 .map(format_compact)
