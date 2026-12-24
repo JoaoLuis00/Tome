@@ -196,15 +196,39 @@ pub enum Command {
         action: ResearchCommand,
     },
 
-    /// Print upcoming clinical, regulatory, and corporate catalysts across held and watched assets.
+    /// Print upcoming clinical, regulatory, and corporate catalysts across held, watched, or market-wide biotech assets.
     Catalysts {
         /// Restrict output to currently held positions only.
         #[arg(long)]
         held: bool,
-        /// Limit to catalysts occurring within the next N days (default shows overdue upcoming + next 90 days).
+        /// Include broader market-wide biotech catalysts (FDA PDUFA wires, CT.gov Phase 2/3 readouts, medical conferences).
+        #[arg(long)]
+        market: bool,
+        /// Filter market-wide catalysts by stage/type (`all`, `pdufa`, `phase3`, `phase2`, `phase1`, `conference`, `corporate`).
+        #[arg(long)]
+        stage: Option<String>,
+        /// Filter to issuers backed by at least one tracked biotech specialist fund (13F or 13D/13G).
+        #[arg(long)]
+        specialist_only: bool,
+        /// Require at least N tracked biotech specialist funds backing the issuer.
+        #[arg(long)]
+        min_funds: Option<usize>,
+        /// Filter to issuers backed by a specific tracked specialist fund (substring match).
+        #[arg(long)]
+        fund: Option<String>,
+        /// Restrict market-wide catalysts to issuers with a resolved public ticker.
+        #[arg(long)]
+        public_only: bool,
+        /// Substring filter across ticker, company, drug, conference, NCT ID, or headline.
+        #[arg(long)]
+        search: Option<String>,
+        /// Sync live market-wide PDUFA, ClinicalTrials.gov Phase 2/3, and medical conference feeds first.
+        #[arg(long)]
+        sync: bool,
+        /// Limit to catalysts occurring within the next N days (default shows overdue upcoming + next 90 days; 180 days in `--market` mode).
         #[arg(long)]
         days: Option<i64>,
-        /// Include all dates and resolved/past catalysts (disables the default 90-day lookahead).
+        /// Include all dates and resolved/past catalysts (disables the default lookahead).
         #[arg(long)]
         all: bool,
         /// Maximum catalysts to output.

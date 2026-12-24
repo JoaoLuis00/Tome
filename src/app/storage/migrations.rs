@@ -1264,5 +1264,33 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 26 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE discovery_conference_events (
+                event_key         TEXT PRIMARY KEY,
+                company_name      TEXT NOT NULL,
+                ticker            TEXT,
+                conference_name   TEXT NOT NULL,
+                presentation_type TEXT,
+                drug_name         TEXT,
+                event_date        TEXT NOT NULL,
+                date_precision    TEXT NOT NULL,
+                date_label        TEXT NOT NULL,
+                headline          TEXT NOT NULL,
+                source            TEXT NOT NULL,
+                source_url        TEXT,
+                published_at      TEXT NOT NULL,
+                fetched_at        TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_discovery_conference_date
+                ON discovery_conference_events(event_date ASC);
+
+            PRAGMA user_version = 26;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

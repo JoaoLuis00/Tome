@@ -19,6 +19,7 @@ use crate::domain::discovery::{Discovery13dgFiling, DiscoveryPdufaEvent};
 use crate::domain::funds::{
     AmendmentType, CusipTickerMapping, FundSearchHit, PutCall, TrackedFund,
 };
+use crate::domain::market_calendar::DiscoveryConferenceEvent;
 use crate::domain::modality_fit::PathwayInteractionEdge;
 use crate::domain::read_through::ChEmblTargetBenchmark;
 use crate::domain::research::{
@@ -456,6 +457,16 @@ pub trait PressReleaseProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<DiscoveryPdufaEvent>, ResearchDataError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    /// Scan institutional newswires for upcoming major medical conference
+    /// presentations (ASCO, ESMO, ASH, AACR, AAN, ADA, etc.) across the broader
+    /// biotech universe.
+    fn fetch_upcoming_conference_events<'a>(
+        &'a self,
+        _today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryConferenceEvent>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op press release provider returning empty results.
@@ -790,6 +801,7 @@ pub struct MockResearchProvider {
     chembl_benchmarks: HashMap<String, ChEmblTargetBenchmark>,
     company_directory: Vec<(String, String, String)>,
     pdufa_events: Vec<DiscoveryPdufaEvent>,
+    conference_events: Vec<DiscoveryConferenceEvent>,
     require_user_agent: bool,
 }
 
@@ -968,6 +980,11 @@ impl MockResearchProvider {
 
     pub fn with_pdufa_events(mut self, events: Vec<DiscoveryPdufaEvent>) -> Self {
         self.pdufa_events = events;
+        self
+    }
+
+    pub fn with_conference_events(mut self, events: Vec<DiscoveryConferenceEvent>) -> Self {
+        self.conference_events = events;
         self
     }
 
@@ -1446,6 +1463,19 @@ impl PressReleaseProvider for MockResearchProvider {
             .pdufa_events
             .iter()
             .filter(|e| e.pdufa_date >= today)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(events) })
+    }
+
+    fn fetch_upcoming_conference_events<'a>(
+        &'a self,
+        today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryConferenceEvent>, ResearchDataError>> {
+        let events: Vec<DiscoveryConferenceEvent> = self
+            .conference_events
+            .iter()
+            .filter(|e| e.event_date >= today)
             .cloned()
             .collect();
         Box::pin(async move { Ok(events) })

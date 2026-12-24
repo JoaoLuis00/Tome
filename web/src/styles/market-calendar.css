@@ -1,0 +1,211 @@
+/* Market-Wide Biotech Catalyst Calendar */
+
+.mcal-header-switcher {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.mcal-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+@media (max-width: 960px) {
+  .mcal-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .mcal-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.mcal-kpi {
+  background: var(--bg-low);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.mcal-kpi:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-high);
+}
+
+.mcal-kpi.active {
+  border-color: var(--accent);
+  background: var(--accent-container);
+}
+
+.mcal-kpi-label {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+.mcal-kpi-val {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--fg);
+  line-height: 1.2;
+}
+
+.mcal-kpi.active .mcal-kpi-label,
+.mcal-kpi.active .mcal-kpi-val {
+  color: var(--on-accent-container);
+}
+
+.mcal-filter-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.mcal-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcal-freshness {
+  font-size: 11px;
+  color: var(--fg-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcal-warnings {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-border);
+  color: var(--fg);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.mcal-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  background: var(--bg-high);
+  color: var(--fg-muted);
+}
+
+.mcal-stage-pill.pdufa {
+  background: var(--down-container);
+  color: var(--on-down-container);
+}
+
+.mcal-stage-pill.phase3 {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.mcal-stage-pill.phase2 {
+  background: var(--accent-container);
+  color: var(--on-accent-container);
+}
+
+.mcal-stage-pill.conference {
+  background: var(--up-container);
+  color: var(--on-up-container);
+}
+
+.mcal-scope-market {
+  background: var(--bg-high);
+  color: var(--fg-muted);
+}
+
+.mcal-fund-strip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.mcal-fund-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--up-container);
+  color: var(--on-up-container);
+}
+
+.mcal-fund-pill.activist {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.mcal-meta-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.mcal-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.mcal-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+@media (max-width: 560px) {
+  .mcal-detail-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mcal-detail-kv {
+  background: var(--bg-low);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.mcal-detail-kv .micro-label {
+  display: block;
+  margin-bottom: 3px;
+}

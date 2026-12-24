@@ -66,7 +66,7 @@ Prefer the `tome` CLI directly over HTTP `curl` workarounds. Always pass global 
 
 ### Catalysts (`tome catalysts`)
 
-- `tome catalysts` — flags: `--held`, `--days`, `--all`, `--limit`, `--summary`, `--json`
+- `tome catalysts` — flags: `--held`, `--market`, `--stage`, `--specialist-only`, `--min-funds`, `--fund`, `--public-only`, `--search`, `--sync`, `--days`, `--all`, `--limit`, `--summary`, `--json`
 
 ### Funds (`tome funds ...`)
 

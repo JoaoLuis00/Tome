@@ -43,6 +43,10 @@ import type {
   FilingsSyncResponse,
   FundActivityResponse,
   FundCategory,
+  MarketCalendarScopeFilter,
+  MarketCatalystCalendarResponse,
+  MarketCatalystStage,
+  MarketCatalystSyncResponse,
   FundHoldingsResponse,
   FundSearchHit,
   FundSyncResponse,
@@ -411,6 +415,48 @@ export const researchApi = {
         days: opts.days,
       }),
     ),
+
+  getMarketCatalystCalendar: (
+    opts: {
+      scope?: MarketCalendarScopeFilter;
+      stage?: MarketCatalystStage | 'all';
+      catalyst_type?: CatalystType | 'all';
+      days?: number | null;
+      from?: string;
+      to?: string;
+      specialist_only?: boolean;
+      min_specialist_funds?: number;
+      fund?: string;
+      public_only?: boolean;
+      include_resolved?: boolean;
+      q?: string;
+      limit?: number;
+    } = {},
+  ) =>
+    request<MarketCatalystCalendarResponse>(
+      withQuery('/api/catalysts/market', {
+        scope: opts.scope && opts.scope !== 'market' ? opts.scope : undefined,
+        stage: opts.stage && opts.stage !== 'all' ? opts.stage : undefined,
+        catalyst_type:
+          opts.catalyst_type && opts.catalyst_type !== 'all' ? opts.catalyst_type : undefined,
+        days: opts.days ?? undefined,
+        from: opts.from,
+        to: opts.to,
+        specialist_only: opts.specialist_only ? 'true' : undefined,
+        min_specialist_funds:
+          opts.min_specialist_funds && opts.min_specialist_funds > 0
+            ? opts.min_specialist_funds
+            : undefined,
+        fund: opts.fund?.trim() ? opts.fund.trim() : undefined,
+        public_only: opts.public_only ? 'true' : undefined,
+        include_resolved: opts.include_resolved ? 'true' : undefined,
+        q: opts.q?.trim() ? opts.q.trim() : undefined,
+        limit: opts.limit,
+      }),
+    ),
+
+  syncMarketCatalystCalendar: () =>
+    post<MarketCatalystSyncResponse>('/api/catalysts/market/sync'),
 
   listAssetCatalysts: (assetId: string) =>
     request<AssetCatalystRow[]>(`/api/assets/${assetId}/catalysts`),

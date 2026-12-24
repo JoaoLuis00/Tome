@@ -20,6 +20,7 @@ pub mod conviction;
 pub mod discovery;
 pub mod errors;
 pub mod funds;
+pub mod market_calendar;
 pub mod moa_exposure;
 pub mod moa_radar;
 pub mod modality_fit;

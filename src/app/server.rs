@@ -86,6 +86,7 @@ mod forensics;
 mod funds;
 pub(crate) mod ipo;
 mod market;
+pub(crate) mod market_calendar;
 mod moa_exposure;
 mod moa_radar;
 mod performance;
@@ -866,6 +867,7 @@ where
         .merge(asymmetric_alpha::routes::<P>())
         .merge(scorecard::routes::<P>())
         .merge(discovery::routes::<P>())
+        .merge(market_calendar::routes::<P>())
         .fallback(serve_static)
         .layer(cors)
         .with_state(state)

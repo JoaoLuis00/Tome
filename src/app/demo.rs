@@ -20,9 +20,10 @@ use crate::domain::clinical_evidence::{
     TherapeuticArea, TranslationalAssessment, TrialReadout,
 };
 use crate::domain::discovery::{
-    Discovery13dgFiling, DiscoveryTrialInflection, TrialInflectionKind,
+    Discovery13dgFiling, DiscoveryPdufaEvent, DiscoveryTrialInflection, TrialInflectionKind,
 };
 use crate::domain::funds::{CusipTickerMapping, FundCategory, PutCall, TrackedFund};
+use crate::domain::market_calendar::DiscoveryConferenceEvent;
 use crate::domain::read_through::{EngineeredFixTag, ProgramMoaAttributes};
 use crate::domain::research::{
     AssetThesis, BiotechFinancials, Catalyst, CatalystImpact, CatalystOutcome, CatalystType,
@@ -1766,8 +1767,78 @@ pub fn seed_demo_store(store: &Store) -> Result<DemoSummary, Error> {
             interventions: vec!["GSBR-1290".into()],
             enrollment: Some(210),
             start_date: Some(today - Duration::days(42)),
-            primary_completion_date: Some(today + Duration::days(460)),
+            primary_completion_date: Some(today + Duration::days(110)),
             allocation: Some("RANDOMIZED".into()),
+            fetched_at: now,
+        },
+    ])?;
+
+    // Market-wide upcoming FDA PDUFA wire events (unheld specialist-backed + broader biotech)
+    let pdufa_date_1 = today + Duration::days(38);
+    let pdufa_date_2 = today + Duration::days(74);
+    store.upsert_discovery_pdufa_batch(&[
+        DiscoveryPdufaEvent {
+            event_key: format!("demo:pdufa:vera:{pdufa_date_1}"),
+            company_name: "Vera Therapeutics Inc.".into(),
+            ticker: Some("VERA".into()),
+            drug_name: Some("Atacicept".into()),
+            application_type: Some("BLA".into()),
+            pdufa_date: pdufa_date_1,
+            headline: "Vera Therapeutics BLA Priority Review PDUFA Target Action Date for Atacicept in IgAN".into(),
+            source: "GlobeNewswire".into(),
+            source_url: Some("https://www.globenewswire.com".into()),
+            published_at: now - Duration::days(12),
+            fetched_at: now,
+        },
+        DiscoveryPdufaEvent {
+            event_key: format!("demo:pdufa:cytk:{pdufa_date_2}"),
+            company_name: "Cytokinetics, Inc.".into(),
+            ticker: Some("CYTK".into()),
+            drug_name: Some("Aficamten".into()),
+            application_type: Some("NDA".into()),
+            pdufa_date: pdufa_date_2,
+            headline: "Cytokinetics Announces FDA NDA Acceptance and PDUFA Date for Aficamten in oHCM".into(),
+            source: "Business Wire".into(),
+            source_url: Some("https://www.businesswire.com".into()),
+            published_at: now - Duration::days(18),
+            fetched_at: now,
+        },
+    ])?;
+
+    // Market-wide upcoming major medical conference presentations
+    let conf_date_1 = today + Duration::days(27);
+    let conf_date_2 = today + Duration::days(64);
+    store.upsert_discovery_conference_batch(&[
+        DiscoveryConferenceEvent {
+            event_key: format!("demo:conf:nuvl:asco-gi:{conf_date_1}"),
+            company_name: "Nuvalent, Inc.".into(),
+            ticker: Some("NUVL".into()),
+            conference_name: "ASCO GI".into(),
+            presentation_type: Some("Late-Breaking Oral".into()),
+            drug_name: Some("Zidesamtinib".into()),
+            event_date: conf_date_1,
+            date_precision: DatePrecision::Exact,
+            date_label: conf_date_1.to_string(),
+            headline: "Nuvalent Announces Late-Breaking Oral Presentation of Pivotal ARROS-1 Data at ASCO GI".into(),
+            source: "GlobeNewswire".into(),
+            source_url: Some("https://www.globenewswire.com".into()),
+            published_at: now - Duration::days(5),
+            fetched_at: now,
+        },
+        DiscoveryConferenceEvent {
+            event_key: format!("demo:conf:gpcr:ada:{conf_date_2}"),
+            company_name: "Structure Therapeutics Inc.".into(),
+            ticker: Some("GPCR".into()),
+            conference_name: "ADA".into(),
+            presentation_type: Some("Oral Presentation".into()),
+            drug_name: Some("GSBR-1290".into()),
+            event_date: conf_date_2,
+            date_precision: DatePrecision::Exact,
+            date_label: conf_date_2.to_string(),
+            headline: "Structure Therapeutics to Present Oral Phase 2b Interim Metabolic Data for GSBR-1290 at ADA".into(),
+            source: "PR Newswire".into(),
+            source_url: Some("https://www.prnewswire.com".into()),
+            published_at: now - Duration::days(9),
             fetched_at: now,
         },
     ])?;

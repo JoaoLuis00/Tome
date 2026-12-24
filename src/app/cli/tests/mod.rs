@@ -11,6 +11,7 @@ mod agent_cli;
 mod alerts;
 mod funds;
 mod manage_and_reports;
+mod market_calendar;
 mod quick_screen;
 mod research;
 mod research_analysis;

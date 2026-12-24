@@ -340,7 +340,9 @@
       {refreshTick}
       {initialCatalystId}
       {navTick}
+      {activeWatchlistId}
       {onOpenAsset}
+      {onOpenAssetById}
       {onCatalystNavConsumed}
       {onToast}
     />
