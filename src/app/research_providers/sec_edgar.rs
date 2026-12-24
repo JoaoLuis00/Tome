@@ -487,6 +487,38 @@ impl FilingsProvider for SecEdgarProvider {
             Ok(out)
         })
     }
+
+    fn fetch_company_directory<'a>(
+        &'a self,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<crate::research_data::SecCompanyDirectoryEntry>, ResearchDataError>>
+    {
+        Box::pin(async move {
+            {
+                let guard = self.ticker_cache.read().await;
+                if let Some((fetched_at, map)) = guard.as_ref()
+                    && fetched_at.elapsed() < TICKER_MAP_TTL
+                {
+                    return Ok(map
+                        .iter()
+                        .map(|(ticker, (cik, title))| (ticker.clone(), cik.clone(), title.clone()))
+                        .collect());
+                }
+            }
+
+            let json = self.fetch_json(COMPANY_TICKERS_URL, user_agent).await?;
+            let map = parse_company_tickers_json(&json);
+            let out: Vec<(String, String, String)> = map
+                .iter()
+                .map(|(ticker, (cik, title))| (ticker.clone(), cik.clone(), title.clone()))
+                .collect();
+            {
+                let mut guard = self.ticker_cache.write().await;
+                *guard = Some((Instant::now(), map));
+            }
+            Ok(out)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

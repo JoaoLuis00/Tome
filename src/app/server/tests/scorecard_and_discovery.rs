@@ -368,6 +368,7 @@ async fn opportunity_discovery_radar_sync_triage_and_quick_screen_end_to_end() {
                     form_type: "SC 13G".into(),
                     filing_date: today - Duration::days(4),
                     subject_company: "Structure Therapeutics Inc.".into(),
+                    subject_cik: None,
                     cusip: Some("86366E106".into()),
                     ticker: None,
                     ownership_pct: Some(dec!(7.4)),

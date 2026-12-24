@@ -1224,5 +1224,45 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), StorageError> {
         tx.commit()?;
     }
 
+    if version < 25 {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "ALTER TABLE discovery_13dg_cache ADD COLUMN subject_cik TEXT;
+
+            CREATE TABLE sec_company_directory (
+                ticker          TEXT PRIMARY KEY,
+                cik             TEXT NOT NULL,
+                title           TEXT NOT NULL,
+                normalized_name TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_sec_company_directory_cik
+                ON sec_company_directory(cik);
+            CREATE INDEX idx_sec_company_directory_norm
+                ON sec_company_directory(normalized_name);
+
+            CREATE TABLE discovery_pdufa_events (
+                event_key        TEXT PRIMARY KEY,
+                company_name     TEXT NOT NULL,
+                ticker           TEXT,
+                drug_name        TEXT,
+                application_type TEXT,
+                pdufa_date       TEXT NOT NULL,
+                headline         TEXT NOT NULL,
+                source           TEXT NOT NULL,
+                source_url       TEXT,
+                published_at     TEXT NOT NULL,
+                fetched_at       TEXT NOT NULL
+            );
+
+            CREATE INDEX idx_discovery_pdufa_date
+                ON discovery_pdufa_events(pdufa_date ASC);
+
+            PRAGMA user_version = 25;",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

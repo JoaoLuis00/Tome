@@ -9,11 +9,15 @@ export type DiscoveryFeedKind =
   | 'conviction_cluster'
   | 'schedule_13dg'
   | 'trial_inflection'
+  | 'fda_pdufa'
   | 'specialist_dislocation';
 
 export type DiscoveryStateKind = 'dismissed' | 'snoozed';
 
-export type TrialInflectionKind = 'new_randomized_p2b3' | 'pivotal_window_3_to_12m';
+export type TrialInflectionKind =
+  | 'new_randomized_p2b3'
+  | 'imminent_readout_0_to_90d'
+  | 'pivotal_window_3_to_12m';
 
 export interface DiscoveryCandidateState {
   candidate_key: string;
@@ -31,6 +35,7 @@ export interface Discovery13dgFiling {
   form_type: string;
   filing_date: string;
   subject_company: string;
+  subject_cik?: string | null;
   cusip: string | null;
   ticker: string | null;
   ownership_pct: string | null;
@@ -75,10 +80,31 @@ export interface Schedule13dgDetail {
   days_since_latest: number;
 }
 
+export interface DiscoveryPdufaEvent {
+  event_key: string;
+  company_name: string;
+  ticker: string | null;
+  drug_name: string | null;
+  application_type: string | null;
+  pdufa_date: string;
+  headline: string;
+  source: string;
+  source_url: string | null;
+  published_at: string;
+  fetched_at: string;
+}
+
+export interface FdaPdufaDetail {
+  events: DiscoveryPdufaEvent[];
+  nearest_pdufa_date: string;
+  days_until_nearest: number;
+}
+
 export interface TrialInflectionDetail {
   trials: DiscoveryTrialInflection[];
   nearest_primary_completion: string | null;
   has_new_randomized_p2b3: boolean;
+  has_imminent_readout?: boolean;
   has_pivotal_window: boolean;
 }
 
@@ -109,7 +135,9 @@ export interface DiscoveryCandidate {
   conviction_cluster: ConvictionClusterDetail | null;
   schedule_13dg: Schedule13dgDetail | null;
   trial_inflection: TrialInflectionDetail | null;
+  fda_pdufa?: FdaPdufaDetail | null;
   dislocation: DislocationDetail | null;
+  nearest_catalyst_date?: string | null;
   hidden_state: DiscoveryCandidateState | null;
   scorecard: ScorecardCompactSummary | null;
   ipo_status?: IpoStatus | null;
@@ -120,6 +148,7 @@ export interface DiscoveryFeedCounts {
   conviction_cluster: number;
   schedule_13dg: number;
   trial_inflection: number;
+  fda_pdufa?: number;
   specialist_dislocation: number;
   hidden_count: number;
 }
@@ -128,6 +157,7 @@ export interface DiscoveryRadarResponse {
   as_of: string;
   last_13dg_sync_at: string | null;
   last_trials_sync_at: string | null;
+  last_pdufa_sync_at?: string | null;
   counts: DiscoveryFeedCounts;
   candidates: DiscoveryCandidate[];
 }
@@ -135,6 +165,7 @@ export interface DiscoveryRadarResponse {
 export interface DiscoverySyncResponse {
   synced_13dg_count: number;
   synced_trials_count: number;
+  synced_pdufa_count?: number;
   warnings: string[];
   radar: DiscoveryRadarResponse;
 }

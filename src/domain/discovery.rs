@@ -18,6 +18,7 @@ string_enum! {
         ConvictionCluster => ("conviction_cluster", "13F Conviction") | "13f" | "conviction",
         Schedule13dg => ("schedule_13dg", "13G/13D >5%") | "13dg" | "13d" | "13g",
         TrialInflection => ("trial_inflection", "Trial Inflection") | "trials" | "trial" | "inflections",
+        FdaPdufa => ("fda_pdufa", "FDA PDUFA") | "pdufa" | "fda",
         SpecialistDislocation => ("specialist_dislocation", "Dislocation") | "dislocations" | "dislocation",
     }
     from_str_quoted: "unknown discovery feed";
@@ -36,6 +37,7 @@ string_enum! {
     /// Classification for public-sponsor clinical trial inflections.
     pub enum TrialInflectionKind {
         NewRandomizedP2b3 => ("new_randomized_p2b3", "New Randomized P2b/3"),
+        ImminentReadout0To90d => ("imminent_readout_0_to_90d", "Imminent Readout (0-90d)"),
         PivotalWindow3To12m => ("pivotal_window_3_to_12m", "Pivotal Window (3-12m)"),
     }
     from_str_quoted: "unknown trial inflection kind";
@@ -92,6 +94,8 @@ pub struct Discovery13dgFiling {
     pub form_type: String,
     pub filing_date: NaiveDate,
     pub subject_company: String,
+    #[serde(default)]
+    pub subject_cik: Option<String>,
     #[serde(default)]
     pub cusip: Option<String>,
     #[serde(default)]
@@ -156,6 +160,35 @@ pub struct Schedule13dgDetail {
     pub days_since_latest: i64,
 }
 
+/// Cached upcoming FDA PDUFA target action date discovered from wire press releases
+/// or watchlisted biotech catalysts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryPdufaEvent {
+    pub event_key: String,
+    pub company_name: String,
+    #[serde(default)]
+    pub ticker: Option<String>,
+    #[serde(default)]
+    pub drug_name: Option<String>,
+    #[serde(default)]
+    pub application_type: Option<String>,
+    pub pdufa_date: NaiveDate,
+    pub headline: String,
+    pub source: String,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    pub published_at: DateTime<Utc>,
+    pub fetched_at: DateTime<Utc>,
+}
+
+/// Feed 5 detail: upcoming FDA PDUFA target action date(s) for a biotech issuer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FdaPdufaDetail {
+    pub events: Vec<DiscoveryPdufaEvent>,
+    pub nearest_pdufa_date: NaiveDate,
+    pub days_until_nearest: i64,
+}
+
 /// Feed 3 detail: public-sponsor Phase 2/3 clinical trial inflection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialInflectionDetail {
@@ -163,6 +196,8 @@ pub struct TrialInflectionDetail {
     #[serde(default)]
     pub nearest_primary_completion: Option<NaiveDate>,
     pub has_new_randomized_p2b3: bool,
+    #[serde(default)]
+    pub has_imminent_readout: bool,
     pub has_pivotal_window: bool,
 }
 
@@ -210,7 +245,11 @@ pub struct DiscoveryCandidate {
     #[serde(default)]
     pub trial_inflection: Option<TrialInflectionDetail>,
     #[serde(default)]
+    pub fda_pdufa: Option<FdaPdufaDetail>,
+    #[serde(default)]
     pub dislocation: Option<DislocationDetail>,
+    #[serde(default)]
+    pub nearest_catalyst_date: Option<NaiveDate>,
     #[serde(default)]
     pub hidden_state: Option<DiscoveryCandidateState>,
     #[serde(default)]
@@ -226,6 +265,8 @@ pub struct DiscoveryFeedCounts {
     pub conviction_cluster: usize,
     pub schedule_13dg: usize,
     pub trial_inflection: usize,
+    #[serde(default)]
+    pub fda_pdufa: usize,
     pub specialist_dislocation: usize,
     pub hidden_count: usize,
 }
@@ -238,6 +279,8 @@ pub struct DiscoveryRadarResponse {
     pub last_13dg_sync_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_trials_sync_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_pdufa_sync_at: Option<DateTime<Utc>>,
     pub counts: DiscoveryFeedCounts,
     pub candidates: Vec<DiscoveryCandidate>,
 }

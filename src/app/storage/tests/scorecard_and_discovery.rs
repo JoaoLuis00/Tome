@@ -101,6 +101,7 @@ fn discovery_state_13dg_and_trial_inflections_round_trip() {
         form_type: "SC 13G".into(),
         filing_date: NaiveDate::from_ymd_opt(2026, 12, 12).unwrap(),
         subject_company: "Structure Therapeutics Inc.".into(),
+        subject_cik: Some("0001888888".into()),
         cusip: Some("86366E106".into()),
         ticker: Some("GPCR".into()),
         ownership_pct: Some(dec!(7.4)),

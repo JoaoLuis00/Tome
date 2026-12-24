@@ -20,14 +20,14 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::app::storage::Store;
+use crate::app::storage::{CatalystFilter, Store};
 use crate::domain::asset::{Asset, AssetType, Currency, Ticker};
 use crate::domain::discovery::{
-    Discovery13dgFiling, DiscoveryCandidateState, DiscoveryFeedKind, DiscoveryRadarResponse,
-    DiscoveryStateKind, DiscoveryTrialInflection,
+    Discovery13dgFiling, DiscoveryCandidateState, DiscoveryFeedKind, DiscoveryPdufaEvent,
+    DiscoveryRadarResponse, DiscoveryStateKind, DiscoveryTrialInflection,
 };
 use crate::domain::funds::FundCategory;
-use crate::domain::research::ClinicalTrial;
+use crate::domain::research::{CatalystOutcome, CatalystType, ClinicalTrial};
 use crate::domain::scorecard::InvestmentScorecard;
 use crate::engine::discovery::{
     DiscoveryRadarInputs, DislocationCandidate, build_discovery_radar,
@@ -44,8 +44,9 @@ use crate::research_data::ResearchDataError;
 
 use super::filings::{resolve_sec_user_agent, sync_asset_filings_inner, sync_asset_runway_inner};
 use super::forensics::build_asset_forensics;
-use super::funds::load_latest_fund_quarters;
+use super::funds::{load_latest_fund_quarters, resolve_openfigi_api_key};
 use super::scorecard::build_asset_scorecard;
+use super::ticker_resolution::{NameTickerLookup, ensure_sec_company_directory_fresh};
 use super::{ApiError, AppState, resolve_asset_for_tx};
 
 pub(super) fn routes<P>() -> Router<AppState<P>>
@@ -71,14 +72,54 @@ where
 #[derive(Deserialize, Default)]
 pub(super) struct DiscoverQuery {
     feed: Option<String>,
+    window: Option<String>,
+    window_days: Option<i64>,
+    #[serde(default)]
+    public_only: bool,
     #[serde(default)]
     include_hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DiscoveryRadarQueryOptions {
+    pub feed_filter: Option<DiscoveryFeedKind>,
+    pub window_days: Option<i64>,
+    pub public_only: bool,
+    pub include_hidden: bool,
+}
+
+/// Parse flexible discovery window specifications such as `"90"`, `"90d"`, `"3m"`, `"1y"`.
+pub(crate) fn parse_discovery_window_days(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("window cannot be empty".into());
+    }
+    let (num_str, multiplier) = if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 1_i64)
+    } else if let Some(s) = trimmed.strip_suffix('w') {
+        (s, 7_i64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 30_i64)
+    } else if let Some(s) = trimmed.strip_suffix('y') {
+        (s, 365_i64)
+    } else {
+        (trimmed.as_str(), 1_i64)
+    };
+    let val: i64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid window '{raw}': expected e.g. 90, 90d, 3m, or 1y"))?;
+    if val <= 0 {
+        return Err(format!("invalid window '{raw}': must be > 0"));
+    }
+    Ok(val.saturating_mul(multiplier).clamp(1, 730))
 }
 
 #[derive(Serialize)]
 pub(crate) struct DiscoverySyncResponse {
     pub synced_13dg_count: usize,
     pub synced_trials_count: usize,
+    pub synced_pdufa_count: usize,
     pub warnings: Vec<String>,
     pub radar: DiscoveryRadarResponse,
 }
@@ -133,104 +174,6 @@ pub(crate) struct QuickScreenResponse {
     pub sync_summary: QuickScreenSyncSummary,
 }
 
-fn normalize_company_name(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    let cleaned: String = lower
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
-        .collect();
-    let mut tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    while let Some(last) = tokens.last().copied() {
-        if matches!(
-            last,
-            "inc"
-                | "incorporated"
-                | "corp"
-                | "corporation"
-                | "ltd"
-                | "limited"
-                | "plc"
-                | "llc"
-                | "lp"
-                | "sa"
-                | "nv"
-                | "bv"
-                | "ag"
-                | "therapeutics"
-                | "pharmaceuticals"
-                | "pharma"
-                | "biosciences"
-                | "bio"
-                | "biotech"
-                | "holdings"
-                | "group"
-                | "company"
-                | "co"
-        ) && tokens.len() > 1
-        {
-            tokens.pop();
-        } else {
-            break;
-        }
-    }
-    tokens.join(" ")
-}
-
-pub(crate) struct NameTickerLookup {
-    by_cusip: HashMap<String, String>,
-    by_name: HashMap<String, String>,
-}
-
-impl NameTickerLookup {
-    pub(crate) fn from_store(store: &Store) -> Result<Self, crate::app::storage::StorageError> {
-        let mut by_cusip = HashMap::new();
-        let mut by_name = HashMap::new();
-
-        // Populate from registered portfolio/watchlist assets first so local records take priority
-        // over external OpenFIGI CUSIP mapping names.
-        for asset in store.list_assets()? {
-            let t = asset.ticker().as_str().trim().to_ascii_uppercase();
-            if t.is_empty() {
-                continue;
-            }
-            let norm_n = normalize_company_name(asset.name());
-            if !norm_n.is_empty() {
-                by_name.entry(norm_n).or_insert_with(|| t.clone());
-            }
-        }
-
-        for (cusip, mapping) in store.list_all_cusip_mappings()? {
-            if let Some(ref t) = mapping.ticker {
-                let norm_t = t.trim().to_ascii_uppercase();
-                if !norm_t.is_empty() {
-                    by_cusip.insert(cusip.to_ascii_uppercase(), norm_t.clone());
-                    if let Some(ref n) = mapping.name {
-                        let norm_n = normalize_company_name(n);
-                        if !norm_n.is_empty() {
-                            by_name.entry(norm_n).or_insert_with(|| norm_t.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Self { by_cusip, by_name })
-    }
-
-    pub(crate) fn resolve(&self, cusip: Option<&str>, company_name: &str) -> Option<String> {
-        if let Some(c) = cusip.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(t) = self.by_cusip.get(&c.to_ascii_uppercase())
-        {
-            return Some(t.clone());
-        }
-        let norm_n = normalize_company_name(company_name);
-        if norm_n.is_empty() {
-            return None;
-        }
-        self.by_name.get(&norm_n).cloned()
-    }
-}
-
 fn normalize_discovery_candidate_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some((prefix, val)) = trimmed.split_once(':') {
@@ -249,8 +192,7 @@ fn normalize_discovery_candidate_key(raw: &str) -> String {
 pub(crate) fn build_discovery_radar_from_store(
     store: &Store,
     today: NaiveDate,
-    feed_filter: Option<DiscoveryFeedKind>,
-    include_hidden: bool,
+    opts: DiscoveryRadarQueryOptions,
 ) -> Result<DiscoveryRadarResponse, ApiError> {
     let assets = store.list_assets()?;
     let held_ids = store.list_held_asset_ids()?;
@@ -339,7 +281,11 @@ pub(crate) fn build_discovery_radar_from_store(
     let last_13dg_sync_at: Option<DateTime<Utc>> = filings_13dg.iter().map(|f| f.fetched_at).max();
     for f in &mut filings_13dg {
         if f.ticker.is_none() {
-            f.ticker = lookup.resolve(f.cusip.as_deref(), &f.subject_company);
+            f.ticker = lookup.resolve_full(
+                f.subject_cik.as_deref(),
+                f.cusip.as_deref(),
+                &f.subject_company,
+            );
         }
     }
 
@@ -350,6 +296,50 @@ pub(crate) fn build_discovery_radar_from_store(
     for t in &mut trial_inflections {
         if t.ticker.is_none() {
             t.ticker = lookup.resolve(None, &t.sponsor_name);
+        }
+    }
+
+    // Feed 4: Upcoming FDA PDUFA dates (wire-discovered + locally tracked unheld catalysts)
+    let mut pdufa_events = store.list_discovery_pdufa_events(Some(today))?;
+    let last_pdufa_sync_at: Option<DateTime<Utc>> = pdufa_events.iter().map(|e| e.fetched_at).max();
+    for ev in &mut pdufa_events {
+        if ev.ticker.is_none() {
+            ev.ticker = lookup.resolve(None, &ev.company_name);
+        }
+    }
+    let mut seen_pdufa_keys: HashSet<(String, NaiveDate)> = pdufa_events
+        .iter()
+        .filter_map(|e| {
+            e.ticker
+                .as_ref()
+                .map(|t| (t.to_ascii_uppercase(), e.pdufa_date))
+        })
+        .collect();
+    for cat in store.list_catalysts(&CatalystFilter::default())? {
+        if cat.catalyst_type != CatalystType::Pdufa
+            || cat.outcome != CatalystOutcome::Upcoming
+            || cat.target_date < today
+            || held_ids.contains(&cat.asset_id)
+        {
+            continue;
+        }
+        if let Some(asset) = asset_by_id.get(&cat.asset_id) {
+            let sym = asset.ticker().as_str().trim().to_ascii_uppercase();
+            if seen_pdufa_keys.insert((sym.clone(), cat.target_date)) {
+                pdufa_events.push(DiscoveryPdufaEvent {
+                    event_key: format!("cat:{}", cat.id),
+                    company_name: asset.name().to_string(),
+                    ticker: Some(sym),
+                    drug_name: None,
+                    application_type: Some("PDUFA".into()),
+                    pdufa_date: cat.target_date,
+                    headline: cat.title,
+                    source: "Tracked Catalyst".into(),
+                    source_url: None,
+                    published_at: cat.updated_at,
+                    fetched_at: cat.updated_at,
+                });
+            }
         }
     }
 
@@ -421,6 +411,13 @@ pub(crate) fn build_discovery_radar_from_store(
             candidate_asset_ids.insert(id);
         }
     }
+    for p in &pdufa_events {
+        if let Some(ref sym) = p.ticker
+            && let Some(&id) = asset_ids_by_ticker.get(&sym.to_ascii_uppercase())
+        {
+            candidate_asset_ids.insert(id);
+        }
+    }
     for d in &dislocations {
         candidate_asset_ids.insert(d.asset_id);
     }
@@ -478,8 +475,11 @@ pub(crate) fn build_discovery_radar_from_store(
         today,
         last_13dg_sync_at,
         last_trials_sync_at,
-        feed_filter,
-        include_hidden,
+        last_pdufa_sync_at,
+        feed_filter: opts.feed_filter,
+        window_days: opts.window_days,
+        public_only: opts.public_only,
+        include_hidden: opts.include_hidden,
         held_asset_ids: &held_ids,
         held_tickers: &held_tickers,
         watchlist_asset_ids: &watchlist_ids,
@@ -487,6 +487,7 @@ pub(crate) fn build_discovery_radar_from_store(
         clusters,
         filings_13dg,
         trial_inflections,
+        pdufa_events,
         dislocations,
         asset_ids_by_ticker: &asset_ids_by_ticker,
         asset_names_by_ticker: &asset_names_by_ticker,
@@ -546,7 +547,7 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
     let today = Utc::now().date_naive();
     let since_13dg = today - Duration::days(90);
 
-    let (specialist_funds, user_agent_res, known_by_fund, lookup) = {
+    let (specialist_funds, user_agent_res, openfigi_key, known_by_fund, dir_updated_at) = {
         let store = state.lock_store()?;
         let funds: Vec<_> = store
             .list_tracked_funds()?
@@ -554,16 +555,42 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
             .filter(|f| f.enabled && f.category == FundCategory::BiotechSpecialist)
             .collect();
         let ua = resolve_sec_user_agent(&store);
+        let openfigi = resolve_openfigi_api_key(&store).ok().flatten();
         let mut known = HashMap::new();
         for f in &funds {
             known.insert(f.id, store.cached_discovery_13dg_accessions(f.id)?);
         }
-        let lookup = NameTickerLookup::from_store(&store)?;
-        (funds, ua, known, lookup)
+        let dir_updated_at = store.sec_company_directory_updated_at()?;
+        (funds, ua, openfigi, known, dir_updated_at)
     };
 
     let mut warnings = Vec::new();
     let mut fetched_13dg: Vec<Discovery13dgFiling> = Vec::new();
+
+    // 1. Refresh cached SEC EDGAR public issuer directory (CIK/title -> ticker) if stale.
+    if let Ok(ref user_agent) = user_agent_res {
+        match ensure_sec_company_directory_fresh(
+            state.research.filings.as_ref(),
+            dir_updated_at,
+            user_agent,
+        )
+        .await
+        {
+            Ok(Some(rows)) => {
+                let store = state.lock_store()?;
+                if let Err(err) = store.replace_sec_company_directory(&rows, Utc::now()) {
+                    warnings.push(format!("SEC company directory cache write: {err}"));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("SEC company directory: {err}")),
+        }
+    }
+
+    let mut lookup = {
+        let store = state.lock_store()?;
+        NameTickerLookup::from_store(&store)?
+    };
 
     match user_agent_res {
         Ok(user_agent) => {
@@ -578,7 +605,11 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
                     Ok(mut rows) => {
                         for r in &mut rows {
                             if r.ticker.is_none() {
-                                r.ticker = lookup.resolve(r.cusip.as_deref(), &r.subject_company);
+                                r.ticker = lookup.resolve_full(
+                                    r.subject_cik.as_deref(),
+                                    r.cusip.as_deref(),
+                                    &r.subject_company,
+                                );
                             }
                         }
                         fetched_13dg.extend(rows);
@@ -588,6 +619,44 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
             }
         }
         Err(err) => warnings.push(format!("SEC 13D/13G skipped: {err}")),
+    }
+
+    // Batch-resolve any still-unmapped 13D/13G CUSIPs via OpenFIGI and cache them.
+    let unmapped_cusips: Vec<String> = {
+        let mut set = HashSet::new();
+        for r in &fetched_13dg {
+            if r.ticker.is_none()
+                && let Some(ref c) = r.cusip
+            {
+                set.insert(c.to_ascii_uppercase());
+            }
+        }
+        set.into_iter().collect()
+    };
+    if !unmapped_cusips.is_empty() {
+        match state
+            .research
+            .institutional_holdings
+            .resolve_cusips(&unmapped_cusips, openfigi_key.as_deref())
+            .await
+        {
+            Ok(mappings) if !mappings.is_empty() => {
+                let store = state.lock_store()?;
+                let _ = store.upsert_cusip_mappings(&mappings, true);
+                lookup = NameTickerLookup::from_store(&store)?;
+                for r in &mut fetched_13dg {
+                    if r.ticker.is_none() {
+                        r.ticker = lookup.resolve_full(
+                            r.subject_cik.as_deref(),
+                            r.cusip.as_deref(),
+                            &r.subject_company,
+                        );
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => warnings.push(format!("OpenFIGI 13D/13G CUSIP lookup: {err}")),
+        }
     }
 
     let mut fetched_trials: Vec<DiscoveryTrialInflection> = Vec::new();
@@ -609,6 +678,24 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
             }
         }
         Err(err) => warnings.push(format!("ClinicalTrials.gov inflections: {err}")),
+    }
+
+    let mut fetched_pdufa: Vec<DiscoveryPdufaEvent> = Vec::new();
+    match state
+        .research
+        .press_releases
+        .fetch_upcoming_pdufa_events(today)
+        .await
+    {
+        Ok(mut events) => {
+            for ev in &mut events {
+                if ev.ticker.is_none() {
+                    ev.ticker = lookup.resolve(None, &ev.company_name);
+                }
+            }
+            fetched_pdufa = events;
+        }
+        Err(err) => warnings.push(format!("FDA PDUFA wire scan: {err}")),
     }
 
     // Enrich listing dates from Yahoo metadata for newly appearing multi-fund NEW tickers
@@ -648,7 +735,7 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
     )
     .await;
 
-    let (synced_13dg_count, synced_trials_count, radar) = {
+    let (synced_13dg_count, synced_trials_count, synced_pdufa_count, radar) = {
         let store = state.lock_store()?;
         for entry in &enriched_ipo {
             let _ = store.upsert_issuer_ipo_cache(entry);
@@ -663,13 +750,20 @@ pub(crate) async fn sync_discovery_feeds_inner<P: MarketDataProvider>(
         } else {
             0
         };
-        let radar = build_discovery_radar_from_store(&store, today, None, false)?;
-        (c_13dg, c_trials, radar)
+        let c_pdufa = if fetched_pdufa.is_empty() {
+            0
+        } else {
+            store.upsert_discovery_pdufa_batch(&fetched_pdufa)?
+        };
+        let radar =
+            build_discovery_radar_from_store(&store, today, DiscoveryRadarQueryOptions::default())?;
+        (c_13dg, c_trials, c_pdufa, radar)
     };
 
     Ok(DiscoverySyncResponse {
         synced_13dg_count,
         synced_trials_count,
+        synced_pdufa_count,
         warnings,
         radar,
     })
@@ -687,9 +781,33 @@ async fn get_discovery_radar<P: MarketDataProvider>(
         .map(DiscoveryFeedKind::from_str)
         .transpose()
         .map_err(ApiError::BadRequest)?;
+    let window_days = if let Some(d) = query.window_days {
+        if d <= 0 {
+            return Err(ApiError::BadRequest("window_days must be > 0".into()));
+        }
+        Some(d.clamp(1, 730))
+    } else if let Some(ref raw) = query.window {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(parse_discovery_window_days(trimmed).map_err(ApiError::BadRequest)?)
+        }
+    } else {
+        None
+    };
     let today = Utc::now().date_naive();
     let store = state.lock_store()?;
-    let resp = build_discovery_radar_from_store(&store, today, feed_filter, query.include_hidden)?;
+    let resp = build_discovery_radar_from_store(
+        &store,
+        today,
+        DiscoveryRadarQueryOptions {
+            feed_filter,
+            window_days,
+            public_only: query.public_only,
+            include_hidden: query.include_hidden,
+        },
+    )?;
     Ok(Json(resp))
 }
 

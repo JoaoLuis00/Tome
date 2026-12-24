@@ -787,10 +787,17 @@ export const researchApi = {
     del<InvestmentScorecard>(`/api/assets/${assetId}/scorecard/${encodeURIComponent(ruleKey)}`),
 
   // ---- Opportunity Discovery Radar ----
-  getDiscoveryRadar: (opts?: { feed?: DiscoveryFeedKind | 'all'; includeHidden?: boolean }) =>
+  getDiscoveryRadar: (opts?: {
+    feed?: DiscoveryFeedKind | 'all';
+    window?: string;
+    publicOnly?: boolean;
+    includeHidden?: boolean;
+  }) =>
     request<DiscoveryRadarResponse>(
       withQuery('/api/research/discover', {
         feed: opts?.feed && opts.feed !== 'all' ? opts.feed : undefined,
+        window: opts?.window && opts.window !== 'all' ? opts.window : undefined,
+        public_only: opts?.publicOnly || undefined,
         include_hidden: opts?.includeHidden || undefined,
       }),
     ),

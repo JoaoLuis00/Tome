@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::domain::alerts::PressRelease;
 use crate::domain::asset::Asset;
 use crate::domain::clinical_evidence::{CtGovResultReadout, OpenFdaSearchHit};
-use crate::domain::discovery::Discovery13dgFiling;
+use crate::domain::discovery::{Discovery13dgFiling, DiscoveryPdufaEvent};
 use crate::domain::funds::{
     AmendmentType, CusipTickerMapping, FundSearchHit, PutCall, TrackedFund,
 };
@@ -140,6 +140,9 @@ pub struct XbrlFinancialsSnapshot {
     pub period_end_date: Option<NaiveDate>,
 }
 
+/// Public SEC issuer directory row `(ticker, cik10, company_title)`.
+pub type SecCompanyDirectoryEntry = (String, String, String);
+
 /// Regulatory filings provider (Day 1: free `SecEdgarProvider`; future: global/EU paid aggregator).
 pub trait FilingsProvider: Send + Sync {
     fn provider_key(&self) -> &'static str;
@@ -157,6 +160,15 @@ pub trait FilingsProvider: Send + Sync {
         _filings: &'a [SecFiling],
         _user_agent: &'a str,
     ) -> BoxFuture<'a, Result<Vec<SecFilingDocument>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Fetch the public SEC issuer directory `(ticker, cik10, company_title)` from
+    /// SEC EDGAR `company_tickers.json`.
+    fn fetch_company_directory<'a>(
+        &'a self,
+        _user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SecCompanyDirectoryEntry>, ResearchDataError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
@@ -435,6 +447,15 @@ pub trait PressReleaseProvider: Send + Sync {
         ir_rss_url: Option<&'a str>,
         keywords: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<PressRelease>, ResearchDataError>>;
+
+    /// Scan institutional newswires for upcoming FDA PDUFA target action dates
+    /// announced for untracked or tracked biotech issuers.
+    fn fetch_upcoming_pdufa_events<'a>(
+        &'a self,
+        _today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryPdufaEvent>, ResearchDataError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Default no-op press release provider returning empty results.
@@ -767,6 +788,8 @@ pub struct MockResearchProvider {
     fda_searches: HashMap<String, Vec<OpenFdaSearchHit>>,
     faers_reactions: HashMap<String, Vec<FaersReactionCount>>,
     chembl_benchmarks: HashMap<String, ChEmblTargetBenchmark>,
+    company_directory: Vec<(String, String, String)>,
+    pdufa_events: Vec<DiscoveryPdufaEvent>,
     require_user_agent: bool,
 }
 
@@ -938,6 +961,16 @@ impl MockResearchProvider {
         self
     }
 
+    pub fn with_company_directory(mut self, entries: Vec<(String, String, String)>) -> Self {
+        self.company_directory = entries;
+        self
+    }
+
+    pub fn with_pdufa_events(mut self, events: Vec<DiscoveryPdufaEvent>) -> Self {
+        self.pdufa_events = events;
+        self
+    }
+
     pub fn with_target_search(
         mut self,
         query: impl Into<String>,
@@ -1028,6 +1061,22 @@ impl FilingsProvider for MockResearchProvider {
                 ));
             }
             Ok(matched)
+        })
+    }
+
+    fn fetch_company_directory<'a>(
+        &'a self,
+        user_agent: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SecCompanyDirectoryEntry>, ResearchDataError>> {
+        let missing_ua = self.require_user_agent && user_agent.trim().is_empty();
+        let entries = self.company_directory.clone();
+        Box::pin(async move {
+            if missing_ua {
+                return Err(ResearchDataError::NotConfigured(
+                    "SEC User-Agent is not configured".into(),
+                ));
+            }
+            Ok(entries)
         })
     }
 }
@@ -1387,6 +1436,19 @@ impl PressReleaseProvider for MockResearchProvider {
             .cloned()
             .unwrap_or_default();
         Box::pin(async move { Ok(rows) })
+    }
+
+    fn fetch_upcoming_pdufa_events<'a>(
+        &'a self,
+        today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryPdufaEvent>, ResearchDataError>> {
+        let events: Vec<DiscoveryPdufaEvent> = self
+            .pdufa_events
+            .iter()
+            .filter(|e| e.pdufa_date >= today)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(events) })
     }
 }
 

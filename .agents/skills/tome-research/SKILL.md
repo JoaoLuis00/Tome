@@ -42,7 +42,7 @@ Prefer the `tome` CLI directly over HTTP `curl` workarounds. Always pass global 
 
 - `tome research brief <TICKER>` — flags: `--exchange`, `--sync`, `--limit`, `--summary`, `--json`
 - `tome research quick-screen <TICKERS...>` — flags: `--exchange`, `--watchlist`, `--offline`, `--summary`, `--json`
-- `tome research discover` — flags: `--feed`, `--sync`, `--include-hidden`, `--limit`, `--summary`, `--json`
+- `tome research discover` — flags: `--feed`, `--window`, `--public-only`, `--sync`, `--include-hidden`, `--limit`, `--summary`, `--json`
 - `tome research sync <TICKER>` — flags: `--exchange`, `--cik`, `--market-only`, `--filings-only`, `--runway-only`, `--trials-only`, `--prs-only`, `--json`
 - `tome research filings <TICKER>` — flags: `--exchange`, `--accession`, `--doc-role`, `--latest`, `--search`, `--signals`, `--body-only`, `--highlights`, `--summary`, `--max-chars`, `--limit`, `--json`
 - `tome research scorecard <TICKER>` — flags: `--exchange`, `--summary`, `--json`

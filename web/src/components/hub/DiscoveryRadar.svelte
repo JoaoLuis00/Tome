@@ -30,6 +30,7 @@
   }: Props = $props();
 
   type FeedFilter = DiscoveryFeedKind | 'all';
+  type WindowFilter = 'all' | '30d' | '90d' | '180d' | '365d';
 
   let radar = $state<DiscoveryRadarResponse | null>(null);
   let loading = $state(true);
@@ -37,6 +38,8 @@
   let error = $state<string | null>(null);
   let syncWarnings = $state<string[]>([]);
   let feedFilter = $state<FeedFilter>('all');
+  let windowFilter = $state<WindowFilter>('all');
+  let publicOnly = $state(false);
   let includeHidden = $state(false);
 
   // Quick Screen drawer state
@@ -59,6 +62,8 @@
     try {
       const res = await researchApi.getDiscoveryRadar({
         feed: feedFilter,
+        window: windowFilter,
+        publicOnly,
         includeHidden,
       });
       if (seq !== loadSeq) return;
@@ -74,6 +79,8 @@
   $effect(() => {
     const _tick = refreshTick;
     const _feed = feedFilter;
+    const _win = windowFilter;
+    const _pub = publicOnly;
     const _hidden = includeHidden;
     void loadRadar(true);
   });
@@ -87,15 +94,24 @@
       const res = await researchApi.syncDiscoveryFeeds();
       if (seq !== loadSeq) return;
       syncWarnings = res.warnings;
-      if (feedFilter === 'all' && !includeHidden) {
+      if (feedFilter === 'all' && windowFilter === 'all' && !publicOnly && !includeHidden) {
         radar = res.radar;
       } else {
-        const filtered = await researchApi.getDiscoveryRadar({ feed: feedFilter, includeHidden });
+        const filtered = await researchApi.getDiscoveryRadar({
+          feed: feedFilter,
+          window: windowFilter,
+          publicOnly,
+          includeHidden,
+        });
         if (seq !== loadSeq) return;
         radar = filtered;
       }
+      const pdufaPart =
+        res.synced_pdufa_count && res.synced_pdufa_count > 0
+          ? ` · ${res.synced_pdufa_count} PDUFAs`
+          : '';
       onToast?.(
-        `Synced ${res.synced_13dg_count} new 13D/13G filings · ${res.synced_trials_count} trial inflections`,
+        `Synced ${res.synced_13dg_count} new 13D/13G filings · ${res.synced_trials_count} trial inflections${pdufaPart}`,
       );
     } catch (err) {
       if (seq !== loadSeq) return;
@@ -198,6 +214,8 @@
         return '13G/13D >5%';
       case 'trial_inflection':
         return 'Trial Inflection';
+      case 'fda_pdufa':
+        return 'FDA PDUFA';
       case 'specialist_dislocation':
         return 'Dislocation';
     }
@@ -211,6 +229,8 @@
         return 'feed-13dg';
       case 'trial_inflection':
         return 'feed-trial';
+      case 'fda_pdufa':
+        return 'feed-pdufa';
       case 'specialist_dislocation':
         return 'feed-disloc';
     }
@@ -260,6 +280,21 @@
         </p>
       </div>
       <div class="dr-actions">
+        <select
+          class="input mono dr-window-select"
+          aria-label="Catalyst date window"
+          bind:value={windowFilter}
+        >
+          <option value="all">Any window</option>
+          <option value="30d">Next 30d</option>
+          <option value="90d">Next 90d</option>
+          <option value="180d">Next 180d</option>
+          <option value="365d">Next 12m</option>
+        </select>
+        <label class="dr-toggle">
+          <input type="checkbox" bind:checked={publicOnly} />
+          <span>Public only</span>
+        </label>
         <label class="dr-toggle">
           <input type="checkbox" bind:checked={includeHidden} />
           <span>Show Hidden ({radar?.counts.hidden_count ?? 0})</span>
@@ -270,7 +305,7 @@
           disabled={syncing}
           onclick={handleSyncFeeds}
         >
-          {syncing ? 'Syncing Feeds…' : 'Sync Live 13G/13D & Trials'}
+          {syncing ? 'Syncing Feeds…' : 'Sync Live 13G/13D, Trials & PDUFAs'}
         </button>
       </div>
     </div>
@@ -323,6 +358,17 @@
       <button
         type="button"
         role="tab"
+        aria-selected={feedFilter === 'fda_pdufa'}
+        class="dr-pill"
+        class:active={feedFilter === 'fda_pdufa'}
+        onclick={() => (feedFilter = 'fda_pdufa')}
+      >
+        <span>FDA PDUFA</span>
+        <span class="mono">{radar?.counts.fda_pdufa ?? 0}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
         aria-selected={feedFilter === 'specialist_dislocation'}
         class="dr-pill"
         class:active={feedFilter === 'specialist_dislocation'}
@@ -353,7 +399,7 @@
       <div class="empty-state" style="padding:28px">
         <div style="color:var(--fg);font-weight:500">No candidates match the current feed filter</div>
         <div style="font-size:13px;margin-top:4px">
-          Run <strong>Sync Live 13G/13D &amp; Trials</strong> or sync tracked specialist funds on the
+          Run <strong>Sync Live 13G/13D, Trials &amp; PDUFAs</strong> or sync tracked specialist funds on the
           Hedge Funds (13F) tab to surface fresh biotech ideas.
         </div>
       </div>
@@ -846,6 +892,19 @@
     background: var(--warn-soft);
     color: var(--warn);
     border-color: transparent;
+  }
+
+  .dr-feed-badge.feed-pdufa {
+    background: var(--accent-container);
+    color: var(--on-accent-container);
+    border-color: var(--accent);
+  }
+
+  .dr-window-select {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+    width: auto;
   }
 
   .dr-headline {
