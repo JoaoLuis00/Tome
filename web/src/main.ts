@@ -12,6 +12,7 @@ import './styles/quant-forensics.css';
 import './styles/translational-modality.css';
 import './styles/asymmetric-alpha.css';
 import './styles/biofund-detail.css';
+import './styles/market-calendar.css';
 import './styles/workspace.css';
 import './styles/archival.css';
 import './styles/command-palette.css';

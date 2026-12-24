@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 use crate::domain::alerts::{PressRelease, validate_http_url, validate_public_http_url};
 use crate::domain::asset::Asset;
 use crate::domain::discovery::DiscoveryPdufaEvent;
+use crate::domain::market_calendar::DiscoveryConferenceEvent;
+use crate::domain::research::DatePrecision;
 use crate::ids::AssetId;
 use crate::research_data::{BoxFuture, PressReleaseProvider, ResearchDataError};
 
@@ -359,6 +361,69 @@ impl PressReleaseProvider for RssPressReleaseProvider {
             Ok(out)
         })
     }
+
+    fn fetch_upcoming_conference_events<'a>(
+        &'a self,
+        today: NaiveDate,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveryConferenceEvent>, ResearchDataError>> {
+        Box::pin(async move {
+            let now = Utc::now();
+            let queries = [
+                format!(
+                    "((\"ASCO\" OR \"ESMO\" OR \"ASH\" OR \"AACR\" OR \"SITC\" OR \"SABCS\" OR \"EHA\" OR \"WCLC\") (\"to present\" OR \"oral presentation\" OR \"late-breaking\" OR \"poster presentation\" OR \"accepted for presentation\")) {WIRE_SITE_FILTER} when:180d"
+                ),
+                format!(
+                    "((\"AAN\" OR \"ADA\" OR \"EASD\" OR \"AASLD\" OR \"EASL\" OR \"AHA\" OR \"ACC\" OR \"ESC\" OR \"AAD\" OR \"ACR\" OR \"DDW\" OR \"ECTRIMS\" OR \"ASGCT\") (\"to present\" OR \"oral presentation\" OR \"late-breaking\" OR \"poster presentation\" OR \"clinical data\")) {WIRE_SITE_FILTER} when:180d"
+                ),
+                format!(
+                    "((\"J.P. Morgan Healthcare\" OR \"EULAR\" OR \"ARVO\" OR \"ATS\" OR \"ERS\" OR \"CTAD\" OR \"IDWeek\" OR \"CROI\") (\"to present\" OR \"oral presentation\" OR \"late-breaking\" OR \"presentation\")) {WIRE_SITE_FILTER} when:180d"
+                ),
+            ];
+            let mut by_key: std::collections::HashMap<String, DiscoveryConferenceEvent> =
+                std::collections::HashMap::new();
+            let mut last_err: Option<ResearchDataError> = None;
+            let mut succeeded_any = false;
+
+            for q in queries {
+                let url = format!(
+                    "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+                    url_encode_query(&q)
+                );
+                match self.fetch_google_news_xml(&url).await {
+                    Ok(xml) => match parse_conference_wire_items(&xml, today, now) {
+                        Ok(events) => {
+                            succeeded_any = true;
+                            for ev in events {
+                                by_key.entry(ev.event_key.clone()).or_insert(ev);
+                            }
+                        }
+                        Err(e) => {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            if !succeeded_any && let Some(err) = last_err {
+                return Err(err);
+            }
+
+            let mut out: Vec<DiscoveryConferenceEvent> = by_key.into_values().collect();
+            out.sort_by(|a, b| {
+                a.event_date
+                    .cmp(&b.event_date)
+                    .then_with(|| a.company_name.cmp(&b.company_name))
+            });
+            Ok(out)
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -484,6 +549,7 @@ pub fn parse_pdufa_wire_items(
         let Some(company_name) = extract_pdufa_company_name(&title) else {
             continue;
         };
+        let ticker = extract_exchange_ticker(&title);
         let app_type = detect_fda_application_type(&title);
         let safe_link = item
             .resolved_link()
@@ -503,7 +569,7 @@ pub fn parse_pdufa_wire_items(
         out.push(DiscoveryPdufaEvent {
             event_key,
             company_name,
-            ticker: None,
+            ticker,
             drug_name: None,
             application_type: app_type.map(str::to_string),
             pdufa_date,
@@ -633,7 +699,8 @@ fn extract_pdufa_company_name(title: &str) -> Option<String> {
     ];
     let lower = title.to_ascii_lowercase();
     if let Some(pos) = ISSUER_VERBS.iter().filter_map(|v| lower.find(v)).min() {
-        let prefix = title[..pos]
+        let stripped = strip_exchange_ticker_parenthetical(title[..pos].trim());
+        let prefix = stripped
             .trim()
             .trim_matches(|c: char| matches!(c, ':' | '-' | ' '));
         if prefix.len() >= 3
@@ -650,15 +717,457 @@ fn extract_pdufa_company_name(title: &str) -> Option<String> {
             let after = title[idx + marker.len()..].trim();
             if let Some((possessive, _)) = after.split_once("'s").or_else(|| after.split_once("’s"))
             {
-                let candidate = possessive.trim();
+                let candidate = strip_exchange_ticker_parenthetical(possessive.trim());
                 if candidate.len() >= 3 && candidate.len() <= 64 {
-                    return Some(candidate.to_string());
+                    return Some(candidate);
                 }
             }
         }
     }
 
     None
+}
+
+/// Extract an explicit US exchange ticker parenthetical such as `(NASDAQ: VKTX)`
+/// or `(NYSE: ABBV)` from a newswire headline.
+pub fn extract_exchange_ticker(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(rel_close) = text[i + 1..].find(')')
+        {
+            let inner = text[i + 1..i + 1 + rel_close].trim();
+            let lower = inner.to_ascii_lowercase();
+            for prefix in [
+                "nasdaq:",
+                "nyse:",
+                "nyse american:",
+                "amex:",
+                "tsx:",
+                "nasdaq ",
+                "nyse ",
+            ] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    let sym = rest
+                        .trim()
+                        .split([',', ';', ' ', '/'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase();
+                    if (1..=6).contains(&sym.len())
+                        && sym.chars().all(|c| c.is_ascii_uppercase() || c == '.')
+                        && sym.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    {
+                        return Some(sym);
+                    }
+                }
+            }
+            i += rel_close + 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_exchange_ticker_parenthetical(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel_open) = text[cursor..].find('(') {
+        let open = cursor + rel_open;
+        if let Some(rel_close) = text[open + 1..].find(')') {
+            let close = open + 1 + rel_close;
+            let inner = text[open + 1..close].to_ascii_lowercase();
+            let is_exchange = inner.contains("nasdaq")
+                || inner.contains("nyse")
+                || inner.contains("amex")
+                || inner.contains("tsx");
+            if is_exchange {
+                out.push_str(&text[cursor..open]);
+                cursor = close + 1;
+                continue;
+            }
+            out.push_str(&text[cursor..=close]);
+            cursor = close + 1;
+        } else {
+            break;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    collapse_whitespace(&out)
+}
+
+/// Recognized major medical & biotech conferences (ordered longest/most-specific first).
+const MAJOR_MEDICAL_CONFERENCES: &[(&str, &str)] = &[
+    ("asco gi", "ASCO GI"),
+    ("asco gu", "ASCO GU"),
+    ("gastrointestinal cancers symposium", "ASCO GI"),
+    ("genitourinary cancers symposium", "ASCO GU"),
+    ("esmo breast", "ESMO Breast"),
+    ("esmo gi", "ESMO GI"),
+    ("esmo immuno-oncology", "ESMO IO"),
+    ("j.p. morgan healthcare", "JPM Healthcare"),
+    ("jp morgan healthcare", "JPM Healthcare"),
+    ("american society of clinical oncology", "ASCO"),
+    ("european society for medical oncology", "ESMO"),
+    ("american society of hematology", "ASH"),
+    ("american association for cancer research", "AACR"),
+    ("society for immunotherapy of cancer", "SITC"),
+    ("san antonio breast cancer", "SABCS"),
+    ("european hematology association", "EHA"),
+    ("world conference on lung cancer", "WCLC"),
+    ("american academy of neurology", "AAN"),
+    ("american diabetes association", "ADA"),
+    ("european association for the study of diabetes", "EASD"),
+    ("european association for the study of the liver", "EASL"),
+    (
+        "american association for the study of liver diseases",
+        "AASLD",
+    ),
+    ("american heart association", "AHA"),
+    ("american college of cardiology", "ACC"),
+    ("european society of cardiology", "ESC"),
+    ("american academy of dermatology", "AAD"),
+    ("american college of rheumatology", "ACR"),
+    ("digestive disease week", "DDW"),
+    ("american society of gene & cell therapy", "ASGCT"),
+    ("american society of gene and cell therapy", "ASGCT"),
+    ("american thoracic society", "ATS"),
+    ("european respiratory society", "ERS"),
+    ("asco", "ASCO"),
+    ("esmo", "ESMO"),
+    ("aacr", "AACR"),
+    ("sitc", "SITC"),
+    ("sabcs", "SABCS"),
+    ("wclc", "WCLC"),
+    ("easd", "EASD"),
+    ("easl", "EASL"),
+    ("aasld", "AASLD"),
+    ("ectrims", "ECTRIMS"),
+    ("asgct", "ASGCT"),
+    ("eular", "EULAR"),
+    ("arvo", "ARVO"),
+    ("ctad", "CTAD"),
+    ("idweek", "IDWeek"),
+    ("croi", "CROI"),
+    ("ash", "ASH"),
+    ("eha", "EHA"),
+    ("aan", "AAN"),
+    ("ada", "ADA"),
+    ("aha", "AHA"),
+    ("acc", "ACC"),
+    ("esc", "ESC"),
+    ("aad", "AAD"),
+    ("acr", "ACR"),
+    ("ddw", "DDW"),
+    ("ats", "ATS"),
+    ("ers", "ERS"),
+];
+
+/// Typical calendar month for recurring flagship medical conferences when a wire
+/// headline says e.g. `"at ASCO 2027"` without specifying a day.
+fn conference_default_month(conf: &str) -> Option<u32> {
+    match conf {
+        "JPM Healthcare" | "ASCO GI" => Some(1),
+        "ASCO GU" | "CROI" => Some(2),
+        "AAD" | "ACC" => Some(3),
+        "AACR" | "AAN" => Some(4),
+        "ASGCT" | "DDW" | "ATS" | "ARVO" | "ESMO Breast" => Some(5),
+        "ASCO" | "EHA" | "ADA" | "EASL" | "EULAR" => Some(6),
+        "ESMO GI" => Some(7),
+        "ESC" => Some(8),
+        "ESMO" | "WCLC" | "EASD" | "ERS" | "ECTRIMS" => Some(9),
+        "IDWeek" | "CTAD" => Some(10),
+        "SITC" | "AHA" | "ACR" | "AASLD" => Some(11),
+        "ASH" | "SABCS" | "ESMO IO" => Some(12),
+        _ => None,
+    }
+}
+
+/// Detect a recognized major medical conference name from a wire headline.
+pub fn detect_medical_conference(title: &str) -> Option<&'static str> {
+    let lower = title.to_ascii_lowercase();
+    for &(needle, canonical) in MAJOR_MEDICAL_CONFERENCES {
+        let is_short = needle.len() <= 5 && !needle.contains(' ');
+        if is_short {
+            if contains_word_bounded(&lower, needle, true) {
+                return Some(canonical);
+            }
+        } else if lower.contains(needle) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn detect_conference_presentation_type(title: &str) -> Option<&'static str> {
+    let l = title.to_ascii_lowercase();
+    if l.contains("late-breaking")
+        || l.contains("late breaking")
+        || contains_word_bounded(&l, "lba", false)
+    {
+        if l.contains("oral") {
+            return Some("Late-Breaking Oral");
+        }
+        return Some("Late-Breaking");
+    }
+    if l.contains("plenary") {
+        return Some("Plenary");
+    }
+    if l.contains("mini-oral") || l.contains("mini oral") {
+        return Some("Mini-Oral");
+    }
+    if l.contains("oral presentation")
+        || l.contains("oral session")
+        || l.contains("oral abstract")
+        || l.contains("proffered paper")
+    {
+        return Some("Oral Presentation");
+    }
+    if l.contains("poster") {
+        return Some("Poster");
+    }
+    if l.contains("symposium") {
+        return Some("Symposium");
+    }
+    if l.contains("abstract") {
+        return Some("Abstract");
+    }
+    None
+}
+
+fn has_conference_presentation_cue(title: &str) -> bool {
+    let l = title.to_ascii_lowercase();
+    [
+        "to present",
+        "will present",
+        "scheduled to present",
+        "announces presentation",
+        "announces oral",
+        "announces poster",
+        "announces late-breaking",
+        "announces data presentation",
+        "accepted for presentation",
+        "oral presentation",
+        "poster presentation",
+        "late-breaking",
+        "abstract accepted",
+        "abstracts accepted",
+        "clinical data at",
+        "data at ",
+        "presentations at ",
+        "presentation at ",
+    ]
+    .iter()
+    .any(|cue| l.contains(cue))
+}
+
+fn extract_conference_company_name(title: &str) -> Option<String> {
+    if let Some(name) = extract_pdufa_company_name(title) {
+        return Some(name);
+    }
+    const EXTRA_VERBS: &[&str] = &[
+        " to present ",
+        " will present ",
+        " presents ",
+        " selected for ",
+        " highlights ",
+        " unveils ",
+        " showcases ",
+    ];
+    let lower = title.to_ascii_lowercase();
+    if let Some(pos) = EXTRA_VERBS.iter().filter_map(|v| lower.find(v)).min() {
+        let stripped = strip_exchange_ticker_parenthetical(title[..pos].trim());
+        let prefix = stripped
+            .trim()
+            .trim_matches(|c: char| matches!(c, ':' | '-' | ' '));
+        if prefix.len() >= 3 && prefix.len() <= 72 {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+fn last_day_of_month(year: i32, month: u32) -> Option<NaiveDate> {
+    let (next_y, next_m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_y, next_m, 1)?.pred_opt()
+}
+
+fn short_month_name(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "?",
+    }
+}
+
+/// Extract an upcoming conference presentation date (`Exact` or `Month` window)
+/// from a wire headline. Supports `"May 30, 2027"`, `"January 23-25, 2027"`,
+/// `"June 2027"`, or `"ASCO 2027"` (mapped to the conference's flagship month).
+pub fn extract_upcoming_conference_date(
+    title: &str,
+    conference_name: &str,
+    today: NaiveDate,
+) -> Option<(NaiveDate, DatePrecision, String)> {
+    let max_date = today + chrono::Duration::days(540);
+    let tokens: Vec<&str> = title.split_whitespace().collect();
+
+    // 1. Exact calendar date: "Month DD, YYYY" or "Month DD-DD, YYYY"
+    for i in 0..tokens.len().saturating_sub(2) {
+        let month_tok = tokens[i]
+            .trim_matches(|c: char| !c.is_ascii_alphabetic())
+            .to_ascii_lowercase();
+        let Some(month) = parse_english_month(&month_tok) else {
+            continue;
+        };
+        let raw_day =
+            tokens[i + 1].trim_matches(|c: char| !c.is_ascii_digit() && c != '-' && c != '–');
+        let first_day_str = raw_day
+            .split(['-', '–'])
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_digit());
+        let year_tok = tokens[i + 2].trim_matches(|c: char| !c.is_ascii_digit());
+        if let (Ok(day), Ok(year)) = (first_day_str.parse::<u32>(), year_tok.parse::<i32>())
+            && (2020..=2040).contains(&year)
+            && let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+            && d >= today
+            && d <= max_date
+        {
+            return Some((d, DatePrecision::Exact, d.to_string()));
+        }
+    }
+
+    // 2. Explicit "Month YYYY" (e.g., "in June 2027")
+    for i in 0..tokens.len().saturating_sub(1) {
+        let month_tok = tokens[i]
+            .trim_matches(|c: char| !c.is_ascii_alphabetic())
+            .to_ascii_lowercase();
+        let Some(month) = parse_english_month(&month_tok) else {
+            continue;
+        };
+        let year_tok = tokens[i + 1].trim_matches(|c: char| !c.is_ascii_digit());
+        if let Ok(year) = year_tok.parse::<i32>()
+            && (2020..=2040).contains(&year)
+            && let Some(end_of_month) = last_day_of_month(year, month)
+            && end_of_month >= today
+            && end_of_month <= max_date
+        {
+            let label = format!("{} {year}", short_month_name(month));
+            return Some((end_of_month, DatePrecision::Month, label));
+        }
+    }
+
+    // 3. Conference + 4-digit year (e.g., "ASCO 2027" or "2027 ESMO Congress")
+    if let Some(month) = conference_default_month(conference_name) {
+        for tok in &tokens {
+            let digits = tok.trim_matches(|c: char| !c.is_ascii_digit());
+            if digits.len() == 4
+                && let Ok(year) = digits.parse::<i32>()
+                && (2024..=2040).contains(&year)
+                && let Some(end_of_month) = last_day_of_month(year, month)
+                && end_of_month >= today
+                && end_of_month <= max_date
+            {
+                let label = format!("{} {year}", short_month_name(month));
+                return Some((end_of_month, DatePrecision::Month, label));
+            }
+        }
+    }
+
+    None
+}
+
+/// Parse wire-filtered Google News RSS items for upcoming major medical conference
+/// presentations (`event_date >= today`).
+pub fn parse_conference_wire_items(
+    xml: &str,
+    today: NaiveDate,
+    fetched_at: DateTime<Utc>,
+) -> Result<Vec<DiscoveryConferenceEvent>, ResearchDataError> {
+    let raw_items = extract_raw_items(xml)?;
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    for item in raw_items {
+        let raw_title = collapse_whitespace(&item.title);
+        if raw_title.is_empty() {
+            continue;
+        }
+        let Some(source) = detect_wire_from_source(&item.source, item.source_url.as_deref()) else {
+            continue;
+        };
+        let title = strip_trailing_source_suffix(&raw_title, &item.source, Some(&source));
+        if title.is_empty() || is_lawsuit_solicitation_spam(&title) {
+            continue;
+        }
+        let Some(conference_name) = detect_medical_conference(&title) else {
+            continue;
+        };
+        if !has_conference_presentation_cue(&title) {
+            continue;
+        }
+        let Some((event_date, date_precision, date_label)) =
+            extract_upcoming_conference_date(&title, conference_name, today)
+        else {
+            continue;
+        };
+        let Some(company_name) = extract_conference_company_name(&title) else {
+            continue;
+        };
+        let ticker = extract_exchange_ticker(&title);
+        let presentation_type = detect_conference_presentation_type(&title).map(str::to_string);
+        let safe_link = item
+            .resolved_link()
+            .and_then(|raw| validate_http_url(raw).ok());
+        let published_at = parse_feed_timestamp(&item.published_raw)
+            .or_else(|| parse_feed_timestamp(&item.updated_raw))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let event_key = format!(
+            "conf:{}:{}:{}",
+            normalize_title_key(&company_name),
+            normalize_title_key(conference_name),
+            event_date
+        );
+        if !seen_keys.insert(event_key.clone()) {
+            continue;
+        }
+
+        out.push(DiscoveryConferenceEvent {
+            event_key,
+            company_name,
+            ticker,
+            conference_name: conference_name.to_string(),
+            presentation_type,
+            drug_name: None,
+            event_date,
+            date_precision,
+            date_label,
+            headline: title,
+            source,
+            source_url: safe_link,
+            published_at,
+            fetched_at,
+        });
+    }
+
+    Ok(out)
 }
 
 fn parse_feed_items_with_mode(
@@ -2150,6 +2659,83 @@ mod tests {
             ),
             NaiveDate::from_ymd_opt(2027, 3, 28)
         );
+    }
+
+    #[test]
+    fn extracts_exchange_ticker_and_parses_upcoming_conference_wire_items() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let fetched_at = Utc::now();
+
+        assert_eq!(
+            extract_exchange_ticker(
+                "Nuvalent (NASDAQ: NUVL) Announces Late-Breaking Oral at ASCO 2027"
+            ),
+            Some("NUVL".to_string())
+        );
+        assert_eq!(
+            extract_exchange_ticker("Eli Lilly (NYSE: LLY) to Present Phase 3 Data"),
+            Some("LLY".to_string())
+        );
+        assert_eq!(
+            extract_exchange_ticker("Private Bio (Series B) Announces Data"),
+            None
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Nuvalent (NASDAQ: NUVL) Announces Late-Breaking Oral Presentation at ASCO 2027 on June 2, 2027 - GlobeNewswire</title>
+            <link>https://www.globenewswire.com/news-release/nuvl-asco-2027</link>
+            <pubDate>Thu, 24 Dec 2026 12:00:00 GMT</pubDate>
+            <source url="https://www.globenewswire.com">GlobeNewswire</source>
+          </item>
+          <item>
+            <title>Celldex Therapeutics to Present Phase 2 Clinical Data at ESMO 2027 - Business Wire</title>
+            <link>https://www.businesswire.com/news/cldx-esmo-2027</link>
+            <pubDate>Thu, 24 Dec 2026 11:00:00 GMT</pubDate>
+            <source url="https://www.businesswire.com">Business Wire</source>
+          </item>
+          <item>
+            <title>Shareholder Alert: Law Firm Investigates ASCO Presentation Claims - PR Newswire</title>
+            <link>https://www.prnewswire.com/news/spam</link>
+            <pubDate>Thu, 24 Dec 2026 10:00:00 GMT</pubDate>
+            <source url="https://www.prnewswire.com">PR Newswire</source>
+          </item>
+          <item>
+            <title>OldCo to Present Poster at ASCO 2025 on June 1, 2025 - GlobeNewswire</title>
+            <link>https://www.globenewswire.com/news-release/old</link>
+            <pubDate>Thu, 24 Dec 2026 09:00:00 GMT</pubDate>
+            <source url="https://www.globenewswire.com">GlobeNewswire</source>
+          </item>
+        </channel></rss>"#;
+
+        let events = parse_conference_wire_items(xml, today, fetched_at).unwrap();
+        assert_eq!(events.len(), 2);
+
+        let nuvl = &events[0];
+        assert_eq!(nuvl.company_name, "Nuvalent");
+        assert_eq!(nuvl.ticker.as_deref(), Some("NUVL"));
+        assert_eq!(nuvl.conference_name, "ASCO");
+        assert_eq!(
+            nuvl.presentation_type.as_deref(),
+            Some("Late-Breaking Oral")
+        );
+        assert_eq!(
+            nuvl.event_date,
+            NaiveDate::from_ymd_opt(2027, 6, 2).unwrap()
+        );
+        assert_eq!(nuvl.date_precision, DatePrecision::Exact);
+
+        let cldx = &events[1];
+        assert_eq!(cldx.company_name, "Celldex Therapeutics");
+        assert_eq!(cldx.ticker, None);
+        assert_eq!(cldx.conference_name, "ESMO");
+        assert_eq!(
+            cldx.event_date,
+            NaiveDate::from_ymd_opt(2027, 9, 30).unwrap()
+        );
+        assert_eq!(cldx.date_precision, DatePrecision::Month);
+        assert_eq!(cldx.date_label, "Sep 2027");
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ mod conviction;
 mod discovery;
 mod filings;
 mod funds;
+mod market_calendar;
 mod migrations;
 mod pipeline;
 mod portfolio;

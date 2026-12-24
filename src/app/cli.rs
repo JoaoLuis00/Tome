@@ -7,6 +7,7 @@ mod brief;
 mod format;
 mod funds;
 mod manage;
+mod market_calendar;
 mod output;
 mod quick_screen;
 mod reports;
@@ -441,12 +442,57 @@ pub async fn execute_with_research<P: MarketDataProvider, W: Write>(
         }
         Command::Catalysts {
             held,
+            market,
+            stage,
+            specialist_only,
+            min_funds,
+            fund,
+            public_only,
+            search,
+            sync,
             days,
             all,
             limit,
             summary,
             json,
-        } => research::handle_catalysts(store, held, days, all, limit, summary, json, &output, out),
+        } => {
+            let use_market = market
+                || sync
+                || stage.is_some()
+                || specialist_only
+                || min_funds.is_some()
+                || fund.is_some()
+                || public_only
+                || search.is_some();
+            if use_market {
+                market_calendar::handle_market_catalysts(
+                    store,
+                    research_services,
+                    market_calendar::MarketCatalystsCliOptions {
+                        held_only: held,
+                        days,
+                        include_all: all,
+                        stage,
+                        specialist_only,
+                        min_funds,
+                        fund,
+                        public_only,
+                        search,
+                        sync,
+                        limit,
+                        summary,
+                        as_json: json,
+                    },
+                    &output,
+                    out,
+                )
+                .await
+            } else {
+                research::handle_catalysts(
+                    store, held, days, all, limit, summary, json, &output, out,
+                )
+            }
+        }
         Command::Watchlist { action } => {
             watchlist::handle_watchlist(action, store, provider, &output, out).await
         }

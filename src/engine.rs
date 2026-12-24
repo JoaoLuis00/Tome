@@ -14,6 +14,7 @@ pub mod errors;
 pub mod filing_extract;
 pub mod funds;
 pub mod ipo;
+pub mod market_calendar;
 pub(crate) mod math;
 pub mod moa_exposure;
 pub mod moa_radar;

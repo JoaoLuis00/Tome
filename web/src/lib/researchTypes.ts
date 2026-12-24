@@ -7,3 +7,4 @@ export * from './researchTypes/alerts';
 export * from './researchTypes/targetBiology';
 export * from './researchTypes/clinicalEvidence';
 export * from './researchTypes/discovery';
+export * from './researchTypes/marketCalendar';

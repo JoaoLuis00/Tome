@@ -8,6 +8,7 @@ mod alerts;
 mod command_palette_and_settings;
 mod forensics_and_moa;
 mod funds;
+mod market_calendar;
 mod pipeline;
 mod portfolio_and_market;
 mod research_and_filings;

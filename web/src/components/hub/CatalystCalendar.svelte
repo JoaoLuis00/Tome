@@ -9,6 +9,7 @@
   import { researchApi } from '../../lib/researchApi';
   import Icon from '../Icon.svelte';
   import KillSwitchRubricPopover from '../research/KillSwitchRubricPopover.svelte';
+  import MarketCatalystPanel from './MarketCatalystPanel.svelte';
   import type {
     CatalystImpact,
     CatalystOutcome,
@@ -23,7 +24,9 @@
     refreshTick: number;
     initialCatalystId?: string | null;
     navTick?: number;
+    activeWatchlistId?: string | null;
     onOpenAsset: (asset: Asset, target?: TickerNavTarget) => void;
+    onOpenAssetById?: (assetId: string, target?: TickerNavTarget) => void;
     onCatalystNavConsumed?: () => void;
     onToast?: (msg: string) => void;
   }
@@ -32,15 +35,20 @@
     refreshTick,
     initialCatalystId = null,
     navTick = 0,
+    activeWatchlistId = null,
     onOpenAsset,
+    onOpenAssetById,
     onCatalystNavConsumed,
     onToast,
   }: Props = $props();
 
+  type CalendarUniverse = 'portfolio' | 'market';
   type ViewMode = 'timeline' | 'month';
   type TimelineGrouping = 'quarter' | 'month';
   type ScopeFilter = 'all' | 'held' | 'watchlist';
   type OutcomeFilter = 'upcoming' | 'all' | CatalystOutcome;
+
+  let calendarUniverse = $state<CalendarUniverse>('portfolio');
 
   const CATALYST_TYPES: { value: CatalystType | 'all'; label: string }[] = [
     { value: 'all', label: 'All Types' },
@@ -114,6 +122,7 @@
     const targetId = initialCatalystId;
     if (targetId && tickVal > 0 && tickVal !== lastHandledNavTick) {
       lastHandledNavTick = tickVal;
+      calendarUniverse = 'portfolio';
       pendingCatalystId = targetId;
       let filtersChanged = false;
       if (scopeFilter !== 'all') {
@@ -475,6 +484,40 @@
 <svelte:window onkeydown={(e) => e.key === 'Escape' && selectedRow && closeDetail()} />
 
 <section class="res-card">
+  <div class="mcal-header-switcher">
+    <div class="mode-seg" role="tablist" aria-label="Catalyst Calendar Universe">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={calendarUniverse === 'portfolio'}
+        class="mode-seg-btn"
+        class:active={calendarUniverse === 'portfolio'}
+        onclick={() => (calendarUniverse = 'portfolio')}
+      >
+        Portfolio &amp; Watchlist
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={calendarUniverse === 'market'}
+        class="mode-seg-btn"
+        class:active={calendarUniverse === 'market'}
+        onclick={() => (calendarUniverse = 'market')}
+      >
+        Market-Wide Biotech
+      </button>
+    </div>
+  </div>
+
+  {#if calendarUniverse === 'market'}
+    <MarketCatalystPanel
+      {refreshTick}
+      {activeWatchlistId}
+      {onOpenAsset}
+      {onOpenAssetById}
+      {onToast}
+    />
+  {:else}
   <div class="res-card-head">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span class="micro-label">
@@ -783,6 +826,7 @@
         {/each}
       </div>
     </div>
+  {/if}
   {/if}
 </section>
 
