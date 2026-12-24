@@ -21,6 +21,8 @@
     initialFundId?: string | null;
     navTick?: number;
     onOpenAsset: (asset: Asset) => void;
+    onOpenFund?: (fundId: string) => void;
+    onFundDeleted?: (fundId: string) => void;
     onOpenSettings?: () => void;
     onFundNavConsumed?: () => void;
     onToast?: (msg: string) => void;
@@ -31,6 +33,8 @@
     initialFundId = null,
     navTick = 0,
     onOpenAsset,
+    onOpenFund,
+    onFundDeleted,
     onOpenSettings,
     onFundNavConsumed,
     onToast,
@@ -68,7 +72,16 @@
     switchSubView('quarter');
   }
 
-  let subView = $state<SubView>('quarter');
+  function openFundWindowOrQuarter(fundId: string) {
+    if (onOpenFund) {
+      onOpenFund(fundId);
+    } else {
+      jumpToFundQuarter(fundId);
+    }
+  }
+
+  let subView = $state<SubView>('manage');
+  let showAddFundsPanel = $state(false);
   let funds = $state<TrackedFundSummary[]>([]);
   let assetsById = $state<Map<string, Asset>>(new Map());
   let assetsByTicker = $state<Map<string, Asset>>(new Map());
@@ -491,6 +504,7 @@
     errorMsg = null;
     try {
       await researchApi.deleteFund(fund.id);
+      onFundDeleted?.(fund.id);
       if (selectedFundId === fund.id) {
         selectedFundId = '';
         selectedPeriod = '';
@@ -653,12 +667,12 @@
         <button
           type="button"
           role="tab"
-          aria-selected={subView === 'quarter'}
+          aria-selected={subView === 'manage'}
           class="mode-seg-btn"
-          class:active={subView === 'quarter'}
-          onclick={() => switchSubView('quarter')}
+          class:active={subView === 'manage'}
+          onclick={() => switchSubView('manage')}
         >
-          Fund Quarter View
+          Tracked Funds ({funds.length})
         </button>
         <button
           type="button"
@@ -673,12 +687,12 @@
         <button
           type="button"
           role="tab"
-          aria-selected={subView === 'manage'}
+          aria-selected={subView === 'quarter'}
           class="mode-seg-btn"
-          class:active={subView === 'manage'}
-          onclick={() => switchSubView('manage')}
+          class:active={subView === 'quarter'}
+          onclick={() => switchSubView('quarter')}
         >
-          Tracked Funds ({funds.length})
+          Fund Quarter View
         </button>
       </div>
     </div>
@@ -765,6 +779,17 @@
         >
           {syncingFundId === selectedFundId ? 'Syncing 13F…' : 'Sync 13F'}
         </button>
+
+        {#if selectedFund && onOpenFund}
+          <button
+            type="button"
+            class="btn btn-ghost"
+            style="padding:5px 10px;font-size:12px"
+            onclick={() => selectedFundId && onOpenFund(selectedFundId)}
+          >
+            Open Window ↗
+          </button>
+        {/if}
 
         {#if selectedFund}
           <span class="dim mono" style="font-size:11.5px">CIK {selectedFund.cik}</span>
@@ -1196,8 +1221,8 @@
                         <button
                           type="button"
                           class="fund-chip fund-chip-btn {fb.action}"
-                          title={`Open ${fb.short_name} quarter view — ${fmtUsd(fb.value_usd)} (${num(fb.portfolio_weight_pct).toFixed(1)}% of fund)`}
-                          onclick={() => jumpToFundQuarter(fb.fund_id)}
+                          title={`Open ${fb.short_name} dossier window — ${fmtUsd(fb.value_usd)} (${num(fb.portfolio_weight_pct).toFixed(1)}% of fund)`}
+                          onclick={() => openFundWindowOrQuarter(fb.fund_id)}
                         >
                           {fb.short_name}
                         </button>
@@ -1240,8 +1265,22 @@
       {/if}
     {/if}
   {:else}
-    <!-- Manage Tracked Funds View -->
-    <div class="fund-manage-grid">
+    <!-- Biofunds Directory & Manage Tracked Funds -->
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+      <div class="muted" style="font-size:12.5px">
+        Click any biofund to open its full 4-quarter holdings &amp; quarterly transaction dossier in a dedicated workspace tab.
+      </div>
+      <button
+        type="button"
+        class="btn btn-ghost sm"
+        onclick={() => (showAddFundsPanel = !showAddFundsPanel)}
+      >
+        {showAddFundsPanel ? 'Hide Track Fund Form' : '+ Track New Fund'}
+      </button>
+    </div>
+
+    {#if showAddFundsPanel}
+    <div class="fund-manage-grid" style="margin-bottom:14px">
       <!-- SEC EDGAR Manager Search -->
       <div class="fund-subpanel">
         <span class="micro-label">Search SEC EDGAR 13F Managers</span>
@@ -1325,18 +1364,19 @@
         </form>
       </div>
     </div>
+    {/if}
 
-    <!-- Tracked Funds Table -->
-    <div style="overflow-x:auto;margin-top:14px">
+    <!-- Tracked Funds Directory Table -->
+    <div style="overflow-x:auto">
       <table class="data-table">
         <thead>
           <tr>
-            <th>Fund</th>
-            <th>CIK</th>
+            <th>Biofund</th>
             <th>Category</th>
             <th>Latest Qtr</th>
             <th class="num">13F Value</th>
             <th class="num">Positions</th>
+            <th>Latest QoQ</th>
             <th>Enabled</th>
             <th class="num">Actions</th>
           </tr>
@@ -1345,14 +1385,43 @@
           {#each funds as f (f.id)}
             <tr style:opacity={f.enabled ? 1 : 0.55}>
               <td>
-                <div style="font-weight:500">{f.short_name}</div>
-                <div class="dim" style="font-size:11px">{f.name}</div>
+                <button
+                  type="button"
+                  class="bf-dir-name-btn"
+                  onclick={() => openFundWindowOrQuarter(f.id)}
+                >
+                  {f.short_name}
+                </button>
+                <div class="dim" style="font-size:11px">
+                  {f.name} · <span class="mono">CIK {f.cik}</span>
+                </div>
               </td>
-              <td class="mono muted">{f.cik}</td>
               <td class="muted" style="font-size:12px">{categoryLabel(f.category)}</td>
               <td class="mono muted">{f.latest_period ?? '—'}</td>
               <td class="num mono">{fmtUsd(f.latest_total_value_usd)}</td>
               <td class="num mono">{f.latest_position_count || '—'}</td>
+              <td style="white-space:nowrap">
+                {#if f.quarter_count >= 2 && ((f.latest_new_count ?? 0) + (f.latest_added_count ?? 0) + (f.latest_trimmed_count ?? 0) + (f.latest_exited_count ?? 0) > 0)}
+                  <div class="bf-qoq-mini">
+                    {#if (f.latest_new_count ?? 0) > 0}
+                      <span class="fund-action-pill new mono">+{f.latest_new_count}</span>
+                    {/if}
+                    {#if (f.latest_added_count ?? 0) > 0}
+                      <span class="fund-action-pill added mono">+{f.latest_added_count}</span>
+                    {/if}
+                    {#if (f.latest_trimmed_count ?? 0) > 0}
+                      <span class="fund-action-pill trimmed mono">-{f.latest_trimmed_count}</span>
+                    {/if}
+                    {#if (f.latest_exited_count ?? 0) > 0}
+                      <span class="fund-action-pill exited mono">{f.latest_exited_count}×</span>
+                    {/if}
+                  </div>
+                {:else if f.latest_period}
+                  <span class="dim mono" style="font-size:11px">1Q cached</span>
+                {:else}
+                  <span class="dim mono" style="font-size:11px">—</span>
+                {/if}
+              </td>
               <td>
                 <input
                   type="checkbox"
@@ -1368,22 +1437,18 @@
                     type="button"
                     class="btn btn-ghost"
                     style="padding:3px 8px;font-size:11.5px"
-                    disabled={!!syncingFundId || !!syncAllProgress || deletingFundId === f.id}
-                    onclick={() => handleSyncFund(f.id)}
+                    onclick={() => openFundWindowOrQuarter(f.id)}
                   >
-                    {syncingFundId === f.id ? 'Syncing…' : 'Sync'}
+                    Open
                   </button>
                   <button
                     type="button"
                     class="btn btn-ghost"
                     style="padding:3px 8px;font-size:11.5px"
-                    onclick={() => {
-                      selectedFundId = f.id;
-                      selectedPeriod = '';
-                      switchSubView('quarter');
-                    }}
+                    disabled={!!syncingFundId || !!syncAllProgress || deletingFundId === f.id}
+                    onclick={() => handleSyncFund(f.id)}
                   >
-                    View
+                    {syncingFundId === f.id ? 'Syncing…' : 'Sync'}
                   </button>
                   {#if confirmDeleteFundId === f.id}
                     <button

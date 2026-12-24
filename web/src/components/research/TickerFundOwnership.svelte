@@ -10,9 +10,10 @@
 
   interface Props {
     asset: Asset;
+    onOpenFund?: (fundId: string) => void;
   }
 
-  let { asset }: Props = $props();
+  let { asset, onOpenFund }: Props = $props();
 
   let summary = $state<TickerFundOwnershipSummary | null>(null);
   let loading = $state(true);
@@ -129,7 +130,18 @@
           {#each summary.rows as row (`${row.fund_id}-${row.cusip}-${row.put_call}`)}
             <tr>
               <td>
-                <div style="font-weight:500;color:var(--fg)">{row.fund_short_name}</div>
+                {#if onOpenFund}
+                  <button
+                    type="button"
+                    class="bf-dir-name-btn"
+                    title="Open {row.fund_short_name} dossier window"
+                    onclick={() => onOpenFund(row.fund_id)}
+                  >
+                    {row.fund_short_name}
+                  </button>
+                {:else}
+                  <div style="font-weight:500;color:var(--fg)">{row.fund_short_name}</div>
+                {/if}
                 <div class="dim" style="font-size:11px">{row.fund_name}</div>
               </td>
               <td class="mono muted" style="white-space:nowrap">{row.period_of_report}</td>

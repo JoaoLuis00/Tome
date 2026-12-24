@@ -11,6 +11,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::filings::resolve_sec_user_agent;
+use super::ticker_resolution::NameTickerLookup;
 use super::{ApiError, AppState};
 use crate::app::poller::dispatch_instant_alerts;
 use crate::app::storage::Store;
@@ -227,6 +228,10 @@ pub(super) struct TrackedFundSummary {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     latest_total_value_usd: Option<Decimal>,
     latest_position_count: usize,
+    latest_new_count: usize,
+    latest_added_count: usize,
+    latest_trimmed_count: usize,
+    latest_exited_count: usize,
     last_synced_at: Option<DateTime<Utc>>,
 }
 
@@ -282,6 +287,20 @@ pub(super) struct FundHoldingsResponse {
 }
 
 #[derive(Deserialize)]
+pub(super) struct FundActivityQuery {
+    quarters: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FundActivityResponse {
+    fund: TrackedFund,
+    available_periods: Vec<NaiveDate>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    top10_weight_pct: Option<Decimal>,
+    quarters: Vec<FundQuarterSummary>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ConsensusQuery {
     equity_only: Option<bool>,
 }
@@ -314,25 +333,44 @@ pub(super) async fn list_funds<P: MarketDataProvider>(
         by_fund.entry(f.fund_id).or_default().push(f);
     }
 
-    // Bulk load latest period filings' holdings to report accurate effective position count & total value.
-    let mut latest_filing_ids = Vec::new();
-    let mut latest_period_filings: HashMap<TrackedFundId, Vec<Fund13fFiling>> = HashMap::new();
+    type PeriodBatch = (NaiveDate, Vec<Fund13fFiling>);
+    // Bulk load latest 2 periods' filings per fund for accurate effective position count,
+    // total value, and latest-quarter QoQ activity counts (zero N+1 queries).
+    let mut needed_filing_ids = Vec::new();
+    let mut latest_pair_by_fund: HashMap<TrackedFundId, (PeriodBatch, Option<PeriodBatch>)> =
+        HashMap::new();
     for fund in &funds {
-        if let Some(list) = by_fund.get(&fund.id)
-            && let Some(max_period) = list.iter().map(|f| f.period_of_report).max()
-        {
-            let matching: Vec<Fund13fFiling> = list
-                .iter()
-                .filter(|f| f.period_of_report == max_period)
-                .cloned()
-                .collect();
-            for f in &matching {
-                latest_filing_ids.push(f.id);
+        if let Some(list) = by_fund.get(&fund.id) {
+            let mut by_period: BTreeMap<NaiveDate, Vec<Fund13fFiling>> = BTreeMap::new();
+            for f in list {
+                by_period
+                    .entry(f.period_of_report)
+                    .or_default()
+                    .push(f.clone());
             }
-            latest_period_filings.insert(fund.id, matching);
+            let mut periods_desc: Vec<(NaiveDate, Vec<Fund13fFiling>)> =
+                by_period.into_iter().rev().collect();
+            if !periods_desc.is_empty() {
+                let cur = periods_desc.remove(0);
+                for f in &cur.1 {
+                    needed_filing_ids.push(f.id);
+                }
+                let prior = if !periods_desc.is_empty() {
+                    let prev = periods_desc.remove(0);
+                    for f in &prev.1 {
+                        needed_filing_ids.push(f.id);
+                    }
+                    Some(prev)
+                } else {
+                    None
+                };
+                latest_pair_by_fund.insert(fund.id, (cur, prior));
+            }
         }
     }
-    let holdings_map = store.list_fund_13f_holdings_for_filings(&latest_filing_ids)?;
+    let holdings_map = store.list_fund_13f_holdings_for_filings(&needed_filing_ids)?;
+    let empty_cusip_map = HashMap::new();
+    let empty_ticker_map = HashMap::new();
 
     let mut out = Vec::with_capacity(funds.len());
     for fund in funds {
@@ -348,29 +386,66 @@ pub(super) async fn list_funds<P: MarketDataProvider>(
             .unwrap_or(0);
         let last_synced_at = filings.and_then(|list| list.iter().map(|f| f.synced_at).max());
 
-        let (latest_period, latest_filing_date, latest_total_value_usd, latest_position_count) =
-            if let Some(latest_list) = latest_period_filings.get(&fund.id) {
-                let pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = latest_list
-                    .iter()
-                    .map(|f| {
-                        let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
-                        (f, slice)
-                    })
-                    .collect();
-                if let Some((filing_date, effective)) = resolve_effective_quarter_holdings(&pairs) {
-                    let total_val: Decimal = effective.iter().map(|h| h.value_usd).sum();
-                    (
-                        Some(latest_list[0].period_of_report),
-                        Some(filing_date),
-                        Some(total_val),
-                        effective.len(),
-                    )
-                } else {
-                    (None, None, None, 0)
-                }
+        let (
+            latest_period,
+            latest_filing_date,
+            latest_total_value_usd,
+            latest_position_count,
+            latest_new_count,
+            latest_added_count,
+            latest_trimmed_count,
+            latest_exited_count,
+        ) = if let Some(((cur_period, cur_list), prior_opt)) = latest_pair_by_fund.get(&fund.id) {
+            let cur_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = cur_list
+                .iter()
+                .map(|f| {
+                    let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                    (f, slice)
+                })
+                .collect();
+            if let Some((filing_date, effective)) = resolve_effective_quarter_holdings(&cur_pairs) {
+                let (prior_period, prior_effective) = match prior_opt {
+                    Some((p_period, p_list)) => {
+                        let p_pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = p_list
+                            .iter()
+                            .map(|f| {
+                                let slice =
+                                    holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                                (f, slice)
+                            })
+                            .collect();
+                        (
+                            Some(*p_period),
+                            resolve_effective_quarter_holdings(&p_pairs).map(|(_, h)| h),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let diff = compute_fund_quarter_diff(
+                    *cur_period,
+                    filing_date,
+                    &effective,
+                    prior_period,
+                    prior_effective.as_deref(),
+                    &empty_cusip_map,
+                    &empty_ticker_map,
+                );
+                (
+                    Some(*cur_period),
+                    Some(filing_date),
+                    Some(diff.total_value_usd),
+                    diff.total_positions,
+                    diff.new_count,
+                    diff.added_count,
+                    diff.trimmed_count,
+                    diff.exited_count,
+                )
             } else {
-                (None, None, None, 0)
-            };
+                (None, None, None, 0, 0, 0, 0, 0)
+            }
+        } else {
+            (None, None, None, 0, 0, 0, 0, 0)
+        };
 
         out.push(TrackedFundSummary {
             fund,
@@ -380,6 +455,10 @@ pub(super) async fn list_funds<P: MarketDataProvider>(
             latest_filing_date,
             latest_total_value_usd,
             latest_position_count,
+            latest_new_count,
+            latest_added_count,
+            latest_trimmed_count,
+            latest_exited_count,
             last_synced_at,
         });
     }
@@ -824,7 +903,7 @@ pub(super) async fn get_fund_holdings<P: MarketDataProvider>(
         resolve_effective_quarter_holdings(&prev_pairs).map(|(_, h)| h)
     });
 
-    let summary = compute_fund_quarter_diff(
+    let mut summary = compute_fund_quarter_diff(
         selected_period,
         filing_date,
         &cur_effective,
@@ -833,11 +912,144 @@ pub(super) async fn get_fund_holdings<P: MarketDataProvider>(
         &cusip_map,
         &ticker_to_asset,
     );
+    if let Ok(lookup) = NameTickerLookup::from_store(&store) {
+        enrich_quarter_summary_tickers(&mut summary, &cusip_map, &lookup, &ticker_to_asset);
+    }
 
     Ok(Json(FundHoldingsResponse {
         fund,
         available_periods,
         summary: Some(summary),
+    }))
+}
+
+fn enrich_quarter_summary_tickers(
+    summary: &mut FundQuarterSummary,
+    cusip_map: &HashMap<String, CusipTickerMapping>,
+    lookup: &NameTickerLookup,
+    ticker_to_asset: &HashMap<String, AssetId>,
+) {
+    for h in &mut summary.holdings {
+        if h.ticker.is_some() {
+            continue;
+        }
+        // Respect explicit manual ticker clears (PUT /api/funds/cusip-map/{cusip} with ticker: null).
+        if cusip_map
+            .get(&h.cusip.to_ascii_uppercase())
+            .is_some_and(|m| m.source == "manual" && m.ticker.is_none())
+        {
+            continue;
+        }
+        if let Some(resolved) = lookup.resolve(Some(&h.cusip), &h.issuer_name) {
+            if h.asset_id.is_none() {
+                h.asset_id = ticker_to_asset.get(&resolved).copied();
+            }
+            h.ticker = Some(resolved);
+        }
+    }
+}
+
+pub(super) async fn get_fund_activity<P: MarketDataProvider>(
+    State(state): State<AppState<P>>,
+    Path(id): Path<TrackedFundId>,
+    Query(query): Query<FundActivityQuery>,
+) -> Result<Json<FundActivityResponse>, ApiError> {
+    let max_quarters = query.quarters.unwrap_or(4).clamp(1, 8);
+    let store = state.lock_store()?;
+    let fund = store
+        .get_tracked_fund(id)?
+        .ok_or_else(|| ApiError::NotFound(format!("tracked fund {id} not found")))?;
+    let filings = store.list_fund_13f_filings(id)?;
+
+    let mut by_period: BTreeMap<NaiveDate, Vec<Fund13fFiling>> = BTreeMap::new();
+    for f in filings {
+        by_period.entry(f.period_of_report).or_default().push(f);
+    }
+    let available_periods: Vec<NaiveDate> = by_period.keys().rev().copied().collect();
+    if available_periods.is_empty() {
+        return Ok(Json(FundActivityResponse {
+            fund,
+            available_periods,
+            top10_weight_pct: None,
+            quarters: Vec::new(),
+        }));
+    }
+
+    // Load up to `max_quarters + 1` periods so the oldest displayed quarter can still diff against its predecessor if cached.
+    let needed_periods: Vec<NaiveDate> = available_periods
+        .iter()
+        .take(max_quarters + 1)
+        .copied()
+        .collect();
+    let mut filing_ids = Vec::new();
+    for p in &needed_periods {
+        if let Some(list) = by_period.get(p) {
+            filing_ids.extend(list.iter().map(|f| f.id));
+        }
+    }
+
+    let holdings_map = store.list_fund_13f_holdings_for_filings(&filing_ids)?;
+    let cusip_map = store.list_all_cusip_mappings()?;
+    let ticker_to_asset = build_ticker_to_asset_map(&store)?;
+    let lookup = NameTickerLookup::from_store(&store).ok();
+
+    let mut effective_by_period: Vec<(NaiveDate, NaiveDate, Vec<Fund13fHolding>)> = Vec::new();
+    for p in &needed_periods {
+        if let Some(list) = by_period.get(p) {
+            let pairs: Vec<(&Fund13fFiling, &[Fund13fHolding])> = list
+                .iter()
+                .map(|f| {
+                    let slice = holdings_map.get(&f.id).map(Vec::as_slice).unwrap_or(&[]);
+                    (f, slice)
+                })
+                .collect();
+            if let Some((filing_date, effective)) = resolve_effective_quarter_holdings(&pairs) {
+                effective_by_period.push((*p, filing_date, effective));
+            }
+        }
+    }
+
+    let mut quarters = Vec::with_capacity(max_quarters.min(effective_by_period.len()));
+    for idx in 0..max_quarters.min(effective_by_period.len()) {
+        let (cur_period, filing_date, ref cur_effective) = effective_by_period[idx];
+        let (prior_period, prior_effective) = match effective_by_period.get(idx + 1) {
+            Some((pp, _, prev_h)) => (Some(*pp), Some(prev_h.as_slice())),
+            None => (None, None),
+        };
+        let mut summary = compute_fund_quarter_diff(
+            cur_period,
+            filing_date,
+            cur_effective,
+            prior_period,
+            prior_effective,
+            &cusip_map,
+            &ticker_to_asset,
+        );
+        if let Some(ref lkp) = lookup {
+            enrich_quarter_summary_tickers(&mut summary, &cusip_map, lkp, &ticker_to_asset);
+        }
+        quarters.push(summary);
+    }
+
+    let top10_weight_pct = quarters.first().and_then(|q| {
+        let mut weights: Vec<Decimal> = q
+            .holdings
+            .iter()
+            .filter(|h| h.action != crate::domain::funds::FundPositionAction::Exited)
+            .map(|h| h.portfolio_weight_pct)
+            .collect();
+        if weights.is_empty() {
+            return None;
+        }
+        weights.sort_by(|a, b| b.cmp(a));
+        Some(weights.into_iter().take(10).sum::<Decimal>().round_dp(2))
+    });
+
+    Ok(Json(FundActivityResponse {
+        fund,
+        available_periods,
+        top10_weight_pct,
+        quarters,
     }))
 }
 

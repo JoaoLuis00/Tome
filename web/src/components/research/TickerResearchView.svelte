@@ -30,6 +30,7 @@
     fundamentals: AssetFundamentals | null;
     initialSubTab?: SubTab;
     onCatalystsChanged?: () => void;
+    onOpenFund?: (fundId: string) => void;
     onToast?: (msg: string) => void;
   }
 
@@ -39,6 +40,7 @@
     fundamentals,
     initialSubTab = 'thesis',
     onCatalystsChanged,
+    onOpenFund,
     onToast,
   }: Props = $props();
 
@@ -1079,7 +1081,7 @@
     {:else if subTab === 'scorecard'}
       <TickerScorecardPanel {asset} {onToast} />
     {:else if subTab === 'filings'}
-      <TickerFilingsRunway {asset} {onToast} />
+      <TickerFilingsRunway {asset} {onOpenFund} {onToast} />
     {:else if subTab === 'pipeline'}
       <TickerPipelineView
         {asset}

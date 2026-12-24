@@ -30,6 +30,10 @@ export interface TrackedFundSummary extends TrackedFund {
   latest_filing_date?: string | null;
   latest_total_value_usd?: string | null;
   latest_position_count: number;
+  latest_new_count?: number;
+  latest_added_count?: number;
+  latest_trimmed_count?: number;
+  latest_exited_count?: number;
   last_synced_at?: string | null;
 }
 
@@ -97,6 +101,13 @@ export interface FundHoldingsResponse {
   fund: TrackedFund;
   available_periods: string[];
   summary: FundQuarterSummary | null;
+}
+
+export interface FundActivityResponse {
+  fund: TrackedFund;
+  available_periods: string[];
+  top10_weight_pct?: string | null;
+  quarters: FundQuarterSummary[];
 }
 
 export interface ConsensusFundBrief {

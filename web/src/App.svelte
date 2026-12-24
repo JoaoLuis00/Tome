@@ -3,7 +3,13 @@
   import { api } from './lib/api';
   import { assetSymbol } from './lib/format';
   import { researchApi } from './lib/researchApi';
-  import type { ResearchSubTab, TickerNavTarget, WatchlistSummary } from './lib/researchTypes';
+  import type {
+    ResearchSubTab,
+    TickerNavTarget,
+    TrackedFund,
+    TrackedFundSummary,
+    WatchlistSummary,
+  } from './lib/researchTypes';
   import { readStoredSize, saveStoredSize, startResizeDrag } from './lib/resize';
   import type {
     Asset,
@@ -35,6 +41,8 @@
   let quotesByAssetId = $state<Record<string, QuoteSummary>>({});
   let assetsById = $state<Record<string, Asset>>({});
   let openTabIds = $state<string[]>([]);
+  let fundsById = $state<Record<string, TrackedFundSummary>>({});
+  let openFundIds = $state<string[]>([]);
   let activeTab = $state<string>('OVERVIEW');
   let txFilterPrefill = $state('');
   let txFilterTick = $state(0);
@@ -114,10 +122,58 @@
     localStorage.setItem('tome:openTabs', JSON.stringify(ids));
   }
 
+  function persistFundTabs(ids: string[]) {
+    localStorage.setItem('tome:openFundTabs', JSON.stringify(ids));
+  }
+
   function registerAssets(list: Asset[]) {
     const next = { ...assetsById };
     for (const a of list) next[a.id] = a;
     assetsById = next;
+  }
+
+  function registerFunds(list: TrackedFundSummary[], pruneMissing = false) {
+    const next: Record<string, TrackedFundSummary> = pruneMissing ? {} : { ...fundsById };
+    for (const f of list) next[f.id] = f;
+    fundsById = next;
+    if (pruneMissing) {
+      const surviving = openFundIds.filter((id) => id in next);
+      if (surviving.length !== openFundIds.length) {
+        openFundIds = surviving;
+        persistFundTabs(openFundIds);
+        if (activeFundId && !(activeFundId in next)) {
+          activeTab = openFundIds[0] ? `FUND:${openFundIds[0]}` : 'RESEARCH';
+        }
+      }
+    }
+  }
+
+  function registerFundMeta(fund: TrackedFund) {
+    if (fundsById[fund.id]) {
+      fundsById = {
+        ...fundsById,
+        [fund.id]: { ...fundsById[fund.id], ...fund },
+      };
+    } else {
+      fundsById = {
+        ...fundsById,
+        [fund.id]: {
+          ...fund,
+          filing_count: 0,
+          quarter_count: 0,
+          latest_position_count: 0,
+        },
+      };
+    }
+  }
+
+  function handleFundDeleted(fundId: string) {
+    closeFundTab(fundId);
+    if (fundId in fundsById) {
+      const next = { ...fundsById };
+      delete next[fundId];
+      fundsById = next;
+    }
   }
 
   function mergeQuote(assetId: string, q: QuoteSummary) {
@@ -132,10 +188,21 @@
     openTabIds.map((id) => assetsById[id]).filter((a): a is Asset => Boolean(a)),
   );
 
+  const openFunds = $derived(
+    openFundIds.map((id) => fundsById[id]).filter((f): f is TrackedFundSummary => Boolean(f)),
+  );
+
   const watchedSet = $derived(new Set(watchlist.map((w) => w.asset.id)));
 
+  const activeFundId = $derived(
+    activeTab.startsWith('FUND:') ? activeTab.slice('FUND:'.length) : null,
+  );
+
   const activeTickerAsset = $derived(
-    activeTab !== 'OVERVIEW' && activeTab !== 'TRANSACTIONS' && activeTab !== 'RESEARCH'
+    activeTab !== 'OVERVIEW' &&
+      activeTab !== 'TRANSACTIONS' &&
+      activeTab !== 'RESEARCH' &&
+      !activeTab.startsWith('FUND:')
       ? assetsById[activeTab] ?? null
       : null,
   );
@@ -443,7 +510,38 @@
     commandPaletteOpen = true;
   }
 
+  async function openFundTab(fundId: string) {
+    if (!fundsById[fundId]) {
+      try {
+        const list = await researchApi.listFunds();
+        registerFunds(list);
+      } catch {
+        // BiofundDetailView will load fund metadata directly even if listFunds failed
+      }
+    }
+    if (!openFundIds.includes(fundId)) {
+      openFundIds = [...openFundIds, fundId];
+      persistFundTabs(openFundIds);
+    }
+    tickerNavTarget = null;
+    activeTab = `FUND:${fundId}`;
+  }
+
+  function closeFundTab(fundId: string) {
+    const idx = openFundIds.indexOf(fundId);
+    openFundIds = openFundIds.filter((id) => id !== fundId);
+    persistFundTabs(openFundIds);
+    if (activeTab === `FUND:${fundId}`) {
+      const nextFund = openFundIds[idx] ?? openFundIds[idx - 1];
+      activeTab = nextFund ? `FUND:${nextFund}` : openTabIds[openTabIds.length - 1] ?? 'RESEARCH';
+    }
+  }
+
   function openHubTab(tab: HubTab, opts?: { catalystId?: string; fundId?: string }) {
+    if (tab === 'funds' && opts?.fundId) {
+      void openFundTab(opts.fundId);
+      return;
+    }
     researchHubInitialTab = tab;
     researchHubCatalystId = opts?.catalystId ?? null;
     researchHubFundId = opts?.fundId ?? null;
@@ -621,6 +719,18 @@
           openTabIds = [];
         }
 
+        // Hydrate tracked funds list and restore open biofund tabs
+        try {
+          const trackedFunds = await researchApi.listFunds();
+          registerFunds(trackedFunds);
+          const savedFundTabs = JSON.parse(localStorage.getItem('tome:openFundTabs') ?? '[]');
+          if (Array.isArray(savedFundTabs)) {
+            openFundIds = savedFundTabs.filter((id) => typeof id === 'string' && id in fundsById);
+          }
+        } catch {
+          openFundIds = [];
+        }
+
         const savedPid = localStorage.getItem('tome:portfolioId');
         const initial = pfs.find((p) => p.id === savedPid) ?? pfs[0];
         if (initial) {
@@ -751,6 +861,7 @@
     <div class="main-col">
       <TabBar
         {openAssets}
+        {openFunds}
         {activeTab}
         {quotesByAssetId}
         {unreadAlerts}
@@ -764,6 +875,7 @@
           activeTab = id;
         }}
         onCloseTab={closeTab}
+        onCloseFundTab={closeFundTab}
       />
 
       {#if activeTab === 'OVERVIEW'}
@@ -809,7 +921,10 @@
             onOpenAssetById={(assetId, target) => {
               void openAssetById(assetId, target);
             }}
-            onOpenFund={(fundId) => openHubTab('funds', { fundId })}
+            onOpenFund={(fundId) => {
+              void openFundTab(fundId);
+            }}
+            onFundDeleted={handleFundDeleted}
             onUnreadChange={(cnt) => (unreadAlerts = cnt)}
             onToast={showToast}
           />
@@ -870,6 +985,33 @@
                 txFilterTick += 1;
                 activeTab = 'TRANSACTIONS';
               }}
+              onOpenFund={(fundId) => {
+                void openFundTab(fundId);
+              }}
+              onToast={showToast}
+            />
+          {/await}
+        {/key}
+      {:else if activeFundId}
+        {#key activeFundId}
+          {#await import('./components/BiofundDetailView.svelte') then { default: BiofundDetailView }}
+            <BiofundDetailView
+              fundId={activeFundId}
+              initialFund={fundsById[activeFundId] ?? null}
+              {refreshTick}
+              onOpenAsset={openAssetTab}
+              onBackToDirectory={() => openHubTab('funds')}
+              onFundLoaded={registerFundMeta}
+              onFundSynced={async () => {
+                try {
+                  const list = await researchApi.listFunds();
+                  registerFunds(list, true);
+                } catch {
+                  // ignore transient summary refresh failure
+                }
+                refreshTick += 1;
+              }}
+              onOpenSettings={() => (settingsModalOpen = true)}
               onToast={showToast}
             />
           {/await}

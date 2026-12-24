@@ -69,6 +69,7 @@
     onToggleWatch: (asset: Asset) => void;
     onOpenTrade: (symbol: string, kind: 'buy' | 'sell' | 'dividend' | 'split', price?: string) => void;
     onViewTransactions: (ticker: string) => void;
+    onOpenFund?: (fundId: string) => void;
     onToast?: (msg: string) => void;
   }
 
@@ -90,6 +91,7 @@
     onToggleWatch,
     onOpenTrade,
     onViewTransactions,
+    onOpenFund,
     onToast,
   }: Props = $props();
 
@@ -1128,6 +1130,7 @@
       {fundamentals}
       initialSubTab={researchSubTab}
       onCatalystsChanged={() => (catalystsRev += 1)}
+      {onOpenFund}
       {onToast}
     />
   {/if}

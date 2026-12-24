@@ -41,6 +41,7 @@ import type {
   FilingCategory,
   FilingDocumentsResponse,
   FilingsSyncResponse,
+  FundActivityResponse,
   FundCategory,
   FundHoldingsResponse,
   FundSearchHit,
@@ -481,6 +482,9 @@ export const researchApi = {
 
   getFundHoldings: (fundId: string, period?: string | null) =>
     request<FundHoldingsResponse>(withQuery(`/api/funds/${fundId}/holdings`, { period })),
+
+  getFundActivity: (fundId: string, quarters = 4) =>
+    request<FundActivityResponse>(withQuery(`/api/funds/${fundId}/activity`, { quarters })),
 
   getFundsConsensus: (equityOnly = true) =>
     request<SmartMoneyConsensusResponse>(`/api/funds/consensus?equity_only=${equityOnly}`),

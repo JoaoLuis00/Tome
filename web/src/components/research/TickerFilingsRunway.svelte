@@ -22,10 +22,11 @@
 
   interface Props {
     asset: Asset;
+    onOpenFund?: (fundId: string) => void;
     onToast?: (msg: string) => void;
   }
 
-  let { asset, onToast }: Props = $props();
+  let { asset, onOpenFund, onToast }: Props = $props();
 
   let filingsData = $state<AssetFilingsResponse | null>(null);
   let runwayData = $state<AssetRunwayResponse | null>(null);
@@ -899,7 +900,7 @@
 />
 
 <!-- 2. TRACKED SPECIALIST HEDGE FUND OWNERSHIP (13F) & CAP-TABLE FORENSICS -->
-<TickerFundOwnership {asset} />
+<TickerFundOwnership {asset} {onOpenFund} />
 <CapTableCorneringPanel ticker={sym} {onToast} />
 
 <!-- 3. FILTERABLE SEC EDGAR FILINGS FEED -->
