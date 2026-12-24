@@ -1,6 +1,7 @@
 //! Business logic — stateless and deterministic.
 
 pub mod alerts;
+pub mod business_summary;
 pub mod captable_forensics;
 pub mod catalyst_rubric;
 pub mod catalyst_valuation;
@@ -20,6 +21,7 @@ pub mod modality_fit;
 pub mod operational_forensics;
 pub mod performance;
 pub mod portfolio_engine;
+pub mod pro_forma;
 pub mod protocol_forensics;
 pub mod read_through;
 pub mod regulatory_forensics;

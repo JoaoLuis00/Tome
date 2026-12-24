@@ -15,9 +15,9 @@ use uuid::Uuid;
 
 use crate::app::poller::{ResolvedAlertSettings, dispatch_instant_alerts, resolve_asset_scope};
 use crate::app::research_providers::sec_edgar::{
-    MAX_MATERIAL_DOCS_PER_SYNC, is_material_text_candidate,
+    MAX_MATERIAL_DOCS_PER_SYNC, is_business_summary_candidate, is_material_text_candidate,
 };
-use crate::app::storage::{Store, StoredReadoutEndpoint};
+use crate::app::storage::{StorageError, Store, StoredReadoutEndpoint};
 use crate::domain::asset::Asset;
 use crate::domain::catalyst_valuation::{FinancingTrapFlag, MispricingSignal};
 use crate::domain::clinical_evidence::{
@@ -26,9 +26,10 @@ use crate::domain::clinical_evidence::{
 };
 use crate::domain::operational_forensics::DistressLevel;
 use crate::domain::research::{
-    AssetExternalId, AssetThesis, BiotechFinancials, Catalyst, DrugModality,
-    ExtractedFilingSignals, FilingCategory, FilingReadoutDraft, PROVIDER_SEC_CIK, ProgramStage,
-    RunwaySummary, SecFiling, SecFilingDocument, SecFilingDocumentMeta, normalize_sec_cik,
+    AssetExternalId, AssetThesis, BiotechFinancials, CachedSecFilingDocument, Catalyst,
+    DrugModality, ExtractedFilingSignals, FilingCategory, FilingReadoutDraft, PROVIDER_SEC_CIK,
+    ProgramStage, RunwaySummary, SecFiling, SecFilingDocument, SecFilingDocumentMeta,
+    normalize_sec_cik,
 };
 use crate::domain::scorecard::ScorecardCompactSummary;
 use crate::engine::alerts::{evaluate_low_runway_alert, evaluate_sec_filing_alerts, policy_map};
@@ -36,11 +37,12 @@ use crate::engine::catalyst_valuation::{
     compute_catalyst_payoff, detect_mispricing_signals, evaluate_catalyst_financing_flags,
     parse_binary_risk_settings, solve_implied_moa_valuation,
 };
-use crate::engine::filing_extract::{build_readout_draft, extract_filing_signals};
+use crate::engine::filing_extract::{build_readout_draft, extract_filing_signals_with_context};
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
 use crate::engine::operational_forensics::detect_operational_convergence;
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
+    FilingTextContext, compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence,
+    compute_runway_with_pro_forma, resolve_pro_forma_market_cap,
 };
 use crate::engine::scorecard::{ScorecardInputs, evaluate_investment_scorecard};
 use crate::engine::trial_analysis::compute_lead_trial_rigor;
@@ -329,7 +331,7 @@ pub(crate) fn select_material_uncached_filings(
     today: NaiveDate,
 ) -> Vec<SecFiling> {
     let cutoff = today - chrono::Duration::days(365);
-    let recent: Vec<SecFiling> = cached
+    let mut selected: Vec<SecFiling> = cached
         .iter()
         .filter(|f| {
             is_material_text_candidate(f)
@@ -339,17 +341,109 @@ pub(crate) fn select_material_uncached_filings(
         .take(MAX_MATERIAL_DOCS_PER_SYNC)
         .cloned()
         .collect();
-    if !recent.is_empty() {
-        return recent;
+    if selected.is_empty() {
+        selected = cached
+            .iter()
+            .filter(|f| {
+                is_material_text_candidate(f)
+                    && !cached_doc_accessions.contains(&f.accession_number)
+            })
+            .take(3)
+            .cloned()
+            .collect();
     }
-    cached
+
+    // Also cache a compact Item 1 Business & Collaboration/License Agreements excerpt
+    // from the single most recent uncached 10-K / 20-F / S-1 / F-1 filing.
+    if let Some(latest_business) = cached
         .iter()
-        .filter(|f| {
-            is_material_text_candidate(f) && !cached_doc_accessions.contains(&f.accession_number)
+        .filter(|f| is_business_summary_candidate(f))
+        .max_by(|a, b| {
+            let a_is_annual = matches!(
+                a.form_type
+                    .trim()
+                    .to_ascii_uppercase()
+                    .trim_end_matches("/A"),
+                "10-K" | "20-F"
+            );
+            let b_is_annual = matches!(
+                b.form_type
+                    .trim()
+                    .to_ascii_uppercase()
+                    .trim_end_matches("/A"),
+                "10-K" | "20-F"
+            );
+            a.filing_date
+                .cmp(&b.filing_date)
+                .then_with(|| a_is_annual.cmp(&b_is_annual))
         })
-        .take(3)
-        .cloned()
-        .collect()
+        && !cached_doc_accessions.contains(&latest_business.accession_number)
+        && !selected
+            .iter()
+            .any(|s| s.accession_number == latest_business.accession_number)
+    {
+        selected.push(latest_business.clone());
+    }
+
+    selected
+}
+
+/// Computes an asset's `RunwaySummary` from cached `BiotechFinancials` plus any
+/// pre-loaded cached SEC documents (applying post-quarter offerings, greenshoes,
+/// debt draws, and pre-funded warrant share counts).
+///
+/// For recent IPOs / reverse mergers with no XBRL `BiotechFinancials` row yet,
+/// synthesizes a pro-forma summary whenever cached SEC filings contain financing
+/// proceeds or pre-funded warrants.
+pub(crate) fn compute_asset_runway_from_docs(
+    asset_id: AssetId,
+    fallback_currency: &str,
+    financials: Option<&BiotechFinancials>,
+    cached_docs: &[CachedSecFilingDocument],
+    today: NaiveDate,
+) -> Option<RunwaySummary> {
+    let ctxs: Vec<FilingTextContext<'_>> = cached_docs
+        .iter()
+        .map(FilingTextContext::from_cached)
+        .collect();
+    match financials {
+        Some(fin) => Some(compute_runway_with_pro_forma(fin, &ctxs, today)),
+        None => {
+            if ctxs.is_empty() {
+                return None;
+            }
+            let empty = BiotechFinancials::empty(asset_id, fallback_currency);
+            let summary = compute_runway_with_pro_forma(&empty, &ctxs, today);
+            if summary.cash_is_pro_forma
+                || summary.debt_is_pro_forma
+                || summary.pre_funded_warrant_shares.is_some()
+                || !summary.post_quarter_financings.is_empty()
+            {
+                Some(summary)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Loads cached SEC documents for `asset_id` from SQLite and computes its
+/// pro-forma-enriched `RunwaySummary`.
+pub(crate) fn compute_asset_runway_from_store(
+    store: &Store,
+    asset_id: AssetId,
+    fallback_currency: &str,
+    financials: Option<&BiotechFinancials>,
+    today: NaiveDate,
+) -> Result<Option<RunwaySummary>, StorageError> {
+    let docs = store.list_cached_sec_filing_documents(asset_id, Some(100))?;
+    Ok(compute_asset_runway_from_docs(
+        asset_id,
+        fallback_currency,
+        financials,
+        &docs,
+        today,
+    ))
 }
 
 // ---- Cached 8-K / 6-K & Exhibit 99.1 / 99.2 Document Inspection + Readout Extraction ----
@@ -392,7 +486,13 @@ fn build_filing_documents_response(
     let documents = docs
         .into_iter()
         .map(|document| {
-            let signals = extract_filing_signals(&document.plain_text);
+            let signals = extract_filing_signals_with_context(&FilingTextContext {
+                plain_text: &document.plain_text,
+                filing_date: fdate,
+                form_type: ftype.or(Some(document.doc_type.as_str())),
+                accession_number: Some(document.accession_number.as_str()),
+                doc_role: &document.doc_role,
+            });
             let readout_draft = build_readout_draft(&document, fdate, ftype);
             FilingDocumentDetail {
                 document,
@@ -787,12 +887,18 @@ pub(super) async fn get_runway<P: MarketDataProvider>(
     Path(asset_id): Path<AssetId>,
 ) -> Result<Json<AssetRunwayResponse>, ApiError> {
     let store = state.lock_store()?;
-    ensure_asset_exists(&store, asset_id)?;
+    let asset = require_asset(&store, asset_id)?;
     let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
     let (cik, entity_name, _) = extract_cik_info(ext.as_ref());
     let financials = store.get_biotech_financials(asset_id)?;
     let today = Utc::now().date_naive();
-    let summary = financials.as_ref().map(|f| compute_runway(f, today));
+    let summary = compute_asset_runway_from_store(
+        &store,
+        asset_id,
+        &asset.currency().to_string(),
+        financials.as_ref(),
+        today,
+    )?;
 
     Ok(Json(AssetRunwayResponse {
         asset_id,
@@ -837,7 +943,7 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
     let now = Utc::now();
     let today = now.date_naive();
 
-    let (cik, entity_name, financials) = {
+    let (cik, entity_name, financials, summary) = {
         let store = state.lock_store()?;
         let asset = require_asset(&store, asset_id)?;
         let ext = store.get_asset_external_id(asset_id, PROVIDER_SEC_CIK)?;
@@ -873,18 +979,24 @@ pub(super) async fn put_runway<P: MarketDataProvider>(
         };
 
         store.upsert_biotech_financials(&fin)?;
-        (cik, entity_name, fin)
+        let summary = compute_asset_runway_from_store(
+            &store,
+            asset_id,
+            &asset.currency().to_string(),
+            Some(&fin),
+            today,
+        )?;
+        (cik, entity_name, fin, summary)
     };
 
     ensure_reporting_currency_fx_cached(&state, &financials.reporting_currency).await;
 
-    let summary = compute_runway(&financials, today);
     Ok(Json(AssetRunwayResponse {
         asset_id,
         cik,
         entity_name,
         financials: Some(financials),
-        summary: Some(summary),
+        summary,
     }))
 }
 
@@ -966,7 +1078,14 @@ pub(crate) async fn sync_asset_runway_inner<P: MarketDataProvider>(
             synced_at: now,
         })?;
         let fin = store.merge_xbrl_financials(asset_id, &snap, now)?;
-        let summary = compute_runway(&fin, today);
+        let summary = compute_asset_runway_from_store(
+            &store,
+            asset_id,
+            &asset.currency().to_string(),
+            Some(&fin),
+            today,
+        )?
+        .unwrap_or_else(|| compute_runway_with_pro_forma(&fin, &[], today));
 
         let mut new_alerts = Vec::new();
         let mut channels = Vec::new();
@@ -1203,6 +1322,7 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
     let fundamentals_map = store.list_cached_fundamentals_by_symbols(&included_symbols)?;
     let mut evidence_cache = BulkEvidenceCache::load(&store)?;
     let mut filings_map = store.list_all_sec_filings_grouped()?;
+    let mut cached_docs_map = store.list_all_cached_sec_filing_documents_grouped()?;
     let mut revisions_map = store.list_all_trial_revisions_grouped()?;
     let mut overrides_map = store.list_all_scorecard_overrides_grouped()?;
     let competitive_matrices = store.list_competitive_matrix_sets()?;
@@ -1236,7 +1356,14 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let quote = quote_map.get(&sym_key).cloned();
         let fundamentals = fundamentals_map.get(&sym_key).cloned();
         let financials = fin_map.remove(&id);
-        let runway = financials.as_ref().map(|f| compute_runway(f, today));
+        let cached_docs = cached_docs_map.remove(&id).unwrap_or_default();
+        let runway = compute_asset_runway_from_docs(
+            id,
+            &asset.currency().to_string(),
+            financials.as_ref(),
+            &cached_docs,
+            today,
+        );
         let cik = cik_map.get(&id).map(|e| e.external_id.clone());
 
         let programs = programs_map.remove(&id).unwrap_or_default();
@@ -1245,23 +1372,28 @@ pub(super) async fn get_research_matrix<P: MarketDataProvider>(
         let trial_count = asset_trials.len();
         let lead_rigor = compute_lead_trial_rigor(&asset_trials);
         let targets = evidence_cache.target_symbols_for_programs(&programs);
-        let mcap_usd = fundamentals
+        let reported_mcap = fundamentals
             .as_ref()
             .and_then(|f| f.market_cap)
-            .map(Decimal::from)
-            .and_then(|m| {
-                fx.rate(asset.currency(), crate::domain::asset::Currency::Usd)
-                    .map(|r| (m * r).round_dp(2))
-            });
+            .map(Decimal::from);
+        let (effective_mcap, _) = resolve_pro_forma_market_cap(
+            reported_mcap,
+            quote.as_ref().map(|q| q.price),
+            runway.as_ref(),
+        );
+        let mcap_usd = effective_mcap.and_then(|m| {
+            fx.rate(asset.currency(), crate::domain::asset::Currency::Usd)
+                .map(|r| (m * r).round_dp(2))
+        });
         let ev_usd = compute_enterprise_value_usd(
-            fundamentals
-                .as_ref()
-                .and_then(|f| f.market_cap)
-                .map(Decimal::from),
+            effective_mcap,
             asset.currency(),
             runway.as_ref().and_then(|r| r.total_cash),
             runway.as_ref().and_then(|r| r.total_debt),
-            financials.as_ref().map(|f| f.reporting_currency.as_str()),
+            runway
+                .as_ref()
+                .map(|r| r.reporting_currency.as_str())
+                .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
             &fx,
         );
         let evidence_opt = if !programs.is_empty() || trial_count > 0 {

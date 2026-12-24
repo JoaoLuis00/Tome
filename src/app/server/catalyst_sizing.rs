@@ -19,7 +19,7 @@ use crate::engine::catalyst_valuation::{
     compute_catalyst_payoff, detect_mispricing_signals, parse_binary_risk_settings,
     solve_implied_moa_valuation, validate_binary_risk_settings,
 };
-use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
+use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
 
@@ -68,27 +68,39 @@ pub(crate) fn build_asset_catalyst_risk(
     let programs = store.list_drug_programs(asset_id)?;
     let evidence = assemble_asset_program_evidence(store, asset_id, &programs)?;
     let financials = store.get_biotech_financials(asset_id)?;
-    let runway = financials.as_ref().map(|f| compute_runway(f, today));
+    let runway = super::filings::compute_asset_runway_from_store(
+        store,
+        asset_id,
+        &asset.currency().to_string(),
+        financials.as_ref(),
+        today,
+    )?;
     let catalysts = store.list_asset_catalysts(asset_id)?;
     let filings = store.list_sec_filings(asset_id, None, Some(100))?;
     let revisions = store.list_trial_revisions_for_asset(asset_id)?;
     let fx = load_cached_usd_fx_rates(store)?;
 
+    let quote = store.get_cached_quote(asset.market_symbol())?;
     let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
     let mcap_raw = fundamentals
         .as_ref()
         .and_then(|f| f.market_cap)
         .map(Decimal::from);
-    let mcap_usd = mcap_raw.and_then(|m| {
+    let (effective_mcap, _) =
+        resolve_pro_forma_market_cap(mcap_raw, quote.as_ref().map(|q| q.price), runway.as_ref());
+    let mcap_usd = effective_mcap.and_then(|m| {
         fx.rate(asset.currency(), Currency::Usd)
             .map(|r| (m * r).round_dp(2))
     });
     let ev_usd = compute_enterprise_value_usd(
-        mcap_raw,
+        effective_mcap,
         asset.currency(),
         runway.as_ref().and_then(|r| r.total_cash),
         runway.as_ref().and_then(|r| r.total_debt),
-        financials.as_ref().map(|f| f.reporting_currency.as_str()),
+        runway
+            .as_ref()
+            .map(|r| r.reporting_currency.as_str())
+            .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
         &fx,
     );
 

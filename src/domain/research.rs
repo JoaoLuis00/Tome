@@ -294,8 +294,84 @@ pub struct SecFilingDocumentMeta {
     pub form_type: Option<String>,
 }
 
-/// Deterministically extracted clinical, regulatory, and cash-runway signals
-/// from a cached SEC filing or exhibit plain-text document.
+/// Cached `SecFilingDocument` joined with its parent filing's date and form type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedSecFilingDocument {
+    pub document: SecFilingDocument,
+    pub filing_date: Option<NaiveDate>,
+    pub form_type: Option<String>,
+}
+
+/// Category of post-quarter or corporate financing event extracted from SEC filings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinancingEventKind {
+    PublicOffering,
+    GreenshoeExercise,
+    PrivatePlacement,
+    AtmProceeds,
+    DebtFacilityDraw,
+}
+
+impl FinancingEventKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PublicOffering => "Public Offering",
+            Self::GreenshoeExercise => "Greenshoe Exercise",
+            Self::PrivatePlacement => "Private Placement",
+            Self::AtmProceeds => "ATM Proceeds",
+            Self::DebtFacilityDraw => "Debt Facility Draw",
+        }
+    }
+}
+
+/// A deterministic post-quarter financing or debt-facility draw extracted from an SEC filing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinancingEventSignal {
+    pub kind: FinancingEventKind,
+    /// Proceeds or drawn tranche amount in the filing's reporting currency (typically USD).
+    #[serde(with = "rust_decimal::serde::str")]
+    pub amount: Decimal,
+    /// `true` when explicitly disclosed as net proceeds; `false` when gross or unspecified.
+    #[serde(default)]
+    pub is_net_proceeds: bool,
+    /// `true` when the draw increases total debt as well as cash (non-dilutive debt facility).
+    #[serde(default)]
+    pub adds_debt: bool,
+    #[serde(default)]
+    pub filing_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub form_type: Option<String>,
+    #[serde(default)]
+    pub accession_number: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// Share-structure disclosures extracted from SEC filings (pre-funded warrants and diluted counts).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShareStructureSignal {
+    /// Pre-funded warrants (nominal exercise price; economically equivalent to common shares).
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pre_funded_warrant_shares: Option<Decimal>,
+    /// Common shares disclosed alongside pre-funded warrants in the same paragraph/table.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub reported_common_shares: Option<Decimal>,
+    /// Combined common + pre-funded warrant (or explicit fully diluted) share count when stated.
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub fully_diluted_shares: Option<Decimal>,
+    #[serde(default)]
+    pub filing_date: Option<NaiveDate>,
+    #[serde(default)]
+    pub accession_number: Option<String>,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// Deterministically extracted clinical, regulatory, financing, deal-economics,
+/// and cash-runway signals from a cached SEC filing or exhibit plain-text document.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ExtractedFilingSignals {
     #[serde(default)]
@@ -315,6 +391,12 @@ pub struct ExtractedFilingSignals {
     pub cash_guidance_mentions: Vec<String>,
     #[serde(default)]
     pub clinical_highlights: Vec<String>,
+    #[serde(default)]
+    pub financing_events: Vec<FinancingEventSignal>,
+    #[serde(default)]
+    pub share_structure: Option<ShareStructureSignal>,
+    #[serde(default)]
+    pub deal_economics_mentions: Vec<String>,
 }
 
 /// Pre-populated draft payload for creating a `TrialReadout` (and optional
@@ -409,35 +491,47 @@ impl BiotechFinancials {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunwayStatus {
     Burning,
     CashFlowPositive,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunwayTier {
     Critical,
     Watch,
     Healthy,
     CashFlowPositive,
+    #[default]
     Unknown,
 }
 
-/// Pure engine output summarizing effective cash, burn, runway, and dilution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Pure engine output summarizing effective cash, burn, runway, pro-forma adjustments, and dilution.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunwaySummary {
     pub reporting_currency: String,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub total_cash: Option<Decimal>,
     pub cash_is_override: bool,
+    #[serde(default)]
+    pub cash_is_pro_forma: bool,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub reported_cash: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pro_forma_cash_delta: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub total_debt: Option<Decimal>,
     #[serde(default)]
     pub debt_is_override: bool,
+    #[serde(default)]
+    pub debt_is_pro_forma: bool,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pro_forma_debt_delta: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub net_cash: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -466,6 +560,14 @@ pub struct RunwaySummary {
     pub rd_expense_ttm: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub shares_outstanding: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub pre_funded_warrant_shares: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub fully_diluted_shares: Option<Decimal>,
+    #[serde(default)]
+    pub share_structure_note: Option<String>,
+    #[serde(default)]
+    pub post_quarter_financings: Vec<FinancingEventSignal>,
     pub period_end_date: Option<NaiveDate>,
 }
 

@@ -32,7 +32,8 @@ use crate::engine::alerts::{
     evaluate_trial_shift_alert, policy_map,
 };
 use crate::engine::research::{
-    compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence, compute_runway,
+    compute_enterprise_value_usd, compute_pipeline_valuation_with_evidence,
+    resolve_pro_forma_market_cap,
 };
 use crate::engine::trial_analysis::{apply_trial_hit, score_trial_design, summarize_landscape};
 use crate::ids::{AssetId, CatalystId, ClinicalTrialId, DrugProgramId};
@@ -76,26 +77,28 @@ pub(super) fn compute_cached_asset_ev_usd(
     today: NaiveDate,
 ) -> Result<Option<Decimal>, StorageError> {
     let sym = asset.market_symbol();
+    let quote = store.get_cached_quote(sym)?;
     let fundamentals = store.get_cached_fundamentals(sym)?;
     let market_cap = fundamentals.and_then(|f| f.market_cap).map(Decimal::from);
     let financials = store.get_biotech_financials(asset.id())?;
-    let (total_cash, total_debt, cash_ccy) = match financials {
-        Some(ref fin) => {
-            let summary = compute_runway(fin, today);
-            (
-                summary.total_cash,
-                summary.total_debt,
-                Some(fin.reporting_currency.as_str()),
-            )
-        }
-        None => (None, None, None),
-    };
+    let runway = super::filings::compute_asset_runway_from_store(
+        store,
+        asset.id(),
+        &asset.currency().to_string(),
+        financials.as_ref(),
+        today,
+    )?;
+    let (effective_mcap, _) =
+        resolve_pro_forma_market_cap(market_cap, quote.as_ref().map(|q| q.price), runway.as_ref());
     Ok(compute_enterprise_value_usd(
-        market_cap,
+        effective_mcap,
         asset.currency(),
-        total_cash,
-        total_debt,
-        cash_ccy,
+        runway.as_ref().and_then(|r| r.total_cash),
+        runway.as_ref().and_then(|r| r.total_debt),
+        runway
+            .as_ref()
+            .map(|r| r.reporting_currency.as_str())
+            .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
         fx,
     ))
 }

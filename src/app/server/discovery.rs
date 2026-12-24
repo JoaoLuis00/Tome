@@ -34,7 +34,6 @@ use crate::engine::discovery::{
     evaluate_specialist_dislocation, trial_hit_to_inflection,
 };
 use crate::engine::funds::FundLatestQuarter;
-use crate::engine::research::compute_runway;
 use crate::engine::trial_analysis::{
     apply_trial_hit, clean_sponsor_query, select_discovered_active_trials,
 };
@@ -360,7 +359,13 @@ pub(crate) fn build_discovery_radar_from_store(
             .get_cached_quote(asset.market_symbol())?
             .map(|q| q.price);
         let financials = store.get_biotech_financials(asset_id)?;
-        let runway = financials.as_ref().map(|f| compute_runway(f, today));
+        let runway = super::filings::compute_asset_runway_from_store(
+            store,
+            asset_id,
+            &asset.currency().to_string(),
+            financials.as_ref(),
+            today,
+        )?;
         let forensics_distress_is_none = build_asset_forensics(store, asset_id, today)?
             .distress_level
             .is_none();

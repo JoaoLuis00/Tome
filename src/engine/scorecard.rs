@@ -1054,6 +1054,7 @@ mod tests {
             rd_expense_ttm: None,
             shares_outstanding: Some(dec!(110_000_000)),
             period_end_date: Some(today),
+            ..RunwaySummary::default()
         };
         let cat = Catalyst {
             program_id: Some(prog.id),
@@ -1237,6 +1238,7 @@ mod tests {
             dilution_3y_pct: None,
             rd_expense_ttm: None,
             period_end_date: Some(q3),
+            ..RunwaySummary::default()
         };
 
         let ipo_status = IpoStatus {

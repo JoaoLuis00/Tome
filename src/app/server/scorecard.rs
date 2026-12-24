@@ -16,7 +16,7 @@ use crate::domain::scorecard::{
     InvestmentScorecard, RuleStatus, ScorecardRuleKey, ScorecardRuleOverride,
 };
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
-use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
+use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
 use crate::engine::scorecard::{ScorecardInputs, evaluate_investment_scorecard};
 use crate::ids::AssetId;
 use crate::market_data::MarketDataProvider;
@@ -88,7 +88,13 @@ pub(crate) fn build_asset_scorecard_with_ipo(
     let quote = store.get_cached_quote(asset.market_symbol())?;
     let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
     let financials = store.get_biotech_financials(asset_id)?;
-    let runway = financials.as_ref().map(|f| compute_runway(f, today));
+    let runway = super::filings::compute_asset_runway_from_store(
+        store,
+        asset_id,
+        &asset.currency().to_string(),
+        financials.as_ref(),
+        today,
+    )?;
     let programs = store.list_drug_programs(asset_id)?;
     let catalysts = store.list_asset_catalysts(asset_id)?;
     let filings = store.list_sec_filings(asset_id, None, Some(100))?;
@@ -145,15 +151,24 @@ pub(crate) fn build_asset_scorecard_with_ipo(
     };
 
     let fx = load_cached_usd_fx_rates(store)?;
+    let reported_mcap = fundamentals
+        .as_ref()
+        .and_then(|f| f.market_cap)
+        .map(Decimal::from);
+    let (effective_mcap, _) = resolve_pro_forma_market_cap(
+        reported_mcap,
+        quote.as_ref().map(|q| q.price),
+        runway.as_ref(),
+    );
     let enterprise_value_usd = compute_enterprise_value_usd(
-        fundamentals
-            .as_ref()
-            .and_then(|f| f.market_cap)
-            .map(Decimal::from),
+        effective_mcap,
         asset.currency(),
         runway.as_ref().and_then(|r| r.total_cash),
         runway.as_ref().and_then(|r| r.total_debt),
-        financials.as_ref().map(|f| f.reporting_currency.as_str()),
+        runway
+            .as_ref()
+            .map(|r| r.reporting_currency.as_str())
+            .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
         &fx,
     );
 

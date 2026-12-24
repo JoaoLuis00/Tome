@@ -116,8 +116,8 @@ pub(crate) use discovery::{
     DiscoveryRadarQueryOptions, build_discovery_radar_from_store, parse_discovery_window_days,
 };
 pub(crate) use filings::{
-    extract_cik_info, resolve_sec_user_agent, select_material_uncached_filings,
-    sync_asset_filings_inner,
+    compute_asset_runway_from_store, extract_cik_info, resolve_sec_user_agent,
+    select_material_uncached_filings, sync_asset_filings_inner,
 };
 pub(crate) use forensics::build_asset_forensics;
 pub(crate) use funds::{load_latest_fund_quarters, sync_fund_inner};

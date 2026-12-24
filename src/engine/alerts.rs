@@ -1707,6 +1707,7 @@ mod tests {
             rd_expense_ttm: None,
             shares_outstanding: None,
             period_end_date: None,
+            ..RunwaySummary::default()
         };
 
         let held_cats = [q3_cat];

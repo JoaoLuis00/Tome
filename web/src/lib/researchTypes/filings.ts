@@ -37,6 +37,34 @@ export interface SecFilingDocument extends SecFilingDocumentMeta {
   plain_text: string;
 }
 
+export type FinancingEventKind =
+  | 'public_offering'
+  | 'greenshoe_exercise'
+  | 'private_placement'
+  | 'atm_proceeds'
+  | 'debt_facility_draw';
+
+export interface FinancingEventSignal {
+  kind: FinancingEventKind;
+  amount: string;
+  is_net_proceeds?: boolean;
+  adds_debt?: boolean;
+  filing_date?: string | null;
+  form_type?: string | null;
+  accession_number?: string | null;
+  label: string;
+  evidence: string;
+}
+
+export interface ShareStructureSignal {
+  pre_funded_warrant_shares?: string | null;
+  reported_common_shares?: string | null;
+  fully_diluted_shares?: string | null;
+  filing_date?: string | null;
+  accession_number?: string | null;
+  evidence: string;
+}
+
 export interface ExtractedFilingSignals {
   nct_ids: string[];
   p_values: string[];
@@ -47,6 +75,9 @@ export interface ExtractedFilingSignals {
   pdufa_mentions: string[];
   cash_guidance_mentions: string[];
   clinical_highlights: string[];
+  financing_events?: FinancingEventSignal[];
+  share_structure?: ShareStructureSignal | null;
+  deal_economics_mentions?: string[];
 }
 
 export interface FilingReadoutDraft {
@@ -161,8 +192,13 @@ export interface RunwaySummary {
   reporting_currency: string;
   total_cash?: string | null;
   cash_is_override: boolean;
+  cash_is_pro_forma?: boolean;
+  reported_cash?: string | null;
+  pro_forma_cash_delta?: string | null;
   total_debt?: string | null;
   debt_is_override?: boolean;
+  debt_is_pro_forma?: boolean;
+  pro_forma_debt_delta?: string | null;
   net_cash?: string | null;
   effective_quarterly_burn?: string | null;
   burn_is_override: boolean;
@@ -178,6 +214,10 @@ export interface RunwaySummary {
   dilution_3y_pct?: string | null;
   rd_expense_ttm?: string | null;
   shares_outstanding?: string | null;
+  pre_funded_warrant_shares?: string | null;
+  fully_diluted_shares?: string | null;
+  share_structure_note?: string | null;
+  post_quarter_financings?: FinancingEventSignal[];
   period_end_date?: string | null;
 }
 

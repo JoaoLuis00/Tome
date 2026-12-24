@@ -9,17 +9,19 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::app::server::{
-    ResearchServices, build_asset_forensics, build_asset_scorecard, load_cached_usd_fx_rates,
-    load_latest_fund_quarters,
+    ResearchServices, build_asset_forensics, build_asset_scorecard,
+    compute_asset_runway_from_store, load_cached_usd_fx_rates, load_latest_fund_quarters,
 };
 use crate::app::storage::{AlertFilter, Store};
 use crate::domain::alerts::{AlertSeverity, ResearchAlert};
 use crate::domain::funds::FundCategory;
 use crate::domain::operational_forensics::DistressLevel;
-use crate::domain::research::{CatalystOutcome, IpoStatus, RunwayStatus, RunwayTier};
+use crate::domain::research::{
+    CatalystOutcome, FinancingEventSignal, IpoStatus, RunwayStatus, RunwayTier,
+};
 use crate::engine::filing_extract::extract_filing_signals;
 use crate::engine::funds::{FundLatestQuarter, compute_ticker_fund_ownership};
-use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
+use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
 use crate::engine::trial_analysis::is_active_phase1_to_3_trial;
 use crate::market_data::MarketDataProvider;
 
@@ -45,6 +47,11 @@ struct BriefMarketSnapshot {
     fifty_two_week_high: Option<Decimal>,
     market_cap: Option<u64>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pro_forma_market_cap: Option<Decimal>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    market_cap_is_pro_forma: bool,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
     est_ev_usd: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     analyst_target_mean: Option<Decimal>,
@@ -56,9 +63,13 @@ struct BriefMarketSnapshot {
 struct BriefRunwaySnapshot {
     #[serde(default, with = "rust_decimal::serde::str_option")]
     total_cash: Option<Decimal>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cash_is_pro_forma: bool,
     cash_currency: Option<String>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     total_debt: Option<Decimal>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    debt_is_pro_forma: bool,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     quarterly_burn: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -68,6 +79,14 @@ struct BriefRunwaySnapshot {
     cash_out_date: Option<NaiveDate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shelf_atm_notes: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre_funded_warrant_shares: Option<Decimal>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fully_diluted_shares: Option<Decimal>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    post_quarter_financings: Vec<FinancingEventSignal>,
 }
 
 #[derive(Serialize)]
@@ -251,20 +270,33 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
     let quote = store.get_cached_quote(asset.market_symbol())?;
     let fundamentals = store.get_cached_fundamentals(asset.market_symbol())?;
     let financials = store.get_biotech_financials(asset.id())?;
-    let runway_eval = financials.as_ref().map(|f| compute_runway(f, today));
+    let runway_eval = compute_asset_runway_from_store(
+        store,
+        asset.id(),
+        &asset.currency().to_string(),
+        financials.as_ref(),
+        today,
+    )?;
+
+    let reported_mcap = fundamentals
+        .as_ref()
+        .and_then(|f| f.market_cap)
+        .map(Decimal::from);
+    let price = quote.as_ref().map(|q| q.price);
+    let (effective_mcap, market_cap_is_pro_forma) =
+        resolve_pro_forma_market_cap(reported_mcap, price, runway_eval.as_ref());
 
     let est_ev_usd = compute_enterprise_value_usd(
-        fundamentals
-            .as_ref()
-            .and_then(|f| f.market_cap)
-            .map(Decimal::from),
+        effective_mcap,
         asset.currency(),
         runway_eval.as_ref().and_then(|r| r.total_cash),
         runway_eval.as_ref().and_then(|r| r.total_debt),
-        financials.as_ref().map(|f| f.reporting_currency.as_str()),
+        runway_eval
+            .as_ref()
+            .map(|r| r.reporting_currency.as_str())
+            .or_else(|| financials.as_ref().map(|f| f.reporting_currency.as_str())),
         &fx,
     );
-    let price = quote.as_ref().map(|q| q.price);
     let analyst_target_mean = fundamentals.as_ref().and_then(|f| f.target_mean);
     let analyst_upside_pct = match (price, analyst_target_mean) {
         (Some(p), Some(pt)) if p > Decimal::ZERO => {
@@ -280,6 +312,8 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
         fifty_two_week_low: quote.as_ref().and_then(|q| q.fifty_two_week_low),
         fifty_two_week_high: quote.as_ref().and_then(|q| q.fifty_two_week_high),
         market_cap: fundamentals.as_ref().and_then(|f| f.market_cap),
+        pro_forma_market_cap: market_cap_is_pro_forma.then_some(effective_mcap).flatten(),
+        market_cap_is_pro_forma,
         est_ev_usd,
         analyst_target_mean,
         analyst_upside_pct,
@@ -288,8 +322,13 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
     // 2. Cash Runway
     let runway = BriefRunwaySnapshot {
         total_cash: runway_eval.as_ref().and_then(|r| r.total_cash),
-        cash_currency: financials.as_ref().map(|f| f.reporting_currency.clone()),
+        cash_is_pro_forma: runway_eval.as_ref().is_some_and(|r| r.cash_is_pro_forma),
+        cash_currency: runway_eval
+            .as_ref()
+            .map(|r| r.reporting_currency.clone())
+            .or_else(|| financials.as_ref().map(|f| f.reporting_currency.clone())),
         total_debt: runway_eval.as_ref().and_then(|r| r.total_debt),
+        debt_is_pro_forma: runway_eval.as_ref().is_some_and(|r| r.debt_is_pro_forma),
         quarterly_burn: runway_eval
             .as_ref()
             .and_then(|r| r.effective_quarterly_burn),
@@ -298,6 +337,14 @@ pub(super) async fn handle_research_brief<P: MarketDataProvider, W: Write>(
         status: runway_eval.as_ref().map(|r| r.status),
         cash_out_date: runway_eval.as_ref().and_then(|r| r.cash_out_date),
         shelf_atm_notes: financials.as_ref().and_then(|f| f.shelf_atm_notes.clone()),
+        pre_funded_warrant_shares: runway_eval
+            .as_ref()
+            .and_then(|r| r.pre_funded_warrant_shares),
+        fully_diluted_shares: runway_eval.as_ref().and_then(|r| r.fully_diluted_shares),
+        post_quarter_financings: runway_eval
+            .as_ref()
+            .map(|r| r.post_quarter_financings.clone())
+            .unwrap_or_default(),
     };
 
     // 3. 7-Rule Scorecard
@@ -586,11 +633,14 @@ fn render_brief_text<W: Write>(
         .price
         .map(|p| format!("{} {}", format_money(p), b.market.currency))
         .unwrap_or_else(|| "—".to_string());
-    let mcap_s = b
-        .market
-        .market_cap
-        .map(|m| format_compact(Decimal::from(m)))
-        .unwrap_or_else(|| "—".to_string());
+    let mcap_s = if let Some(pf) = b.market.pro_forma_market_cap {
+        format!("{} (PF)", format_compact(pf))
+    } else {
+        b.market
+            .market_cap
+            .map(|m| format_compact(Decimal::from(m)))
+            .unwrap_or_else(|| "—".to_string())
+    };
     let ev_s = b
         .market
         .est_ev_usd
@@ -604,7 +654,13 @@ fn render_brief_text<W: Write>(
     let cash_s = b
         .runway
         .total_cash
-        .map(format_compact)
+        .map(|c| {
+            if b.runway.cash_is_pro_forma {
+                format!("{} (PF)", format_compact(c))
+            } else {
+                format_compact(c)
+            }
+        })
         .unwrap_or_else(|| "—".to_string());
     let runway_s = match b.runway.status {
         Some(RunwayStatus::CashFlowPositive) => "CF+".to_string(),
@@ -753,6 +809,34 @@ fn render_brief_text<W: Write>(
             .map(|d| format!(" (est. cash-out {d})"))
             .unwrap_or_default()
     )?;
+    if !b.runway.post_quarter_financings.is_empty() {
+        let items: Vec<String> = b
+            .runway
+            .post_quarter_financings
+            .iter()
+            .map(|ev| {
+                let d = ev
+                    .filing_date
+                    .map(|dt| format!("{dt} "))
+                    .unwrap_or_default();
+                let debt_tag = if ev.adds_debt { " +debt" } else { "" };
+                format!("{d}{} {}{debt_tag}", ev.label, format_compact(ev.amount))
+            })
+            .collect();
+        writeln!(out, "Pro-Forma: {}", items.join(" | "))?;
+    }
+    if let Some(pfw) = b.runway.pre_funded_warrant_shares {
+        let fd_str = b
+            .runway
+            .fully_diluted_shares
+            .map(|fd| format!(" → {} FD shares", format_compact(fd)))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "Warrants : {} pre-funded warrants{fd_str}",
+            format_compact(pfw)
+        )?;
+    }
     writeln!(out, "Scorecard: {sc_s} — {}", b.scorecard.verdict)?;
     if !summary && !b.scorecard.rules.is_empty() {
         for r in &b.scorecard.rules {

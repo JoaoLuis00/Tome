@@ -14,8 +14,9 @@ use serde::Serialize;
 
 use crate::app::notifier::Notifier;
 use crate::app::server::{
-    AppState, ResearchServices, assemble_asset_program_evidence, extract_cik_info,
-    load_cached_usd_fx_rates, resolve_sec_user_agent, sync_asset_filings_inner, sync_fund_inner,
+    AppState, ResearchServices, assemble_asset_program_evidence, compute_asset_runway_from_store,
+    extract_cik_info, load_cached_usd_fx_rates, resolve_sec_user_agent, sync_asset_filings_inner,
+    sync_fund_inner,
 };
 use crate::app::storage::{CatalystFilter, LiteratureFilter, StorageError, Store};
 use crate::domain::alerts::{
@@ -53,7 +54,7 @@ use crate::engine::funds::{
     resolve_effective_quarter_holdings,
 };
 use crate::engine::operational_forensics::detect_operational_convergence;
-use crate::engine::research::{compute_enterprise_value_usd, compute_runway};
+use crate::engine::research::{compute_enterprise_value_usd, resolve_pro_forma_market_cap};
 use crate::engine::target_biology::summarize_target_biology;
 use crate::engine::trial_analysis::apply_trial_hit;
 use crate::ids::{AssetId, TrackedFundId};
@@ -558,14 +559,19 @@ pub async fn run_alert_check<P: MarketDataProvider>(
                 asset, *scope, &filings, &policies, &eval_cfg, now,
             ));
 
-            // Low runway
-            if let Ok(Some(fin)) = guard.get_biotech_financials(asset.id()) {
-                let runway = compute_runway(&fin, today);
-                if let Some(alert) =
+            // Low runway (respecting post-quarter pro-forma financings)
+            if let Ok(fin) = guard.get_biotech_financials(asset.id())
+                && let Ok(Some(runway)) = compute_asset_runway_from_store(
+                    &guard,
+                    asset.id(),
+                    &asset.currency().to_string(),
+                    fin.as_ref(),
+                    today,
+                )
+                && let Some(alert) =
                     evaluate_low_runway_alert(asset, *scope, &runway, &policies, &eval_cfg, now)
-                {
-                    candidates.push(alert);
-                }
+            {
+                candidates.push(alert);
             }
 
             // Intraday price spike (from live refresh or fresh cached quote)
@@ -715,7 +721,16 @@ pub async fn run_weekly_digest(
 
         let mut runways_by_asset: HashMap<AssetId, RunwaySummary> = HashMap::new();
         for fin in guard.list_biotech_financials().map_err(|e| e.to_string())? {
-            runways_by_asset.insert(fin.asset_id, compute_runway(&fin, today));
+            let fallback_ccy = fin.reporting_currency.clone();
+            if let Ok(Some(r)) = compute_asset_runway_from_store(
+                &guard,
+                fin.asset_id,
+                &fallback_ccy,
+                Some(&fin),
+                today,
+            ) {
+                runways_by_asset.insert(fin.asset_id, r);
+            }
         }
 
         let mut ticker_map: HashMap<AssetId, String> = HashMap::new();
@@ -856,9 +871,13 @@ pub fn build_asset_dossier(
     let notes = store.list_research_notes(asset_id, None)?;
     let analyst_ratings = store.list_analyst_ratings(asset_id)?;
     let biotech_financials = store.get_biotech_financials(asset_id)?;
-    let runway = biotech_financials
-        .as_ref()
-        .map(|fin| compute_runway(fin, today));
+    let runway = compute_asset_runway_from_store(
+        store,
+        asset_id,
+        &asset.currency().to_string(),
+        biotech_financials.as_ref(),
+        today,
+    )?;
 
     let programs = store.list_drug_programs(asset_id)?;
     let evidence = assemble_asset_program_evidence(store, asset_id, &programs)?;
@@ -867,8 +886,13 @@ pub fn build_asset_dossier(
         let total_cash = runway.as_ref().and_then(|r| r.total_cash);
         let total_debt = runway.as_ref().and_then(|r| r.total_debt);
         let cash_ccy = runway.as_ref().map(|r| r.reporting_currency.as_str());
-        let ev_usd = compute_enterprise_value_usd(
+        let (effective_mcap, _) = resolve_pro_forma_market_cap(
             market.as_ref().and_then(|m| m.market_cap),
+            market.as_ref().and_then(|m| m.price),
+            runway.as_ref(),
+        );
+        let ev_usd = compute_enterprise_value_usd(
+            effective_mcap,
             asset.currency(),
             total_cash,
             total_debt,

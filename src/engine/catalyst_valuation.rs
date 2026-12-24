@@ -653,6 +653,7 @@ mod tests {
             status: RunwayStatus::Burning, tier: RunwayTier::Healthy,
             dilution_1y_pct: None, dilution_3y_pct: None, rd_expense_ttm: None,
             shares_outstanding: None, period_end_date: None,
+            ..RunwaySummary::default()
         };
         r
     }

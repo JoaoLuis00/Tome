@@ -9,8 +9,8 @@ use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params}
 use rust_decimal::Decimal;
 
 use crate::domain::research::{
-    AssetExternalId, BiotechFinancials, FilingCategory, SecFiling, SecFilingDocument,
-    SecFilingDocumentMeta,
+    AssetExternalId, BiotechFinancials, CachedSecFilingDocument, FilingCategory, SecFiling,
+    SecFilingDocument, SecFilingDocumentMeta,
 };
 use crate::engine::portfolio_engine::build_holdings;
 use crate::ids::AssetId;
@@ -356,8 +356,9 @@ impl Store {
              ORDER BY CASE doc_role
                         WHEN 'ex99_1' THEN 0
                         WHEN 'ex99_2' THEN 1
-                        WHEN 'primary' THEN 2
-                        ELSE 3
+                        WHEN 'business_summary' THEN 2
+                        WHEN 'primary' THEN 3
+                        ELSE 4
                       END, doc_role ASC",
         )?;
         let rows = stmt.query_map(
@@ -384,8 +385,9 @@ impl Store {
                       CASE d.doc_role
                         WHEN 'ex99_1' THEN 0
                         WHEN 'ex99_2' THEN 1
-                        WHEN 'primary' THEN 2
-                        ELSE 3
+                        WHEN 'business_summary' THEN 2
+                        WHEN 'primary' THEN 3
+                        ELSE 4
                       END, d.doc_role ASC
              LIMIT ?2",
         )?;
@@ -394,6 +396,60 @@ impl Store {
             Self::read_sec_filing_document_row,
         )?;
         rows.map(|r| r?).collect()
+    }
+
+    /// Lists cached SEC documents for a single asset joined with parent filing date & form type.
+    pub fn list_cached_sec_filing_documents(
+        &self,
+        asset_id: AssetId,
+        limit: Option<usize>,
+    ) -> Result<Vec<CachedSecFilingDocument>, StorageError> {
+        let lim = limit.unwrap_or(50).min(500) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT d.asset_id, d.accession_number, d.doc_role, d.doc_type, d.filename,
+                    d.description, d.sec_url, d.plain_text, d.char_count, d.excerpt, d.fetched_at,
+                    f.filing_date, f.form_type
+             FROM sec_filing_documents d
+             LEFT JOIN sec_filings f
+               ON f.asset_id = d.asset_id AND f.accession_number = d.accession_number
+             WHERE d.asset_id = ?1
+             ORDER BY COALESCE(f.filing_date, '') DESC, d.accession_number DESC,
+                      CASE d.doc_role
+                        WHEN 'ex99_1' THEN 0
+                        WHEN 'ex99_2' THEN 1
+                        WHEN 'business_summary' THEN 2
+                        WHEN 'primary' THEN 3
+                        ELSE 4
+                      END, d.doc_role ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![asset_id.to_string(), lim],
+            Self::read_cached_sec_filing_document_row,
+        )?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Bulk-loads all cached SEC documents joined with parent filing metadata, grouped by `AssetId`.
+    pub fn list_all_cached_sec_filing_documents_grouped(
+        &self,
+    ) -> Result<HashMap<AssetId, Vec<CachedSecFilingDocument>>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT d.asset_id, d.accession_number, d.doc_role, d.doc_type, d.filename,
+                    d.description, d.sec_url, d.plain_text, d.char_count, d.excerpt, d.fetched_at,
+                    f.filing_date, f.form_type
+             FROM sec_filing_documents d
+             LEFT JOIN sec_filings f
+               ON f.asset_id = d.asset_id AND f.accession_number = d.accession_number
+             ORDER BY d.asset_id ASC, COALESCE(f.filing_date, '') DESC, d.accession_number DESC",
+        )?;
+        let rows = stmt.query_map([], Self::read_cached_sec_filing_document_row)?;
+        let mut map: HashMap<AssetId, Vec<CachedSecFilingDocument>> = HashMap::new();
+        for row in rows {
+            let item = row??;
+            map.entry(item.document.asset_id).or_default().push(item);
+        }
+        Ok(map)
     }
 
     pub fn cached_sec_document_accessions(
@@ -486,6 +542,25 @@ impl Store {
                 char_count,
                 excerpt,
                 fetched_at,
+            })
+        })())
+    }
+
+    fn read_cached_sec_filing_document_row(
+        row: &Row<'_>,
+    ) -> rusqlite::Result<Result<CachedSecFilingDocument, StorageError>> {
+        let doc_res = Self::read_sec_filing_document_row(row)?;
+        let filing_date_raw: Option<String> = row.get(11)?;
+        let form_type: Option<String> = row.get(12)?;
+        Ok((|| {
+            let document = doc_res?;
+            let filing_date = filing_date_raw
+                .map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").map_err(invalid))
+                .transpose()?;
+            Ok(CachedSecFilingDocument {
+                document,
+                filing_date,
+                form_type,
             })
         })())
     }
